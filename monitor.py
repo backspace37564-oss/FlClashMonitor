@@ -284,6 +284,43 @@ def _github_get(url, *, headers=None, timeout=10, stream=False):
     raise last_err
 
 
+def _check_github_web_fallback(repo, current_version, timeout):
+    resp = _github_get(f"https://github.com/{repo}/releases/latest", timeout=timeout)
+    if resp.status_code == 404:
+        return None
+    if not 200 <= resp.status_code < 300:
+        raise ValueError(f"GitHub 返回 HTTP {resp.status_code}")
+    m = re.search(r"/releases/tag/([^/?#]+)", resp.url)
+    if not m:
+        return None
+    tag = m.group(1).strip()
+    if not is_newer_version(tag, current_version):
+        return None
+    asset_name = f"FlClashMonitor-Setup-{tag}.exe"
+    download_url = f"https://github.com/{repo}/releases/download/{tag}/{asset_name}"
+    is_installer = True
+    try:
+        assets_resp = _github_get(f"https://github.com/{repo}/releases/expanded_assets/{tag}", timeout=timeout)
+        if 200 <= assets_resp.status_code < 300:
+            links = re.findall(r'href="(/[^"]+/releases/download/[^"]+\.exe)"', assets_resp.text, re.I)
+            chosen_link = next((l for l in links if "setup" in l.lower()), links[0] if links else "")
+            if chosen_link:
+                download_url = "https://github.com" + chosen_link
+                asset_name = chosen_link.rsplit("/", 1)[-1]
+                is_installer = "setup" in asset_name.lower()
+    except requests.RequestException:
+        pass
+    return UpdateInfo(
+        version=tag.lstrip("vV"),
+        tag=tag,
+        notes="",
+        asset_name=asset_name,
+        download_url=download_url,
+        html_url=resp.url,
+        is_installer=is_installer,
+    )
+
+
 def check_github_update(repo=DEFAULT_UPDATE_REPO, current_version=APP_VERSION, timeout=10):
     repo = (repo or "").strip()
     if not repo:
@@ -292,6 +329,8 @@ def check_github_update(repo=DEFAULT_UPDATE_REPO, current_version=APP_VERSION, t
     resp = _github_get(url, headers={"Accept": "application/vnd.github+json"}, timeout=timeout)
     if resp.status_code == 404:
         return None
+    if resp.status_code in (403, 429):
+        return _check_github_web_fallback(repo, current_version, timeout)
     if not 200 <= resp.status_code < 300:
         raise ValueError(f"GitHub 返回 HTTP {resp.status_code}")
     data = resp.json()
