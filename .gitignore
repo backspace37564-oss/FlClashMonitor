@@ -18,6 +18,7 @@ config.json
 
 # IDE / 代理 / 系统杂项
 .codex-attachments/
+.tmp.driveupload/
 NVIDIA Corporation/
 .vscode/
 .idea/

@@ -13,10 +13,8 @@ try {
     }
 
     $Ico = Join-Path $PSScriptRoot "app.ico"
-    if (-not (Test-Path $Ico)) {
-        & $Py -c "from pathlib import Path; from PIL import Image, ImageDraw; img=Image.new('RGBA',(512,512),(0,0,0,0)); d=ImageDraw.Draw(img); d.ellipse((32,32,480,480),fill='#3b6fe0',outline='white',width=24); d.line([(112,272),(192,272),(240,160),(296,352),(336,248),(408,248)],fill='white',width=32,joint='curve'); img.save(Path(r'$Ico'),format='ICO',sizes=[(16,16),(24,24),(32,32),(48,48),(64,64),(128,128),(256,256)])"
-        if ($LASTEXITCODE -ne 0) { throw "Could not generate the application icon." }
-    }
+    & $Py -c "import ui_kit; ui_kit.save_app_ico(r'$Ico')"
+    if ($LASTEXITCODE -ne 0) { throw "Could not generate the application icon." }
 
     Write-Host "[1/3] 运行回归测试..."
     & $Py verify.py

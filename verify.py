@@ -249,6 +249,11 @@ class FailoverTest(unittest.TestCase):
         self.assertEqual(load_settings({"update_repo": "owner/repo"}).update_repo, "owner/repo")
         with self.assertRaises(ValueError):
             load_settings({"update_repo": "not-a-repo"})
+        ui_s = load_settings({"theme": "light", "view_mode": "table", "hide_timeout": True})
+        self.assertEqual((ui_s.theme, ui_s.view_mode, ui_s.hide_timeout), ("light", "table", True))
+        for bad in ({"theme": "blue"}, {"view_mode": "grid"}, {"hide_timeout": "yes"}):
+            with self.assertRaises(ValueError):
+                load_settings(bad)
 
 
 class OverrideTest(unittest.TestCase):

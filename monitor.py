@@ -13,7 +13,7 @@ from urllib.parse import quote, urlsplit
 import requests
 
 
-APP_VERSION = "1.4.1"
+APP_VERSION = "1.5.0"
 DEFAULT_UPDATE_REPO = "backspace37564-oss/FlClashMonitor"
 
 
@@ -33,6 +33,9 @@ class Settings:
     speed_delta: int = 80
     update_repo: str = DEFAULT_UPDATE_REPO
     auto_check_update: bool = True
+    theme: str = "dark"
+    view_mode: str = "cards"
+    hide_timeout: bool = False
 
 
 def validated(s):
@@ -49,6 +52,12 @@ def validated(s):
     repo = (s.update_repo or "").strip()
     if repo and not re.match(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", repo):
         raise ValueError("GitHub 仓库格式应为 用户名/仓库名")
+    if s.theme not in ("dark", "light"):
+        raise ValueError("界面主题仅支持 dark 或 light")
+    if s.view_mode not in ("cards", "table"):
+        raise ValueError("节点视图仅支持 cards 或 table")
+    if type(s.hide_timeout) is not bool:
+        raise ValueError("隐藏超时开关需为布尔值")
     return s
 
 
