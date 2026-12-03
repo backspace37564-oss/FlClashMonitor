@@ -1,0 +1,513 @@
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field, fields
+from functools import lru_cache
+import json
+import os
+from pathlib import Path
+from typing import NamedTuple
+import threading
+import re
+import unicodedata
+from urllib.parse import quote, urlsplit
+
+import requests
+
+
+APP_VERSION = "1.3.0"
+DEFAULT_UPDATE_REPO = "backspace37564-oss/FlClashMonitor"
+
+
+@dataclass(frozen=True)
+class Settings:
+    api: str = "http://127.0.0.1:9090"
+    secret: str = ""
+    group: str = ""
+    regions: tuple = ()
+    interval: int = 60
+    threshold: int = 1500
+    url: str = "http://www.gstatic.com/generate_204"
+    notify: bool = True
+    paused: bool = False
+    group_modes: dict = field(default_factory=dict)
+    group_regions: dict = field(default_factory=dict)
+    speed_delta: int = 80
+    update_repo: str = DEFAULT_UPDATE_REPO
+    auto_check_update: bool = True
+
+
+def validated(s):
+    for url in (s.api, s.url):
+        parsed = urlsplit(url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise ValueError("请输入完整的 HTTP 或 HTTPS 地址")
+        _ = parsed.port  # 校验显式端口
+    for value, low, high, label in [(s.interval, 1, 86400, "巡检间隔（秒）"),
+                                     (s.threshold, 1, 120000, "超时阈值（毫秒）"),
+                                     (s.speed_delta, 0, 5000, "防抖差值（毫秒）")]:
+        if type(value) is not int or not low <= value <= high:
+            raise ValueError(f"{label}应为 {low}–{high} 的整数")
+    repo = (s.update_repo or "").strip()
+    if repo and not re.match(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", repo):
+        raise ValueError("GitHub 仓库格式应为 用户名/仓库名")
+    return s
+
+
+def load_settings(raw):
+    if not isinstance(raw, dict):
+        raise ValueError("配置需为 JSON 对象")
+    known = {f.name: raw[f.name] for f in fields(Settings) if f.name in raw}
+    known["regions"] = tuple(known.get("regions", ()))
+    return validated(Settings(**known))
+
+
+def normalize_controller_url(raw):
+    if raw is None:
+        return ""
+    text = str(raw).strip().strip("\"'")
+    if not text or text.lower() in ("false", "null", "none"):
+        return ""
+    if text.startswith(":"):
+        text = "127.0.0.1" + text
+    if "://" not in text:
+        text = "http://" + text
+    parsed = urlsplit(text)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return ""
+    try:
+        port = parsed.port
+    except ValueError:
+        return ""
+    host = "127.0.0.1" if parsed.hostname in ("0.0.0.0", "::") else parsed.hostname
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = f"{host}:{port}" if port else host
+    path = parsed.path.rstrip("/")
+    return f"{parsed.scheme}://{netloc}{path}"
+
+
+def _parse_yaml_scalar(raw):
+    text = raw.strip()
+    if not text:
+        return ""
+    if text[0] == '"':
+        end = 1
+        escaped = False
+        while end < len(text):
+            ch = text[end]
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                snippet = text[:end + 1]
+                try:
+                    return str(json.loads(snippet))
+                except ValueError:
+                    return snippet[1:-1]
+            end += 1
+        return text[1:]
+    if text[0] == "'":
+        end = 1
+        while end < len(text):
+            if text[end] == "'":
+                if end + 1 < len(text) and text[end + 1] == "'":
+                    end += 2
+                    continue
+                return text[1:end].replace("''", "'")
+            end += 1
+        return text[1:]
+    value = re.split(r"\s+#", text, maxsplit=1)[0].strip()
+    return "" if value.lower() in ("null", "~") else value
+
+
+def parse_yaml_controller(text):
+    api = ""
+    secret = ""
+    for line in text.splitlines():
+        if not line or line[0].isspace() or line.lstrip().startswith("#"):
+            continue
+        match = re.match(r"^(external-controller|secret)\s*:\s*(.*)$", line)
+        if not match:
+            continue
+        key, raw_value = match.group(1), match.group(2)
+        value = _parse_yaml_scalar(raw_value)
+        if key == "external-controller":
+            api = normalize_controller_url(value)
+        else:
+            secret = value
+    return api, secret
+
+
+def _extract_json_controller(data):
+    if not isinstance(data, dict):
+        return "", ""
+    if "external-controller" in data or "secret" in data:
+        api = normalize_controller_url(data.get("external-controller", ""))
+        raw_secret = data.get("secret")
+        secret = "" if raw_secret is None else str(raw_secret)
+        return api, secret
+    flutter_cfg = data.get("flutter.config")
+    if isinstance(flutter_cfg, str):
+        try:
+            flutter_cfg = json.loads(flutter_cfg)
+        except ValueError:
+            flutter_cfg = None
+    if isinstance(flutter_cfg, dict):
+        patch = flutter_cfg.get("patchClashConfig")
+        if isinstance(patch, dict):
+            return _extract_json_controller(patch)
+    return "", ""
+
+
+def default_controller_candidates():
+    appdata = os.environ.get("APPDATA", "")
+    localappdata = os.environ.get("LOCALAPPDATA", "")
+    items = []
+    if appdata:
+        base = Path(appdata)
+        items.extend([
+            ("FlClash 运行配置", base / "com.follow" / "clash" / "config.json"),
+            ("FlClash YAML 配置", base / "com.follow" / "clash" / "config.yaml"),
+            ("FlClash 应用偏好", base / "com.follow" / "clash" / "shared_preferences.json"),
+            ("Clash Verge 配置", base / "io.github.clash-verge-rev.clash-verge-rev" / "clash-verge.yaml"),
+            ("Mihomo Party 配置", base / "mihomo-party" / "work" / "config.yaml"),
+        ])
+    if localappdata:
+        base = Path(localappdata)
+        items.append(("FlClash 本地配置", base / "com.follow" / "clash" / "config.json"))
+    return items
+
+
+def discover_controller(candidates=None):
+    items = default_controller_candidates() if candidates is None else candidates
+    found_label = ""
+    for label, path in items:
+        path = Path(path)
+        if not path.is_file():
+            continue
+        if not found_label:
+            found_label = label
+        try:
+            text = path.read_text(encoding="utf-8-sig", errors="replace")
+            if path.suffix.lower() == ".json":
+                api, secret = _extract_json_controller(json.loads(text))
+            else:
+                api, secret = parse_yaml_controller(text)
+        except (OSError, ValueError, TypeError):
+            continue
+        if api:
+            return api, secret, label
+    if found_label:
+        raise ValueError(f"已检测到 {found_label}，但尚未开启外部控制器；请先在 FlClash 设置中开启外部控制器")
+    raise FileNotFoundError("未在本机检测到 FlClash 配置文件，请先启动一次 FlClash，或手动填写控制器地址")
+
+
+class SwitchInfo(NamedTuple):
+    old: str
+    new: str
+    old_delay: int | None
+    new_delay: int | None
+    reason: str
+
+
+class CheckResult(NamedTuple):
+    current: str
+    values: dict
+    switch: SwitchInfo | None
+
+
+class UpdateInfo(NamedTuple):
+    version: str
+    tag: str
+    notes: str
+    asset_name: str
+    download_url: str
+    html_url: str
+    is_installer: bool
+
+
+def parse_version(tag):
+    text = str(tag or "").strip().lstrip("vV")
+    nums = [int(part) for part in re.findall(r"\d+", text)]
+    return tuple(nums) if nums else (0,)
+
+
+def is_newer_version(latest, current=APP_VERSION):
+    a, b = parse_version(latest), parse_version(current)
+    size = max(len(a), len(b))
+    return a + (0,) * (size - len(a)) > b + (0,) * (size - len(b))
+
+
+def detect_local_proxy(candidates=None):
+    items = default_controller_candidates() if candidates is None else candidates
+    for _, path in items:
+        path = Path(path)
+        if not path.is_file():
+            continue
+        try:
+            text = path.read_text(encoding="utf-8-sig", errors="replace")
+            if path.suffix.lower() == ".json":
+                data = json.loads(text)
+                if isinstance(data, dict):
+                    for key in ("mixed-port", "port"):
+                        port = data.get(key)
+                        if isinstance(port, int) and 1 <= port <= 65535:
+                            return f"http://127.0.0.1:{port}"
+            else:
+                for line in text.splitlines():
+                    m = re.match(r"^(?:mixed-port|port)\s*:\s*(\d+)", line)
+                    if m and 1 <= int(m.group(1)) <= 65535:
+                        return f"http://127.0.0.1:{m.group(1)}"
+        except (OSError, ValueError, TypeError):
+            continue
+    return "http://127.0.0.1:7890"
+
+
+def _github_get(url, *, headers=None, timeout=10, stream=False):
+    req_headers = {"User-Agent": f"FlClashMonitor/{APP_VERSION}", **(headers or {})}
+    last_err = None
+    proxy_plans = [None]
+    local_proxy = detect_local_proxy()
+    if local_proxy:
+        proxy_plans.append({"http": local_proxy, "https": local_proxy})
+    for proxies in proxy_plans:
+        session = requests.Session()
+        session.trust_env = proxies is None
+        try:
+            resp = session.get(url, headers=req_headers, proxies=proxies, timeout=timeout, stream=stream)
+            if not stream:
+                session.close()
+            return resp
+        except requests.RequestException as exc:
+            session.close()
+            last_err = exc
+    raise last_err
+
+
+def check_github_update(repo=DEFAULT_UPDATE_REPO, current_version=APP_VERSION, timeout=10):
+    repo = (repo or "").strip()
+    if not repo:
+        raise ValueError("未配置 GitHub 仓库地址")
+    url = f"https://api.github.com/repos/{repo}/releases/latest"
+    resp = _github_get(url, headers={"Accept": "application/vnd.github+json"}, timeout=timeout)
+    if resp.status_code == 404:
+        return None
+    if not 200 <= resp.status_code < 300:
+        raise ValueError(f"GitHub 返回 HTTP {resp.status_code}")
+    data = resp.json()
+    tag = str(data.get("tag_name") or "").strip()
+    if not tag or not is_newer_version(tag, current_version):
+        return None
+    assets = data.get("assets") or []
+    chosen = None
+    is_installer = False
+    for asset in assets:
+        name = str(asset.get("name") or "")
+        if name.lower().endswith(".exe") and "setup" in name.lower():
+            chosen, is_installer = asset, True
+            break
+    if chosen is None:
+        for asset in assets:
+            name = str(asset.get("name") or "")
+            if name.lower().endswith(".exe"):
+                chosen, is_installer = asset, False
+                break
+    return UpdateInfo(
+        version=tag.lstrip("vV"),
+        tag=tag,
+        notes=str(data.get("body") or "").strip(),
+        asset_name=str(chosen.get("name") or "") if chosen else "",
+        download_url=str(chosen.get("browser_download_url") or "") if chosen else "",
+        html_url=str(data.get("html_url") or f"https://github.com/{repo}/releases"),
+        is_installer=is_installer,
+    )
+
+
+def download_update(url, dest, progress=None, cancel=None, timeout=20):
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_suffix(dest.suffix + ".part")
+    resp = _github_get(url, timeout=timeout, stream=True)
+    try:
+        if not 200 <= resp.status_code < 300:
+            raise ValueError(f"下载失败：HTTP {resp.status_code}")
+        total = int(resp.headers.get("Content-Length") or 0)
+        done = 0
+        with part.open("wb") as fh:
+            for chunk in resp.iter_content(chunk_size=65536):
+                if cancel and cancel.is_set():
+                    raise InterruptedError("已取消下载")
+                if not chunk:
+                    continue
+                fh.write(chunk)
+                done += len(chunk)
+                if progress:
+                    progress(done, total)
+        os.replace(part, dest)
+        return dest
+    except Exception:
+        try:
+            part.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    finally:
+        resp.close()
+
+
+# 匹配英文代码时允许紧邻数字、中文及分隔符。
+ALIASES = {
+    "HK": "香港|Hong ?Kong|HKG", "JP": "日本|东京|大阪|Japan|Tokyo|Osaka|NRT|KIX",
+    "US": "美国|洛杉矶|圣何塞|USA|America|United States|Los ?Angeles|San ?Jose|LAX|SJC|纽约|西雅图|硅谷|达拉斯|芝加哥|弗吉尼亚|New ?York|Seattle|Silicon ?Valley|Dallas|Chicago|Virginia|NYC|SEA|DFW|ORD",
+    "SG": "新加坡|狮城|Singapore|SIN", "TW": "台湾|台灣|Taiwan|Taipei|TPE",
+    "KR": "韩国|韓國|首尔|Korea|Seoul|ICN", "GB": "英国|英國|UK|Britain|London|LHR",
+    "DE": "德国|德國|Germany|Frankfurt|FRA", "IN": "印度|India|Mumbai|BOM",
+    "CA": "加拿大|Canada|Toronto|YYZ", "AU": "澳大利亚|澳洲|Australia|Sydney",
+    "FR": "法国|France|Paris", "NL": "荷兰|Netherlands|Amsterdam",
+    "RU": "俄罗斯|Russia|Moscow", "MO": "澳门|澳門|Macau", "MY": "马来西亚|Malaysia",
+    "VN": "越南|Vietnam|Hanoi|Saigon|SGN", "TH": "泰国|曼谷|Thailand|Bangkok|BKK",
+    "ID": "印尼|印度尼西亚|雅加达|Indonesia|Jakarta|CGK", "PH": "菲律宾|马尼拉|Philippines|Manila|MNL",
+    "TR": "土耳其|伊斯坦布尔|Turkey|Türkiye|Istanbul|IST", "AR": "阿根廷|Argentina|Buenos ?Aires|EZE",
+    "CH": "瑞士|苏黎世|Switzerland|Zurich|ZRH", "SE": "瑞典|斯德哥尔摩|Sweden|Stockholm|ARN",
+    "IT": "意大利|米兰|Italy|Milan|MXP", "ES": "西班牙|马德里|Spain|Madrid|MAD",
+    "BR": "巴西|圣保罗|Brazil|Sao ?Paulo|GRU", "PL": "波兰|华沙|Poland|Warsaw|WAW",
+    "IE": "爱尔兰|都柏林|Ireland|Dublin|DUB", "MX": "墨西哥|Mexico|MEX",
+    "AE": "阿联酋|迪拜|UAE|Dubai|DXB",
+}
+NAMES = {code: words.split("|")[0] for code, words in ALIASES.items()}
+
+
+def flag_code(match):
+    return "".join(chr(ord(char) - 0x1F1E6 + 65) for char in match)
+
+
+@lru_cache(maxsize=8192)
+def region(name):
+    name = unicodedata.normalize("NFKC", name)
+    flag = re.search("[🇦-🇿]{2}", name)
+    if flag:
+        code = flag_code(flag.group())
+        return NAMES.get(code, code)
+    if "印度尼西亚" in name:
+        return NAMES["ID"]
+    for code, words in ALIASES.items():
+        for word in [code, *words.split("|")]:
+            pattern = rf"(?<![a-z]){word}(?![a-z])" if word.isascii() else word
+            if re.search(pattern, name, re.I):
+                return NAMES[code]
+    return "其他"
+
+
+class Controller:
+    def __init__(self, settings):
+        self.s = settings
+        self.local = threading.local()
+
+    def request(self, method, path, **kwargs):
+        headers = {"Authorization": f"Bearer {self.s.secret}"} if self.s.secret else {}
+        session = getattr(self.local, "session", None)
+        if session is None:
+            session = self.local.session = requests.Session()
+            session.trust_env = False
+        response = session.request(method, self.s.api.rstrip("/") + path,
+                                   headers=headers, allow_redirects=False, **kwargs)
+        if not 200 <= response.status_code < 300:
+            raise ValueError(f"控制器返回 HTTP {response.status_code}")
+        return response
+
+    def proxies(self):
+        return self.request("GET", "/proxies", timeout=5).json()["proxies"]
+
+    def delay(self, name):
+        timeout = max(3000, self.s.threshold)
+        try:
+            response = self.request("GET", "/proxies/" + quote(name, safe="") + "/delay",
+                                    params={"timeout": timeout, "url": self.s.url},
+                                    timeout=(3, timeout / 1000 + 1))
+            value = response.json()["delay"]
+            return value if type(value) is int and value > 0 else None
+        except (requests.RequestException, ValueError, KeyError, TypeError):
+            return None
+
+    def switch(self, name):
+        self.request("PUT", "/proxies/" + quote(self.s.group, safe=""),
+                     json={"name": name}, timeout=5)
+
+
+def members(proxies, group):
+    return [n for n in proxies.get(group, {}).get("all", [])
+            if n in proxies and "all" not in proxies[n]
+            and proxies[n].get("type", "").lower() not in
+            {"direct", "reject", "rejectdrop", "pass", "compatible", "dns"}]
+
+
+MODES = ("阈值切换", "稳住 IP", "速度优先")
+
+
+def active_mode(settings):
+    return settings.group_modes.get(settings.group, MODES[0])
+
+
+def candidate_regions(settings, current):
+    if active_mode(settings) == "稳住 IP":
+        if settings.regions:
+            return (settings.regions[0],)
+        country = region(current)
+        return (country,) if country != "其他" else ()
+    return settings.regions
+
+
+def check(api, proxies, valid, progress, probe_all: bool = True):
+    s = api.s
+    current = proxies[s.group]["now"]
+    mode = active_mode(s)
+    regions = candidate_regions(s, current)
+    pool = [n for n in members(proxies, s.group) if region(n) in regions]
+    values = {current: api.delay(current)}
+
+    def healthy(n):
+        value = values.get(n)
+        return value is not None and (mode != "阈值切换" or value <= s.threshold)
+
+    if healthy(current) and current in pool and not probe_all and mode != "速度优先":
+        return CheckResult(current, values, None)
+
+    if not healthy(current) and valid():
+        progress("当前节点复测中")
+        values[current] = api.delay(current)
+
+    def probe(node):
+        return api.delay(node) if valid() else None
+
+    others = [n for n in pool if n != current]
+    with ThreadPoolExecutor(max_workers=10) as executor:
+        values.update(zip(others, executor.map(probe, others)))
+    choices = sorted((n for n in pool if healthy(n)), key=lambda n: (values[n], n != current))
+    if not choices or choices[0] == current or s.paused or not valid():
+        return CheckResult(current, values, None)
+    target = choices[0]
+    if not healthy(current):
+        reason = "当前节点连续两次超时或超过阈值" if mode == "阈值切换" else "当前节点连续两次测速失败"
+    elif mode == "速度优先":
+        improvement = values[current] - values[target]
+        if improvement <= 0 or improvement < s.speed_delta:
+            return CheckResult(current, values, None)
+        reason = f"延迟降低 {improvement} ms（差值阈值 {s.speed_delta} ms）"
+    elif mode in ("阈值切换", "稳住 IP") and current not in pool:
+        reason = "当前节点不在候选地区内"
+    else:
+        return CheckResult(current, values, None)
+
+    live = api.proxies()
+    actual = live.get(s.group, {}).get("now", "")
+    if actual != current or target not in members(live, s.group) or not valid():
+        return CheckResult(actual, values, None)
+    progress("正在切换")
+    if not valid():
+        return CheckResult(current, values, None)
+    api.switch(target)
+    actual = api.proxies()[s.group]["now"]
+    if actual != target:
+        raise ValueError("切换后策略组回读与目标不符")
+    info = SwitchInfo(current, target, values[current], values[target], f"{mode} · {reason}")
+    return CheckResult(target, values, info)

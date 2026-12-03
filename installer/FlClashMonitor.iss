@@ -1,0 +1,136 @@
+﻿; FlClash 节点监控 - 一键安装包脚本 (Inno Setup 6)
+; 无管理员权限要求，默认安装到当前用户可写目录，避免 config.json 权限问题，且不包含任何个人配置。
+
+#define MyAppName "FlClash 节点监控"
+#define MyAppExeName "FlClashMonitor.exe"
+#ifndef MyAppVersion
+#define MyAppVersion "1.3.0"
+#endif
+#define MyAppPublisher "FlClashMonitor"
+
+[Setup]
+AppId={{8D6B2A1E-9C4F-4E7A-B5D3-2F1E8A9C6B04}
+AppName={#MyAppName}
+AppVersion={#MyAppVersion}
+AppVerName={#MyAppName} {#MyAppVersion}
+AppPublisher={#MyAppPublisher}
+DefaultDirName={localappdata}\FlClashMonitor
+UsePreviousAppDir=yes
+DefaultGroupName={#MyAppName}
+PrivilegesRequired=lowest
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+DisableWelcomePage=yes
+DisableProgramGroupPage=yes
+DisableReadyPage=yes
+DisableDirPage=no
+OutputDir=..\release
+OutputBaseFilename=FlClashMonitor-Setup-v{#MyAppVersion}
+SetupIconFile=app.ico
+UninstallDisplayIcon={app}\{#MyAppExeName}
+UninstallDisplayName={#MyAppName}
+Compression=lzma2/max
+SolidCompression=yes
+WizardStyle=modern
+CloseApplications=force
+CloseApplicationsFilter=*.exe
+RestartApplications=no
+
+[Languages]
+Name: "chinesesimp"; MessagesFile: "ChineseSimplified.isl"
+
+[Tasks]
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
+Name: "autostart"; Description: "{cm:AutoStartTask}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+
+[Files]
+; 仅打包干净的程序本体、通用覆写脚本与使用说明，绝不包含本地 config.json
+Source: "..\build\stage\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "FlClash双出站覆写脚本.js"; DestDir: "{app}"; Flags: ignoreversion
+Source: "使用说明.md"; DestDir: "{app}"; Flags: ignoreversion
+
+[Icons]
+Name: "{autoprograms}\{#MyAppName}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
+Name: "{autoprograms}\{#MyAppName}\FlClash 双出站覆写脚本"; Filename: "{app}\FlClash双出站覆写脚本.js"
+Name: "{autoprograms}\{#MyAppName}\使用说明"; Filename: "{app}\使用说明.md"
+Name: "{autoprograms}\{#MyAppName}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
+
+[Run]
+Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Flags: nowait postinstall skipifnotsilent; Check: HasAutoRunParam
+Filename: "{app}\使用说明.md"; Description: "{cm:ViewGuide}"; Flags: postinstall shellexec skipifsilent unchecked
+
+[Code]
+const
+  RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
+  RunName = 'FlClashMonitor';
+
+function HasAutoRunParam(): Boolean;
+begin
+  Result := ExpandConstant('{param:AUTORUN|0}') = '1';
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ExePath, PsCmd: string;
+  ResultCode: Integer;
+begin
+  Result := '';
+  ExePath := ExpandConstant('{app}\{#MyAppExeName}');
+  if FileExists(ExePath) then
+  begin
+    PsCmd := '-NoProfile -WindowStyle Hidden -Command "Get-Process FlClashMonitor -EA SilentlyContinue | Where-Object { $_.Path -eq ''' + ExePath + ''' } | Stop-Process -Force"';
+    Exec('powershell.exe', PsCmd, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Sleep(500);
+  end;
+end;
+
+function BuildStartupCommand(ExePath: string): string;
+begin
+  if Pos(' ', ExePath) > 0 then
+    Result := '"' + ExePath + '"'
+  else
+    Result := ExePath;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  ExePath: string;
+begin
+  if CurStep = ssPostInstall then
+  begin
+    if WizardIsTaskSelected('autostart') then
+    begin
+      ExePath := ExpandConstant('{app}\{#MyAppExeName}');
+      RegWriteStringValue(HKEY_CURRENT_USER, RunKey, RunName, BuildStartupCommand(ExePath));
+    end;
+  end;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  ConfigPath, ExePath, ExistingCmd: string;
+begin
+  if CurUninstallStep = usPostUninstall then
+  begin
+    ExePath := ExpandConstant('{app}\{#MyAppExeName}');
+    if RegQueryStringValue(HKEY_CURRENT_USER, RunKey, RunName, ExistingCmd) then
+    begin
+      if (CompareText(ExistingCmd, BuildStartupCommand(ExePath)) = 0) or
+         (CompareText(ExistingCmd, ExePath) = 0) or
+         (CompareText(ExistingCmd, '"' + ExePath + '"') = 0) then
+        RegDeleteValue(HKEY_CURRENT_USER, RunKey, RunName);
+    end;
+
+    ConfigPath := ExpandConstant('{app}\config.json');
+    if FileExists(ConfigPath) then
+    begin
+      if (not UninstallSilent) and
+         (MsgBox(ExpandConstant('{cm:DeleteConfigConfirm}'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES) then
+        DeleteFile(ConfigPath);
+    end;
+
+    RemoveDir(ExpandConstant('{app}'));
+  end;
+end;

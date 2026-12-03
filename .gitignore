@@ -1,0 +1,25 @@
+# 本地虚拟环境与缓存
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# 构建与本地运行产物（严禁提交本地 dist/config.json 等私密配置）
+build/
+dist/
+release/
+*.spec
+!FlClashMonitor.spec
+
+# 本地配置与临时文件
+config.json
+*.tmp
+*.log
+
+# IDE / 代理 / 系统杂项
+.codex-attachments/
+NVIDIA Corporation/
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
