@@ -13,7 +13,7 @@ from urllib.parse import quote, urlsplit
 import requests
 
 
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.4.1"
 DEFAULT_UPDATE_REPO = "backspace37564-oss/FlClashMonitor"
 
 

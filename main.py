@@ -472,6 +472,7 @@ class App:
 
     def apply_upgrade(self, info, path_str):
         installer_path = Path(path_str)
+        restart_env = {**os.environ, "PYINSTALLER_RESET_ENVIRONMENT": "1"}
         try:
             if info.is_installer:
                 subprocess.Popen([
@@ -479,7 +480,7 @@ class App:
                     "/SP-", "/SILENT", "/NORESTART",
                     "/CLOSEAPPLICATIONS", "/FORCECLOSEAPPLICATIONS",
                     "/AUTORUN=1", f"/DIR={ROOT}",
-                ])
+                ], env=restart_env)
                 self.exit_app()
             elif getattr(sys, "frozen", False):
                 target_exe = Path(sys.executable).resolve()
@@ -498,6 +499,7 @@ class App:
                 )
                 subprocess.Popen(
                     ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File", str(script)],
+                    env=restart_env,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
                 self.exit_app()

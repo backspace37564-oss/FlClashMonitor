@@ -4,7 +4,7 @@
 #define MyAppName "FlClash 节点监控"
 #define MyAppExeName "FlClashMonitor.exe"
 #ifndef MyAppVersion
-#define MyAppVersion "1.4.0"
+#define MyAppVersion "1.4.1"
 #endif
 #define MyAppPublisher "FlClashMonitor"
 
@@ -57,8 +57,8 @@ Name: "{autoprograms}\{#MyAppName}\{cm:UninstallProgram,{#MyAppName}}"; Filename
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; Flags: nowait postinstall skipifsilent
-Filename: "{app}\{#MyAppExeName}"; Flags: nowait postinstall skipifnotsilent; Check: HasAutoRunParam
+Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; Flags: nowait postinstall skipifsilent runascurrentuser; Check: PrepareMonitorLaunch
+Filename: "{app}\{#MyAppExeName}"; Flags: nowait skipifnotsilent; Check: PrepareSilentMonitorLaunch
 Filename: "{app}\使用说明.md"; Description: "{cm:ViewGuide}"; Flags: postinstall shellexec skipifsilent unchecked
 
 [Code]
@@ -66,9 +66,22 @@ const
   RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
   RunName = 'FlClashMonitor';
 
-function HasAutoRunParam(): Boolean;
+function SetProcessEnvironmentVariable(Name, Value: string): Integer;
+  external 'SetEnvironmentVariableW@kernel32.dll stdcall';
+
+function PrepareMonitorLaunch(): Boolean;
 begin
-  Result := ExpandConstant('{param:AUTORUN|0}') = '1';
+  { An upgrade from an older one-file executable can carry its unpack directory. }
+  Result := SetProcessEnvironmentVariable('PYINSTALLER_RESET_ENVIRONMENT', '1') <> 0;
+  if not Result then
+    Log('Could not reset the PyInstaller environment before launching FlClashMonitor.');
+end;
+
+function PrepareSilentMonitorLaunch(): Boolean;
+begin
+  Result := False;
+  if ExpandConstant('{param:AUTORUN|0}') = '1' then
+    Result := PrepareMonitorLaunch();
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
