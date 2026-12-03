@@ -13,7 +13,7 @@ from urllib.parse import quote, urlsplit
 import requests
 
 
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.4.0"
 DEFAULT_UPDATE_REPO = "backspace37564-oss/FlClashMonitor"
 
 
@@ -166,9 +166,9 @@ def default_controller_candidates():
     if appdata:
         base = Path(appdata)
         items.extend([
-            ("FlClash 运行配置", base / "com.follow" / "clash" / "config.json"),
-            ("FlClash YAML 配置", base / "com.follow" / "clash" / "config.yaml"),
+            ("FlClash 运行配置", base / "com.follow" / "clash" / "config.yaml"),
             ("FlClash 应用偏好", base / "com.follow" / "clash" / "shared_preferences.json"),
+            ("FlClash JSON 配置", base / "com.follow" / "clash" / "config.json"),
             ("Clash Verge 配置", base / "io.github.clash-verge-rev.clash-verge-rev" / "clash-verge.yaml"),
             ("Mihomo Party 配置", base / "mihomo-party" / "work" / "config.yaml"),
         ])
@@ -238,8 +238,9 @@ def is_newer_version(latest, current=APP_VERSION):
     return a + (0,) * (size - len(a)) > b + (0,) * (size - len(b))
 
 
-def detect_local_proxy(candidates=None):
+def local_proxy_urls(candidates=None):
     items = default_controller_candidates() if candidates is None else candidates
+    ports = []
     for _, path in items:
         path = Path(path)
         if not path.is_file():
@@ -251,36 +252,31 @@ def detect_local_proxy(candidates=None):
                 if isinstance(data, dict):
                     for key in ("mixed-port", "port"):
                         port = data.get(key)
-                        if isinstance(port, int) and 1 <= port <= 65535:
-                            return f"http://127.0.0.1:{port}"
+                        if type(port) is int and 1 <= port <= 65535:
+                            ports.append(port)
             else:
-                for line in text.splitlines():
-                    m = re.match(r"^(?:mixed-port|port)\s*:\s*(\d+)", line)
-                    if m and 1 <= int(m.group(1)) <= 65535:
-                        return f"http://127.0.0.1:{m.group(1)}"
+                for key in ("mixed-port", "port"):
+                    match = re.search(rf"^{key}\s*:\s*(\d+)", text, re.M)
+                    if match and 1 <= int(match.group(1)) <= 65535:
+                        ports.append(int(match.group(1)))
         except (OSError, ValueError, TypeError):
             continue
-    return "http://127.0.0.1:7890"
+    return tuple(f"http://127.0.0.1:{port}" for port in dict.fromkeys([*ports, 7890, 17890, 17891]))
 
 
 def _github_get(url, *, headers=None, timeout=10, stream=False):
     req_headers = {"User-Agent": f"FlClashMonitor/{APP_VERSION}", **(headers or {})}
     last_err = None
-    proxy_plans = [None]
-    local_proxy = detect_local_proxy()
-    if local_proxy:
-        proxy_plans.append({"http": local_proxy, "https": local_proxy})
-    for proxies in proxy_plans:
-        session = requests.Session()
-        session.trust_env = proxies is None
-        try:
-            resp = session.get(url, headers=req_headers, proxies=proxies, timeout=timeout, stream=stream)
-            if not stream:
-                session.close()
-            return resp
-        except requests.RequestException as exc:
-            session.close()
-            last_err = exc
+    plans = [(True, None), *((False, proxy) for proxy in local_proxy_urls()), (False, None)]
+    for use_environment, proxy in plans:
+        proxies = {"http": proxy, "https": proxy} if proxy else None
+        with requests.Session() as session:
+            session.trust_env = use_environment
+            try:
+                return session.get(url, headers=req_headers, proxies=proxies,
+                                   timeout=timeout, stream=stream)
+            except (requests.ConnectionError, requests.Timeout) as exc:
+                last_err = exc
     raise last_err
 
 
@@ -296,13 +292,14 @@ def _check_github_web_fallback(repo, current_version, timeout):
     tag = m.group(1).strip()
     if not is_newer_version(tag, current_version):
         return None
-    asset_name = f"FlClashMonitor-Setup-{tag}.exe"
-    download_url = f"https://github.com/{repo}/releases/download/{tag}/{asset_name}"
-    is_installer = True
+    asset_name = download_url = ""
+    is_installer = False
     try:
         assets_resp = _github_get(f"https://github.com/{repo}/releases/expanded_assets/{tag}", timeout=timeout)
         if 200 <= assets_resp.status_code < 300:
             links = re.findall(r'href="(/[^"]+/releases/download/[^"]+\.exe)"', assets_resp.text, re.I)
+            prefix = f"/{repo}/releases/download/{tag}/".lower()
+            links = [link for link in links if link.lower().startswith(prefix)]
             chosen_link = next((l for l in links if "setup" in l.lower()), links[0] if links else "")
             if chosen_link:
                 download_url = "https://github.com" + chosen_link
@@ -326,10 +323,19 @@ def check_github_update(repo=DEFAULT_UPDATE_REPO, current_version=APP_VERSION, t
     if not repo:
         raise ValueError("未配置 GitHub 仓库地址")
     url = f"https://api.github.com/repos/{repo}/releases/latest"
-    resp = _github_get(url, headers={"Accept": "application/vnd.github+json"}, timeout=timeout)
+    try:
+        resp = _github_get(url, headers={"Accept": "application/vnd.github+json"}, timeout=timeout)
+    except (requests.ConnectionError, requests.Timeout):
+        try:
+            return _check_github_web_fallback(repo, current_version, timeout)
+        except (requests.ConnectionError, requests.Timeout):
+            raise ValueError(
+                "系统代理、本机 FlClash 代理和直连均无法访问 GitHub。"
+                "请确认 FlClash 已联网，或使用新版安装包离线覆盖升级。"
+            ) from None
     if resp.status_code == 404:
         return None
-    if resp.status_code in (403, 429):
+    if resp.status_code in (403, 429) or resp.status_code >= 500:
         return _check_github_web_fallback(repo, current_version, timeout)
     if not 200 <= resp.status_code < 300:
         raise ValueError(f"GitHub 返回 HTTP {resp.status_code}")
@@ -366,7 +372,10 @@ def download_update(url, dest, progress=None, cancel=None, timeout=20):
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_suffix(dest.suffix + ".part")
-    resp = _github_get(url, timeout=timeout, stream=True)
+    try:
+        resp = _github_get(url, timeout=timeout, stream=True)
+    except (requests.ConnectionError, requests.Timeout):
+        raise ValueError("无法连接 GitHub 下载服务器，可使用新版安装包离线覆盖升级。") from None
     try:
         if not 200 <= resp.status_code < 300:
             raise ValueError(f"下载失败：HTTP {resp.status_code}")

@@ -1,12 +1,22 @@
 """使用回环模拟控制器运行回归测试。"""
 import json
+import sqlite3
 import threading
 import unittest
+from contextlib import closing
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 from urllib.parse import unquote, urlsplit
+
+import requests
+import yaml
+
+from flclash_setup import ROUTES, SCRIPT_NAME, SetupError, change_override, read_preferences, verify_live
+from monitor import _github_get, check_github_update, local_proxy_urls
 
 from monitor import (Controller, Settings, check, discover_controller, is_newer_version,
                      load_settings, normalize_controller_url, parse_version, parse_yaml_controller, region)
@@ -239,6 +249,161 @@ class FailoverTest(unittest.TestCase):
         self.assertEqual(load_settings({"update_repo": "owner/repo"}).update_repo, "owner/repo")
         with self.assertRaises(ValueError):
             load_settings({"update_repo": "not-a-repo"})
+
+
+class OverrideTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.source = Path(__file__).with_name("installer").joinpath(SCRIPT_NAME).read_text(encoding="utf-8-sig")
+        self.db = self.root / "database.sqlite"
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.executescript("""
+                PRAGMA user_version=23;
+                CREATE TABLE profiles (id INTEGER PRIMARY KEY, type TEXT, extend_type TEXT, script_id INTEGER);
+                CREATE TABLE scripts (id INTEGER PRIMARY KEY, label TEXT, last_update_time INTEGER);
+                INSERT INTO profiles VALUES (1, 'url', 'script', 11), (2, 'file', 'standard', NULL);
+                INSERT INTO scripts VALUES (11, 'Original', 100);
+            """)
+        (self.root / "scripts").mkdir()
+        self.old_script = self.root / "scripts" / "11.js"
+        self.old_script.write_text("const main = (config) => config;", encoding="utf-8")
+        (self.root / "profiles").mkdir()
+        (self.root / "profiles" / "1.yaml").write_text("proxies: []", encoding="utf-8")
+        self.prefs = self.root / "shared_preferences.json"
+        self.prefs.write_text(json.dumps({"flutter.config": json.dumps({
+            "currentProfileId": 1,
+            "patchClashConfig": {"external-controller": "", "secret": "", "mixed-port": 7999},
+        }), "unrelated": 42}), encoding="utf-8")
+
+    def profiles(self):
+        with closing(sqlite3.connect(self.db)) as db:
+            return db.execute("SELECT * FROM profiles ORDER BY id").fetchall()
+
+    @patch("flclash_setup.port_listening", return_value=False)
+    def test_install_retry_restore(self, _):
+        for version in (23, 26):
+            with self.subTest(schema=version):
+                with closing(sqlite3.connect(self.db)) as db, db:
+                    db.execute(f"PRAGMA user_version={version}")
+                    # From schema 26 the script association governs execution.
+                    db.execute("UPDATE profiles SET extend_type=? WHERE id=1",
+                               ("standard" if version == 26 else "script",))
+                before = self.profiles()
+                change_override(self.root, self.source)
+                installed = self.profiles()
+                self.assertEqual(installed[1], before[1])
+                managed = self.root / "scripts" / f"{installed[0][3]}.js"
+                rendered = managed.read_text(encoding="utf-8")
+                self.assertIn(self.old_script.read_text(encoding="utf-8"), rendered)
+                self.assertIn(self.source, rendered)
+                prefs, _, controller = read_preferences(self.root)
+                self.assertEqual(prefs["unrelated"], 42)
+                self.assertEqual(controller["mixed-port"], 7999)
+                self.assertEqual(controller["external-controller"], "127.0.0.1:9090")
+                self.assertEqual(len(controller["secret"]), 32)
+
+                change_override(self.root, self.source)
+                self.assertEqual(self.profiles(), installed)
+                self.assertEqual(read_preferences(self.root)[2], controller)
+                change_override(self.root, "", restore=True)
+                self.assertEqual(self.profiles(), before)
+                self.assertEqual(self.old_script.read_text(encoding="utf-8"), "const main = (config) => config;")
+
+    @patch("flclash_setup.port_listening", return_value=True)
+    def test_busy_port_preserves_profile(self, _):
+        before, prefs = self.profiles(), self.prefs.read_bytes()
+        with self.assertRaisesRegex(SetupError, "17890"):
+            change_override(self.root, self.source)
+        self.assertEqual(self.profiles(), before)
+        self.assertEqual(self.prefs.read_bytes(), prefs)
+
+    def test_unknown_db_never_modified(self):
+        before, prefs = self.profiles(), self.prefs.read_bytes()
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("PRAGMA user_version=99")
+        with self.assertRaisesRegex(SetupError, "数据格式"):
+            change_override(self.root, self.source)
+        self.assertEqual(self.profiles(), before)
+        self.assertEqual(self.prefs.read_bytes(), prefs)
+
+    @patch("flclash_setup.port_listening", return_value=False)
+    def test_failed_preferences_write_rolls_back(self, _):
+        before, prefs = self.profiles(), self.prefs.read_bytes()
+        from flclash_setup import write_atomic
+
+        def fail_preferences(path, value):
+            if path == self.prefs and value != prefs.decode("utf-8"):
+                raise PermissionError("fixture")
+            write_atomic(path, value)
+
+        with patch("flclash_setup.write_atomic", side_effect=fail_preferences):
+            with self.assertRaises(PermissionError):
+                change_override(self.root, self.source)
+        self.assertEqual(self.profiles(), before)
+        self.assertEqual(self.prefs.read_bytes(), prefs)
+        self.assertEqual(list(self.old_script.parent.iterdir()), [self.old_script])
+
+    @patch("flclash_setup.port_listening", return_value=True)
+    @patch("flclash_setup.Controller")
+    def test_live_checks_both_groups_and_ports(self, controller, port):
+        controller.return_value.proxies.return_value = {
+            **{group: {"type": "Selector", "all": ["Test"], "now": "Test"} for _, group, _ in ROUTES},
+            "Test": {"type": "Socks5"},
+        }
+        config = {"external-controller": "127.0.0.1:9090", "secret": "fixture",
+                  "listeners": [dict(name=name, proxy=group, port=number, type="http", listen="127.0.0.1")
+                                for name, group, number in ROUTES]}
+        (self.root / "config.yaml").write_text(yaml.safe_dump(config, allow_unicode=True), encoding="utf-8")
+        self.assertEqual(verify_live(self.root)[:2], ("http://127.0.0.1:9090", "fixture"))
+        port.side_effect = lambda number: number == 17890
+        with self.assertRaisesRegex(SetupError, "17891.*启动"):
+            verify_live(self.root)
+
+
+class UpdateTest(unittest.TestCase):
+    @patch("monitor.local_proxy_urls", return_value=("http://127.0.0.1:7890", "http://127.0.0.1:17890"))
+    @patch("monitor.requests.Session")
+    def test_proxy_refused_falls_back_to_direct(self, factory, _):
+        sessions = []
+
+        def session():
+            context = Mock()
+            sessions.append(context)
+            wrapper = Mock()
+            wrapper.__enter__ = Mock(return_value=context)
+            wrapper.__exit__ = Mock(return_value=False)
+            if len(sessions) < 4:
+                context.get.side_effect = requests.exceptions.ProxyError("WinError 10061")
+            return wrapper
+
+        factory.side_effect = session
+        self.assertIs(_github_get("https://api.github.com/"), sessions[-1].get.return_value)
+        self.assertEqual([s.trust_env for s in sessions], [True, False, False, False])
+        self.assertEqual([s.get.call_args.kwargs["proxies"] for s in sessions],
+                         [None, {"http": "http://127.0.0.1:7890", "https": "http://127.0.0.1:7890"},
+                          {"http": "http://127.0.0.1:17890", "https": "http://127.0.0.1:17890"}, None])
+
+    def test_reads_distinct_proxy_ports(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "config.yaml"
+            config.write_text("port: 8877\nmixed-port: 9988\nexternal-controller: 127.0.0.1:9090\n")
+            urls = local_proxy_urls([("fixture", config)])
+            self.assertEqual(urls[:2], ("http://127.0.0.1:9988", "http://127.0.0.1:8877"))
+            self.assertNotIn("http://127.0.0.1:9090", urls)
+
+    @patch("monitor._github_get")
+    def test_api_connection_failure_falls_back_to_release_page(self, get):
+        get.side_effect = [
+            requests.ConnectionError(),
+            SimpleNamespace(status_code=200, url="https://github.com/owner/repo/releases/tag/v1.4.0"),
+            SimpleNamespace(status_code=200,
+                            text='<a href="/owner/repo/releases/download/v1.4.0/FlClashMonitor-Setup-v1.4.0.exe">'),
+        ]
+        info = check_github_update("owner/repo", "1.3.0")
+        self.assertTrue(info.is_installer)
+        self.assertEqual(info.asset_name, "FlClashMonitor-Setup-v1.4.0.exe")
 
 
 if __name__ == "__main__":

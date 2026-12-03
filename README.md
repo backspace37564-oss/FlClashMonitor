@@ -1,6 +1,8 @@
 # FlClash 节点监控
 
-双击 `dist\FlClashMonitor.exe`。首次启动显示设置面板。填入 FlClash 的 Mihomo HTTP 控制器地址和 Secret，点击“测试连接并刷新节点”，选择策略组，再勾选候选地区。这里需要控制器端口，代理流量使用的监听端口不能用于管理节点。
+在另一台 Windows 电脑直接运行新版安装包即可覆盖升级。先在 FlClash 选好订阅，再在节点监控的「连接与设置」中点击「一键配置双出站」。如果界面提示 FlClash 正在运行，从 FlClash 托盘菜单选择「退出」，节点监控会自动继续并重新打开 FlClash。详见 [使用说明](installer/使用说明.md)。
+
+如果只监控现有策略组，点击「一键绑定 FlClash 并刷新」，或填写控制器地址及 Secret 后点击「测试连接并刷新节点」。
 
 设置自动写入程序同目录的 `config.json`，其中包含明文 Secret，请将程序放在自己的可写目录，分享程序时仅发送 EXE。关闭面板后继续在托盘运行，已有配置时下次启动直接进入托盘。右键图标可打开面板、立即检查、暂停或恢复自动切换，以及退出。暂停期间继续测速。双击候选行可手动切换。
 
@@ -22,10 +24,10 @@ python -m venv .venv
 退出源码版后生成单文件无控制台程序：
 
 ```powershell
-.\.venv\Scripts\python -m PyInstaller --clean --noconfirm --onefile --windowed --hidden-import pystray._win32 --name FlClashMonitor main.py
+.\.venv\Scripts\python -m PyInstaller --clean --noconfirm FlClashMonitor.spec
 ```
 
-产物位于 `dist\FlClashMonitor.exe`。回归测试使用本地模拟控制器。
+单文件产物位于 `dist\FlClashMonitor.exe`。使用 Inno Setup 6 和 `installer\build_installer.ps1` 可生成安装包。回归测试使用本地模拟控制器和临时 FlClash 配置。
 
 ## 切换模式
 

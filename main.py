@@ -21,7 +21,12 @@ from tkinter import ttk, messagebox, filedialog
 from tkinter import font as tkfont
 
 import pystray
+import requests
 from PIL import Image, ImageDraw, ImageTk
+from flclash_setup import (
+    ROUTES, SCRIPT_NAME, SetupError, change_override, check_current_profile, find_executable, find_root,
+    offline_lock, verify_live, wait_verify,
+)
 from monitor import (APP_VERSION, MODES, active_mode, candidate_regions, Controller, Settings,
                      SwitchInfo, validated, load_settings, discover_controller,
                      check_github_update, download_update, check, members, region)
@@ -29,78 +34,8 @@ from monitor import (APP_VERSION, MODES, active_mode, candidate_regions, Control
 
 ROOT = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
 CONFIG = ROOT / "config.json"
-OVERRIDE_FILENAME = "FlClash双出站覆写脚本.js"
-DEFAULT_OVERRIDE_SCRIPT = """// FlClash 覆写脚本：为 Antigravity 与 Codex 创建独立出站策略组及本地 HTTP 监听端口
-// - Antigravity 出站 -> 127.0.0.1:17890
-// - Codex 出站       -> 127.0.0.1:17891
-// 适用于任意机场订阅，动态收集当前订阅的全部可用节点，不包含任何个人节点或密钥信息。
-
-const main = (config) => {
-  const loopbackRules = [
-    "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
-    "IP-CIDR6,::1/128,DIRECT,no-resolve",
-    "DOMAIN,localhost,DIRECT",
-  ];
-  const loopbackRuleSet = new Set(loopbackRules);
-  config.rules = [
-    ...loopbackRules,
-    ...(config.rules || []).filter((rule) => !loopbackRuleSet.has(rule)),
-  ];
-
-  const routes = [
-    { name: "Antigravity 出站", listener: "antigravity", port: 17890 },
-    { name: "Codex 出站", listener: "codex", port: 17891 },
-  ];
-  const groupNames = new Set(routes.map((route) => route.name));
-  const groups = (config["proxy-groups"] || []).filter((group) => !groupNames.has(group.name));
-  const providerNames = Object.keys(config["proxy-providers"] || {});
-  const choices = [...new Set([
-    ...(config.proxies || []).map((proxy) => proxy.name),
-    ...groups.filter((group) => group.type === "select").map((group) => group.name),
-    ...groups.filter((group) => group.type !== "select").map((group) => group.name),
-  ])];
-  if (!choices.length && !providerNames.length) return config;
-
-  const replacedListeners = new Set(routes.map((route) => route.listener));
-  config["proxy-groups"] = [
-    ...groups,
-    ...routes.map((route) => {
-      const group = { name: route.name, type: "select" };
-      if (choices.length) group.proxies = choices;
-      if (providerNames.length) group.use = providerNames;
-      return group;
-    }),
-  ];
-  config.listeners = [
-    ...(config.listeners || []).filter((listener) => !replacedListeners.has(listener.name)),
-    ...routes.map((route) => ({
-      name: route.listener,
-      type: "http",
-      listen: "127.0.0.1",
-      port: route.port,
-      proxy: route.name,
-    })),
-  ];
-  return config;
-};
-"""
-
-
-def override_script_path():
-    for candidate in (ROOT / OVERRIDE_FILENAME, ROOT / "installer" / OVERRIDE_FILENAME):
-        if candidate.is_file():
-            return candidate
-    return ROOT / OVERRIDE_FILENAME
-
-
 def override_script_text():
-    path = override_script_path()
-    if path.is_file():
-        try:
-            return path.read_text(encoding="utf-8-sig")
-        except OSError:
-            pass
-    return DEFAULT_OVERRIDE_SCRIPT
+    return (Path(__file__).resolve().parent / "installer" / SCRIPT_NAME).read_text(encoding="utf-8-sig")
 
 
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -279,6 +214,7 @@ class App:
         self.single_region = tk.StringVar()
         self.form_timer = None
         self.bind_source = ""
+        self.override_cancel = None
         self.updating = False
         apply_style(root)
         root.title(f"FlClash 节点监控 v{APP_VERSION}")
@@ -383,12 +319,12 @@ class App:
                  item("检查更新",action("update")),
                  item("退出",action("exit"))))
         self.tray.run_detached()
-        if CONFIG.exists() and not warning:
+        if CONFIG.exists() and self.s.group and not warning:
             root.withdraw()
-        elif not CONFIG.exists():
+        elif not warning:
             self.next_run = float("inf")
             self.tabs.select(2)
-            self.status.set("首次使用：请点击「一键绑定 FlClash 并刷新」自动读取控制器地址与 Secret")
+            self.status.set("首次使用：需要双出站请点击「一键配置双出站」，只监控现有节点可直接绑定 FlClash。")
         if self.s.auto_check_update and self.s.update_repo:
             root.after(4500, lambda: self.check_updates(manual=False))
         root.after(100,self.tick)
@@ -432,13 +368,18 @@ class App:
         script_box.grid(row=10, column=1, columnspan=2, sticky="ew")
         ttk.Label(
             script_box,
-            text="一键创建「Antigravity 出站」(17890) 与「Codex 出站」(17891)，动态适配任意订阅，不含个人节点信息。",
+            text="为当前订阅安装并核验 Antigravity（17890）与 Codex（17891）双出站。",
             style="Sub.TLabel", wraplength=520,
         ).pack(anchor="w")
         script_btns = ttk.Frame(script_box)
         script_btns.pack(anchor="w", pady=(6, 0))
-        ttk.Button(script_btns, text="一键复制覆写脚本", command=self.copy_override_script).pack(side="left", padx=(0, 8))
-        ttk.Button(script_btns, text="打开脚本所在目录", command=self.open_script_dir).pack(side="left")
+        self.setup_button = ttk.Button(script_btns, text="一键配置双出站",
+                                       command=self.configure_override, style="Accent.TButton")
+        self.setup_button.pack(side="left", padx=(0, 8))
+        self.restore_button = ttk.Button(script_btns, text="还原当前订阅覆写",
+                                         command=lambda: self.configure_override(restore=True))
+        self.restore_button.pack(side="left", padx=(0, 8))
+        ttk.Button(script_btns, text="手动复制脚本", command=self.copy_override_script).pack(side="left")
 
         ttk.Separator(panel, orient="horizontal").grid(row=11, column=0, columnspan=3, sticky="ew", pady=(10, 10))
         ttk.Label(panel, text="软件更新（GitHub）", style="Section.TLabel").grid(row=12, column=0, sticky="nw", padx=(0, 8))
@@ -469,12 +410,16 @@ class App:
             webbrowser.open(f"https://github.com/{repo}/releases")
 
     def exit_app(self):
+        if self.override_cancel is not None:
+            self.override_cancel.set()
+            self.display("正在结束双出站设置，请稍候再退出。", "gray")
+            return
         self.invalidate()
         self.tray.stop()
         self.root.destroy()
 
     def check_updates(self, manual=True):
-        if self.updating:
+        if self.updating or self.override_cancel is not None:
             if manual:
                 self.display("正在检查或下载更新，请稍候…", "gray")
             return
@@ -566,6 +511,8 @@ class App:
             messagebox.showerror("启动升级失败", str(exc), parent=self.root)
 
     def bind_flclash(self):
+        if self.override_cancel is not None:
+            return
         try:
             api, secret, source = discover_controller()
         except (FileNotFoundError, ValueError) as exc:
@@ -580,21 +527,90 @@ class App:
         self.display(f"已从 {source} 读取地址与 Secret，正在连接并初始化…", "gray")
         self.launch("bind")
 
+    def configure_override(self, restore=False):
+        if self.override_cancel is not None:
+            self.override_cancel.set()
+            return
+        if self.updating:
+            self.display("正在检查或下载更新，请稍候再配置双出站。", "gray")
+            return
+        if not self.commit_form():
+            return
+        cancel = self.override_cancel = threading.Event()
+        self.invalidate()
+        self.pending = None
+        self.setup_button.configure(text="取消等待")
+        self.restore_button.configure(state="disabled")
+        self.display("正在检查当前 FlClash 订阅和双出站…", "gray")
+
+        def progress(message):
+            self.events.put(("override_progress", message))
+
+        def worker():
+            try:
+                root = find_root()
+                exe = find_executable()
+                running = False
+                deadline = time.monotonic() + 180
+                while not cancel.is_set():
+                    with_lock = False
+                    try:
+                        with offline_lock(root):
+                            with_lock = True
+                            change_override(root, "" if restore else override_script_text(), restore=restore)
+                        break
+                    except BlockingIOError:
+                        if with_lock:
+                            raise
+                        if not running:
+                            running = True
+                            if not restore:
+                                try:
+                                    result = verify_live(root)
+                                except (OSError, requests.RequestException, ValueError, KeyError, TypeError):
+                                    pass
+                                else:
+                                    self.events.put(("override_done", result, ""))
+                                    return
+                            check_current_profile(root)
+                            progress("请从 FlClash 托盘菜单选择「退出」。检测到退出后会自动继续。")
+                        if time.monotonic() >= deadline:
+                            raise SetupError("等待 FlClash 退出超时。请从托盘退出 FlClash 后重试。")
+                        cancel.wait(0.5)
+                else:
+                    raise InterruptedError
+                if exe:
+                    try:
+                        subprocess.Popen([str(exe)], cwd=exe.parent, close_fds=True)
+                    except OSError:
+                        exe = None
+                if restore:
+                    message = "已还原当前订阅覆写。" if exe else "已还原当前订阅覆写，请打开 FlClash。"
+                    self.events.put(("override_done", None, message))
+                    return
+                progress("覆写已写入，正在核验双出站…" if exe else "覆写已写入，请打开 FlClash 以完成核验。")
+                self.events.put(("override_done", wait_verify(root, cancel, progress), ""))
+            except InterruptedError:
+                self.events.put(("override_done", None, "已停止等待。若覆写已经写入，可重新核验或还原。"))
+            except SetupError as exc:
+                self.events.put(("override_error", str(exc)))
+            except (OSError, ValueError, TypeError, KeyError):
+                self.events.put(("override_error", "无法读取或更新 FlClash 数据。请确认 FlClash 已退出，或使用手动复制入口。"))
+            except Exception:
+                self.events.put(("override_error", "双出站设置未完成。请检查 FlClash 版本、订阅和本地数据权限。"))
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def copy_override_script(self):
-        text = override_script_text()
+        try:
+            text = override_script_text()
+        except OSError:
+            messagebox.showerror("脚本读取失败", "请重新安装 FlClash 节点监控。", parent=self.root)
+            return
         self.root.clipboard_clear()
         self.root.clipboard_append(text)
         self.root.update_idletasks()
-        self.display("已复制双出站覆写脚本，请在 FlClash「覆写 / 脚本」中新建脚本并粘贴启用", "#219b67")
-
-    def open_script_dir(self):
-        path = override_script_path()
-        try:
-            if not path.is_file():
-                path.write_text(DEFAULT_OVERRIDE_SCRIPT, encoding="utf-8")
-            subprocess.Popen(["explorer", f"/select,{path}"])
-        except OSError as exc:
-            messagebox.showerror("打开失败", str(exc), parent=self.root)
+        self.display("已复制脚本。请在 FlClash 新建脚本，并在当前订阅的覆写设置中选中它。", "#219b67")
 
     def toggle_startup(self):
         desired = self.startup.get()
@@ -875,6 +891,8 @@ class App:
             self.launch("manual",node)
 
     def launch(self,mode="check",node=None):
+        if self.override_cancel is not None:
+            return
         if self.busy:
             if mode != "check" or self.pending is None:
                 self.pending = (mode,node,self.generation)
@@ -969,6 +987,7 @@ class App:
             self.display(args[0],"#db4444")
         elif kind == "bind_result":
             data = args[0]
+            setup_dual = len(args) > 1 and args[1]
             self.data = data
             selectors = tuple(k for k, v in data.items() if v.get("type", "").lower() == "selector")
             self.group["values"] = selectors
@@ -980,6 +999,9 @@ class App:
                 self.display(f"已从 {source} 连接控制器，但未找到可用策略组，请先在 FlClash 加载订阅", "gray")
                 return
             chosen = self.s.group
+            dual_groups = tuple(group for _, group, _ in ROUTES)
+            if setup_dual and chosen not in dual_groups:
+                chosen = dual_groups[0]
             if chosen not in selectors:
                 for preferred in ("Antigravity 出站", "Codex 出站"):
                     if preferred in selectors:
@@ -989,7 +1011,7 @@ class App:
                     chosen = selectors[0]
             saved_regions = dict(self.s.group_regions)
             regions = tuple(self.s.regions) if chosen == self.s.group else tuple(saved_regions.get(chosen, ()))
-            if not regions:
+            if not regions and chosen not in saved_regions:
                 all_regions = tuple(sorted({region(n) for n in members(data, chosen)}))
                 if self.s.group_modes.get(chosen) == "稳住 IP":
                     now_region = region(data.get(chosen, {}).get("now", ""))
@@ -1007,13 +1029,13 @@ class App:
             self.mode.set(active_mode(self.s))
             self.current = data.get(chosen, {}).get("now", "")
             self.render()
-            has_dual = any(g in selectors for g in ("Antigravity 出站", "Codex 出站"))
-            if has_dual:
+            if setup_dual or all(group in selectors for group in dual_groups):
                 self.tabs.select(0)
-                self.display(f"已从 {source} 一键绑定并就绪：{chosen}，正在测速…", "#219b67")
+                self.display(f"已核验双出站，正在监控「{chosen}」…" if setup_dual else
+                             f"已从 {source} 绑定「{chosen}」，正在测速…", "#219b67")
             else:
                 self.display(
-                    f"已从 {source} 绑定并选中「{chosen}」；如需 Antigravity / Codex 双出站，可点击下方「一键复制覆写脚本」导入 FlClash",
+                    f"已从 {source} 绑定并选中「{chosen}」；如需双出站，可点击「一键配置双出站」",
                     "#219b67",
                 )
         elif kind == "result":
@@ -1040,7 +1062,31 @@ class App:
     def tick(self):
         while not self.events.empty():
             event = self.events.get()
-            if event[0] == "update_checked":
+            if event[0] == "override_progress":
+                self.display(event[1], "gray")
+            elif event[0] in ("override_done", "override_error"):
+                self.override_cancel = None
+                self.setup_button.configure(text="一键配置双出站")
+                self.restore_button.configure(state="normal")
+                if event[0] == "override_error":
+                    self.display(event[1], "#db4444")
+                    messagebox.showwarning("双出站设置未完成", event[1], parent=self.root)
+                elif event[1] is None:
+                    self.display(event[2], "gray")
+                    messagebox.showinfo("FlClash 双出站", event[2], parent=self.root)
+                else:
+                    api, secret, data = event[1]
+                    self.fields["api"].set(api)
+                    self.fields["secret"].set(secret)
+                    if self.commit_form():
+                        self.accept(("bind_result", self.generation, data, True))
+                        messagebox.showinfo(
+                            "双出站配置完成",
+                            "两个策略组和本地端口均已核验。\n\n"
+                            "Antigravity：127.0.0.1:17890\nCodex：127.0.0.1:17891",
+                            parent=self.root,
+                        )
+            elif event[0] == "update_checked":
                 _, manual, info, err = event
                 self.updating = False
                 self.update_btn.configure(state="normal")
@@ -1098,9 +1144,11 @@ class App:
                 self.check_updates(manual=True)
             else:
                 self.launch("full")
-        if not self.busy and time.monotonic() >= self.next_run:
+        if self.override_cancel is None and not self.busy and time.monotonic() >= self.next_run:
             self.launch()
-        if self.busy:
+        if self.override_cancel is not None:
+            self.countdown.set("双出站设置中")
+        elif self.busy:
             self.countdown.set("巡检中")
         elif not math.isfinite(self.next_run):
             self.countdown.set("待绑定")
