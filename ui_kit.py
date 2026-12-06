@@ -1,6 +1,5 @@
 """FlClash Material Design 3 风格桌面 UI 组件库（Tkinter + Pillow）。"""
 import ctypes
-from ctypes import wintypes
 from functools import lru_cache
 import tkinter as tk
 from tkinter import ttk
@@ -206,49 +205,6 @@ def apply_win_titlebar(root, dark: bool):
                 break
     except (AttributeError, OSError, tk.TclError):
         pass
-
-
-class WindowResize:
-    """Observe Windows' native sizing loop without changing system drag settings."""
-
-    def __init__(self, root):
-        self.active = False
-        self._callback = None
-        try:
-            get_parent = ctypes.windll.user32.GetParent
-            get_parent.argtypes = (wintypes.HWND,)
-            get_parent.restype = wintypes.HWND
-            # Tk's client HWND is inside the native top-level window.
-            hwnd = get_parent(root.winfo_id())
-            if not hwnd:
-                return
-            controls = ctypes.windll.comctl32
-            result_type = ctypes.c_ssize_t
-            uint_ptr = ctypes.c_size_t
-            procedure = ctypes.WINFUNCTYPE(
-                result_type, wintypes.HWND, wintypes.UINT, wintypes.WPARAM,
-                wintypes.LPARAM, uint_ptr, uint_ptr,
-            )
-            controls.SetWindowSubclass.argtypes = (wintypes.HWND, procedure, uint_ptr, uint_ptr)
-            controls.SetWindowSubclass.restype = wintypes.BOOL
-            controls.RemoveWindowSubclass.argtypes = (wintypes.HWND, procedure, uint_ptr)
-            controls.DefSubclassProc.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
-            controls.DefSubclassProc.restype = result_type
-
-            @procedure
-            def on_message(window, message, wparam, lparam, subclass_id, _):
-                if message == 0x0231:  # WM_ENTERSIZEMOVE
-                    self.active = True
-                elif message == 0x0232:  # WM_EXITSIZEMOVE
-                    self.active = False
-                elif message == 0x0082:  # WM_NCDESTROY
-                    controls.RemoveWindowSubclass(window, self._callback, subclass_id)
-                return controls.DefSubclassProc(window, message, wparam, lparam)
-
-            if controls.SetWindowSubclass(hwnd, on_message, 1, 0):
-                self._callback = on_message
-        except (AttributeError, OSError, tk.TclError):
-            pass
 
 
 def _make_dot_check(size, palette, *, checked=False, hover=False, disabled=False):
@@ -895,6 +851,8 @@ class ScrollArea(tk.Frame):
         self.inner = tk.Frame(self.canvas, bd=0)
         self._win_id = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
         self.inner.bind("<Configure>", self._sync_scrollregion)
+        self._scrollregion_job = None
+        self._last_scrollregion = None
         self._pending_width = None
         self._applied_width = None
         self._width_job = None
@@ -908,7 +866,15 @@ class ScrollArea(tk.Frame):
         self.inner.bind("<Enter>", self._activate_wheel)
 
     def _sync_scrollregion(self, _=None):
-        self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+        if self._scrollregion_job is None:
+            self._scrollregion_job = self.after_idle(self._apply_scrollregion)
+
+    def _apply_scrollregion(self):
+        self._scrollregion_job = None
+        bbox = self.canvas.bbox("all")
+        if bbox and bbox != self._last_scrollregion:
+            self._last_scrollregion = bbox
+            self.canvas.configure(scrollregion=bbox)
 
     def _schedule_width(self, event):
         width = int(event.width)
@@ -1029,8 +995,11 @@ class NodeCardGrid(tk.Frame):
         if size == self._canvas_size:
             return
         self._canvas_size = size
-        if self._resize_job is None:
-            self._resize_job = self.after(24, self._apply_resize)
+        if self._resize_job is not None:
+            self.after_cancel(self._resize_job)
+        # Canvas resize storms are rendered once when geometry settles. The
+        # native window and lightweight Tk frames continue to follow live.
+        self._resize_job = self.after(60, self._apply_resize)
 
     def _apply_resize(self):
         self._resize_job = None

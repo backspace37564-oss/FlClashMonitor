@@ -37,7 +37,7 @@ from monitor import (
 from ui_kit import (
     CardFrame, FONT, FONT_BOLD, FONT_FAMILY, FONT_HERO, FONT_METRIC, FONT_SM, FONT_TITLE,
     FilterChip, NavRailItem, NodeCardGrid, PillButton, RouteStatusCard, ScrollArea, SegmentedControl,
-    THEMES, ToggleSwitch, WindowResize, apply_win_titlebar, configure_ttk_style, render_app_icon,
+    THEMES, ToggleSwitch, apply_win_titlebar, configure_ttk_style, render_app_icon,
 )
 
 
@@ -245,7 +245,6 @@ class App:
 
         self._build_layout(warning)
         self.apply_theme(self.effective_theme)
-        self.native_resize = WindowResize(root)
         self.select_page(0)
 
         root.bind("<Control-f>", self._shortcut_search)
@@ -286,12 +285,7 @@ class App:
 
     def _build_layout(self, warning):
         self.outer = tk.Frame(self.root, bd=0)
-        self.outer.place(x=0, y=0)
-        self._window_size = None
-        self._window_layout_job = None
-        # Bind only the toplevel, since child geometry also emits Configure events.
-        self.root.bindtags((*self.root.bindtags(), "MonitorWindowLayout"))
-        self.root.bind_class("MonitorWindowLayout", "<Configure>", self._schedule_window_layout)
+        self.outer.pack(fill="both", expand=True)
         self._bg_frames.append(self.outer)
 
         # === 左侧 FlClash NavigationRail ===
@@ -431,23 +425,6 @@ class App:
         self._pending_status_width = 0
         self._last_status_width = -1
         self.status_bar.bind("<Configure>", self._schedule_status_wrap)
-
-    def _schedule_window_layout(self, event):
-        size = (event.width, event.height)
-        if size == self._window_size:
-            return
-        self._window_size = size
-        if self._window_layout_job is None:
-            self._window_layout_job = self.root.after(20, self._layout_window)
-
-    def _layout_window(self):
-        if self.native_resize.active:
-            # Keep window-edge dragging independent of child relayout.
-            self._window_layout_job = self.root.after(20, self._layout_window)
-            return
-        self._window_layout_job = None
-        width, height = self._window_size
-        self.outer.place_configure(width=width, height=height)
 
     def _schedule_status_wrap(self, event):
         self._pending_status_width = int(event.width)

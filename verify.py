@@ -25,6 +25,7 @@ from monitor import (Controller, Settings, check, discover_controller, is_newer_
                      merge_group_currents, normalize_group_policy, reconcile_group_snapshot,
                      settings_for_group)
 from main import App, ensure_rule_mode, override_script_text, route_group_options, route_policy_support
+from ui_kit import NodeCardGrid, ToggleSwitch
 
 
 class FailoverTest(unittest.TestCase):
@@ -748,6 +749,98 @@ class OtherRouteTest(unittest.TestCase):
         app.update_route_cards()
         state = app.route_cards["other"].set_state.call_args.kwargs
         self.assertEqual((state["status"], state["node"]), ("待应用", "其他组 → 日本-01"))
+
+    def test_settings_refresh_enables_selector_switches_without_forcing_off(self):
+        app = self.app
+        app.s = replace(app.s, route_bindings={
+            "google": "Google Group", "codex": "Codex Group", "other": "其他组",
+        }, group_policies={
+            "其他组": {"monitor_enabled": True, "auto_switch_enabled": True, "regions": ["日本"]},
+        })
+        app.data.update({
+            "Google Group": {"type": "Selector", "all": ["日本-01"], "now": "日本-01"},
+            "Codex Group": {"type": "Selector", "all": ["日本-01"], "now": "日本-01"},
+        })
+
+        class Combo(dict):
+            value = ""
+
+            def get(self):
+                return self.value
+
+            def set(self, value):
+                self.value = value
+
+        app.route_group_combos = {slot: Combo(values=()) for slot in ("google", "codex", "other")}
+        app.route_monitor_vars = {slot: Mock() for slot in app.route_group_combos}
+        app.route_auto_vars = {slot: Mock() for slot in app.route_group_combos}
+        for var in app.route_monitor_vars.values():
+            var.get.return_value = False
+        for var in app.route_auto_vars.values():
+            var.get.return_value = False
+        app.route_monitor_vars["other"].get.return_value = True
+        app.route_auto_vars["other"].get.return_value = True
+        app.route_monitor_switches = {slot: Mock() for slot in app.route_group_combos}
+        app.route_auto_switches = {slot: Mock() for slot in app.route_group_combos}
+        app.route_lock_buttons = {slot: Mock() for slot in app.route_group_combos}
+        app.other_route_hint = Mock()
+        app.other_route_hint.get.return_value = ""
+        App.refresh_route_settings(app)
+        app.route_monitor_switches["other"].set_enabled.assert_called_with(True)
+        app.route_auto_switches["other"].set_enabled.assert_called_with(True)
+        app.route_monitor_vars["other"].set.assert_not_called()
+        app.route_auto_vars["other"].set.assert_not_called()
+
+    def test_toggle_switch_click_respects_enabled_state(self):
+        switch = ToggleSwitch.__new__(ToggleSwitch)
+        switch._var = Mock()
+        switch._var.get.return_value = False
+        switch._command = Mock()
+        switch._enabled = False
+        ToggleSwitch._toggle(switch)
+        switch._var.set.assert_not_called()
+        switch._command.assert_not_called()
+        switch._enabled = True
+        ToggleSwitch._toggle(switch)
+        switch._var.set.assert_called_once_with(True)
+        switch._command.assert_called_once_with()
+
+
+class WindowLayoutTest(unittest.TestCase):
+    def test_root_layout_uses_native_pack_without_windows_message_hook(self):
+        main_source = (Path(__file__).resolve().parent / "main.py").read_text(encoding="utf-8")
+        ui_source = (Path(__file__).resolve().parent / "ui_kit.py").read_text(encoding="utf-8")
+        self.assertIn('self.outer.pack(fill="both", expand=True)', main_source)
+        for removed in ("WindowResize", "_layout_window", "MonitorWindowLayout", "SetWindowSubclass"):
+            self.assertNotIn(removed, main_source)
+            self.assertNotIn(removed, ui_source)
+
+    def test_node_grid_coalesces_resize_storm_to_one_trailing_redraw(self):
+        grid = NodeCardGrid.__new__(NodeCardGrid)
+        grid._canvas_size = None
+        grid._resize_job = None
+        grid._redraw_job = None
+        grid._cols = 3
+        grid._schedule_redraw = Mock()
+        grid.canvas = Mock()
+        grid.canvas.winfo_width.return_value = 999
+        pending = {}
+
+        def after(_delay, callback):
+            pending["callback"] = callback
+            return "resize-job"
+
+        grid.after = Mock(side_effect=after)
+        grid.after_cancel = Mock(side_effect=lambda _job: pending.pop("callback", None))
+        for width in range(700, 800):
+            NodeCardGrid._schedule_resize(grid, SimpleNamespace(width=width, height=500))
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(grid.after.call_count, 100)
+        self.assertEqual(grid.after_cancel.call_count, 99)
+        pending.pop("callback")()
+        self.assertIsNone(grid._resize_job)
+        self.assertEqual(grid._cols, 3)
+        grid._schedule_redraw.assert_called_once_with()
 
 
 if __name__ == "__main__":
