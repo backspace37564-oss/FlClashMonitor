@@ -910,27 +910,82 @@ def _dispatch_mousewheel(event):
             pass
 
 
-class NodeCardGrid(ScrollArea):
-    """FlClash 风格多列节点卡片网格（支持悬停高亮、双击切换、右键菜单、动态分列）。"""
+class NodeCardGrid(tk.Frame):
+    """Canvas-drawn virtual node grid optimized for resize and large node lists."""
 
     def __init__(self, master, on_switch=None, on_copy=None):
-        super().__init__(master, bg_key="bg")
+        super().__init__(master, bd=0)
+        self._bg_key = "bg"
+        self._palette = THEMES["dark"]
         self._on_switch = on_switch
         self._on_copy = on_copy
-        self._items = []  # [(name, region, delay_text, delay_color_key, state_text, is_active)]
-        self._cards = []
-        self._cols = 2
-        self._selected = None
-        self._menu = tk.Menu(self, tearoff=0)
+        self._items = []
+        self._hover = -1
+        self._cols = 3
         self._menu_node = None
+        self._resize_job = None
+        self._redraw_job = None
+        self._scale = self.winfo_fpixels("1i") / 96
+        self._title_font = tkfont.Font(family=FONT_FAMILY, size=10, weight="bold")
+        self._small_font = tkfont.Font(family=FONT_FAMILY, size=8)
+        self._small_bold = tkfont.Font(family=FONT_FAMILY, size=8, weight="bold")
+        self._delay_font = tkfont.Font(family=FONT_FAMILY, size=9, weight="bold")
+
+        self.canvas = tk.Canvas(self, bd=0, highlightthickness=0)
+        self.scrollbar = ttk.Scrollbar(self, orient="vertical", command=self._scroll)
+        self.canvas.configure(yscrollcommand=self.scrollbar.set)
+        self.scrollbar.pack(side="right", fill="y")
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.canvas.bind("<Configure>", self._schedule_resize)
+        self.canvas.bind("<Motion>", self._on_motion)
+        self.canvas.bind("<Leave>", self._on_leave)
+        self.canvas.bind("<Double-1>", self._on_double)
+        self.canvas.bind("<Button-3>", self._on_context)
+        for widget in (self, self.canvas):
+            widget.bind("<Enter>", self._activate_wheel)
+
+        self._menu = tk.Menu(self, tearoff=0)
         self._menu.add_command(label="立即切换到此节点", command=self._menu_switch)
         self._menu.add_command(label="复制节点名称", command=self._menu_copy)
+        root = self.winfo_toplevel()
+        if not getattr(root, "_scroll_wheel_bound", False):
+            root._scroll_wheel_bound = True
+            root.bind_all("<MouseWheel>", _dispatch_mousewheel)
 
-    def _on_canvas_width(self, width):
-        cols = 1 if width < 480 else (2 if width < 760 else 3)
-        if cols != self._cols:
-            self._cols = cols
-            self._layout_cards()
+    def _activate_wheel(self, _=None):
+        global _ACTIVE_SCROLL
+        _ACTIVE_SCROLL = self
+
+    def _scroll(self, *args):
+        self.canvas.yview(*args)
+        self._schedule_redraw()
+
+    def scroll_delta(self, delta):
+        if not self.winfo_ismapped():
+            return
+        bbox = self.canvas.bbox("all")
+        if not bbox or (bbox[3] - bbox[1]) <= self.canvas.winfo_height():
+            return
+        self.canvas.yview_scroll(int(-1 * (delta / 120)), "units")
+        self._schedule_redraw()
+
+    def _schedule_resize(self, event=None):
+        if self._resize_job is not None:
+            self.after_cancel(self._resize_job)
+        self._resize_job = self.after(60, self._apply_resize)
+
+    def _apply_resize(self):
+        self._resize_job = None
+        width = self.canvas.winfo_width()
+        self._cols = 1 if width < 480 else (2 if width < 860 else (4 if width >= 1500 else 3))
+        self._redraw()
+
+    def _schedule_redraw(self):
+        if self._redraw_job is None:
+            self._redraw_job = self.after_idle(self._redraw)
+
+    def _draw_job_reset(self):
+        self._redraw_job = None
 
     def _menu_switch(self):
         if self._menu_node and self._on_switch:
@@ -940,105 +995,172 @@ class NodeCardGrid(ScrollArea):
         if self._menu_node and self._on_copy:
             self._on_copy(self._menu_node)
 
-    def _show_menu(self, event, node):
-        self._menu_node = node
+    def _show_menu(self, event):
+        index = self._index_at(event)
+        if index is None:
+            return
+        self._menu_node = self._items[index][0]
         p = self._palette
-        self._menu.configure(bg=p["card"], fg=p["text"], activebackground=p["primary_container"], activeforeground=p["on_primary_container"])
+        self._menu.configure(
+            bg=p["card"], fg=p["text"],
+            activebackground=p["primary_container"], activeforeground=p["on_primary_container"],
+        )
         try:
             self._menu.tk_popup(event.x_root, event.y_root)
         finally:
             self._menu.grab_release()
 
     def set_items(self, items):
+        fraction = self.canvas.yview()[0] if self._items else 0.0
         self._items = list(items)
-        self._rebuild()
+        self._redraw()
+        if fraction > 0:
+            self.after_idle(lambda y=fraction: self.canvas.yview_moveto(y))
 
     def apply_theme(self, palette):
-        super().apply_theme(palette)
-        self._rebuild()
+        self._palette = palette
+        bg = palette.get(self._bg_key, palette["bg"])
+        super().configure(bg=bg)
+        self.canvas.configure(bg=bg)
+        self.scrollbar.configure(style="Card.Vertical.TScrollbar" if self._bg_key == "card" else "Vertical.TScrollbar")
+        self._redraw()
 
-    def _rebuild(self):
-        prev_y = self.canvas.yview()[0] if self._cards else 0.0
-        for child in self.inner.winfo_children():
-            child.destroy()
-        self._cards.clear()
-        p = self._palette
-        if not self._items:
-            empty = tk.Label(
-                self.inner,
-                text="暂无匹配节点，请调整筛选条件或点击「立即测速」刷新",
-                font=FONT, bg=p["bg"], fg=p["muted"], pady=36,
-            )
-            empty.pack(fill="x", expand=True)
-            return
+    def _fit_text(self, text, width, font):
+        text = str(text)
+        if font.measure(text) <= width:
+            return text
+        ellipsis = "…"
+        lo, hi = 0, len(text)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if font.measure(text[:mid] + ellipsis) <= width:
+                lo = mid
+            else:
+                hi = mid - 1
+        return text[:lo] + ellipsis
 
-        for item in self._items:
-            name, area, delay_text, color_key, state_text, is_active = item
-            card = self._build_card(name, area, delay_text, color_key, state_text, is_active)
-            self._cards.append(card)
-        self._layout_cards()
-        if prev_y > 0:
-            self.after_idle(lambda y=prev_y: self.canvas.yview_moveto(y))
-
-    def _build_card(self, name, area, delay_text, color_key, state_text, is_active):
-        p = self._palette
-        bg = p["active_card"] if is_active else p["card"]
-        border = p["active_border"] if is_active else p["border"]
-        card = tk.Frame(self.inner, bg=bg, bd=0, highlightthickness=1,
-                        highlightbackground=border, highlightcolor=border, cursor="hand2")
-        pad = tk.Frame(card, bg=bg)
-        pad.pack(fill="both", expand=True, padx=12, pady=9)
-
-        top = tk.Frame(pad, bg=bg)
-        top.pack(fill="x")
-        display_name = name if len(name) <= 32 else name[:31] + "…"
-        title = tk.Label(top, text=display_name, font=FONT_BOLD, bg=bg, fg=p["text"], anchor="w", cursor="hand2")
-        title.pack(side="left", fill="x", expand=True)
-        badge_widgets = []
-        if state_text:
-            badge_bg = p["active_badge_bg"] if is_active else p["card_alt"]
-            badge_fg = p["active_badge_fg"] if is_active else p["muted"]
-            badge = tk.Label(top, text=state_text, font=(FONT_FAMILY, 8, "bold"),
-                             bg=badge_bg, fg=badge_fg, padx=6, pady=1, cursor="hand2")
-            badge.pack(side="right", padx=(6, 0))
-            badge_widgets.append(badge)
-
-        bottom = tk.Frame(pad, bg=bg)
-        bottom.pack(fill="x", pady=(7, 0))
-        area_lbl = tk.Label(bottom, text=area, font=(FONT_FAMILY, 8),
-                            bg=p["card_alt"], fg=p["muted"], padx=6, pady=1, cursor="hand2")
-        area_lbl.pack(side="left")
-        ink = p["status_inks"].get(color_key, p["muted"])
-        delay_lbl = tk.Label(bottom, text=delay_text, font=(FONT_FAMILY, 9, "bold"),
-                             bg=bg, fg=ink, anchor="e", cursor="hand2")
-        delay_lbl.pack(side="right")
-
-        surface_widgets = [card, pad, top, title, bottom, delay_lbl]
-
-        def set_hover(entering):
-            if is_active:
-                nb = p["primary"] if entering else p["active_border"]
-                card.configure(highlightbackground=nb, highlightcolor=nb)
-                return
-            nbg = p["card_hover"] if entering else p["card"]
-            nb = p["primary"] if entering else p["border"]
-            card.configure(highlightbackground=nb, highlightcolor=nb)
-            for w in surface_widgets:
-                w.configure(bg=nbg)
-
-        all_widgets = [*surface_widgets, area_lbl, *badge_widgets]
-        for w in all_widgets:
-            w.bind("<Enter>", lambda _: (self._activate_wheel(), set_hover(True)))
-            w.bind("<Leave>", lambda _: set_hover(False))
-            w.bind("<Double-1>", lambda _, n=name: self._on_switch and self._on_switch(n))
-            w.bind("<Button-3>", lambda e, n=name: self._show_menu(e, n))
-        return card
-
-    def _layout_cards(self):
-        if not self._cards:
-            return
+    def _geometry(self):
+        width = max(320, self.canvas.winfo_width())
+        height = max(120, self.canvas.winfo_height())
+        margin = 5
+        gap = 7
+        card_h = max(58, round(64 * self._scale))
+        stride = card_h + gap
         cols = max(1, self._cols)
-        for c in range(4):
-            self.inner.columnconfigure(c, weight=1 if c < cols else 0, uniform="nodecard" if c < cols else "")
-        for idx, card in enumerate(self._cards):
-            card.grid(row=idx // cols, column=idx % cols, sticky="nsew", padx=5, pady=5)
+        card_w = max(120, (width - margin * 2 - gap * (cols - 1)) / cols)
+        rows = max(1, (len(self._items) + cols - 1) // cols)
+        total_h = margin * 2 + rows * card_h + max(0, rows - 1) * gap
+        return width, height, margin, gap, card_w, card_h, stride, cols, rows, total_h
+
+    def _index_at(self, event):
+        if not self._items:
+            return None
+        width, height, margin, gap, card_w, card_h, stride, cols, rows, total_h = self._geometry()
+        x = self.canvas.canvasx(event.x)
+        y = self.canvas.canvasy(event.y)
+        if x < margin or y < margin:
+            return None
+        col = int((x - margin) // (card_w + gap))
+        row = int((y - margin) // stride)
+        if not 0 <= col < cols or not 0 <= row < rows:
+            return None
+        cell_x = margin + col * (card_w + gap)
+        cell_y = margin + row * stride
+        if x > cell_x + card_w or y > cell_y + card_h:
+            return None
+        index = row * cols + col
+        return index if index < len(self._items) else None
+
+    def _on_motion(self, event):
+        self._activate_wheel()
+        index = self._index_at(event)
+        if index != self._hover:
+            self._hover = index
+            self.canvas.configure(cursor="hand2" if index is not None else "")
+            self._schedule_redraw()
+
+    def _on_leave(self, _=None):
+        if self._hover != -1:
+            self._hover = -1
+            self.canvas.configure(cursor="")
+            self._schedule_redraw()
+
+    def _on_double(self, event):
+        index = self._index_at(event)
+        if index is not None and self._on_switch:
+            self._on_switch(self._items[index][0])
+
+    def _on_context(self, event):
+        self._show_menu(event)
+
+    def _redraw(self):
+        self._draw_job_reset()
+        if self._resize_job is not None:
+            # The resize handler will perform the final redraw with stable geometry.
+            return
+        p = self._palette
+        self.canvas.delete("all")
+        width, height, margin, gap, card_w, card_h, stride, cols, rows, total_h = self._geometry()
+        self.canvas.configure(scrollregion=(0, 0, width, max(height, total_h)))
+        if not self._items:
+            self.canvas.create_text(
+                width / 2, 48,
+                text="暂无匹配节点，请调整筛选条件或点击「立即测速」刷新",
+                fill=p["muted"], font=FONT, anchor="n",
+            )
+            return
+
+        top = self.canvas.canvasy(0)
+        bottom = top + height
+        row_start = max(0, int((top - margin) // stride) - 1)
+        row_end = min(rows - 1, int((bottom - margin) // stride) + 1)
+        for row in range(row_start, row_end + 1):
+            for col in range(cols):
+                index = row * cols + col
+                if index >= len(self._items):
+                    break
+                name, area, delay_text, color_key, state_text, is_active = self._items[index]
+                x1 = margin + col * (card_w + gap)
+                y1 = margin + row * stride
+                x2 = x1 + card_w
+                y2 = y1 + card_h
+                hovered = index == self._hover
+                bg = p["active_card"] if is_active else (p["card_hover"] if hovered else p["card"])
+                border = p["active_border"] if is_active else (p["primary"] if hovered else p["border"])
+                draw_rounded_rect(
+                    self.canvas, x1, y1, x2, y2, 10,
+                    fill=bg, outline=border, width=1,
+                )
+
+                state_w = self._small_bold.measure(state_text) + 12 if state_text else 0
+                title = self._fit_text(name, max(20, card_w - 30 - state_w), self._title_font)
+                self.canvas.create_text(
+                    x1 + 12, y1 + 10, text=title, fill=p["text"],
+                    font=self._title_font, anchor="nw",
+                )
+                if state_text:
+                    bg_badge = p["active_badge_bg"] if is_active else p["card_alt"]
+                    fg_badge = p["active_badge_fg"] if is_active else p["muted"]
+                    draw_rounded_rect(
+                        self.canvas, x2 - 12 - state_w, y1 + 8,
+                        x2 - 12, y1 + 28, 8, fill=bg_badge, outline="",
+                    )
+                    self.canvas.create_text(
+                        x2 - 18, y1 + 18, text=state_text, fill=fg_badge,
+                        font=self._small_bold, anchor="e",
+                    )
+
+                area_w = max(32, self._small_font.measure(area) + 12)
+                draw_rounded_rect(
+                    self.canvas, x1 + 12, y2 - 26,
+                    x1 + 12 + area_w, y2 - 7, 8, fill=p["card_alt"], outline="",
+                )
+                self.canvas.create_text(
+                    x1 + 18, y2 - 16.5, text=area, fill=p["muted"],
+                    font=self._small_font, anchor="w",
+                )
+                ink = p["status_inks"].get(color_key, p["muted"])
+                self.canvas.create_text(
+                    x2 - 12, y2 - 16.5, text=delay_text, fill=ink,
+                    font=self._delay_font, anchor="e",
+                )
