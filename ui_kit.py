@@ -499,13 +499,21 @@ class ToggleSwitch(tk.Canvas):
         self._command = command
         self._palette = THEMES["dark"]
         self._bg_key = "card"
+        self._enabled = True
         self.bind("<ButtonRelease-1>", self._toggle)
         self._var.trace_add("write", lambda *_: self._draw())
 
     def set_bg_key(self, key):
         self._bg_key = key
 
+    def set_enabled(self, enabled):
+        self._enabled = bool(enabled)
+        self.configure(cursor="hand2" if self._enabled else "arrow")
+        self._draw()
+
     def _toggle(self, _=None):
+        if not self._enabled:
+            return
         self._var.set(not self._var.get())
         if self._command:
             self._command()
@@ -520,12 +528,13 @@ class ToggleSwitch(tk.Canvas):
         self.delete("all")
         on = bool(self._var.get())
         w, h = self._sw_w, self._sw_h
-        track = p["primary"] if on else p["switch_off"]
+        track = p["primary"] if on and self._enabled else p["switch_off"]
         draw_rounded_rect(self, 1, 1, w - 1, h - 1, h / 2, fill=track, outline="")
         pad = max(3, h // 7)
         d = h - pad * 2
         x = (w - pad - d) if on else pad
-        self.create_oval(x, pad, x + d, pad + d, fill=p["switch_thumb"], outline="")
+        thumb = p["switch_thumb"] if self._enabled else p["muted"]
+        self.create_oval(x, pad, x + d, pad + d, fill=thumb, outline="")
 
 
 class SegmentedControl(tk.Frame):
@@ -715,6 +724,105 @@ class CardFrame(tk.Frame):
         self._palette = palette
         super().configure(bg=palette["card"], highlightbackground=palette["border"], highlightcolor=palette["border"])
         self.body.configure(bg=palette["card"])
+
+
+class RouteStatusCard(tk.Frame):
+    """Compact, clickable route card used by the four-route dashboard."""
+
+    def __init__(self, master, route_key, title, command=None):
+        super().__init__(master, bd=0, highlightthickness=1, cursor="hand2")
+        self.route_key = route_key
+        self._command = command
+        self._palette = THEMES["dark"]
+        self._selected = False
+        self._status = "待连接"
+        self._status_color = "gray"
+        self._node = "尚未读取"
+        self._delay = "—"
+        self._badges = []
+        self._hover = False
+
+        body = self.body = tk.Frame(self, bd=0)
+        body.pack(fill="both", expand=True, padx=13, pady=11)
+        top = self.top = tk.Frame(body, bd=0)
+        top.pack(fill="x")
+        self.title = tk.Label(top, text=title, font=FONT_BOLD, anchor="w", cursor="hand2")
+        self.title.pack(side="left", fill="x", expand=True)
+        self.state = tk.Label(top, text="● 待连接", font=(FONT_FAMILY, 8, "bold"), cursor="hand2")
+        self.state.pack(side="right")
+        self.node = tk.Label(body, text="尚未读取", font=FONT_SM, anchor="w", cursor="hand2")
+        self.node.pack(fill="x", pady=(10, 0))
+        bottom = self.bottom = tk.Frame(body, bd=0)
+        bottom.pack(fill="x", pady=(10, 0))
+        self.delay = tk.Label(bottom, text="—", font=FONT_METRIC, anchor="w", cursor="hand2")
+        self.delay.pack(side="left")
+        self.badges = tk.Frame(bottom, bd=0)
+        self.badges.pack(side="right")
+
+        for widget in (self, body, top, self.title, self.state, self.node, bottom,
+                       self.delay, self.badges):
+            widget.bind("<ButtonRelease-1>", self._click)
+            widget.bind("<Enter>", self._enter)
+            widget.bind("<Leave>", self._leave)
+        self._refresh()
+
+    def _click(self, _=None):
+        if self._command:
+            self._command()
+
+    def _enter(self, _=None):
+        self._hover = True
+        self._refresh()
+
+    def _leave(self, _=None):
+        self._hover = False
+        self._refresh()
+
+    def set_state(self, *, status, status_color="gray", node="", delay="—",
+                  badges=(), selected=False):
+        self._status = status or "未知"
+        self._status_color = status_color
+        self._node = node or "未绑定"
+        self._delay = delay or "—"
+        self._badges = list(badges)
+        self._selected = bool(selected)
+        self._refresh()
+
+    def apply_theme(self, palette):
+        self._palette = palette
+        self._refresh()
+
+    def _refresh(self):
+        p = self._palette
+        active = self._selected
+        bg = p["active_card"] if active else (p["card_hover"] if self._hover else p["card"])
+        border = p["active_border"] if active else (p["primary"] if self._hover else p["border"])
+        super().configure(bg=bg, highlightbackground=border, highlightcolor=border)
+        for widget in (self.body, self.top, self.bottom, self.badges):
+            widget.configure(bg=bg)
+        self.title.configure(bg=bg, fg=p["text"])
+        self.node.configure(bg=bg, fg=p["muted"], text=self._node)
+        self.delay.configure(
+            bg=bg,
+            fg=p["status_inks"].get(self._status_color, p["muted"]),
+            text=self._delay,
+        )
+        self.state.configure(
+            bg=bg,
+            fg=p["status_inks"].get(self._status_color, p["muted"]),
+            text=f"● {self._status}",
+        )
+        for widget in self.badges.winfo_children():
+            widget.destroy()
+        for text in self._badges:
+            badge = tk.Label(
+                self.badges, text=text, font=(FONT_FAMILY, 8),
+                bg=p["active_badge_bg"] if active else p["card_alt"],
+                fg=p["active_badge_fg"] if active else p["muted"],
+                padx=6, pady=2, cursor="hand2",
+            )
+            badge.pack(side="left", padx=(5, 0))
+            badge.bind("<ButtonRelease-1>", self._click)
 
 
 _ACTIVE_SCROLL = None

@@ -2,12 +2,16 @@
 
 from contextlib import closing, contextmanager
 from pathlib import Path
+import csv
+import ctypes
+from ctypes import wintypes
 import json
 import os
 import re
 import secrets
 import socket
 import sqlite3
+import subprocess
 import tempfile
 import time
 
@@ -18,7 +22,8 @@ from monitor import Controller, Settings, members, parse_yaml_controller
 
 
 SCRIPT_NAME = "FlClash双出站覆写脚本.js"
-LABEL = "FlClash 节点监控 · 双出站"
+LABEL = "FlClash 节点监控 · 三路分流"
+LEGACY_LABELS = ("FlClash 节点监控 · 双出站",)
 MARKER = "// FlClashMonitor profile override "
 ROUTES = (
     ("antigravity", "Antigravity 出站", 17890),
@@ -129,12 +134,12 @@ def previous_override(db, root, profile, script_id):
         return None, ""
     source = (root / "scripts" / f"{script_id}.js").read_text(encoding="utf-8-sig")
     header = source.split("\n", 1)[0]
-    if row[0] == LABEL and header.startswith(MARKER):
+    if row[0] in (LABEL, *LEGACY_LABELS) and header.startswith(MARKER):
         saved = json.loads(header[len(MARKER):])
         if (not isinstance(saved, list) or len(saved) != 3 or saved[0] != profile or
                 saved[1] not in ("standard", "script") or
                 (saved[2] is not None and type(saved[2]) is not int)):
-            raise SetupError("现有双出站属于另一个订阅或还原记录已损坏，请先在 FlClash 检查覆写设置。")
+            raise SetupError("现有分流覆写属于另一个订阅或还原记录已损坏，请先在 FlClash 检查覆写设置。")
         return tuple(saved[1:]), ""
     return None, source
 
@@ -162,12 +167,124 @@ def port_listening(port):
         return False
 
 
+def _process_path(pid):
+    """Return a process image path using the current Windows permissions."""
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.QueryFullProcessImageNameW.argtypes = (
+        wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)
+    )
+    kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    handle = kernel32.OpenProcess(0x1000, False, pid)
+    if not handle:
+        return None
+    try:
+        size = wintypes.DWORD(32768)
+        buffer = ctypes.create_unicode_buffer(size.value)
+        if not kernel32.QueryFullProcessImageNameW(handle, 0, buffer, ctypes.byref(size)):
+            return None
+        return Path(buffer.value).resolve()
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _tasklist_pids():
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    output = subprocess.check_output(
+        ["tasklist", "/FO", "CSV", "/NH"], text=True, encoding="mbcs",
+        errors="replace", creationflags=flags,
+    )
+    result = {}
+    for row in csv.reader(output.splitlines()):
+        if len(row) < 2:
+            continue
+        try:
+            result.setdefault(row[0].lower(), set()).add(int(row[1]))
+        except ValueError:
+            continue
+    return result
+
+
+def _process_alive(pid):
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    handle = kernel32.OpenProcess(0x100000, False, pid)
+    if not handle:
+        return False
+    try:
+        return kernel32.WaitForSingleObject(handle, 0) == 0x102
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def matching_flclash_pids(executable, pids_by_name=None, path_reader=_process_path):
+    """Find only FlClash.exe processes whose image path matches the configured install."""
+    target = Path(executable).resolve()
+    rows = _tasklist_pids() if pids_by_name is None else pids_by_name
+    matches = []
+    for pid in rows.get("flclash.exe", set()):
+        image = path_reader(pid)
+        if image and Path(image).resolve() == target:
+            matches.append(pid)
+    if len(matches) > 1:
+        raise SetupError("检测到多个使用同一路径的 FlClash 进程，已停止自动重启以避免误操作。")
+    return tuple(matches)
+
+
+def stop_flclash(executable, cancel=None, progress=None):
+    """Close the verified FlClash process tree, escalating only if it stays running."""
+    pids = matching_flclash_pids(executable)
+    if not pids:
+        return False
+    pid = pids[0]
+    if progress:
+        progress("正在自动关闭 FlClash…")
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    subprocess.run(["taskkill", "/PID", str(pid), "/T"], capture_output=True,
+                   text=True, encoding="mbcs", errors="replace", creationflags=flags)
+    deadline = time.monotonic() + 6
+    while _process_alive(pid) and time.monotonic() < deadline:
+        if cancel is not None and cancel.wait(0.2):
+            raise InterruptedError
+        if cancel is None:
+            time.sleep(0.2)
+    if _process_alive(pid):
+        if progress:
+            progress("FlClash 未正常退出，正在安全结束已确认的实例…")
+        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True,
+                       text=True, encoding="mbcs", errors="replace", creationflags=flags)
+        deadline = time.monotonic() + 5
+        while _process_alive(pid) and time.monotonic() < deadline:
+            if cancel is not None and cancel.wait(0.2):
+                raise InterruptedError
+            if cancel is None:
+                time.sleep(0.2)
+    if _process_alive(pid):
+        raise SetupError("无法结束 FlClash 实例，请确认程序权限后再试。")
+    return True
+
+
+def start_flclash(executable):
+    executable = Path(executable)
+    if not executable.is_file():
+        raise SetupError("找不到 FlClash 可执行文件，请手动启动 FlClash。")
+    subprocess.Popen([str(executable)], cwd=executable.parent, close_fds=True)
+
+
 def change_override(root, script, *, restore=False):
     """Update only the current profile. Caller must hold FlClash's lock."""
     prefs, config, patch = read_preferences(root)
     prefs_path = root / "shared_preferences.json"
     db_path = root / "database.sqlite"
-    new_file = None
+    managed_file = None
+    old_managed_text = None
+    created_file = False
     old_prefs = None
     with closing(sqlite3.connect(db_path.as_uri() + "?mode=rw", uri=True)) as db, db:
         db.execute("BEGIN IMMEDIATE")
@@ -189,21 +306,37 @@ def change_override(root, script, *, restore=False):
             if port_listening(port):
                 raise SetupError(f"本机端口 {port} 已被占用。请确认 FlClash 已退出并释放端口，然后重试。")
 
-        # A retry references the same managed script, with the original baseline intact.
+        scripts = root / "scripts"
+        scripts.mkdir(exist_ok=True)
         if baseline is None:
-            scripts = root / "scripts"
-            scripts.mkdir(exist_ok=True)
             new_id = time.time_ns() // 1000
             while (scripts / f"{new_id}.js").exists() or db.execute(
                     "SELECT 1 FROM scripts WHERE id=?", (new_id,)).fetchone():
                 new_id += 1
-            new_file = scripts / f"{new_id}.js"
-            write_atomic(new_file, merged_script(profile, mode, script_id, previous, script))
+            managed_file = scripts / f"{new_id}.js"
+            created_file = True
+        else:
+            new_id = script_id
+            managed_file = scripts / f"{script_id}.js"
+            if not managed_file.is_file():
+                raise SetupError("当前订阅的分流覆写文件缺失，请先使用手动复制入口恢复。")
+            old_managed_text = managed_file.read_text(encoding="utf-8-sig")
+
+        # Reapplying updates the managed script while preserving the original baseline.
+        merged = (
+            merged_script(profile, mode, script_id, previous, script)
+            if baseline is None
+            else merged_script(profile, baseline[0], baseline[1], "", script)
+        )
+        write_atomic(managed_file, merged)
         try:
-            if new_file is not None:
+            if created_file:
                 db.execute('INSERT INTO scripts (id,label,last_update_time) VALUES (?,?,?)',
                            (new_id, LABEL, int(time.time())))
                 db.execute("UPDATE profiles SET extend_type='script', script_id=? WHERE id=?", (new_id, profile))
+            else:
+                db.execute("UPDATE scripts SET label=?, last_update_time=? WHERE id=?",
+                           (LABEL, int(time.time()), new_id))
             if not patch.get("external-controller") or not patch.get("secret"):
                 old_prefs = prefs_path.read_text(encoding="utf-8-sig")
                 patch["external-controller"] = CONTROLLER
@@ -213,13 +346,16 @@ def change_override(root, script, *, restore=False):
         except Exception:
             if old_prefs is not None:
                 write_atomic(prefs_path, old_prefs)
-            if new_file is not None:
-                new_file.unlink(missing_ok=True)
+            if created_file:
+                managed_file.unlink(missing_ok=True)
+            elif old_managed_text is not None:
+                write_atomic(managed_file, old_managed_text)
             raise
 
 
-def verify_live(root):
+def verify_live(root, bindings=None):
     """Read the local controller and verify both published listener mappings."""
+    bindings = bindings or {}
     cfg_path = root / "config.yaml"
     if not cfg_path.is_file():
         raise SetupError("正在等待 FlClash 加载当前订阅。")
@@ -236,11 +372,17 @@ def verify_live(root):
     listeners = config.get("listeners") or []
     data = Controller(Settings(api=api, secret=secret)).proxies()
     for name, group, port in ROUTES:
-        if not any(
-            (item.get("name"), item.get("proxy"), item.get("port"), item.get("type"), item.get("listen"))
-            == (name, group, port, "http", "127.0.0.1")
-            for item in listeners if isinstance(item, dict)
-        ):
+        binding_key = "google" if name == "antigravity" else "codex"
+        group = bindings.get(binding_key, group)
+        def listener_ok(item):
+            if (item.get("name"), item.get("port"), item.get("type"), item.get("listen")) != (
+                    name, port, "http", "127.0.0.1"):
+                return False
+            if name == "codex":
+                return not item.get("proxy") and item.get("rule") == "codex-routing"
+            return item.get("proxy") == group
+
+        if not any(listener_ok(item) for item in listeners if isinstance(item, dict)):
             raise SetupError(f"FlClash 未加载 {group} 的监听器。请检查订阅覆写和端口冲突。")
         if data.get(group, {}).get("type", "").lower() != "selector" or not members(data, group):
             raise SetupError(f"{group} 尚无可切换节点，请确认订阅或节点提供器已加载。")
@@ -250,12 +392,12 @@ def verify_live(root):
     return api, secret, data
 
 
-def wait_verify(root, cancel, progress):
+def wait_verify(root, cancel, progress, bindings=None):
     deadline = time.monotonic() + 40
     last_reason = ""
     while not cancel.is_set():
         try:
-            return verify_live(root)
+            return verify_live(root, bindings)
         except SetupError as exc:
             reason = str(exc)
         except (OSError, requests.RequestException, ValueError, KeyError, TypeError):

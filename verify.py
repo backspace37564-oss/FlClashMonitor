@@ -15,11 +15,15 @@ from urllib.parse import unquote, urlsplit
 import requests
 import yaml
 
-from flclash_setup import ROUTES, SCRIPT_NAME, SetupError, change_override, read_preferences, verify_live
+from flclash_setup import (LABEL, LEGACY_LABELS, ROUTES, SCRIPT_NAME, SetupError, change_override,
+                           matching_flclash_pids, read_preferences, verify_live)
 from monitor import _github_get, check_github_update, local_proxy_urls
 
 from monitor import (Controller, Settings, check, discover_controller, is_newer_version,
-                     load_settings, normalize_controller_url, parse_version, parse_yaml_controller, region)
+                     load_settings, normalize_controller_url, parse_version, parse_yaml_controller, region,
+                     ProbeCoordinator, check_groups, group_policy, normalize_group_policy,
+                     settings_for_group)
+from main import ensure_rule_mode, override_script_text
 
 
 class FailoverTest(unittest.TestCase):
@@ -28,6 +32,9 @@ class FailoverTest(unittest.TestCase):
         self.delays = {"JP/01":[60], "东京 02":[30], "US-03":[5]}
         self.changes = []
         self.probes = []
+        self.config_patches = []
+        self.core_mode = "rule"
+        self.tun_enabled = True
         owner = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -48,6 +55,12 @@ class FailoverTest(unittest.TestCase):
                     nodes = {n:{"type":"Vmess"} for n in owner.delays}
                     nodes["选择"] = {"type":"Selector","all":list(nodes),"now":owner.current}
                     self.answer({"proxies":nodes})
+                elif path == "/configs":
+                    self.answer({
+                        "mode": owner.core_mode,
+                        "mixed-port": 7890,
+                        "tun": {"enable": owner.tun_enabled},
+                    })
                 else:
                     name = unquote(path[9:-6])
                     owner.probes.append(name)
@@ -60,6 +73,24 @@ class FailoverTest(unittest.TestCase):
                     return
                 owner.current = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["name"]
                 owner.changes.append(owner.current)
+                self.answer({})
+
+            def do_PATCH(self):
+                if self.headers.get("Authorization") != "Bearer local-test":
+                    self.send_error(401)
+                    return
+                if urlsplit(self.path).path != "/configs":
+                    self.send_error(404)
+                    return
+                payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                owner.config_patches.append(payload)
+                if "mode" in payload:
+                    if payload["mode"] not in ("rule", "global", "direct"):
+                        self.send_error(400)
+                        return
+                    owner.core_mode = payload["mode"]
+                if "tun" in payload:
+                    owner.tun_enabled = bool(payload["tun"].get("enable"))
                 self.answer({})
         self.server = ThreadingHTTPServer(("127.0.0.1",0),Handler)
         threading.Thread(target=self.server.serve_forever,daemon=True).start()
@@ -179,6 +210,9 @@ class FailoverTest(unittest.TestCase):
         self.assertEqual(settings.regions, ("日本",))
         self.assertEqual(settings.group, "选择")
         self.assertTrue(settings.paused)
+        self.assertEqual(settings.theme_mode, "system")
+        self.assertEqual(settings.route_bindings["domestic"], "DIRECT")
+        self.assertIn("deepseek.com", settings.domestic_domains)
         self.assertEqual(load_settings({}), Settings())
         for bad in (-1,5001):
             with self.assertRaises(ValueError):
@@ -194,6 +228,54 @@ class FailoverTest(unittest.TestCase):
         result = check(api,api.proxies(),lambda: not cancel.is_set(),progress)
         self.assertIsNone(result.switch)
         self.assertEqual(self.changes, [])
+
+    def test_runtime_config_api(self):
+        api = Controller(self.settings)
+        config = api.configs()
+        self.assertEqual((config["mode"], config["mixed-port"], config["tun"]["enable"]),
+                         ("rule", 7890, True))
+        api.set_mode("global")
+        api.set_tun(False)
+        self.assertEqual((self.core_mode, self.tun_enabled), ("global", False))
+        self.assertEqual(self.config_patches, [{"mode": "global"}, {"tun": {"enable": False}}])
+        with self.assertRaises(ValueError):
+            api.set_mode("twice")
+        with self.assertRaises(ValueError):
+            api.set_tun("off")
+
+    def test_group_policies_are_independent(self):
+        settings = Settings(
+            group="组 A",
+            group_policies={
+                "组 A": {"mode": "稳住 IP", "regions": ["日本"], "interval": 30,
+                       "threshold": 800, "probe_url": "https://google.com/"},
+                "组 B": {"mode": "速度优先", "regions": ["美国"], "interval": 90,
+                       "threshold": 1200, "probe_url": "https://chatgpt.com/",
+                       "pinned_node": "US-01"},
+            },
+        )
+        a, b = settings_for_group(settings, "组 A"), settings_for_group(settings, "组 B")
+        self.assertEqual((a.group, a.regions, a.interval, a.threshold),
+                         ("组 A", ("日本",), 30, 800))
+        self.assertEqual((b.group, b.regions, b.interval, b.threshold),
+                         ("组 B", ("美国",), 90, 1200))
+        self.assertFalse(a.paused)
+        self.assertTrue(b.paused)
+        self.assertEqual(group_policy(settings, "组 B")["pinned_node"], "US-01")
+        protected = normalize_group_policy({}, {"group": "🚀 节点选择"})
+        self.assertFalse(protected["monitor_enabled"])
+        self.assertFalse(protected["auto_switch_enabled"])
+
+    def test_shared_probe_cache_deduplicates(self):
+        coordinator = ProbeCoordinator(ttl=10)
+        calls = []
+        api = SimpleNamespace(
+            s=Settings(url="https://probe.example/"),
+            delay=lambda name: calls.append(name) or 42,
+        )
+        self.assertEqual(coordinator.delay(api, "node"), 42)
+        self.assertEqual(coordinator.delay(api, "node"), 42)
+        self.assertEqual(calls, ["node"])
 
     def test_names(self):
         for name,expected in [("🇯🇵-02","日本"),("Singapore-01","新加坡"),("Australia","澳大利亚"),
@@ -249,6 +331,15 @@ class FailoverTest(unittest.TestCase):
         self.assertEqual(load_settings({"update_repo": "owner/repo"}).update_repo, "owner/repo")
         with self.assertRaises(ValueError):
             load_settings({"update_repo": "not-a-repo"})
+        migrated = load_settings({"route_bindings": {"other": "GLOBAL"}})
+        self.assertEqual(migrated.route_bindings["other"], "🚀 节点选择")
+        protected = load_settings({
+            "group_policies": {
+                "🚀 节点选择": {"monitor_enabled": True, "auto_switch_enabled": True},
+            },
+        }).group_policies["🚀 节点选择"]
+        self.assertFalse(protected["monitor_enabled"])
+        self.assertFalse(protected["auto_switch_enabled"])
         ui_s = load_settings({"theme": "light", "view_mode": "table", "hide_timeout": True})
         self.assertEqual((ui_s.theme, ui_s.view_mode, ui_s.hide_timeout), ("light", "table", True))
         for bad in ({"theme": "blue"}, {"view_mode": "grid"}, {"hide_timeout": "yes"}):
@@ -316,6 +407,30 @@ class OverrideTest(unittest.TestCase):
                 self.assertEqual(self.profiles(), before)
                 self.assertEqual(self.old_script.read_text(encoding="utf-8"), "const main = (config) => config;")
 
+    @patch("flclash_setup.port_listening", return_value=False)
+    def test_reapply_updates_managed_script_and_accepts_legacy_label(self, _):
+        change_override(self.root, self.source)
+        installed = self.profiles()
+        script_id = installed[0][3]
+        managed = self.root / "scripts" / f"{script_id}.js"
+        first = managed.read_text(encoding="utf-8")
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("UPDATE scripts SET label=? WHERE id=?", (LEGACY_LABELS[0], script_id))
+
+        updated_source = self.source.replace(
+            "// FlClash 三路分流覆写。监听器仅接受本机连接。",
+            "// FlClash 三路分流覆写。监听器仅接受本机连接。\n// 更新版本标记",
+            1,
+        )
+        change_override(self.root, updated_source)
+        second = managed.read_text(encoding="utf-8")
+        self.assertNotEqual(second, first)
+        self.assertIn("// 更新版本标记", second)
+        self.assertEqual(self.profiles(), installed)
+        with closing(sqlite3.connect(self.db)) as db:
+            label = db.execute("SELECT label FROM scripts WHERE id=?", (script_id,)).fetchone()[0]
+        self.assertEqual(label, LABEL)
+
     @patch("flclash_setup.port_listening", return_value=True)
     def test_busy_port_preserves_profile(self, _):
         before, prefs = self.profiles(), self.prefs.read_bytes()
@@ -332,6 +447,21 @@ class OverrideTest(unittest.TestCase):
             change_override(self.root, self.source)
         self.assertEqual(self.profiles(), before)
         self.assertEqual(self.prefs.read_bytes(), prefs)
+
+    def test_process_matching_requires_exact_executable_path(self):
+        expected = self.root / "FlClash.exe"
+        other = self.root / "Other" / "FlClash.exe"
+        second_other = self.root / "Second" / "FlClash.exe"
+        rows = {"flclash.exe": {10, 11, 12}, "flclashcore.exe": {20}}
+        paths = {10: expected, 11: other, 12: second_other}
+        self.assertEqual(matching_flclash_pids(
+            expected, rows, lambda pid: paths[pid]
+        ), (10,))
+        with self.assertRaisesRegex(SetupError, "多个"):
+            matching_flclash_pids(
+                expected, {"flclash.exe": {10, 12}},
+                lambda pid: expected,
+            )
 
     @patch("flclash_setup.port_listening", return_value=False)
     def test_failed_preferences_write_rolls_back(self, _):
@@ -358,8 +488,11 @@ class OverrideTest(unittest.TestCase):
             "Test": {"type": "Socks5"},
         }
         config = {"external-controller": "127.0.0.1:9090", "secret": "fixture",
-                  "listeners": [dict(name=name, proxy=group, port=number, type="http", listen="127.0.0.1")
-                                for name, group, number in ROUTES]}
+                  "listeners": [
+                      dict(name=name, port=number, type="http", listen="127.0.0.1",
+                           **({"rule": "codex-routing"} if name == "codex" else {"proxy": group}))
+                      for name, group, number in ROUTES
+                  ]}
         (self.root / "config.yaml").write_text(yaml.safe_dump(config, allow_unicode=True), encoding="utf-8")
         self.assertEqual(verify_live(self.root)[:2], ("http://127.0.0.1:9090", "fixture"))
         port.side_effect = lambda number: number == 17890
@@ -409,6 +542,37 @@ class UpdateTest(unittest.TestCase):
         info = check_github_update("owner/repo", "1.3.0")
         self.assertTrue(info.is_installer)
         self.assertEqual(info.asset_name, "FlClashMonitor-Setup-v1.4.0.exe")
+
+    def test_route_override_contains_three_way_rules(self):
+        settings = Settings(
+            route_bindings={
+                "google": "Google Group",
+                "codex": "Codex Group",
+                "domestic": "DIRECT",
+                "other": "DIRECT",
+            },
+            domestic_domains=("deepseek.com", "kimi.com"),
+            codex_domains=("openai.com", "chatgpt.com"),
+        )
+        script = override_script_text(settings)
+        self.assertIn('const googleTarget = /* MONITOR_GOOGLE_TARGET */"Google Group"', script)
+        self.assertIn('const codexTarget = /* MONITOR_CODEX_TARGET */"Codex Group"', script)
+        self.assertIn('const otherTarget = /* MONITOR_OTHER_TARGET */"DIRECT"', script)
+        self.assertIn("DOMAIN-SUFFIX,${domain},DIRECT", script)
+        self.assertIn("PROCESS-NAME,cc-switch.exe", script)
+        self.assertIn("GEOSITE,google", script)
+
+    def test_route_override_switches_global_mode_to_rule(self):
+        controller = Mock()
+        controller.configs.return_value = {"mode": "global"}
+        controller.set_mode.return_value = {"mode": "rule"}
+        self.assertEqual(ensure_rule_mode(controller), {"mode": "rule"})
+        controller.set_mode.assert_called_once_with("rule")
+
+        controller.reset_mock()
+        controller.configs.return_value = {"mode": "rule"}
+        self.assertEqual(ensure_rule_mode(controller), {"mode": "rule"})
+        controller.set_mode.assert_not_called()
 
 
 if __name__ == "__main__":

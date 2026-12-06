@@ -1,4 +1,4 @@
-﻿param(
+param(
     [string]$Version = ""
 )
 $ErrorActionPreference = "Stop"
@@ -21,8 +21,14 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Regression tests failed." }
 
     Write-Host "[2/3] 打包干净的 FlClashMonitor.exe..."
-    & $Py -m PyInstaller --clean --noconfirm --distpath build\stage --workpath build\pyi_stage FlClashMonitor.spec
+    $BuildId = [guid]::NewGuid().ToString("N")
+    $StageDist = Join-Path $Root "build\stage-$BuildId"
+    $StageWork = Join-Path $Root "build\pyi-stage-$BuildId"
+    & $Py -m PyInstaller --clean --noconfirm --distpath $StageDist --workpath $StageWork FlClashMonitor.spec
     if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed." }
+    $CanonicalStage = Join-Path $Root "build\stage"
+    New-Item -ItemType Directory -Force -Path $CanonicalStage | Out-Null
+    Copy-Item -LiteralPath (Join-Path $StageDist "FlClashMonitor.exe") -Destination (Join-Path $CanonicalStage "FlClashMonitor.exe") -Force
 
     Write-Host "[3/3] 编译一键安装包..."
     $IsccCandidates = @(

@@ -1,5 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from functools import lru_cache
 import json
 import os
@@ -7,14 +7,56 @@ from pathlib import Path
 from typing import NamedTuple
 import threading
 import re
+import time
 import unicodedata
 from urllib.parse import quote, urlsplit
 
 import requests
 
 
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.7.0"
 DEFAULT_UPDATE_REPO = "backspace37564-oss/FlClashMonitor"
+CORE_MODES = ("rule", "global", "direct")
+CORE_MODE_LABELS = {"rule": "规则", "global": "全局", "direct": "直连"}
+ROUTE_ORDER = ("google", "codex", "domestic", "other")
+PROTECTED_DEFAULT_GROUPS = ("🚀 节点选择", "♻️ 自动选择")
+ROUTE_SPECS = {
+    "google": {
+        "title": "Google / Antigravity",
+        "default_group": "Antigravity 出站",
+        "probe_url": "https://www.gstatic.com/generate_204",
+    },
+    "codex": {
+        "title": "Codex 国际",
+        "default_group": "Codex 出站",
+        "probe_url": "https://chatgpt.com/robots.txt",
+    },
+    "domestic": {
+        "title": "国产模型直连",
+        "default_group": "DIRECT",
+        "probe_url": "https://api.deepseek.com/",
+    },
+    "other": {
+        "title": "其他流量",
+        "default_group": "🚀 节点选择",
+        "probe_url": "https://www.gstatic.com/generate_204",
+    },
+}
+DEFAULT_ROUTE_BINDINGS = {
+    slot: details["default_group"] for slot, details in ROUTE_SPECS.items()
+}
+DEFAULT_DOMESTIC_DOMAINS = (
+    "deepseek.com",
+    "kimi.com",
+    "moonshot.cn",
+    "bigmodel.cn",
+)
+DEFAULT_CODEX_DOMAINS = (
+    "chatgpt.com",
+    "openai.com",
+    "oaistatic.com",
+    "oaiusercontent.com",
+)
 
 
 @dataclass(frozen=True)
@@ -34,8 +76,13 @@ class Settings:
     update_repo: str = DEFAULT_UPDATE_REPO
     auto_check_update: bool = True
     theme: str = "dark"
+    theme_mode: str = "system"
     view_mode: str = "cards"
     hide_timeout: bool = False
+    route_bindings: dict = field(default_factory=lambda: dict(DEFAULT_ROUTE_BINDINGS))
+    group_policies: dict = field(default_factory=dict)
+    domestic_domains: tuple = DEFAULT_DOMESTIC_DOMAINS
+    codex_domains: tuple = DEFAULT_CODEX_DOMAINS
 
 
 def validated(s):
@@ -54,10 +101,27 @@ def validated(s):
         raise ValueError("GitHub 仓库格式应为 用户名/仓库名")
     if s.theme not in ("dark", "light"):
         raise ValueError("界面主题仅支持 dark 或 light")
+    if s.theme_mode not in ("system", "dark", "light"):
+        raise ValueError("主题模式仅支持 system、dark 或 light")
     if s.view_mode not in ("cards", "table"):
         raise ValueError("节点视图仅支持 cards 或 table")
     if type(s.hide_timeout) is not bool:
         raise ValueError("隐藏超时开关需为布尔值")
+    if not isinstance(s.route_bindings, dict):
+        raise ValueError("路由绑定配置需为 JSON 对象")
+    for slot in ROUTE_ORDER:
+        target = s.route_bindings.get(slot, "")
+        if not isinstance(target, str) or not target.strip():
+            raise ValueError(f"路由 {slot} 必须绑定一个策略组或 DIRECT")
+    for domains, label in ((s.domestic_domains, "国产域名"), (s.codex_domains, "Codex 域名")):
+        if not isinstance(domains, tuple):
+            raise ValueError(f"{label}配置需为列表")
+        for domain in domains:
+            if not isinstance(domain, str) or not re.fullmatch(
+                    r"(?:[A-Za-z0-9-]+\.)+[A-Za-z0-9-]+", domain.strip()):
+                raise ValueError(f"{label}中含无效域名：{domain}")
+    if not isinstance(s.group_policies, dict):
+        raise ValueError("策略组托管配置需为 JSON 对象")
     return s
 
 
@@ -66,7 +130,106 @@ def load_settings(raw):
         raise ValueError("配置需为 JSON 对象")
     known = {f.name: raw[f.name] for f in fields(Settings) if f.name in raw}
     known["regions"] = tuple(known.get("regions", ()))
+    known["domestic_domains"] = tuple(known.get("domestic_domains", DEFAULT_DOMESTIC_DOMAINS))
+    known["codex_domains"] = tuple(known.get("codex_domains", DEFAULT_CODEX_DOMAINS))
+    bindings = dict(DEFAULT_ROUTE_BINDINGS)
+    bindings.update(known.get("route_bindings") or {})
+    for slot, target in tuple(bindings.items()):
+        if target == "GLOBAL":
+            bindings[slot] = DEFAULT_ROUTE_BINDINGS.get(slot, target)
+    known["route_bindings"] = bindings
+    policies = known.get("group_policies")
+    if not isinstance(policies, dict):
+        policies = {}
+    else:
+        policies = {
+            str(group): normalize_group_policy(policy, {**known, "group": group})
+            for group, policy in policies.items()
+            if isinstance(group, str) and group and isinstance(policy, dict)
+        }
+    legacy_group = str(known.get("group", "")).strip()
+    if legacy_group and legacy_group not in policies:
+        policies[legacy_group] = normalize_group_policy({}, {**known, "group": legacy_group})
+    known["group_policies"] = policies
     return validated(Settings(**known))
+
+
+def normalize_group_policy(raw, inherited=None):
+    """Normalize one independently managed group without sharing nested state."""
+    inherited = inherited or {}
+    raw = raw if isinstance(raw, dict) else {}
+    group = str(raw.get("group") or inherited.get("group") or "").strip()
+    old_modes = inherited.get("group_modes") or {}
+    old_regions = inherited.get("group_regions") or {}
+    regions = raw.get("regions", old_regions.get(group, inherited.get("regions", ())))
+    if not isinstance(regions, (list, tuple)):
+        regions = ()
+    mode = str(raw.get("mode") or (old_modes.get(group) if isinstance(old_modes, dict) else "") or MODES[0])
+    if mode not in MODES:
+        mode = MODES[0]
+    interval = raw.get("interval", inherited.get("interval", 60))
+    threshold = raw.get("threshold", inherited.get("threshold", 1500))
+    speed_delta = raw.get("speed_delta", inherited.get("speed_delta", 80))
+    try:
+        interval = min(86400, max(1, int(interval)))
+        threshold = min(120000, max(1, int(threshold)))
+        speed_delta = min(5000, max(0, int(speed_delta)))
+    except (TypeError, ValueError):
+        interval, threshold, speed_delta = 60, 1500, 80
+    protected = group in PROTECTED_DEFAULT_GROUPS
+    return {
+        "monitor_enabled": False if protected else bool(raw.get("monitor_enabled", True)),
+        "auto_switch_enabled": False if protected else bool(raw.get("auto_switch_enabled", True)),
+        "pinned_node": "" if protected else str(raw.get("pinned_node") or ""),
+        "mode": mode,
+        "regions": list(dict.fromkeys(str(region_name) for region_name in regions if region_name)),
+        "interval": interval,
+        "threshold": threshold,
+        "speed_delta": speed_delta,
+        "probe_url": str(raw.get("probe_url") or inherited.get("url") or
+                         "http://www.gstatic.com/generate_204"),
+    }
+
+
+def group_policy(settings, group):
+    raw = settings.group_policies.get(group, {})
+    return normalize_group_policy(raw, {
+        **settings.__dict__,
+        "group": group,
+    })
+
+
+def settings_for_group(settings, group):
+    policy = group_policy(settings, group)
+    return replace(
+        settings,
+        group=group,
+        regions=tuple(policy["regions"]),
+        interval=policy["interval"],
+        threshold=policy["threshold"],
+        speed_delta=policy["speed_delta"],
+        url=policy["probe_url"],
+        paused=not policy["auto_switch_enabled"] or bool(policy["pinned_node"]),
+        group_modes={**settings.group_modes, group: policy["mode"]},
+    )
+
+
+def detect_system_theme():
+    try:
+        import winreg
+
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+        ) as key:
+            value = int(winreg.QueryValueEx(key, "AppsUseLightTheme")[0])
+        return "light" if value else "dark"
+    except (OSError, ValueError, TypeError):
+        return "dark"
+
+
+def resolved_theme(settings):
+    return detect_system_theme() if settings.theme_mode == "system" else settings.theme_mode
 
 
 def normalize_controller_url(raw):
@@ -225,6 +388,14 @@ class CheckResult(NamedTuple):
     switch: SwitchInfo | None
 
 
+class GroupCheckResult(NamedTuple):
+    group: str
+    current: str
+    values: dict
+    switch: SwitchInfo | None
+    error: str
+
+
 class UpdateInfo(NamedTuple):
     version: str
     tag: str
@@ -271,6 +442,23 @@ def local_proxy_urls(candidates=None):
         except (OSError, ValueError, TypeError):
             continue
     return tuple(f"http://127.0.0.1:{port}" for port in dict.fromkeys([*ports, 7890, 17890, 17891]))
+
+
+def read_windows_proxy_state():
+    """Return the Windows per-user system proxy state without changing it."""
+    try:
+        import winreg
+
+        path = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path) as key:
+            enabled = int(winreg.QueryValueEx(key, "ProxyEnable")[0]) != 0
+            try:
+                server = str(winreg.QueryValueEx(key, "ProxyServer")[0])
+            except FileNotFoundError:
+                server = ""
+        return {"enabled": enabled, "server": server}
+    except (OSError, ValueError, TypeError):
+        return {"enabled": None, "server": ""}
 
 
 def _github_get(url, *, headers=None, timeout=10, stream=False):
@@ -475,6 +663,35 @@ class Controller:
     def proxies(self):
         return self.request("GET", "/proxies", timeout=5).json()["proxies"]
 
+    def configs(self):
+        data = self.request("GET", "/configs", timeout=5).json()
+        if not isinstance(data, dict):
+            raise ValueError("控制器返回的运行配置格式无效")
+        return data
+
+    def patch_configs(self, payload):
+        if not isinstance(payload, dict) or not payload:
+            raise ValueError("运行配置更新不能为空")
+        self.request("PATCH", "/configs", json=payload, timeout=8)
+        return self.configs()
+
+    def set_mode(self, mode):
+        if mode not in CORE_MODES:
+            raise ValueError("FlClash 出站模式仅支持 rule、global 或 direct")
+        data = self.patch_configs({"mode": mode})
+        if data.get("mode") != mode:
+            raise ValueError("FlClash 出站模式回读与目标不符")
+        return data
+
+    def set_tun(self, enabled):
+        if type(enabled) is not bool:
+            raise ValueError("TUN 状态需为布尔值")
+        data = self.patch_configs({"tun": {"enable": enabled}})
+        actual = (data.get("tun") or {}).get("enable")
+        if actual is not enabled:
+            raise ValueError("TUN 状态回读与目标不符")
+        return data
+
     def delay(self, name):
         timeout = max(3000, self.s.threshold)
         try:
@@ -489,6 +706,44 @@ class Controller:
     def switch(self, name):
         self.request("PUT", "/proxies/" + quote(self.s.group, safe=""),
                      json={"name": name}, timeout=5)
+
+
+class ProbeCoordinator:
+    """Share identical in-flight and recent delay probes across managed groups."""
+
+    def __init__(self, ttl=15):
+        self.ttl = max(0, int(ttl))
+        self.lock = threading.Lock()
+        self.cache = {}
+        self.inflight = {}
+
+    def delay(self, api, name):
+        key = (api.s.api, api.s.secret, api.s.url, api.s.threshold, name)
+        now = time.monotonic()
+        with self.lock:
+            cached = self.cache.get(key)
+            if cached and now - cached[0] <= self.ttl:
+                return cached[1]
+            pending = self.inflight.get(key)
+            if pending is not None:
+                owner = False
+            else:
+                pending = self.inflight[key] = {"event": threading.Event()}
+                owner = True
+        if not owner:
+            event = pending["event"]
+            event.wait()
+            return pending["value"]
+        try:
+            value = api.delay(name)
+            with self.lock:
+                self.cache[key] = (time.monotonic(), value)
+            return value
+        finally:
+            with self.lock:
+                pending["value"] = locals().get("value")
+                self.inflight.pop(key, None)
+            pending["event"].set()
 
 
 def members(proxies, group):
@@ -514,13 +769,14 @@ def candidate_regions(settings, current):
     return settings.regions
 
 
-def check(api, proxies, valid, progress, probe_all: bool = True):
+def check(api, proxies, valid, progress, probe_all: bool = True, delay=None):
     s = api.s
     current = proxies[s.group]["now"]
     mode = active_mode(s)
     regions = candidate_regions(s, current)
     pool = [n for n in members(proxies, s.group) if region(n) in regions]
-    values = {current: api.delay(current)}
+    probe_delay = delay or api.delay
+    values = {current: probe_delay(current)}
 
     def healthy(n):
         value = values.get(n)
@@ -531,10 +787,10 @@ def check(api, proxies, valid, progress, probe_all: bool = True):
 
     if not healthy(current) and valid():
         progress("当前节点复测中")
-        values[current] = api.delay(current)
+        values[current] = probe_delay(current)
 
     def probe(node):
-        return api.delay(node) if valid() else None
+        return probe_delay(node) if valid() else None
 
     others = [n for n in pool if n != current]
     with ThreadPoolExecutor(max_workers=10) as executor:
@@ -568,3 +824,53 @@ def check(api, proxies, valid, progress, probe_all: bool = True):
         raise ValueError("切换后策略组回读与目标不符")
     info = SwitchInfo(current, target, values[current], values[target], f"{mode} · {reason}")
     return CheckResult(target, values, info)
+
+
+def check_groups(settings, groups, proxies, valid, progress, probe_all=True,
+                 coordinator=None, max_workers=4):
+    """Probe and switch independently managed groups without sharing failures."""
+    coordinator = coordinator or ProbeCoordinator()
+    unique = tuple(dict.fromkeys(group for group in groups if group in proxies))
+
+    def work(group):
+        try:
+            api = Controller(settings_for_group(settings, group))
+            result = check(
+                api, proxies, valid,
+                lambda message, g=group: progress(f"{g} · {message}"),
+                probe_all=probe_all,
+                delay=lambda node, api=api: coordinator.delay(api, node),
+            )
+            return GroupCheckResult(group, result.current, result.values, result.switch, "")
+        except Exception as exc:
+            return GroupCheckResult(group, "", {}, None, str(exc))
+
+    if not unique:
+        return {}
+    with ThreadPoolExecutor(max_workers=min(max(1, max_workers), len(unique))) as executor:
+        results = list(executor.map(work, unique))
+    return {result.group: result for result in results}
+
+
+def probe_domains(domains, timeout=8):
+    """Check whether configured provider roots are reachable without sending model requests."""
+    unique = tuple(dict.fromkeys(str(domain).strip() for domain in domains if str(domain).strip()))
+    if not unique:
+        return {}
+
+    def probe(domain):
+        session = requests.Session()
+        session.trust_env = False
+        try:
+            response = session.get(
+                f"https://{domain}/", timeout=timeout, allow_redirects=False,
+                headers={"User-Agent": f"FlClashMonitor/{APP_VERSION}"},
+            )
+            return domain, response.status_code < 500, f"HTTP {response.status_code}"
+        except requests.RequestException as exc:
+            return domain, False, type(exc).__name__
+        finally:
+            session.close()
+
+    with ThreadPoolExecutor(max_workers=min(4, len(unique))) as executor:
+        return {domain: {"ok": ok, "detail": detail} for domain, ok, detail in executor.map(probe, unique)}

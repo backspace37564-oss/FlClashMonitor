@@ -1,10 +1,10 @@
-﻿; FlClash 节点监控 - 一键安装包脚本 (Inno Setup 6)
+; FlClash 节点监控 - 一键安装包脚本 (Inno Setup 6)
 ; 无管理员权限要求，默认安装到当前用户可写目录，避免 config.json 权限问题，且不包含任何个人配置。
 
 #define MyAppName "FlClash 节点监控"
 #define MyAppExeName "FlClashMonitor.exe"
 #ifndef MyAppVersion
-#define MyAppVersion "1.5.0"
+#define MyAppVersion "1.7.0"
 #endif
 #define MyAppPublisher "FlClashMonitor"
 
@@ -51,7 +51,7 @@ Source: "使用说明.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
-Name: "{autoprograms}\{#MyAppName}\FlClash 双出站覆写脚本"; Filename: "{app}\FlClash双出站覆写脚本.js"
+Name: "{autoprograms}\{#MyAppName}\FlClash 三路分流覆写脚本"; Filename: "{app}\FlClash双出站覆写脚本.js"
 Name: "{autoprograms}\{#MyAppName}\使用说明"; Filename: "{app}\使用说明.md"
 Name: "{autoprograms}\{#MyAppName}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
