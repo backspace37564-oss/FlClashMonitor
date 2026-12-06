@@ -1553,8 +1553,12 @@ class App:
             card = self.route_cards[slot]
             if slot == "other" and live_target and live_target != target:
                 chain = effective_group_chain(self.data, live_target)
-                card.set_state(status="待应用", status_color="#deab22", node=" → ".join(chain),
-                               badges=("当前出口",))
+                current = " → ".join(chain) or live_target
+                card.set_state(
+                    status="待应用", status_color="#deab22",
+                    node=f"当前：{current}\n待改为：{target}", delay="—",
+                    badges=("当前出口", "待重新应用"), selected=False,
+                )
                 continue
             if target == "DIRECT":
                 health = self.domestic_health if slot == "domestic" else {}

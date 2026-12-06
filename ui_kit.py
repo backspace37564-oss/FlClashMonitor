@@ -759,7 +759,7 @@ class RouteStatusCard(tk.Frame):
         self.title.pack(side="left", fill="x", expand=True)
         self.state = tk.Label(top, text="● 待连接", font=(FONT_FAMILY, 8, "bold"), cursor="hand2")
         self.state.pack(side="right")
-        self.node = tk.Label(body, text="尚未读取", font=FONT_SM, anchor="w", cursor="hand2")
+        self.node = tk.Label(body, text="尚未读取", font=FONT_SM, anchor="w", justify="left", cursor="hand2")
         self.node.pack(fill="x", pady=(10, 0))
         bottom = self.bottom = tk.Frame(body, bd=0)
         bottom.pack(fill="x", pady=(10, 0))

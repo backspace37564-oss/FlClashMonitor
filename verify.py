@@ -746,9 +746,30 @@ class OtherRouteTest(unittest.TestCase):
         self.assertEqual(app.due_groups(), ())
         app.route_cards = {slot: Mock() for slot in ("google", "codex", "domestic", "other")}
         app.domestic_health = {}
+        app.route_results = {"DIRECT": GroupCheckResult("DIRECT", "DIRECT", {"DIRECT": 12}, None, "")}
         app.update_route_cards()
         state = app.route_cards["other"].set_state.call_args.kwargs
-        self.assertEqual((state["status"], state["node"]), ("待应用", "其他组 → 日本-01"))
+        self.assertEqual(state["status"], "待应用")
+        self.assertEqual(state["node"], "当前：其他组 → 日本-01\n待改为：DIRECT")
+        self.assertEqual(state["delay"], "—")
+        self.assertEqual(state["badges"], ("当前出口", "待重新应用"))
+        self.assertFalse(state["selected"])
+
+    def test_other_direct_card_recovers_when_live_target_matches(self):
+        app = self.app
+        app.runtime = {"mode": "rule"}
+        app.live_other_target = "DIRECT"
+        app.s = Settings(route_bindings={"other": "DIRECT"}, group_policies={
+            "DIRECT": {"monitor_enabled": True},
+        })
+        app.route_cards = {slot: Mock() for slot in ("google", "codex", "domestic", "other")}
+        app.domestic_health = {}
+        app.route_results = {"DIRECT": GroupCheckResult("DIRECT", "DIRECT", {"DIRECT": 12}, None, "")}
+        app.update_route_cards()
+        state = app.route_cards["other"].set_state.call_args.kwargs
+        self.assertEqual((state["status"], state["node"], state["delay"]),
+                         ("直连监控", "DIRECT", "12 ms"))
+        self.assertEqual(state["badges"], ("不自动代理",))
 
     def test_settings_refresh_enables_selector_switches_without_forcing_off(self):
         app = self.app
