@@ -27,8 +27,7 @@ from flclash_setup import (
     offline_lock, start_flclash, stop_flclash, wait_verify,
 )
 from monitor import (
-    APP_VERSION, CORE_MODE_LABELS, CORE_MODES, MODES, PROTECTED_DEFAULT_GROUPS,
-    ROUTE_ORDER, ROUTE_SPECS,
+    APP_VERSION, CORE_MODE_LABELS, CORE_MODES, MODES, ROUTE_ORDER, ROUTE_SPECS,
     DEFAULT_DOMESTIC_DOMAINS, DEFAULT_CODEX_DOMAINS, ProbeCoordinator, Settings,
     SwitchInfo, active_mode, candidate_regions, check, check_github_update, check_groups,
     Controller, detect_system_theme, discover_controller, download_update, group_policy,
@@ -156,6 +155,20 @@ def effective_group_chain(proxies, group, max_depth=5):
         if not name or name in chain:
             break
     return chain
+
+
+def route_group_options(proxies, slot):
+    """Return bindable groups for one route, excluding the global-mode selector."""
+    selectable = ("selector",) if slot != "other" else (
+        "selector", "urltest", "fallback", "loadbalance",
+    )
+    options = [
+        name for name, item in proxies.items()
+        if str(item.get("type", "")).lower() in selectable and name != "GLOBAL"
+    ]
+    if slot == "other":
+        options.append("DIRECT")
+    return tuple(dict.fromkeys(options))
 
 
 class App:
@@ -401,7 +414,24 @@ class App:
             self.status_bar.body, textvariable=self.status, font=FONT_SM, anchor="w", justify="left"
         )
         self.status_label.pack(fill="x")
-        self.status_bar.bind("<Configure>", lambda e: self.status_label.configure(wraplength=max(260, e.width - 28)))
+        self._status_wrap_job = None
+        self._pending_status_width = 0
+        self._last_status_width = -1
+        self.status_bar.bind("<Configure>", self._schedule_status_wrap)
+
+    def _schedule_status_wrap(self, event):
+        self._pending_status_width = int(event.width)
+        if self._status_wrap_job is not None:
+            self.root.after_cancel(self._status_wrap_job)
+        self._status_wrap_job = self.root.after(80, self._apply_status_wrap)
+
+    def _apply_status_wrap(self):
+        self._status_wrap_job = None
+        width = self._pending_status_width
+        if width <= 0 or width == self._last_status_width:
+            return
+        self._last_status_width = width
+        self.status_label.configure(wraplength=max(260, width - 28))
 
     def _build_monitor_page(self, page):
         route_card = CardFrame(page, padx=14, pady=11)
@@ -422,8 +452,10 @@ class App:
         route_grid = tk.Frame(route_card.body, bd=0)
         route_grid.pack(fill="x")
         self._card_frames.append(route_grid)
-        route_grid.columnconfigure(0, weight=1)
-        route_grid.columnconfigure(1, weight=1)
+        route_grid.columnconfigure(0, weight=1, uniform="route-card")
+        route_grid.columnconfigure(1, weight=1, uniform="route-card")
+        route_grid.rowconfigure(0, weight=1, uniform="route-row")
+        route_grid.rowconfigure(1, weight=1, uniform="route-row")
         self.route_cards = {}
         icons = {"google": "G · ", "codex": "C · ", "domestic": "CN · ", "other": "↗ · "}
         for index, slot in enumerate(ROUTE_ORDER):
@@ -791,6 +823,7 @@ class App:
             combo.pack(side="left", padx=(0, 8))
             combo.set(self.s.route_bindings.get(slot, ROUTE_SPECS[slot]["default_group"]))
             combo.bind("<<ComboboxSelected>>", lambda _, key=slot: self.bind_route_group(key))
+            combo.configure(postcommand=lambda key=slot: self.prepare_route_group_menu(key))
             self.route_group_combos[slot] = combo
 
             monitor_var = tk.BooleanVar(value=False)
@@ -1000,6 +1033,7 @@ class App:
                 page.pack_forget()
             self.nav_items[i].set_selected(i == idx)
         if idx == 2:
+            self.refresh_route_settings()
             self.refresh_runtime(manual=False)
 
     def _shortcut_search(self, _=None):
@@ -1307,24 +1341,9 @@ class App:
     def refresh_route_settings(self):
         if not hasattr(self, "route_group_combos"):
             return
-        selectors = tuple(
-            name for name, item in self.data.items()
-            if item.get("type", "").lower() == "selector"
-        )
         for slot in ("google", "codex", "other"):
             combo = self.route_group_combos[slot]
-            if slot == "other":
-                options = [
-                    name for name, item in self.data.items()
-                    if str(item.get("type", "")).lower() in
-                    ("selector", "urltest", "fallback", "loadbalance")
-                    and name != "GLOBAL"
-                ]
-            else:
-                options = list(selectors)
-            if slot == "other":
-                options.append("DIRECT")
-            combo["values"] = options
+            combo["values"] = route_group_options(self.data, slot)
             target = self.s.route_bindings.get(slot, ROUTE_SPECS[slot]["default_group"])
             combo.set(target)
             if target == "DIRECT" or target not in self.data:
@@ -1338,13 +1357,20 @@ class App:
             self.route_monitor_vars[slot].set(policy["monitor_enabled"])
             self.route_auto_vars[slot].set(policy["auto_switch_enabled"])
             selector = str(self.data[target].get("type", "")).lower() == "selector"
-            protect_default = target in PROTECTED_DEFAULT_GROUPS
-            self.route_monitor_switches[slot].set_enabled(selector and not protect_default)
-            self.route_auto_switches[slot].set_enabled(selector and not protect_default)
+            self.route_monitor_switches[slot].set_enabled(selector)
+            self.route_auto_switches[slot].set_enabled(selector)
             self.route_lock_buttons[slot].configure(
                 text="解除锁定" if policy["pinned_node"] else "锁定节点",
-                state="normal" if selector and not protect_default else "disabled",
+                state="normal" if selector else "disabled",
             )
+
+    def prepare_route_group_menu(self, slot):
+        combo = self.route_group_combos[slot]
+        current = self.s.route_bindings.get(slot, ROUTE_SPECS[slot]["default_group"])
+        options = route_group_options(self.data, slot)
+        if current not in options:
+            options = (*options, current)
+        combo["values"] = options
 
     def bind_route_group(self, slot):
         group = self.route_group_combos[slot].get().strip()
@@ -2058,7 +2084,6 @@ class App:
         if self.s.view_mode == "cards":
             self.card_grid.set_items(card_items)
         self.update_route_cards()
-        self.refresh_route_settings()
 
     def wrap_regions(self, event=None):
         widgets = [self.region_chips[k] for k in self.region_keys if k in self.region_chips]
@@ -2077,8 +2102,9 @@ class App:
 
     def _schedule_wrap_regions(self, event):
         self._pending_region_width = int(event.width)
-        if self._region_wrap_job is None:
-            self._region_wrap_job = self.root.after(16, self._apply_wrap_regions)
+        if self._region_wrap_job is not None:
+            self.root.after_cancel(self._region_wrap_job)
+        self._region_wrap_job = self.root.after(80, self._apply_wrap_regions)
 
     def _apply_wrap_regions(self):
         self._region_wrap_job = None
@@ -2355,6 +2381,7 @@ class App:
             self.data = data
             selectors = tuple(k for k, v in data.items() if v.get("type", "").lower() == "selector")
             self.group["values"] = selectors
+            self.refresh_route_settings()
             source = self.bind_source or "本地 FlClash"
             self.ensure_route_policies(selectors)
             self.route_next_due = {

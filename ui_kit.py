@@ -863,8 +863,9 @@ class ScrollArea(tk.Frame):
         if width == self._applied_width and self._width_job is None:
             return
         self._pending_width = width
-        if self._width_job is None:
-            self._width_job = self.after(16, self._apply_width)
+        if self._width_job is not None:
+            self.after_cancel(self._width_job)
+        self._width_job = self.after(80, self._apply_width)
 
     def _apply_width(self):
         self._width_job = None

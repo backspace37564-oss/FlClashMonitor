@@ -24,7 +24,7 @@ from monitor import (Controller, Settings, check, discover_controller, is_newer_
                      GroupCheckResult, ProbeCoordinator, SwitchInfo, check_groups, group_policy,
                      merge_group_currents, normalize_group_policy, reconcile_group_snapshot,
                      settings_for_group)
-from main import ensure_rule_mode, override_script_text
+from main import ensure_rule_mode, override_script_text, route_group_options
 
 
 class FailoverTest(unittest.TestCase):
@@ -375,8 +375,8 @@ class FailoverTest(unittest.TestCase):
                 "🚀 节点选择": {"monitor_enabled": True, "auto_switch_enabled": True},
             },
         }).group_policies["🚀 节点选择"]
-        self.assertFalse(protected["monitor_enabled"])
-        self.assertFalse(protected["auto_switch_enabled"])
+        self.assertTrue(protected["monitor_enabled"])
+        self.assertTrue(protected["auto_switch_enabled"])
         ui_s = load_settings({"theme": "light", "view_mode": "table", "hide_timeout": True})
         self.assertEqual((ui_s.theme, ui_s.view_mode, ui_s.hide_timeout), ("light", "table", True))
         for bad in ({"theme": "blue"}, {"view_mode": "grid"}, {"hide_timeout": "yes"}):
@@ -598,6 +598,21 @@ class UpdateTest(unittest.TestCase):
         self.assertIn("DOMAIN-SUFFIX,${domain},DIRECT", script)
         self.assertIn("PROCESS-NAME,cc-switch.exe", script)
         self.assertIn("GEOSITE,google", script)
+
+    def test_other_route_can_select_auto_groups_and_direct(self):
+        proxies = {
+            "选择组": {"type": "Selector"},
+            "自动组": {"type": "URLTest"},
+            "故障组": {"type": "Fallback"},
+            "负载组": {"type": "LoadBalance"},
+            "节点": {"type": "Socks5"},
+            "GLOBAL": {"type": "Selector"},
+        }
+        self.assertEqual(
+            route_group_options(proxies, "other"),
+            ("选择组", "自动组", "故障组", "负载组", "DIRECT"),
+        )
+        self.assertEqual(route_group_options(proxies, "codex"), ("选择组",))
 
     def test_route_override_switches_global_mode_to_rule(self):
         controller = Mock()

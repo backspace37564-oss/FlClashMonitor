@@ -14,7 +14,7 @@ from urllib.parse import quote, urlsplit
 import requests
 
 
-APP_VERSION = "1.7.2"
+APP_VERSION = "1.7.3"
 DEFAULT_UPDATE_REPO = "backspace37564-oss/FlClashMonitor"
 CORE_MODES = ("rule", "global", "direct")
 CORE_MODE_LABELS = {"rule": "规则", "global": "全局", "direct": "直连"}
@@ -178,9 +178,9 @@ def normalize_group_policy(raw, inherited=None):
         interval, threshold, speed_delta = 60, 1500, 80
     protected = group in PROTECTED_DEFAULT_GROUPS
     return {
-        "monitor_enabled": False if protected else bool(raw.get("monitor_enabled", True)),
-        "auto_switch_enabled": False if protected else bool(raw.get("auto_switch_enabled", True)),
-        "pinned_node": "" if protected else str(raw.get("pinned_node") or ""),
+        "monitor_enabled": bool(raw.get("monitor_enabled", not protected)),
+        "auto_switch_enabled": bool(raw.get("auto_switch_enabled", not protected)),
+        "pinned_node": str(raw.get("pinned_node") or ""),
         "mode": mode,
         "regions": list(dict.fromkeys(str(region_name) for region_name in regions if region_name)),
         "interval": interval,
