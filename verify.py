@@ -24,7 +24,7 @@ from monitor import (Controller, Settings, check, discover_controller, is_newer_
                      GroupCheckResult, ProbeCoordinator, SwitchInfo, check_groups, group_policy,
                      merge_group_currents, normalize_group_policy, reconcile_group_snapshot,
                      settings_for_group)
-from main import ensure_rule_mode, override_script_text, route_group_options
+from main import App, ensure_rule_mode, override_script_text, route_group_options, route_policy_support
 
 
 class FailoverTest(unittest.TestCase):
@@ -62,6 +62,9 @@ class FailoverTest(unittest.TestCase):
                         "mixed-port": 7890,
                         "tun": {"enable": owner.tun_enabled},
                     })
+                elif path == "/rules":
+                    self.answer({"rules": [{"type": "Domain", "proxy": "DIRECT"},
+                                           {"type": "Match", "proxy": "选择"}]})
                 else:
                     name = unquote(path[9:-6])
                     owner.probes.append(name)
@@ -277,6 +280,40 @@ class FailoverTest(unittest.TestCase):
         self.assertEqual(coordinator.delay(api, "node"), 42)
         self.assertEqual(coordinator.delay(api, "node"), 42)
         self.assertEqual(calls, ["node"])
+
+    def test_passive_group_probes_use_group_endpoint_without_switching(self):
+        proxies = Controller(self.settings).proxies()
+        passive_groups = {
+            "自动组": {"type": "URLTest", "now": "JP/01"},
+            "故障组": {"type": "Fallback", "now": "东京 02"},
+            "负载组": {"type": "LoadBalance"},
+            "DIRECT": {"type": "Direct"},
+        }
+        proxies.update(passive_groups)
+        self.delays.update({name: [42] for name in passive_groups})
+        settings = replace(self.settings, group_policies={
+            name: {"monitor_enabled": True, "auto_switch_enabled": True}
+            for name in passive_groups
+        })
+        results = check_groups(settings, passive_groups, proxies, lambda: True, lambda _: None)
+        self.assertCountEqual(self.probes, passive_groups)
+        self.assertFalse(self.changes)
+        for name, item in passive_groups.items():
+            self.assertEqual(results[name], GroupCheckResult(name, item.get("now", ""), {name: 42}, None, ""))
+
+    def test_reads_the_live_fallback_group(self):
+        self.assertEqual(Controller(self.settings).fallback_target(), "选择")
+
+    def test_global_pause_blocks_an_enabled_route_from_switching(self):
+        settings = replace(self.settings, paused=True, group_policies={
+            "选择": {"monitor_enabled": True, "auto_switch_enabled": True,
+                   "mode": "速度优先", "speed_delta": 0, "regions": ["日本"]},
+        })
+        proxies = Controller(settings).proxies()
+        results = check_groups(settings, ("选择",), proxies, lambda: True, lambda _: None)
+        self.assertIn("东京 02", results["选择"].values)
+        self.assertIsNone(results["选择"].switch)
+        self.assertFalse(self.changes)
 
     def test_group_result_overrides_stale_card_snapshot(self):
         proxies = {
@@ -625,6 +662,92 @@ class UpdateTest(unittest.TestCase):
         controller.configs.return_value = {"mode": "rule"}
         self.assertEqual(ensure_rule_mode(controller), {"mode": "rule"})
         controller.set_mode.assert_not_called()
+
+
+class OtherRouteTest(unittest.TestCase):
+    def setUp(self):
+        self.app = App.__new__(App)
+        self.app.s = Settings(route_bindings={"other": "其他组"})
+        self.app.runtime = {}
+        self.app.runtime_loading = False
+        self.app.live_other_target = ""
+        self.app.data = {
+            "其他组": {"type": "Selector", "all": ["日本-01"], "now": "日本-01"},
+            "日本-01": {"type": "Vless"},
+            "DIRECT": {"type": "Direct"},
+        }
+        self.app.route_monitor_vars = {"other": Mock()}
+        self.app.route_auto_vars = {"other": Mock()}
+        self.app.route_next_due = {}
+        self.app.refresh_route_settings = Mock()
+        self.app.render = Mock()
+        self.app.save = Mock(side_effect=self.save)
+
+    def save(self, **updates):
+        self.app.s = replace(self.app.s, **updates)
+        return True
+
+    def test_selector_keeps_independent_switch_states_and_schedule(self):
+        app = self.app
+        self.assertEqual(app.managed_group_names(app.data), ())
+        app.route_auto_vars["other"].get.return_value = True
+        app.update_route_policy("other", "auto_switch_enabled")
+        policy = group_policy(app.s, "其他组")
+        self.assertTrue(policy["auto_switch_enabled"])
+        self.assertTrue(policy["monitor_enabled"])
+        self.assertEqual(policy["regions"], ["日本"])
+        self.assertEqual(app.due_groups(), ("其他组",))
+
+        app.route_auto_vars["other"].get.return_value = False
+        app.update_route_policy("other", "auto_switch_enabled")
+        self.assertTrue(group_policy(app.s, "其他组")["monitor_enabled"])
+        self.assertFalse(group_policy(app.s, "其他组")["auto_switch_enabled"])
+        app.route_monitor_vars["other"].get.return_value = False
+        app.update_route_policy("other", "monitor_enabled")
+        self.assertEqual(app.due_groups(), ())
+
+    def test_automatic_and_direct_groups_allow_monitor_only(self):
+        app = self.app
+        for name, kind in (("其他组", "URLTest"), ("其他组", "Fallback"),
+                           ("其他组", "LoadBalance"), ("DIRECT", "Direct")):
+            with self.subTest(kind=kind):
+                app.s = replace(app.s, route_bindings={"other": name}, group_policies={})
+                app.data[name]["type"] = kind
+                self.assertEqual(route_policy_support(app.data, "other", name), (True, False))
+                app.update_route_policy("other", "auto_switch_enabled")
+                self.assertEqual(app.s.group_policies, {})
+                app.route_monitor_vars["other"].get.return_value = True
+                app.update_route_policy("other", "monitor_enabled")
+                self.assertEqual(app.due_groups(), (name,))
+                self.assertFalse(group_policy(app.s, name)["auto_switch_enabled"])
+                app.route_monitor_vars["other"].get.return_value = False
+                app.update_route_policy("other", "monitor_enabled")
+                self.assertEqual(app.due_groups(), ())
+
+    def test_auto_group_card_uses_current_snapshot_and_measured_delay(self):
+        app = self.app
+        app.data["其他组"].update(type="URLTest", now="日本-01")
+        app.s = replace(app.s, group_policies={"其他组": {"monitor_enabled": True}})
+        app.route_cards = {slot: Mock() for slot in ("google", "codex", "domestic", "other")}
+        app.domestic_health = {}
+        app.route_results = {"其他组": GroupCheckResult("其他组", "旧节点", {"其他组": 42}, None, "")}
+        app.update_route_cards()
+        state = app.route_cards["other"].set_state.call_args.kwargs
+        self.assertEqual((state["node"], state["delay"]), ("日本-01", "42 ms"))
+
+    def test_pending_binding_does_not_schedule_a_different_fallback_group(self):
+        app = self.app
+        app.runtime = {"mode": "rule"}
+        app.live_other_target = "其他组"
+        app.s = Settings(route_bindings={"other": "DIRECT"}, group_policies={
+            "DIRECT": {"monitor_enabled": True},
+        })
+        self.assertEqual(app.due_groups(), ())
+        app.route_cards = {slot: Mock() for slot in ("google", "codex", "domestic", "other")}
+        app.domestic_health = {}
+        app.update_route_cards()
+        state = app.route_cards["other"].set_state.call_args.kwargs
+        self.assertEqual((state["status"], state["node"]), ("待应用", "其他组 → 日本-01"))
 
 
 if __name__ == "__main__":

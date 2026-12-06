@@ -27,7 +27,7 @@ from flclash_setup import (
     offline_lock, start_flclash, stop_flclash, wait_verify,
 )
 from monitor import (
-    APP_VERSION, CORE_MODE_LABELS, CORE_MODES, MODES, ROUTE_ORDER, ROUTE_SPECS,
+    APP_VERSION, AUTO_GROUP_TYPES, CORE_MODE_LABELS, CORE_MODES, MODES, ROUTE_ORDER, ROUTE_SPECS,
     DEFAULT_DOMESTIC_DOMAINS, DEFAULT_CODEX_DOMAINS, ProbeCoordinator, Settings,
     SwitchInfo, active_mode, candidate_regions, check, check_github_update, check_groups,
     Controller, detect_system_theme, discover_controller, download_update, group_policy,
@@ -37,7 +37,7 @@ from monitor import (
 from ui_kit import (
     CardFrame, FONT, FONT_BOLD, FONT_FAMILY, FONT_HERO, FONT_METRIC, FONT_SM, FONT_TITLE,
     FilterChip, NavRailItem, NodeCardGrid, PillButton, RouteStatusCard, ScrollArea, SegmentedControl,
-    THEMES, ToggleSwitch, apply_win_titlebar, configure_ttk_style, render_app_icon,
+    THEMES, ToggleSwitch, WindowResize, apply_win_titlebar, configure_ttk_style, render_app_icon,
 )
 
 
@@ -159,9 +159,7 @@ def effective_group_chain(proxies, group, max_depth=5):
 
 def route_group_options(proxies, slot):
     """Return bindable groups for one route, excluding the global-mode selector."""
-    selectable = ("selector",) if slot != "other" else (
-        "selector", "urltest", "fallback", "loadbalance",
-    )
+    selectable = ("selector", *AUTO_GROUP_TYPES) if slot == "other" else ("selector",)
     options = [
         name for name, item in proxies.items()
         if str(item.get("type", "")).lower() in selectable and name != "GLOBAL"
@@ -169,6 +167,13 @@ def route_group_options(proxies, slot):
     if slot == "other":
         options.append("DIRECT")
     return tuple(dict.fromkeys(options))
+
+
+def route_policy_support(proxies, slot, group):
+    kind = str(proxies.get(group, {}).get("type", "")).lower()
+    selector = kind == "selector" and group != "GLOBAL"
+    monitor = selector or (slot == "other" and (kind in AUTO_GROUP_TYPES or kind == "direct"))
+    return monitor, selector
 
 
 class App:
@@ -211,6 +216,7 @@ class App:
         self.override_cancel = None
         self.updating = False
         self.runtime = {}
+        self.live_other_target = ""
         self.runtime_busy = False
         self.runtime_loading = False
         self.runtime_revision = 0
@@ -239,6 +245,7 @@ class App:
 
         self._build_layout(warning)
         self.apply_theme(self.effective_theme)
+        self.native_resize = WindowResize(root)
         self.select_page(0)
 
         root.bind("<Control-f>", self._shortcut_search)
@@ -272,13 +279,19 @@ class App:
         if self.s.auto_check_update and self.s.update_repo:
             root.after(4500, lambda: self.check_updates(manual=False))
         if CONFIG.exists() and self.s.api:
-            root.after(700, lambda: self.refresh_runtime(manual=False))
+            root.after_idle(self.refresh_runtime)
+            root.after_idle(lambda: self.launch("refresh"))
         root.after(4000, self.sync_system_theme)
         root.after(100, self.tick)
 
     def _build_layout(self, warning):
         self.outer = tk.Frame(self.root, bd=0)
-        self.outer.pack(fill="both", expand=True)
+        self.outer.place(x=0, y=0)
+        self._window_size = None
+        self._window_layout_job = None
+        # Bind only the toplevel, since child geometry also emits Configure events.
+        self.root.bindtags((*self.root.bindtags(), "MonitorWindowLayout"))
+        self.root.bind_class("MonitorWindowLayout", "<Configure>", self._schedule_window_layout)
         self._bg_frames.append(self.outer)
 
         # === 左侧 FlClash NavigationRail ===
@@ -419,6 +432,23 @@ class App:
         self._last_status_width = -1
         self.status_bar.bind("<Configure>", self._schedule_status_wrap)
 
+    def _schedule_window_layout(self, event):
+        size = (event.width, event.height)
+        if size == self._window_size:
+            return
+        self._window_size = size
+        if self._window_layout_job is None:
+            self._window_layout_job = self.root.after(20, self._layout_window)
+
+    def _layout_window(self):
+        if self.native_resize.active:
+            # Keep window-edge dragging independent of child relayout.
+            self._window_layout_job = self.root.after(20, self._layout_window)
+            return
+        self._window_layout_job = None
+        width, height = self._window_size
+        self.outer.place_configure(width=width, height=height)
+
     def _schedule_status_wrap(self, event):
         self._pending_status_width = int(event.width)
         if self._status_wrap_job is not None:
@@ -547,7 +577,7 @@ class App:
         self._card_frames.append(self.chip_grid)
         self._region_wrap_job = None
         self._pending_region_width = 0
-        self._last_region_width = -1
+        self._region_columns = 0
         self.chip_grid.bind("<Configure>", self._schedule_wrap_regions)
 
         # 工具条：搜索 + 排序 + 隐藏超时 + 视图切换 + 统计
@@ -622,6 +652,7 @@ class App:
         self.table = ttk.Treeview(
             self.table_card.body, columns=("name", "region", "delay", "active"), show="headings"
         )
+        self._table_rows = {}
         for col, title, width in zip(
             self.table["columns"], ("节点（双击切换）", "地区", "延迟", "当前"), (340, 90, 100, 86)
         ):
@@ -804,7 +835,7 @@ class App:
         self._add_card_header(
             manage_card.body,
             "策略组托管与分流",
-            "每路独立巡检和锁定；默认组只响应用户手动选择",
+            "每路独立设置监控、切换和节点锁定",
         )
         self.route_group_combos = {}
         self.route_monitor_vars = {}
@@ -859,6 +890,14 @@ class App:
             lock_btn.pack(side="right")
             self.route_lock_buttons[slot] = lock_btn
             self._themed_widgets.append(lock_btn)
+
+        self.other_route_hint = tk.StringVar()
+        route_hint = tk.Label(
+            manage_card.body, textvariable=self.other_route_hint,
+            font=(FONT_FAMILY, 8), anchor="w", justify="left",
+        )
+        route_hint.pack(fill="x", pady=(3, 4))
+        self._muted_labels.append(route_hint)
 
         direct_row = tk.Frame(manage_card.body, bd=0)
         direct_row.pack(fill="x", pady=(8, 5))
@@ -1032,9 +1071,13 @@ class App:
             else:
                 page.pack_forget()
             self.nav_items[i].set_selected(i == idx)
-        if idx == 2:
+        if idx == 1:
+            self._refresh_log_table()
+        elif idx == 2:
             self.refresh_route_settings()
             self.refresh_runtime(manual=False)
+            if not self.data and CONFIG.exists() and not self.busy:
+                self.launch("refresh")
 
     def _shortcut_search(self, _=None):
         self.select_page(0)
@@ -1066,6 +1109,7 @@ class App:
         self.effective_theme = theme_name
         p = configure_ttk_style(self.root, theme_name)
         self.palette = p
+        self.root.configure(bg=p["bg"])
         apply_win_titlebar(self.root, theme_name == "dark")
 
         for f in self._bg_frames:
@@ -1322,6 +1366,9 @@ class App:
                     "auto_switch_enabled": slot != "other",
                     "mode": "稳住 IP" if slot == "google" else MODES[0],
                     "probe_url": ROUTE_SPECS[slot]["probe_url"],
+                    "regions": self.s.group_regions.get(
+                        group, sorted({region(node) for node in members(self.data, group)})
+                    ),
                 }, {**self.s.__dict__, "group": group})
             if normalized != policies.get(group):
                 policies[group] = normalized
@@ -1343,26 +1390,42 @@ class App:
             return
         for slot in ("google", "codex", "other"):
             combo = self.route_group_combos[slot]
-            combo["values"] = route_group_options(self.data, slot)
+            options = route_group_options(self.data, slot)
+            if tuple(combo["values"]) != options:
+                combo["values"] = options
             target = self.s.route_bindings.get(slot, ROUTE_SPECS[slot]["default_group"])
-            combo.set(target)
-            if target == "DIRECT" or target not in self.data:
-                self.route_monitor_vars[slot].set(False)
-                self.route_auto_vars[slot].set(False)
-                self.route_monitor_switches[slot].set_enabled(False)
-                self.route_auto_switches[slot].set_enabled(False)
-                self.route_lock_buttons[slot].configure(text="锁定节点", state="disabled")
-                continue
+            if combo.get() != target:
+                combo.set(target)
             policy = group_policy(self.s, target)
-            self.route_monitor_vars[slot].set(policy["monitor_enabled"])
-            self.route_auto_vars[slot].set(policy["auto_switch_enabled"])
-            selector = str(self.data[target].get("type", "")).lower() == "selector"
-            self.route_monitor_switches[slot].set_enabled(selector)
+            monitorable, selector = route_policy_support(self.data, slot, target)
+            monitor_on = monitorable and policy["monitor_enabled"]
+            auto_on = selector and policy["auto_switch_enabled"]
+            if self.route_monitor_vars[slot].get() != monitor_on:
+                self.route_monitor_vars[slot].set(monitor_on)
+            if self.route_auto_vars[slot].get() != auto_on:
+                self.route_auto_vars[slot].set(auto_on)
+            self.route_monitor_switches[slot].set_enabled(monitorable)
             self.route_auto_switches[slot].set_enabled(selector)
             self.route_lock_buttons[slot].configure(
                 text="解除锁定" if policy["pinned_node"] else "锁定节点",
                 state="normal" if selector else "disabled",
             )
+            if slot == "other":
+                if not monitorable:
+                    hint = "其他流量：等待策略组数据，可点击「刷新节点」重试。"
+                elif target == "DIRECT":
+                    hint = "其他流量当前为直连，可监控延迟。要使用自动切换，请选「节点选择」等手动策略组。"
+                elif not selector:
+                    hint = "其他流量由 FlClash 自动选节点。要由本软件自动切换，请选「节点选择」等手动策略组。"
+                elif auto_on and (self.s.paused or policy["pinned_node"]):
+                    hint = "其他流量已开启自动切换，当前受全局暂停或节点锁定限制。"
+                else:
+                    hint = "其他流量：开启自动切换会同时开启监控，关闭监控会同时关闭自动切换。"
+                live_target = self.active_other_target()
+                if live_target and live_target != target:
+                    hint = f"实际出口为「{live_target}」。选回该组即可调整当前出口的托管。"
+                if self.other_route_hint.get() != hint:
+                    self.other_route_hint.set(hint)
 
     def prepare_route_group_menu(self, slot):
         combo = self.route_group_combos[slot]
@@ -1376,11 +1439,9 @@ class App:
         group = self.route_group_combos[slot].get().strip()
         if not group:
             return
-        if group == "GLOBAL":
-            self.display("GLOBAL 是全局模式出口，不能绑定为单个分流去向。", "#db4444")
-            self.route_group_combos[slot].set(
-                self.s.route_bindings.get(slot, ROUTE_SPECS[slot]["default_group"])
-            )
+        if group not in route_group_options(self.data, slot):
+            self.display(f"「{group}」当前无法绑定，请刷新节点后重试。", "#db4444")
+            self.refresh_route_settings()
             return
         duplicate = next(
             (
@@ -1401,18 +1462,18 @@ class App:
         bindings = dict(self.s.route_bindings)
         bindings[slot] = group
         if self.save(route_bindings=bindings):
-            if group != "DIRECT" and str(self.data.get(group, {}).get("type", "")).lower() == "selector":
+            if route_policy_support(self.data, slot, group)[1]:
                 self.ensure_route_policies((group,))
-                self.route_next_due[group] = 0
-            else:
-                self.route_next_due.pop(group, None)
+            self.route_next_due[group] = 0
             self.next_run = self.earliest_due()
-            self.refresh_route_settings()
             self.render()
+            self.status.set("策略组绑定已保存。实际流量去向将在重新应用分流规则后更新。")
+        self.refresh_route_settings()
 
     def update_route_policy(self, slot, key):
         group = self.s.route_bindings.get(slot, ROUTE_SPECS[slot]["default_group"])
-        if group == "DIRECT":
+        monitorable, selector = route_policy_support(self.data, slot, group)
+        if not monitorable or (key == "auto_switch_enabled" and not selector):
             self.refresh_route_settings()
             return
         policies = dict(self.s.group_policies)
@@ -1426,7 +1487,10 @@ class App:
             policy[key] = bool(self.route_auto_vars[slot].get())
             if policy[key]:
                 policy["monitor_enabled"] = True
-                self.route_monitor_vars[slot].set(True)
+                if not policy["regions"] and group not in self.s.group_regions:
+                    policy["regions"] = sorted({region(node) for node in members(self.data, group)})
+        if not selector:
+            policy["auto_switch_enabled"] = False
         policies[group] = policy
         if self.save(
             group_policies=policies,
@@ -1435,8 +1499,8 @@ class App:
         ):
             self.route_next_due[group] = 0
             self.next_run = self.earliest_due()
-            self.refresh_route_settings()
             self.render()
+        self.refresh_route_settings()
 
     def toggle_route_node_lock(self, slot):
         group = self.s.route_bindings.get(slot, ROUTE_SPECS[slot]["default_group"])
@@ -1471,15 +1535,21 @@ class App:
             self.domestic_next_due = 0
             self.display("分流域名已保存；重新应用覆写后生效。", "#219b67")
 
-    def managed_group_names(self, proxies):
+    def active_other_target(self):
+        return self.live_other_target if self.runtime.get("mode") == "rule" else ""
+
+    def managed_group_names(self, proxies, settings=None):
+        s = self.s if settings is None else settings
+        live_target = self.active_other_target()
         names = []
         for slot in ROUTE_ORDER:
-            group = self.s.route_bindings.get(slot, ROUTE_SPECS[slot]["default_group"])
-            if group == "DIRECT" or group not in proxies:
+            group = s.route_bindings.get(slot, ROUTE_SPECS[slot]["default_group"])
+            if slot == "other":
+                if (self.runtime_loading and not self.runtime) or (live_target and live_target != group):
+                    continue
+            if not route_policy_support(proxies, slot, group)[0]:
                 continue
-            if str(proxies[group].get("type", "")).lower() != "selector":
-                continue
-            policy = group_policy(self.s, group)
+            policy = group_policy(s, group)
             if policy["monitor_enabled"]:
                 names.append(group)
         return tuple(dict.fromkeys(names))
@@ -1500,15 +1570,28 @@ class App:
     def update_route_cards(self):
         if not hasattr(self, "route_cards"):
             return
+        live_target = self.active_other_target()
         for slot in ROUTE_ORDER:
             target = self.s.route_bindings.get(slot, ROUTE_SPECS[slot]["default_group"])
             card = self.route_cards[slot]
+            if slot == "other" and live_target and live_target != target:
+                chain = effective_group_chain(self.data, live_target)
+                card.set_state(status="待应用", status_color="#deab22", node=" → ".join(chain),
+                               badges=("当前出口",))
+                continue
             if target == "DIRECT":
                 health = self.domestic_health if slot == "domestic" else {}
                 ok_count = sum(1 for item in health.values() if item.get("ok"))
                 total = len(health)
                 if slot != "domestic":
-                    status, color, delay = "直连", "#219b67", "手动"
+                    result = self.route_results.get(target)
+                    values = result.values if result else {}
+                    policy = group_policy(self.s, target)
+                    status, color, delay = "直连", "#219b67", "—"
+                    if policy["monitor_enabled"]:
+                        status = "直连监控"
+                        delay = "超时" if target in values and values[target] is None else metric(values.get(target))
+                        color = latency_color(values, target, policy["threshold"])
                 else:
                     status = "待验证" if not total else ("直连" if ok_count == total else "部分异常")
                     color = "gray" if not total else ("#219b67" if ok_count == total else "#deab22")
@@ -1526,13 +1609,16 @@ class App:
                 continue
             chain = effective_group_chain(self.data, target)
             effective = chain[-1] if chain else target
+            display_node = " → ".join(chain[1:]) if len(chain) > 2 else effective
             result = self.route_results.get(target)
             values = result.values if result else (self.values if self.s.group == target else {})
-            delay_value = values.get(result.current if result else effective)
-            delay = metric(delay_value) if delay_value is not None else "—"
             policy = group_policy(self.s, target)
             group_type = str(self.data[target].get("type", "")).lower()
-            if group_type in ("urltest", "fallback", "loadbalance"):
+            monitored = policy["monitor_enabled"]
+            delay_key = target if group_type in AUTO_GROUP_TYPES else self.data[target].get("now")
+            delay_value = values.get(delay_key)
+            delay = "超时" if delay_key in values and delay_value is None else metric(delay_value)
+            if group_type in AUTO_GROUP_TYPES:
                 labels = {
                     "urltest": ("自动测速", "FlClash 自动测速"),
                     "fallback": ("故障转移", "FlClash 故障转移"),
@@ -1541,7 +1627,9 @@ class App:
                 status, badge = labels[group_type]
                 card.set_state(
                     status=status, status_color="#219b67", node=display_node or target,
-                    delay=delay, badges=(badge,), selected=self.s.group == target,
+                    delay=delay if monitored else "—",
+                    badges=(badge, "监控中" if monitored else "监控关闭"),
+                    selected=self.s.group == target,
                 )
                 continue
             if policy["pinned_node"]:
@@ -1562,7 +1650,6 @@ class App:
                 badges.append("已锁定")
                 if effective != policy["pinned_node"]:
                     badges.append("自动控制暂停")
-            display_node = " → ".join(chain[1:]) if len(chain) > 2 else effective
             card.set_state(
                 status=status, status_color=color,
                 node=display_node or target, delay=delay,
@@ -1601,14 +1688,16 @@ class App:
 
         def worker():
             try:
-                data = Controller(s).configs()
+                api = Controller(s)
+                data = api.configs()
+                other_target = api.fallback_target() if data.get("mode") == "rule" else ""
                 self.events.put(("runtime_loaded", generation, revision, manual, data,
-                                 read_windows_proxy_state(), ""))
+                                 read_windows_proxy_state(), other_target, ""))
             except Exception as exc:
                 error = str(exc)
                 if s.secret:
                     error = error.replace(s.secret, "•••")
-                self.events.put(("runtime_loaded", generation, revision, manual, None, None, error))
+                self.events.put(("runtime_loaded", generation, revision, manual, None, None, "", error))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1793,7 +1882,8 @@ class App:
             kind = "switch"
         row = (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), group or "—", nodes, delay, reason)
         self.logs.append((row, kind))
-        self._refresh_log_table()
+        if self.active_page == 1:
+            self._refresh_log_table()
 
     def clear_log(self):
         self.logs.clear()
@@ -1866,6 +1956,7 @@ class App:
                     self.next_run = time.monotonic() + s.interval
                 if (old.api, old.secret) != (s.api, s.secret):
                     self.data, self.values, self.current = {}, {}, ""
+                    self.live_other_target = ""
                     self.group["values"] = ()
                     self.render()
                 self._refresh_mode_desc()
@@ -1898,9 +1989,11 @@ class App:
 
     def focus_route(self, slot):
         target = self.s.route_bindings.get(slot, ROUTE_SPECS[slot]["default_group"])
+        if slot == "other":
+            target = self.active_other_target() or target
         if target == "DIRECT":
             self.select_page(0)
-            self.display("国产模型路由固定为 DIRECT，不参与节点切换。", "#219b67")
+            self.display(f"{ROUTE_SPECS[slot]['title']}当前走 DIRECT 直连。", "#219b67")
             return
         if target not in self.data:
             self.display(f"路由「{ROUTE_SPECS[slot]['title']}」绑定的「{target}」尚未加载，请刷新。", "#db4444")
@@ -2033,15 +2126,16 @@ class App:
                 widget.destroy()
             self.region_chips.clear()
             self.region_keys = keys
+            self._region_columns = 0
             for key in keys:
                 chip = FilterChip(self.chip_grid, key, command=self.on_chip_click)
                 chip.apply_theme(self.palette)
                 self.region_chips[key] = chip
         regions = candidate_regions(self.s, self.current)
         for button in self.bulk_buttons:
-            if is_stable:
+            if is_stable and button.winfo_manager():
                 button.pack_forget()
-            elif not button.winfo_manager():
+            elif not is_stable and not button.winfo_manager():
                 button.pack(side="left", padx=(8, 0))
         for key, chip in self.region_chips.items():
             chip.set_selected(key in regions)
@@ -2066,9 +2160,7 @@ class App:
 
         self.stats.set(f"组内 {len(nodes)} · 候选 {len(pool)} · 显示 {len(shown)}")
 
-        # 更新卡片网格或表格
         card_items = []
-        self.table.delete(*self.table.get_children())
         for n in shown:
             delay = self.values.get(n)
             label = metric(delay) if delay else ("超时" if n in self.values else "待测")
@@ -2076,27 +2168,46 @@ class App:
             is_active = n == self.current
             state = ("当前" if n in pool_set else "当前 · 池外") if is_active else ""
             card_items.append((n, region(n), label, color_key, state, is_active))
-            tags = [color_key]
-            if is_active:
-                tags.append("active")
-            self.table.insert("", "end", iid=n, values=(n, region(n), label, state), tags=tags)
 
         if self.s.view_mode == "cards":
             self.card_grid.set_items(card_items)
+        else:
+            self.update_node_table(card_items)
         self.update_route_cards()
 
-    def wrap_regions(self, event=None):
+    def update_node_table(self, items):
+        old_rows = self._table_rows
+        new_rows = {item[0]: item[1:] for item in items}
+        removed = old_rows.keys() - new_rows.keys()
+        if removed:
+            self.table.delete(*removed)
+        for name, row in new_rows.items():
+            if row == old_rows.get(name):
+                continue
+            area, delay, color, state, active = row
+            values = (name, area, delay, state)
+            tags = (color, "active") if active else (color,)
+            if name in old_rows:
+                self.table.item(name, values=values, tags=tags)
+            else:
+                self.table.insert("", "end", iid=name, values=values, tags=tags)
+        if tuple(old_rows) != tuple(new_rows):
+            self.table.set_children("", *new_rows)
+        self._table_rows = new_rows
+
+    def wrap_regions(self, width=None):
         widgets = [self.region_chips[k] for k in self.region_keys if k in self.region_chips]
         if not widgets:
             return
-        width = event.width if event else self.chip_grid.winfo_width()
-        if event is not None and width == self._last_region_width:
-            return
+        if width is None:
+            width = self.chip_grid.winfo_width()
         if width <= 10:
             width = 680
-        self._last_region_width = width
         max_w = max(w.winfo_reqwidth() + 8 for w in widgets)
         columns = max(1, width // max(60, max_w))
+        if columns == self._region_columns:
+            return
+        self._region_columns = columns
         for i, widget in enumerate(widgets):
             widget.grid(row=i // columns, column=i % columns, sticky="w", padx=(0, 6), pady=(0, 5))
 
@@ -2108,20 +2219,7 @@ class App:
 
     def _apply_wrap_regions(self):
         self._region_wrap_job = None
-        width = self._pending_region_width
-        if width <= 10 or width == self._last_region_width:
-            return
-        self._last_region_width = width
-        widgets = [self.region_chips[k] for k in self.region_keys if k in self.region_chips]
-        if not widgets:
-            return
-        max_w = max(w.winfo_reqwidth() + 8 for w in widgets)
-        columns = max(1, width // max(60, max_w))
-        for i, widget in enumerate(widgets):
-            widget.grid(
-                row=i // columns, column=i % columns, sticky="w",
-                padx=(0, 6), pady=(0, 5),
-            )
+        self.wrap_regions(self._pending_region_width)
 
     def sort(self, key):
         self.descending = not self.descending if self.sort_key == key else False
@@ -2179,7 +2277,7 @@ class App:
             try:
                 api = Controller(s)
                 data = api.proxies()
-                available = self.managed_group_names(data)
+                available = self.managed_group_names(data, s)
                 selected = tuple(group for group in requested_groups if group in available) if requested_groups else available
                 results = check_groups(
                     s, selected, data, valid,
@@ -2327,7 +2425,12 @@ class App:
             data, results = args[:2]
             snapshot_error = args[2] if len(args) > 2 else ""
             self.data = data
-            self.route_results = dict(results)
+            self.route_results = {
+                group: result for group, result in {**self.route_results, **results}.items()
+                if group in data
+            }
+            if self.active_page == 2:
+                self.refresh_route_settings()
             self.group["values"] = tuple(
                 k for k, v in data.items() if v.get("type", "").lower() == "selector"
             )
@@ -2381,9 +2484,9 @@ class App:
             self.data = data
             selectors = tuple(k for k, v in data.items() if v.get("type", "").lower() == "selector")
             self.group["values"] = selectors
-            self.refresh_route_settings()
             source = self.bind_source or "本地 FlClash"
             self.ensure_route_policies(selectors)
+            self.refresh_route_settings()
             self.route_next_due = {
                 group: 0 for group in self.managed_group_names(data)
             }
@@ -2455,6 +2558,8 @@ class App:
                 )
         elif kind == "result":
             self.data, self.current, values, switch, note = args
+            if self.active_page == 2:
+                self.refresh_route_settings()
             self.values = {n: v for n, v in self.values.items() if n in self.data}
             self.values.update(values)
             self.group["values"] = tuple(k for k, v in self.data.items() if v.get("type", "").lower() == "selector")
@@ -2505,7 +2610,7 @@ class App:
                             parent=self.root,
                         )
             elif event[0] == "runtime_loaded":
-                _, generation, revision, manual, data, proxy, err = event
+                _, generation, revision, manual, data, proxy, other_target, err = event
                 self.runtime_loading = False
                 if generation != self.generation or revision != self.runtime_revision:
                     continue
@@ -2514,7 +2619,14 @@ class App:
                     if manual:
                         self.display(f"读取 FlClash 运行状态失败：{err}", "#db4444")
                 else:
+                    previous_target = self.active_other_target()
+                    self.live_other_target = other_target
                     self.apply_runtime(data, proxy)
+                    if previous_target != self.active_other_target() and self.busy:
+                        self.invalidate()
+                    self.update_route_cards()
+                    if self.active_page == 2:
+                        self.refresh_route_settings()
                     if manual:
                         self.display("FlClash 运行状态已刷新", "#219b67")
             elif event[0] == "runtime_changed":
@@ -2532,6 +2644,7 @@ class App:
                     self.display(f"运行设置未生效：{err}", "#db4444")
                 else:
                     self.apply_runtime(data, read_windows_proxy_state())
+                    self.refresh_runtime(manual=False)
                     self.display(message, "#219b67")
             elif event[0] == "update_checked":
                 _, manual, info, err = event

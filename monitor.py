@@ -14,7 +14,7 @@ from urllib.parse import quote, urlsplit
 import requests
 
 
-APP_VERSION = "1.7.4"
+APP_VERSION = "1.7.6"
 DEFAULT_UPDATE_REPO = "backspace37564-oss/FlClashMonitor"
 CORE_MODES = ("rule", "global", "direct")
 CORE_MODE_LABELS = {"rule": "规则", "global": "全局", "direct": "直连"}
@@ -45,6 +45,7 @@ ROUTE_SPECS = {
 DEFAULT_ROUTE_BINDINGS = {
     slot: details["default_group"] for slot, details in ROUTE_SPECS.items()
 }
+AUTO_GROUP_TYPES = ("urltest", "fallback", "loadbalance")
 DEFAULT_DOMESTIC_DOMAINS = (
     "deepseek.com",
     "kimi.com",
@@ -176,10 +177,12 @@ def normalize_group_policy(raw, inherited=None):
         speed_delta = min(5000, max(0, int(speed_delta)))
     except (TypeError, ValueError):
         interval, threshold, speed_delta = 60, 1500, 80
-    protected = group in PROTECTED_DEFAULT_GROUPS
+    bindings = inherited.get("route_bindings") or DEFAULT_ROUTE_BINDINGS
+    protected = group in PROTECTED_DEFAULT_GROUPS or group == bindings.get("other")
+    monitor_enabled = bool(raw.get("monitor_enabled", not protected))
     return {
-        "monitor_enabled": bool(raw.get("monitor_enabled", not protected)),
-        "auto_switch_enabled": bool(raw.get("auto_switch_enabled", not protected)),
+        "monitor_enabled": monitor_enabled,
+        "auto_switch_enabled": monitor_enabled and bool(raw.get("auto_switch_enabled", not protected)),
         "pinned_node": str(raw.get("pinned_node") or ""),
         "mode": mode,
         "regions": list(dict.fromkeys(str(region_name) for region_name in regions if region_name)),
@@ -209,7 +212,7 @@ def settings_for_group(settings, group):
         threshold=policy["threshold"],
         speed_delta=policy["speed_delta"],
         url=policy["probe_url"],
-        paused=not policy["auto_switch_enabled"] or bool(policy["pinned_node"]),
+        paused=settings.paused or not policy["auto_switch_enabled"] or bool(policy["pinned_node"]),
         group_modes={**settings.group_modes, group: policy["mode"]},
     )
 
@@ -669,6 +672,15 @@ class Controller:
             raise ValueError("控制器返回的运行配置格式无效")
         return data
 
+    def fallback_target(self):
+        """Read the first terminal MATCH rule used by the running profile."""
+        try:
+            rules = self.request("GET", "/rules", timeout=3).json()["rules"]
+            return next((rule.get("proxy", "") for rule in rules
+                         if rule.get("type", "").lower() == "match"), "")
+        except (requests.RequestException, AttributeError, KeyError, TypeError, ValueError):
+            return ""
+
     def patch_configs(self, payload):
         if not isinstance(payload, dict) or not payload:
             raise ValueError("运行配置更新不能为空")
@@ -812,8 +824,10 @@ def check(api, proxies, valid, progress, probe_all: bool = True, delay=None):
         return CheckResult(current, values, None)
 
     live = api.proxies()
-    actual = live.get(s.group, {}).get("now", "")
-    if actual != current or target not in members(live, s.group) or not valid():
+    live_group = live.get(s.group, {})
+    actual = live_group.get("now", "")
+    if (live_group.get("type", "").lower() != "selector" or actual != current
+            or target not in members(live, s.group) or not valid()):
         return CheckResult(actual, values, None)
     progress("正在切换")
     if not valid():
@@ -835,6 +849,11 @@ def check_groups(settings, groups, proxies, valid, progress, probe_all=True,
     def work(group):
         try:
             api = Controller(settings_for_group(settings, group))
+            item = proxies[group]
+            if item.get("type", "").lower() != "selector":
+                current = item.get("now") or ""
+                values = {group: coordinator.delay(api, group)} if valid() else {}
+                return GroupCheckResult(group, current, values, None, "")
             result = check(
                 api, proxies, valid,
                 lambda message, g=group: progress(f"{g} · {message}"),

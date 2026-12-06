@@ -1,5 +1,6 @@
 """FlClash Material Design 3 风格桌面 UI 组件库（Tkinter + Pillow）。"""
 import ctypes
+from ctypes import wintypes
 from functools import lru_cache
 import tkinter as tk
 from tkinter import ttk
@@ -205,6 +206,49 @@ def apply_win_titlebar(root, dark: bool):
                 break
     except (AttributeError, OSError, tk.TclError):
         pass
+
+
+class WindowResize:
+    """Observe Windows' native sizing loop without changing system drag settings."""
+
+    def __init__(self, root):
+        self.active = False
+        self._callback = None
+        try:
+            get_parent = ctypes.windll.user32.GetParent
+            get_parent.argtypes = (wintypes.HWND,)
+            get_parent.restype = wintypes.HWND
+            # Tk's client HWND is inside the native top-level window.
+            hwnd = get_parent(root.winfo_id())
+            if not hwnd:
+                return
+            controls = ctypes.windll.comctl32
+            result_type = ctypes.c_ssize_t
+            uint_ptr = ctypes.c_size_t
+            procedure = ctypes.WINFUNCTYPE(
+                result_type, wintypes.HWND, wintypes.UINT, wintypes.WPARAM,
+                wintypes.LPARAM, uint_ptr, uint_ptr,
+            )
+            controls.SetWindowSubclass.argtypes = (wintypes.HWND, procedure, uint_ptr, uint_ptr)
+            controls.SetWindowSubclass.restype = wintypes.BOOL
+            controls.RemoveWindowSubclass.argtypes = (wintypes.HWND, procedure, uint_ptr)
+            controls.DefSubclassProc.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+            controls.DefSubclassProc.restype = result_type
+
+            @procedure
+            def on_message(window, message, wparam, lparam, subclass_id, _):
+                if message == 0x0231:  # WM_ENTERSIZEMOVE
+                    self.active = True
+                elif message == 0x0232:  # WM_EXITSIZEMOVE
+                    self.active = False
+                elif message == 0x0082:  # WM_NCDESTROY
+                    controls.RemoveWindowSubclass(window, self._callback, subclass_id)
+                return controls.DefSubclassProc(window, message, wparam, lparam)
+
+            if controls.SetWindowSubclass(hwnd, on_message, 1, 0):
+                self._callback = on_message
+        except (AttributeError, OSError, tk.TclError):
+            pass
 
 
 def _make_dot_check(size, palette, *, checked=False, hover=False, disabled=False):
@@ -432,6 +476,8 @@ class PillButton(tk.Frame):
         self.label.configure(text=text)
 
     def set_variant(self, variant):
+        if variant == self._variant:
+            return
         self._variant = variant
         self._refresh()
 
@@ -507,7 +553,10 @@ class ToggleSwitch(tk.Canvas):
         self._bg_key = key
 
     def set_enabled(self, enabled):
-        self._enabled = bool(enabled)
+        enabled = bool(enabled)
+        if enabled == self._enabled:
+            return
+        self._enabled = enabled
         self.configure(cursor="hand2" if self._enabled else "arrow")
         self._draw()
 
@@ -623,6 +672,8 @@ class FilterChip(tk.Frame):
             self._command(self.key)
 
     def set_selected(self, selected: bool):
+        if selected == self._selected:
+            return
         self._selected = bool(selected)
         self._refresh()
 
@@ -681,6 +732,8 @@ class NavRailItem(tk.Frame):
             self._command()
 
     def set_selected(self, selected: bool):
+        if selected == self._selected:
+            return
         self._selected = bool(selected)
         self._refresh()
 
@@ -739,7 +792,7 @@ class RouteStatusCard(tk.Frame):
         self._status_color = "gray"
         self._node = "尚未读取"
         self._delay = "—"
-        self._badges = []
+        self._badges = ()
         self._hover = False
 
         body = self.body = tk.Frame(self, bd=0)
@@ -780,12 +833,17 @@ class RouteStatusCard(tk.Frame):
 
     def set_state(self, *, status, status_color="gray", node="", delay="—",
                   badges=(), selected=False):
-        self._status = status or "未知"
-        self._status_color = status_color
-        self._node = node or "未绑定"
-        self._delay = delay or "—"
-        self._badges = list(badges)
-        self._selected = bool(selected)
+        state = (status or "未知", status_color, node or "未绑定", delay or "—", tuple(badges), bool(selected))
+        if state == (self._status, self._status_color, self._node, self._delay, self._badges, self._selected):
+            return
+        if state[4] != self._badges:
+            for widget in self.badges.winfo_children():
+                widget.destroy()
+            for text in badges:
+                badge = tk.Label(self.badges, text=text, font=(FONT_FAMILY, 8), padx=6, pady=2, cursor="hand2")
+                badge.pack(side="left", padx=(5, 0))
+                badge.bind("<ButtonRelease-1>", self._click)
+        self._status, self._status_color, self._node, self._delay, self._badges, self._selected = state
         self._refresh()
 
     def apply_theme(self, palette):
@@ -813,16 +871,10 @@ class RouteStatusCard(tk.Frame):
             text=f"● {self._status}",
         )
         for widget in self.badges.winfo_children():
-            widget.destroy()
-        for text in self._badges:
-            badge = tk.Label(
-                self.badges, text=text, font=(FONT_FAMILY, 8),
+            widget.configure(
                 bg=p["active_badge_bg"] if active else p["card_alt"],
                 fg=p["active_badge_fg"] if active else p["muted"],
-                padx=6, pady=2, cursor="hand2",
             )
-            badge.pack(side="left", padx=(5, 0))
-            badge.bind("<ButtonRelease-1>", self._click)
 
 
 _ACTIVE_SCROLL = None
@@ -924,12 +976,16 @@ class NodeCardGrid(tk.Frame):
         self._cols = 3
         self._menu_node = None
         self._resize_job = None
+        self._canvas_size = None
         self._redraw_job = None
         self._scale = self.winfo_fpixels("1i") / 96
         self._title_font = tkfont.Font(family=FONT_FAMILY, size=10, weight="bold")
         self._small_font = tkfont.Font(family=FONT_FAMILY, size=8)
         self._small_bold = tkfont.Font(family=FONT_FAMILY, size=8, weight="bold")
         self._delay_font = tkfont.Font(family=FONT_FAMILY, size=9, weight="bold")
+        self._measure_title = lru_cache(maxsize=4096)(self._title_font.measure)
+        self._measure_area = lru_cache(maxsize=64)(self._small_font.measure)
+        self._measure_state = lru_cache(maxsize=16)(self._small_bold.measure)
 
         self.canvas = tk.Canvas(self, bd=0, highlightthickness=0)
         self.scrollbar = ttk.Scrollbar(self, orient="vertical", command=self._scroll)
@@ -963,22 +1019,24 @@ class NodeCardGrid(tk.Frame):
     def scroll_delta(self, delta):
         if not self.winfo_ismapped():
             return
-        bbox = self.canvas.bbox("all")
-        if not bbox or (bbox[3] - bbox[1]) <= self.canvas.winfo_height():
+        if self.canvas.yview() == (0.0, 1.0):
             return
         self.canvas.yview_scroll(int(-1 * (delta / 120)), "units")
         self._schedule_redraw()
 
-    def _schedule_resize(self, event=None):
-        if self._resize_job is not None:
-            self.after_cancel(self._resize_job)
-        self._resize_job = self.after(60, self._apply_resize)
+    def _schedule_resize(self, event):
+        size = (event.width, event.height)
+        if size == self._canvas_size:
+            return
+        self._canvas_size = size
+        if self._resize_job is None:
+            self._resize_job = self.after(24, self._apply_resize)
 
     def _apply_resize(self):
         self._resize_job = None
         width = self.canvas.winfo_width()
         self._cols = 1 if width < 480 else (2 if width < 860 else (4 if width >= 1500 else 3))
-        self._redraw()
+        self._schedule_redraw()
 
     def _schedule_redraw(self):
         if self._redraw_job is None:
@@ -1011,11 +1069,9 @@ class NodeCardGrid(tk.Frame):
             self._menu.grab_release()
 
     def set_items(self, items):
-        fraction = self.canvas.yview()[0] if self._items else 0.0
-        self._items = list(items)
-        self._redraw()
-        if fraction > 0:
-            self.after_idle(lambda y=fraction: self.canvas.yview_moveto(y))
+        if items != self._items:
+            self._items = list(items)
+            self._schedule_redraw()
 
     def apply_theme(self, palette):
         self._palette = palette
@@ -1025,15 +1081,14 @@ class NodeCardGrid(tk.Frame):
         self.scrollbar.configure(style="Card.Vertical.TScrollbar" if self._bg_key == "card" else "Vertical.TScrollbar")
         self._redraw()
 
-    def _fit_text(self, text, width, font):
-        text = str(text)
-        if font.measure(text) <= width:
+    def _fit_title(self, text, width):
+        if self._measure_title(text) <= width:
             return text
         ellipsis = "…"
         lo, hi = 0, len(text)
         while lo < hi:
             mid = (lo + hi + 1) // 2
-            if font.measure(text[:mid] + ellipsis) <= width:
+            if self._measure_title(text[:mid] + ellipsis) <= width:
                 lo = mid
             else:
                 hi = mid - 1
@@ -1096,7 +1151,6 @@ class NodeCardGrid(tk.Frame):
     def _redraw(self):
         self._draw_job_reset()
         if self._resize_job is not None:
-            # The resize handler will perform the final redraw with stable geometry.
             return
         p = self._palette
         self.canvas.delete("all")
@@ -1132,8 +1186,8 @@ class NodeCardGrid(tk.Frame):
                     fill=bg, outline=border, width=1,
                 )
 
-                state_w = self._small_bold.measure(state_text) + 12 if state_text else 0
-                title = self._fit_text(name, max(20, card_w - 30 - state_w), self._title_font)
+                state_w = self._measure_state(state_text) + 12 if state_text else 0
+                title = self._fit_title(name, max(20, card_w - 30 - state_w))
                 self.canvas.create_text(
                     x1 + 12, y1 + 10, text=title, fill=p["text"],
                     font=self._title_font, anchor="nw",
@@ -1150,7 +1204,7 @@ class NodeCardGrid(tk.Frame):
                         font=self._small_bold, anchor="e",
                     )
 
-                area_w = max(32, self._small_font.measure(area) + 12)
+                area_w = max(32, self._measure_area(area) + 12)
                 draw_rounded_rect(
                     self.canvas, x1 + 12, y2 - 26,
                     x1 + 12 + area_w, y2 - 7, 8, fill=p["card_alt"], outline="",
