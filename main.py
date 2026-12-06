@@ -513,7 +513,10 @@ class App:
         self.chip_grid = tk.Frame(cb, bd=0)
         self.chip_grid.pack(fill="x", pady=(2, 0))
         self._card_frames.append(self.chip_grid)
-        self.chip_grid.bind("<Configure>", self.wrap_regions)
+        self._region_wrap_job = None
+        self._pending_region_width = 0
+        self._last_region_width = -1
+        self.chip_grid.bind("<Configure>", self._schedule_wrap_regions)
 
         # 工具条：搜索 + 排序 + 隐藏超时 + 视图切换 + 统计
         tools = tk.Frame(page, bd=0)
@@ -2062,12 +2065,37 @@ class App:
         if not widgets:
             return
         width = event.width if event else self.chip_grid.winfo_width()
+        if event is not None and width == self._last_region_width:
+            return
         if width <= 10:
             width = 680
+        self._last_region_width = width
         max_w = max(w.winfo_reqwidth() + 8 for w in widgets)
         columns = max(1, width // max(60, max_w))
         for i, widget in enumerate(widgets):
             widget.grid(row=i // columns, column=i % columns, sticky="w", padx=(0, 6), pady=(0, 5))
+
+    def _schedule_wrap_regions(self, event):
+        self._pending_region_width = int(event.width)
+        if self._region_wrap_job is None:
+            self._region_wrap_job = self.root.after(16, self._apply_wrap_regions)
+
+    def _apply_wrap_regions(self):
+        self._region_wrap_job = None
+        width = self._pending_region_width
+        if width <= 10 or width == self._last_region_width:
+            return
+        self._last_region_width = width
+        widgets = [self.region_chips[k] for k in self.region_keys if k in self.region_chips]
+        if not widgets:
+            return
+        max_w = max(w.winfo_reqwidth() + 8 for w in widgets)
+        columns = max(1, width // max(60, max_w))
+        for i, widget in enumerate(widgets):
+            widget.grid(
+                row=i // columns, column=i % columns, sticky="w",
+                padx=(0, 6), pady=(0, 5),
+            )
 
     def sort(self, key):
         self.descending = not self.descending if self.sort_key == key else False

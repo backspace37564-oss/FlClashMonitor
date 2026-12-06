@@ -843,7 +843,10 @@ class ScrollArea(tk.Frame):
         self.inner = tk.Frame(self.canvas, bd=0)
         self._win_id = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
         self.inner.bind("<Configure>", self._sync_scrollregion)
-        self.canvas.bind("<Configure>", self._sync_width)
+        self._pending_width = None
+        self._applied_width = None
+        self._width_job = None
+        self.canvas.bind("<Configure>", self._schedule_width)
         root = self.winfo_toplevel()
         if not getattr(root, "_scroll_wheel_bound", False):
             root._scroll_wheel_bound = True
@@ -855,8 +858,25 @@ class ScrollArea(tk.Frame):
     def _sync_scrollregion(self, _=None):
         self.canvas.configure(scrollregion=self.canvas.bbox("all"))
 
-    def _sync_width(self, event):
-        self.canvas.itemconfigure(self._win_id, width=event.width)
+    def _schedule_width(self, event):
+        width = int(event.width)
+        if width == self._applied_width and self._width_job is None:
+            return
+        self._pending_width = width
+        if self._width_job is None:
+            self._width_job = self.after(16, self._apply_width)
+
+    def _apply_width(self):
+        self._width_job = None
+        width = self._pending_width
+        if width is None or width == self._applied_width:
+            return
+        self._applied_width = width
+        self.canvas.itemconfigure(self._win_id, width=width)
+        self._on_canvas_width(width)
+
+    def _on_canvas_width(self, width):
+        pass
 
     def _activate_wheel(self, _=None):
         global _ACTIVE_SCROLL
@@ -904,10 +924,8 @@ class NodeCardGrid(ScrollArea):
         self._menu_node = None
         self._menu.add_command(label="立即切换到此节点", command=self._menu_switch)
         self._menu.add_command(label="复制节点名称", command=self._menu_copy)
-        self.canvas.bind("<Configure>", self._on_resize, add="+")
 
-    def _on_resize(self, event):
-        width = event.width
+    def _on_canvas_width(self, width):
         cols = 1 if width < 480 else (2 if width < 760 else 3)
         if cols != self._cols:
             self._cols = cols
