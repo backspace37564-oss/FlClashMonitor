@@ -32,8 +32,8 @@ from monitor import (
     DEFAULT_DOMESTIC_DOMAINS, DEFAULT_CODEX_DOMAINS, ProbeCoordinator, Settings,
     SwitchInfo, active_mode, candidate_regions, check, check_github_update, check_groups,
     Controller, detect_system_theme, discover_controller, download_update, group_policy,
-    load_settings, members, normalize_group_policy, probe_domains, read_windows_proxy_state, region,
-    resolved_theme, validated,
+    load_settings, members, normalize_group_policy, probe_domains, reconcile_group_snapshot,
+    read_windows_proxy_state, region, resolved_theme, validated,
 )
 from ui_kit import (
     CardFrame, FONT, FONT_BOLD, FONT_FAMILY, FONT_HERO, FONT_METRIC, FONT_SM, FONT_TITLE,
@@ -2134,6 +2134,7 @@ class App:
                     coordinator=self.probe_coordinator,
                     max_workers=min(4, max(1, len(selected))),
                 )
+                data, snapshot_error = reconcile_group_snapshot(data, results, api.proxies)
                 if domestic_due and s.domestic_domains:
                     emit("domestic_result", probe_domains(s.domestic_domains))
                 for group, result in results.items():
@@ -2141,7 +2142,7 @@ class App:
                         emit("audit", group, result.error, None)
                     elif result.switch:
                         emit("audit", group, result.switch.reason, result.switch)
-                emit("multi_result", data, results)
+                emit("multi_result", data, results, snapshot_error)
             except Exception as exc:
                 error = str(exc)
                 if s.secret:
@@ -2269,7 +2270,8 @@ class App:
             self.domestic_next_due = time.monotonic() + 300
             self.update_route_cards()
         elif kind == "multi_result":
-            data, results = args
+            data, results = args[:2]
+            snapshot_error = args[2] if len(args) > 2 else ""
             self.data = data
             self.route_results = dict(results)
             self.group["values"] = tuple(
@@ -2301,15 +2303,16 @@ class App:
             failures = [result for result in results.values() if result.error]
             switches = [result.switch for result in results.values() if result.switch]
             state = "已暂停切换" if self.s.paused else "多组监控中"
-            self.rail_state_var.set("部分异常" if failures else state)
+            self.rail_state_var.set("同步降级" if snapshot_error else ("部分异常" if failures else state))
             self.summary.set(
                 f"{len(results)} 路独立巡检 · {len(switches)} 次切换 · "
                 f"{len(failures)} 个异常" if results else "暂无托管策略组"
             )
-            color = "#db4444" if failures else "#219b67"
+            color = "#db4444" if failures else ("#deab22" if snapshot_error else "#219b67")
             self.display(
                 f"四路巡检完成 · {len(results)} 组 · {len(switches)} 次切换"
-                + (f" · {len(failures)} 组异常" if failures else ""),
+                + (f" · {len(failures)} 组异常" if failures else "")
+                + (f" · {snapshot_error}" if snapshot_error else ""),
                 color,
             )
             if switches and self.s.notify:

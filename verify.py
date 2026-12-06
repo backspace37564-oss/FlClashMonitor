@@ -21,7 +21,8 @@ from monitor import _github_get, check_github_update, local_proxy_urls
 
 from monitor import (Controller, Settings, check, discover_controller, is_newer_version,
                      load_settings, normalize_controller_url, parse_version, parse_yaml_controller, region,
-                     ProbeCoordinator, check_groups, group_policy, normalize_group_policy,
+                     GroupCheckResult, ProbeCoordinator, SwitchInfo, check_groups, group_policy,
+                     merge_group_currents, normalize_group_policy, reconcile_group_snapshot,
                      settings_for_group)
 from main import ensure_rule_mode, override_script_text
 
@@ -276,6 +277,42 @@ class FailoverTest(unittest.TestCase):
         self.assertEqual(coordinator.delay(api, "node"), 42)
         self.assertEqual(coordinator.delay(api, "node"), 42)
         self.assertEqual(calls, ["node"])
+
+    def test_group_result_overrides_stale_card_snapshot(self):
+        proxies = {
+            "组 A": {"type": "Selector", "now": "旧节点", "all": ["旧节点", "新节点"]},
+            "旧节点": {"type": "Socks5"},
+            "新节点": {"type": "Socks5"},
+        }
+        results = {
+            "组 A": GroupCheckResult(
+                "组 A", "新节点", {"旧节点": 90, "新节点": 40},
+                SwitchInfo("旧节点", "新节点", 90, 40, "阈值切换"), "",
+            )
+        }
+        merged = merge_group_currents(proxies, results)
+        self.assertEqual(merged["组 A"]["now"], "新节点")
+        self.assertEqual(proxies["组 A"]["now"], "旧节点")
+
+        failed = {
+            "组 A": GroupCheckResult("组 A", "", {}, None, "controller error")
+        }
+        self.assertEqual(merge_group_currents(proxies, failed), proxies)
+
+        fresh, error = reconcile_group_snapshot(
+            proxies, results, lambda: {
+                **proxies,
+                "组 A": {**proxies["组 A"], "now": "最终节点"},
+            },
+        )
+        self.assertEqual(fresh["组 A"]["now"], "最终节点")
+        self.assertEqual(error, "")
+
+        fallback, error = reconcile_group_snapshot(
+            proxies, results, lambda: (_ for _ in ()).throw(RuntimeError("offline")),
+        )
+        self.assertEqual(fallback["组 A"]["now"], "新节点")
+        self.assertIn("回读失败", error)
 
     def test_names(self):
         for name,expected in [("🇯🇵-02","日本"),("Singapore-01","新加坡"),("Australia","澳大利亚"),

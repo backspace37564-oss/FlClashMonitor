@@ -14,7 +14,7 @@ from urllib.parse import quote, urlsplit
 import requests
 
 
-APP_VERSION = "1.7.0"
+APP_VERSION = "1.7.1"
 DEFAULT_UPDATE_REPO = "backspace37564-oss/FlClashMonitor"
 CORE_MODES = ("rule", "global", "direct")
 CORE_MODE_LABELS = {"rule": "规则", "global": "全局", "direct": "直连"}
@@ -850,6 +850,29 @@ def check_groups(settings, groups, proxies, valid, progress, probe_all=True,
     with ThreadPoolExecutor(max_workers=min(max(1, max_workers), len(unique))) as executor:
         results = list(executor.map(work, unique))
     return {result.group: result for result in results}
+
+
+def merge_group_currents(proxies, results):
+    """Overlay confirmed group selections on a possibly stale proxies snapshot."""
+    merged = dict(proxies)
+    for group, result in results.items():
+        if result.error or not result.current or group not in merged:
+            continue
+        item = dict(merged[group])
+        item["now"] = result.current
+        merged[group] = item
+    return merged
+
+
+def reconcile_group_snapshot(proxies, results, reread):
+    """Prefer a post-switch snapshot; fall back to confirmed selections if it fails."""
+    try:
+        latest = reread()
+    except Exception:
+        return merge_group_currents(proxies, results), "策略组快照回读失败，卡片暂用切换结果"
+    if not isinstance(latest, dict):
+        return merge_group_currents(proxies, results), "策略组快照格式无效，卡片暂用切换结果"
+    return latest, ""
 
 
 def probe_domains(domains, timeout=8):
