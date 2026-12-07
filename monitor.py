@@ -14,7 +14,7 @@ from urllib.parse import quote, urlsplit
 import requests
 
 
-APP_VERSION = "1.7.6"
+APP_VERSION = "1.8.1"
 DEFAULT_UPDATE_REPO = "backspace37564-oss/FlClashMonitor"
 CORE_MODES = ("rule", "global", "direct")
 CORE_MODE_LABELS = {"rule": "规则", "global": "全局", "direct": "直连"}
@@ -391,6 +391,13 @@ class CheckResult(NamedTuple):
     switch: SwitchInfo | None
 
 
+class SwitchVerificationError(ValueError):
+    def __init__(self, message, current, values):
+        super().__init__(message)
+        self.current = current
+        self.values = values
+
+
 class GroupCheckResult(NamedTuple):
     group: str
     current: str
@@ -672,10 +679,16 @@ class Controller:
             raise ValueError("控制器返回的运行配置格式无效")
         return data
 
+    def rules(self):
+        rules = self.request("GET", "/rules", timeout=3).json()["rules"]
+        if not isinstance(rules, list):
+            raise ValueError("控制器返回的分流规则格式无效")
+        return rules
+
     def fallback_target(self):
         """Read the first terminal MATCH rule used by the running profile."""
         try:
-            rules = self.request("GET", "/rules", timeout=3).json()["rules"]
+            rules = self.rules()
             return next((rule.get("proxy", "") for rule in rules
                          if rule.get("type", "").lower() == "match"), "")
         except (requests.RequestException, AttributeError, KeyError, TypeError, ValueError):
@@ -704,11 +717,14 @@ class Controller:
             raise ValueError("TUN 状态回读与目标不符")
         return data
 
-    def delay(self, name):
-        timeout = max(3000, self.s.threshold)
+    def delay(self, name, *, url=None, timeout_ms=None, expected=None):
+        timeout = max(3000, self.s.threshold) if timeout_ms is None else timeout_ms
+        params = {"timeout": timeout, "url": url or self.s.url}
+        if expected:
+            params["expected"] = expected
         try:
             response = self.request("GET", "/proxies/" + quote(name, safe="") + "/delay",
-                                    params={"timeout": timeout, "url": self.s.url},
+                                    params=params,
                                     timeout=(3, timeout / 1000 + 1))
             value = response.json()["delay"]
             return value if type(value) is int and value > 0 else None
@@ -749,7 +765,8 @@ class ProbeCoordinator:
         try:
             value = api.delay(name)
             with self.lock:
-                self.cache[key] = (time.monotonic(), value)
+                if value is not None:
+                    self.cache[key] = (time.monotonic(), value)
             return value
         finally:
             with self.lock:
@@ -763,6 +780,18 @@ def members(proxies, group):
             if n in proxies and "all" not in proxies[n]
             and proxies[n].get("type", "").lower() not in
             {"direct", "reject", "rejectdrop", "pass", "compatible", "dns"}]
+
+
+def effective_group_chain(proxies, group, max_depth=5):
+    chain = []
+    name = group
+    while name and name not in chain and len(chain) < max_depth:
+        chain.append(name)
+        item = proxies.get(name) or {}
+        if "all" not in item:
+            break
+        name = item.get("now") or ""
+    return chain
 
 
 MODES = ("阈值切换", "稳住 IP", "速度优先")
@@ -781,7 +810,7 @@ def candidate_regions(settings, current):
     return settings.regions
 
 
-def check(api, proxies, valid, progress, probe_all: bool = True, delay=None):
+def check(api, proxies, valid, progress, probe_all: bool = True, delay=None, *, allow_switch=True):
     s = api.s
     current = proxies[s.group]["now"]
     mode = active_mode(s)
@@ -808,7 +837,7 @@ def check(api, proxies, valid, progress, probe_all: bool = True, delay=None):
     with ThreadPoolExecutor(max_workers=10) as executor:
         values.update(zip(others, executor.map(probe, others)))
     choices = sorted((n for n in pool if healthy(n)), key=lambda n: (values[n], n != current))
-    if not choices or choices[0] == current or s.paused or not valid():
+    if not choices or choices[0] == current or s.paused or not allow_switch or not valid():
         return CheckResult(current, values, None)
     target = choices[0]
     if not healthy(current):
@@ -833,15 +862,18 @@ def check(api, proxies, valid, progress, probe_all: bool = True, delay=None):
     if not valid():
         return CheckResult(current, values, None)
     api.switch(target)
-    actual = api.proxies()[s.group]["now"]
+    try:
+        actual = api.proxies()[s.group]["now"]
+    except (requests.RequestException, ValueError, KeyError, TypeError):
+        raise SwitchVerificationError("切换请求已提交，等待控制器回读", current, values) from None
     if actual != target:
-        raise ValueError("切换后策略组回读与目标不符")
+        raise SwitchVerificationError("切换后策略组回读与目标不符", actual, values)
     info = SwitchInfo(current, target, values[current], values[target], f"{mode} · {reason}")
     return CheckResult(target, values, info)
 
 
 def check_groups(settings, groups, proxies, valid, progress, probe_all=True,
-                 coordinator=None, max_workers=4):
+                 coordinator=None, max_workers=4, *, allow_switch=True):
     """Probe and switch independently managed groups without sharing failures."""
     coordinator = coordinator or ProbeCoordinator()
     unique = tuple(dict.fromkeys(group for group in groups if group in proxies))
@@ -859,8 +891,11 @@ def check_groups(settings, groups, proxies, valid, progress, probe_all=True,
                 lambda message, g=group: progress(f"{g} · {message}"),
                 probe_all=probe_all,
                 delay=lambda node, api=api: coordinator.delay(api, node),
+                allow_switch=allow_switch,
             )
             return GroupCheckResult(group, result.current, result.values, result.switch, "")
+        except SwitchVerificationError as exc:
+            return GroupCheckResult(group, exc.current, exc.values, None, str(exc))
         except Exception as exc:
             return GroupCheckResult(group, "", {}, None, str(exc))
 
@@ -894,25 +929,46 @@ def reconcile_group_snapshot(proxies, results, reread):
     return latest, ""
 
 
-def probe_domains(domains, timeout=8):
-    """Check whether configured provider roots are reachable without sending model requests."""
+def confirm_manual_selection(api, group, target, previous, retry_wait=time.sleep):
+    """Read back the selection after one write. Never repeat the write."""
+    latest = previous
+    for attempt in range(3):
+        if attempt:
+            retry_wait(0.15)
+        try:
+            latest = api.proxies()
+        except (requests.RequestException, OSError, ValueError, KeyError, TypeError):
+            continue
+        if latest.get(group, {}).get("now") == target:
+            return latest, True
+    return latest, False
+
+
+def reconcile_group_measurements(proxies, previous, updates):
+    """Associate measurements with their strategy group and use live selection for display."""
+    resolved = {}
+    for group, result in {**previous, **updates}.items():
+        if group not in proxies:
+            continue
+        item = proxies[group]
+        current = item.get("now", "") or (group if group == "DIRECT" else "")
+        if item.get("type", "").lower() in AUTO_GROUP_TYPES and result.current != current:
+            continue
+        available = set(item.get("all", ())) | {current, group}
+        values = {name: delay for name, delay in result.values.items() if name in available}
+        resolved[group] = result._replace(current=current, values=values)
+    return resolved
+
+
+def probe_domains(api, domains, timeout_ms=4000):
+    """Test provider roots using the controller's actual DIRECT outbound."""
     unique = tuple(dict.fromkeys(str(domain).strip() for domain in domains if str(domain).strip()))
     if not unique:
         return {}
 
     def probe(domain):
-        session = requests.Session()
-        session.trust_env = False
-        try:
-            response = session.get(
-                f"https://{domain}/", timeout=timeout, allow_redirects=False,
-                headers={"User-Agent": f"FlClashMonitor/{APP_VERSION}"},
-            )
-            return domain, response.status_code < 500, f"HTTP {response.status_code}"
-        except requests.RequestException as exc:
-            return domain, False, type(exc).__name__
-        finally:
-            session.close()
+        delay = api.delay("DIRECT", url=f"https://{domain}/", timeout_ms=timeout_ms, expected="200-499")
+        return domain, delay is not None, f"{delay} ms" if delay is not None else "未获得预期响应"
 
     with ThreadPoolExecutor(max_workers=min(4, len(unique))) as executor:
         return {domain: {"ok": ok, "detail": detail} for domain, ok, detail in executor.map(probe, unique)}

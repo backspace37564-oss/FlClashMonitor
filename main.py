@@ -22,16 +22,18 @@ from tkinter import ttk, messagebox, filedialog
 
 import pystray
 from PIL import ImageTk
+from diagnostics import LEVELS, error_report, match_target, route_rule_findings, run_diagnostics
 from flclash_setup import (
-    ROUTES, SCRIPT_NAME, SetupError, change_override, find_executable, find_root,
+    ROUTES, SCRIPT_NAME, SetupError, change_override, check_current_profile, find_executable, find_root,
     offline_lock, start_flclash, stop_flclash, wait_verify,
 )
 from monitor import (
     APP_VERSION, AUTO_GROUP_TYPES, CORE_MODE_LABELS, CORE_MODES, MODES, ROUTE_ORDER, ROUTE_SPECS,
     DEFAULT_DOMESTIC_DOMAINS, DEFAULT_CODEX_DOMAINS, ProbeCoordinator, Settings,
-    SwitchInfo, active_mode, candidate_regions, check, check_github_update, check_groups,
-    Controller, detect_system_theme, discover_controller, download_update, group_policy,
-    load_settings, members, normalize_group_policy, probe_domains, reconcile_group_snapshot,
+    SwitchInfo, active_mode, candidate_regions, check_github_update, check_groups,
+    Controller, detect_system_theme, discover_controller, download_update, effective_group_chain, group_policy,
+    confirm_manual_selection, load_settings, members, normalize_group_policy, probe_domains,
+    reconcile_group_measurements, reconcile_group_snapshot, settings_for_group,
     read_windows_proxy_state, region, resolved_theme, validated,
 )
 from ui_kit import (
@@ -58,7 +60,7 @@ def override_script_text(settings=None):
                             ensure_ascii=False)
         text = re.sub(
             rf"/\* MONITOR_{marker}_TARGET \*/.*?/\* MONITOR_{marker}_TARGET_END \*/",
-            f"/* MONITOR_{marker}_TARGET */{target}/* MONITOR_{marker}_TARGET_END */",
+            lambda _: f"/* MONITOR_{marker}_TARGET */{target}/* MONITOR_{marker}_TARGET_END */",
             text,
             flags=re.S,
         )
@@ -66,24 +68,34 @@ def override_script_text(settings=None):
     codex = json.dumps(list(settings.codex_domains), ensure_ascii=False, indent=2)
     text = re.sub(
         r"/\* MONITOR_DOMESTIC_START \*/.*?/\* MONITOR_DOMESTIC_END \*/",
-        "/* MONITOR_DOMESTIC_START */" + domestic + "/* MONITOR_DOMESTIC_END */",
+        lambda _: "/* MONITOR_DOMESTIC_START */" + domestic + "/* MONITOR_DOMESTIC_END */",
         text,
         flags=re.S,
     )
     return re.sub(
         r"/\* MONITOR_CODEX_START \*/.*?/\* MONITOR_CODEX_END \*/",
-        "/* MONITOR_CODEX_START */" + codex + "/* MONITOR_CODEX_END */",
+        lambda _: "/* MONITOR_CODEX_START */" + codex + "/* MONITOR_CODEX_END */",
         text,
         flags=re.S,
     )
 
 
 def ensure_rule_mode(controller):
-    """三路分流依赖 Mihomo 规则模式；应用后自动核对并切换。"""
+    """四路分流依赖 Mihomo 规则模式；应用后自动核对并切换。"""
     runtime = controller.configs()
     if runtime.get("mode") != "rule":
         runtime = controller.set_mode("rule")
     return runtime
+
+
+def verify_applied_routes(controller, settings):
+    ensure_rule_mode(controller)
+    findings = route_rule_findings(settings, controller.rules())
+    unconfigured = {slot for slot, domains in (("codex", settings.codex_domains),
+                                               ("domestic", settings.domestic_domains)) if not domains}
+    for slot, result in findings.items():
+        if slot not in unconfigured and result.level != "ok":
+            raise SetupError(f"{result.title}未通过核验。{result.detail} 可打开「一键自查」查看。")
 
 
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -139,22 +151,6 @@ def latency_color(values, name, threshold):
     if delay is None or delay > threshold:
         return "#db4444"
     return "#deab22" if delay > threshold * 0.7 else "#219b67"
-
-
-def effective_group_chain(proxies, group, max_depth=5):
-    chain = []
-    name = group
-    for _ in range(max_depth):
-        if not name:
-            break
-        chain.append(name)
-        item = proxies.get(name) or {}
-        if "all" not in item:
-            break
-        name = str(item.get("now") or "")
-        if not name or name in chain:
-            break
-    return chain
 
 
 def route_group_options(proxies, slot):
@@ -217,6 +213,15 @@ class App:
         self.updating = False
         self.runtime = {}
         self.live_other_target = ""
+        self.live_rules = None
+        self.route_conflicts = {}
+        self.runtime_next_due = 0
+        self.monitor_retry_at = 0
+        self.next_node_sync = 0
+        self.connection_stale = False
+        self.diagnostic_busy = False
+        self.diagnostic_waiting = False
+        self.diagnostic_report = None
         self.runtime_busy = False
         self.runtime_loading = False
         self.runtime_revision = 0
@@ -248,7 +253,7 @@ class App:
         self.select_page(0)
 
         root.bind("<Control-f>", self._shortcut_search)
-        root.bind("<F5>", lambda _: self.launch_multi(probe_all=True))
+        root.bind("<F5>", lambda _: self.launch_multi(allow_switch=False))
 
         menu = pystray.Menu
         item = pystray.MenuItem
@@ -262,7 +267,8 @@ class App:
             "FlClashMonitor", icon_image("gray"), "FlClash 节点监控",
             menu(
                 item("打开设置与监控面板", action("show"), default=True),
-                item("立即测速并检查", action("check")),
+                item("一键自查", action("diagnostics")),
+                item("仅测速", action("check")),
                 item(lambda _: "恢复自动切换" if self.s.paused else "暂停自动切换", action("pause")),
                 item("检查更新", action("update")),
                 item("退出", action("exit")),
@@ -273,8 +279,7 @@ class App:
             root.withdraw()
         elif not warning:
             self.next_run = float("inf")
-            self.select_page(2)
-            self.status.set("首次使用：可先绑定 FlClash，再在软件内切换节点、出站模式和 TUN。")
+            self.status.set("首次使用：点击「一键连接」自动连接已启动的 FlClash。")
         if self.s.auto_check_update and self.s.update_repo:
             root.after(4500, lambda: self.check_updates(manual=False))
         if CONFIG.exists() and self.s.api:
@@ -314,8 +319,10 @@ class App:
         self.brand_sub.pack(anchor="w")
 
         self.nav_items = []
-        for idx, (ico, title) in enumerate([("⇄", "路由与托管"), ("☰", "切换日志"), ("⚙", "连接与设置")]):
-            nav = NavRailItem(self.rail, ico, title, command=lambda i=idx: self.select_page(i))
+        for idx, (ico, title) in enumerate(
+                [("⇄", "路由与托管"), ("☰", "切换日志"), ("⚙", "连接与设置"), ("✓", "一键自查")]):
+            command = self.start_diagnostics if idx == 3 else lambda i=idx: self.select_page(i)
+            nav = NavRailItem(self.rail, ico, title, command=command)
             nav.pack(fill="x")
             self.nav_items.append(nav)
             self._themed_widgets.append(nav)
@@ -385,9 +392,15 @@ class App:
         self.hero_delay_lbl = tk.Label(self.delay_badge, textvariable=self.hero_delay_var, font=FONT_METRIC)
         self.hero_delay_lbl.pack()
 
-        self.probe_btn = PillButton(
-            hero_right, text="立即测速", command=lambda: self.launch_multi(probe_all=True),
+        self.quick_button = PillButton(
+            hero_right, text="一键自查" if CONFIG.exists() else "一键连接", command=self.quick_action,
             variant="primary", padx=14, pady=7,
+        )
+        self.quick_button.pack(side="left", padx=(0, 8))
+        self._themed_widgets.append(self.quick_button)
+        self.probe_btn = PillButton(
+            hero_right, text="仅测速", command=lambda: self.launch_multi(allow_switch=False),
+            variant="tonal", padx=10, pady=7,
         )
         self.probe_btn.pack(side="left", padx=(0, 8))
         self._themed_widgets.append(self.probe_btn)
@@ -404,13 +417,14 @@ class App:
         self.page_host.pack(fill="both", expand=True)
         self._bg_frames.append(self.page_host)
 
-        self.pages = [tk.Frame(self.page_host, bd=0) for _ in range(3)]
+        self.pages = [tk.Frame(self.page_host, bd=0) for _ in range(4)]
         for pg in self.pages:
             self._bg_frames.append(pg)
 
         self._build_monitor_page(self.pages[0])
         self._build_log_page(self.pages[1])
         self._build_settings_page(self.pages[2])
+        self._build_diagnostic_page(self.pages[3])
 
         # 底部状态条（Material 3 圆角提示条）
         self.status_bar = CardFrame(self.main_area, padx=12, pady=7)
@@ -491,17 +505,6 @@ class App:
         lbl_g = tk.Label(row1, text="详细查看", font=FONT_BOLD, width=10, anchor="w")
         lbl_g.pack(side="left")
         self._text_labels.append(lbl_g)
-
-        self.agent_btns = {}
-        for name in ("Antigravity", "Codex"):
-            target = name + " 出站"
-            btn = PillButton(
-                row1, text=name, command=lambda g=target: self.activate_group(g),
-                variant="tonal", padx=12, pady=4,
-            )
-            btn.pack(side="left", padx=(0, 6))
-            self.agent_btns[target] = btn
-            self._themed_widgets.append(btn)
 
         self.group = ttk.Combobox(row1, state="readonly")
         self.group.set(self.s.group)
@@ -913,19 +916,19 @@ class App:
         save_domains.pack(anchor="e", pady=(7, 0))
         self._themed_widgets.append(save_domains)
 
-        # 卡片：三路分流自动配置
+        # 卡片：四路分流自动配置
         c2 = CardFrame(host, padx=16, pady=14)
         c2.pack(fill="x", pady=(0, 12), padx=(0, 6))
         self._themed_widgets.append(c2)
         self._add_card_header(
             c2.body,
-            "三路分流覆写",
+            "四路分流覆写",
             "自动关闭并重启 FlClash，配置 Google、Codex 国际和国产直连规则",
         )
         s_btns = tk.Frame(c2.body, bd=0)
         s_btns.pack(fill="x", pady=(8, 0))
         self._card_frames.append(s_btns)
-        self.setup_button = PillButton(s_btns, text="应用三路分流", command=self.configure_override, variant="primary", padx=14, pady=6)
+        self.setup_button = PillButton(s_btns, text="应用四路分流", command=self.configure_override, variant="primary", padx=14, pady=6)
         self.setup_button.pack(side="left", padx=(0, 8))
         self._themed_widgets.append(self.setup_button)
         self.restore_button = PillButton(
@@ -1019,6 +1022,105 @@ class App:
         self._themed_widgets.append(rel_btn)
 
         self.update_bar = ttk.Progressbar(c4.body, mode="determinate", maximum=100, style="Update.Horizontal.TProgressbar")
+
+    def _build_diagnostic_page(self, page):
+        card = CardFrame(page, padx=16, pady=14)
+        card.pack(fill="both", expand=True)
+        self._themed_widgets.append(card)
+        self._add_card_header(card.body, "一键自查", "检查连接、分流规则和业务入口。自查不会切换节点或重启 FlClash。")
+        row = tk.Frame(card.body, bd=0)
+        row.pack(fill="x", pady=(10, 8))
+        self._card_frames.append(row)
+        self.diagnostic_title = tk.StringVar(value="准备自查")
+        title = tk.Label(row, textvariable=self.diagnostic_title, font=FONT_BOLD, anchor="w")
+        title.pack(side="left", fill="x", expand=True)
+        self._text_labels.append(title)
+        self.diagnostic_copy_btn = PillButton(row, text="复制摘要", command=self.copy_diagnostics,
+                                              padx=9, pady=5)
+        self.diagnostic_copy_btn.pack(side="right")
+        self.diagnostic_copy_btn.configure(state="disabled")
+        self.diagnostic_next_btn = PillButton(row, text="", command=self.diagnostic_next,
+                                              variant="primary", padx=9, pady=5)
+        self._themed_widgets.extend((self.diagnostic_copy_btn, self.diagnostic_next_btn))
+        body = tk.Frame(card.body, bd=0)
+        body.pack(fill="both", expand=True)
+        self._card_frames.append(body)
+        self.diagnostic_text = tk.Text(body, height=1, wrap="word", relief="flat", bd=0, padx=10,
+                                       pady=8, font=FONT, state="disabled", takefocus=True)
+        scrollbar = ttk.Scrollbar(body, orient="vertical", command=self.diagnostic_text.yview)
+        scrollbar.pack(side="right", fill="y")
+        self.diagnostic_text.configure(yscrollcommand=scrollbar.set)
+        self.diagnostic_text.pack(side="left", fill="both", expand=True)
+
+    def quick_action(self):
+        if not CONFIG.exists():
+            self.bind_flclash(diagnose=True)
+        else:
+            self.start_diagnostics()
+
+    def start_diagnostics(self):
+        self.root.deiconify()
+        self.root.lift()
+        self.select_page(3)
+        if self.diagnostic_busy:
+            return
+        if self.override_cancel is not None or self.runtime_busy:
+            self.diagnostic_waiting = False
+            self.quick_button.configure(text="一键自查", state="normal")
+            self.show_diagnostics(error_report("FlClash 正在应用设置，完成后请重新自查。"))
+            return
+        self.diagnostic_waiting = self.busy
+        self.quick_button.configure(text="自查中…", state="disabled")
+        self.show_diagnostics(None)
+        if self.diagnostic_waiting:
+            return
+        self.diagnostic_busy = True
+        settings = self.s
+        generation, revision = self.generation, self.runtime_revision
+
+        def worker():
+            try:
+                report = run_diagnostics(settings)
+            except Exception:
+                report = error_report("无法完成自查。请检查控制器是否仍然在线，再试一次。")
+            self.events.put(("diagnostics_done", generation, revision, report))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def show_diagnostics(self, report):
+        self.diagnostic_report = report
+        self.diagnostic_title.set(report.headline if report else "正在读取并检测…")
+        self.diagnostic_copy_btn.configure(state="normal" if report else "disabled")
+        self.diagnostic_next_btn.pack_forget()
+        action_labels = {"bind": "重新连接", "settings": "打开连接与设置",
+                         **{key: "查看" + ROUTE_SPECS[key]["title"] for key in ("google", "codex", "other")}}
+        if report and report.action in action_labels:
+            self.diagnostic_next_btn.set_text(action_labels[report.action])
+            self.diagnostic_next_btn.pack(side="right", padx=(0, 8))
+        self.diagnostic_text.configure(state="normal")
+        self.diagnostic_text.delete("1.0", "end")
+        if report:
+            self.diagnostic_text.insert("end", report.time.strftime("%Y-%m-%d %H:%M:%S") + "\n\n", "info")
+            for item in report.ordered_findings:
+                self.diagnostic_text.insert("end", f"{LEVELS[item.level]}  {item.title}\n", item.level)
+                self.diagnostic_text.insert("end", item.detail + "\n\n")
+        self.diagnostic_text.configure(state="disabled")
+        self.diagnostic_text.yview_moveto(0)
+
+    def copy_diagnostics(self):
+        if self.diagnostic_report:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(self.diagnostic_report.summary())
+            self.display("自查摘要已复制", "#219b67")
+
+    def diagnostic_next(self):
+        action = self.diagnostic_report.action
+        if action == "bind":
+            self.bind_flclash(diagnose=True)
+        elif action == "settings":
+            self.select_page(2)
+        else:
+            self.focus_route(action)
 
     def _add_card_header(self, parent, title, subtitle):
         lbl = tk.Label(parent, text=title, font=FONT_BOLD, anchor="w")
@@ -1139,13 +1241,17 @@ class App:
         self.log_table.tag_configure("switch", foreground=p["success"])
         self.log_table.tag_configure("error", foreground=p["danger"])
         self.log_table.tag_configure("normal", foreground=p["text"])
+        self.diagnostic_text.configure(bg=p["card_alt"], fg=p["text"], selectbackground=p["primary_container"],
+                                       selectforeground=p["on_primary_container"])
+        for tag, color in (("error", p["danger"]), ("warning", p["status_inks"]["#deab22"]),
+                           ("ok", p["success"]), ("info", p["muted"])):
+            self.diagnostic_text.tag_configure(tag, foreground=color, font=FONT_BOLD)
 
         self.table_menu.configure(
             bg=p["card"], fg=p["text"],
             activebackground=p["primary_container"],
             activeforeground=p["on_primary_container"],
         )
-        self._update_agent_pills()
         self._apply_status_colors(self.last_status_color)
         self.render()
         self._refresh_log_table()
@@ -1173,10 +1279,6 @@ class App:
             "速度优先": f"每轮测速，比当前快至少 {self.s.speed_delta} ms 时自动切至最快节点",
         }
         self.mode_desc_var.set(desc.get(active_mode(self.s), ""))
-
-    def _update_agent_pills(self):
-        for target, btn in self.agent_btns.items():
-            btn.set_variant("active_tonal" if self.s.group == target else "tonal")
 
     def _apply_view_mode_visibility(self):
         if self.s.view_mode == "cards":
@@ -1208,7 +1310,7 @@ class App:
     def exit_app(self):
         if self.override_cancel is not None:
             self.override_cancel.set()
-            self.display("正在结束三路分流设置，请稍候再退出。", "gray")
+            self.display("正在结束四路分流设置，请稍候再退出。", "gray")
             return
         self.invalidate()
         self.tray.stop()
@@ -1310,22 +1412,12 @@ class App:
         except OSError as exc:
             messagebox.showerror("启动升级失败", str(exc), parent=self.root)
 
-    def bind_flclash(self):
+    def bind_flclash(self, diagnose=False):
         if self.override_cancel is not None:
             return
-        try:
-            api, secret, source = discover_controller()
-        except (FileNotFoundError, ValueError) as exc:
-            self.display(str(exc), "gray")
-            messagebox.showwarning("无法自动绑定", str(exc), parent=self.root)
-            return
-        self.fields["api"].set(api)
-        self.fields["secret"].set(secret)
-        if not self.commit_form():
-            return
-        self.bind_source = source
-        self.display(f"已从 {source} 读取地址与 Secret，正在连接并初始化…", "gray")
-        self.launch("bind")
+        self.display("正在自动连接 FlClash…", "gray")
+        self.quick_button.configure(text="连接中…", state="disabled")
+        self.launch("auto_bind", diagnose)
 
     def ensure_route_policies(self, selectors):
         policies = dict(self.s.group_policies)
@@ -1340,7 +1432,7 @@ class App:
             else:
                 normalized = normalize_group_policy({
                     "monitor_enabled": slot != "other",
-                    "auto_switch_enabled": slot != "other",
+                    "auto_switch_enabled": False,
                     "mode": "稳住 IP" if slot == "google" else MODES[0],
                     "probe_url": ROUTE_SPECS[slot]["probe_url"],
                     "regions": self.s.group_regions.get(
@@ -1515,19 +1607,31 @@ class App:
     def active_other_target(self):
         return self.live_other_target if self.runtime.get("mode") == "rule" else ""
 
-    def managed_group_names(self, proxies, settings=None):
+    def update_live_route_conflicts(self):
+        if self.runtime.get("mode") != "rule" or self.live_rules is None:
+            self.route_conflicts = {}
+        else:
+            findings = route_rule_findings(self.s, self.live_rules)
+            self.route_conflicts = {slot: finding for slot, finding in findings.items()
+                                    if finding.level == "error"}
+
+    def managed_group_names(self, proxies, settings=None, *, include_unmonitored=False):
         s = self.s if settings is None else settings
+        if self.runtime.get("mode") in ("direct", "global") and not include_unmonitored:
+            return ()
         live_target = self.active_other_target()
         names = []
         for slot in ROUTE_ORDER:
             group = s.route_bindings.get(slot, ROUTE_SPECS[slot]["default_group"])
+            if slot in getattr(self, "route_conflicts", {}) and not include_unmonitored:
+                continue
             if slot == "other":
                 if (self.runtime_loading and not self.runtime) or (live_target and live_target != group):
                     continue
             if not route_policy_support(proxies, slot, group)[0]:
                 continue
             policy = group_policy(s, group)
-            if policy["monitor_enabled"]:
+            if include_unmonitored or policy["monitor_enabled"]:
                 names.append(group)
         return tuple(dict.fromkeys(names))
 
@@ -1548,9 +1652,20 @@ class App:
         if not hasattr(self, "route_cards"):
             return
         live_target = self.active_other_target()
+        mode = self.runtime.get("mode")
         for slot in ROUTE_ORDER:
             target = self.s.route_bindings.get(slot, ROUTE_SPECS[slot]["default_group"])
             card = self.route_cards[slot]
+            if getattr(self, "connection_stale", False):
+                chain = effective_group_chain(self.data, target)
+                card.set_state(status="状态待同步", status_color="gray", node=" → ".join(chain),
+                               delay="—", badges=("上次已知状态",), selected=False)
+                continue
+            if mode in ("direct", "global"):
+                chain = effective_group_chain(self.data, "GLOBAL") if mode == "global" else ["DIRECT"]
+                card.set_state(status=CORE_MODE_LABELS[mode] + "模式", status_color="#deab22",
+                               node=" → ".join(chain), delay="—", badges=("独立分流暂未生效",), selected=False)
+                continue
             if slot == "other" and live_target and live_target != target:
                 chain = effective_group_chain(self.data, live_target)
                 current = " → ".join(chain) or live_target
@@ -1559,6 +1674,10 @@ class App:
                     node=f"当前：{current}\n待改为：{target}", delay="—",
                     badges=("当前出口", "待重新应用"), selected=False,
                 )
+                continue
+            if slot in getattr(self, "route_conflicts", {}):
+                card.set_state(status="待应用", status_color="#deab22", node=f"待应用：{target}",
+                               delay="—", badges=("一键自查查看规则",), selected=False)
                 continue
             if target == "DIRECT":
                 health = self.domestic_health if slot == "domestic" else {}
@@ -1661,6 +1780,7 @@ class App:
         if self.runtime_loading or not self.s.api:
             return
         self.runtime_loading = True
+        self.runtime_next_due = time.monotonic() + 30
         if manual:
             self.display("正在读取 FlClash 运行状态…", "gray")
         s = self.s
@@ -1671,14 +1791,19 @@ class App:
             try:
                 api = Controller(s)
                 data = api.configs()
-                other_target = api.fallback_target() if data.get("mode") == "rule" else ""
+                rules = None
+                if data.get("mode") == "rule":
+                    try:
+                        rules = api.rules()
+                    except (OSError, ValueError, KeyError, TypeError):
+                        pass
                 self.events.put(("runtime_loaded", generation, revision, manual, data,
-                                 read_windows_proxy_state(), other_target, ""))
+                                 read_windows_proxy_state(), rules, ""))
             except Exception as exc:
                 error = str(exc)
                 if s.secret:
                     error = error.replace(s.secret, "•••")
-                self.events.put(("runtime_loaded", generation, revision, manual, None, None, "", error))
+                self.events.put(("runtime_loaded", generation, revision, manual, None, None, None, error))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1691,6 +1816,7 @@ class App:
             self.display("请先刷新 FlClash 运行状态，再切换出站模式。", "gray")
             return
         self.runtime_busy = True
+        self.invalidate()
         self.runtime_revision += 1
         s = self.s
         generation = self.generation
@@ -1720,6 +1846,7 @@ class App:
             self.display("请先刷新 FlClash 运行状态，再切换 TUN。", "gray")
             return
         self.runtime_busy = True
+        self.invalidate()
         self.runtime_revision += 1
         s = self.s
         generation = self.generation
@@ -1744,10 +1871,15 @@ class App:
             self.override_cancel.set()
             return
         if self.updating:
-            self.display("正在检查或下载更新，请稍候再配置三路分流。", "gray")
+            self.display("正在检查或下载更新，请稍候再配置四路分流。", "gray")
+            return
+        action = "还原订阅覆写" if restore else "应用四路分流"
+        if not messagebox.askyesno(action, "此操作会自动重启 FlClash，网络可能暂时中断。继续？",
+                                   parent=self.root):
             return
         if not self.commit_form():
             return
+        settings = self.s
         cancel = self.override_cancel = threading.Event()
         self.invalidate()
         self.pending = None
@@ -1764,13 +1896,14 @@ class App:
             started = False
             try:
                 root = find_root()
+                check_current_profile(root)
                 exe = find_executable()
                 if exe:
                     stopped = stop_flclash(exe, cancel, progress)
                 else:
                     progress("未找到 FlClash 程序路径，正在检查配置锁…")
                 with offline_lock(root):
-                    change_override(root, "" if restore else override_script_text(self.s), restore=restore)
+                    change_override(root, "" if restore else override_script_text(settings), restore=restore)
                 if restore:
                     if exe:
                         start_flclash(exe)
@@ -1782,12 +1915,13 @@ class App:
                     progress("覆写已写入，正在重新启动 FlClash…")
                     start_flclash(exe)
                     started = True
-                progress("正在核验三路分流…" if exe else "覆写已写入，请手动打开 FlClash 以完成核验。")
+                progress("正在核验四路分流…" if exe else "覆写已写入，请手动打开 FlClash 以完成核验。")
                 verified = wait_verify(
-                    root, cancel, progress, bindings=self.s.route_bindings
+                    root, cancel, progress, bindings=settings.route_bindings
                 )
                 progress("正在确认 FlClash 规则模式…")
-                ensure_rule_mode(Controller(self.s))
+                controller = Controller(replace(settings, api=verified[0], secret=verified[1]))
+                verify_applied_routes(controller, settings)
                 self.events.put(("override_done", verified, ""))
             except InterruptedError:
                 self.events.put(("override_done", None, "已停止等待。若覆写已经写入，可重新核验或还原。"))
@@ -1796,7 +1930,7 @@ class App:
             except (OSError, ValueError, TypeError, KeyError):
                 self.events.put(("override_error", "无法读取或更新 FlClash 数据。程序已尝试恢复 FlClash；如未打开，请手动启动。"))
             except Exception:
-                self.events.put(("override_error", "三路分流设置未完成。程序已尝试恢复 FlClash；请检查版本、订阅和数据权限。"))
+                self.events.put(("override_error", "四路分流设置未完成。程序已尝试恢复 FlClash；请检查版本、订阅和数据权限。"))
             finally:
                 if stopped and not started and exe:
                     try:
@@ -1887,7 +2021,11 @@ class App:
         self.pause_button.set_variant("danger" if self.s.paused else "tonal")
 
     def toggle_pause(self):
-        self.save(paused=not self.s.paused)
+        paused = not self.s.paused
+        if paused:
+            self.cancel.set()
+        if not self.save(paused=paused) and paused:
+            self.invalidate()
 
     def schedule_save(self, *_):
         self.dirty = True
@@ -1938,8 +2076,25 @@ class App:
                 if (old.api, old.secret) != (s.api, s.secret):
                     self.data, self.values, self.current = {}, {}, ""
                     self.live_other_target = ""
+                    self.live_rules = None
+                    self.route_conflicts = {}
+                    self.runtime = {}
+                    self.runtime_next_due = 0
+                    self.monitor_retry_at = 0
+                    self.next_node_sync = 0
+                    self.connection_stale = False
+                    self.route_results.clear()
+                    self.route_next_due.clear()
                     self.group["values"] = ()
                     self.render()
+                elif old.route_bindings != s.route_bindings or old.codex_domains != s.codex_domains or old.domestic_domains != s.domestic_domains:
+                    self.update_live_route_conflicts()
+                for group in tuple(self.route_results):
+                    if group_policy(old, group)["probe_url"] != group_policy(s, group)["probe_url"]:
+                        self.route_results.pop(group)
+                        self.route_next_due[group] = 0
+                if not self.diagnostic_busy and not self.diagnostic_waiting:
+                    self.quick_button.set_text("一键自查")
                 self._refresh_mode_desc()
                 self.update_pause_label()
                 self.tray.update_menu()
@@ -1969,6 +2124,7 @@ class App:
         self.activate_group(self.group.get())
 
     def focus_route(self, slot):
+        self.select_page(0)
         target = self.s.route_bindings.get(slot, ROUTE_SPECS[slot]["default_group"])
         if slot == "other":
             target = self.active_other_target() or target
@@ -1991,7 +2147,6 @@ class App:
     def activate_group(self, target):
         if self.data.get(target, {}).get("type", "").lower() != "selector":
             self.group.set(self.s.group)
-            self._update_agent_pills()
             self.status.set(f"未找到策略组「{target}」，请先在连接与设置页刷新节点")
             return
         saved = dict(self.s.group_regions)
@@ -2010,20 +2165,15 @@ class App:
             group_policies=policies,
         ):
             self.group.set(target)
-            self._update_agent_pills()
             self.mode_seg.set(active_mode(self.s))
             self._refresh_mode_desc()
-            cached = self.route_results.get(target)
-            self.values = dict(cached.values) if cached else {}
-            self.current = cached.current if cached else ""
+            self.sync_focused_node()
             self.render()
-            self.hero_node_var.set(self.current or target)
-            self.hero_delay_var.set(metric(self.values.get(self.current)))
-            self.summary.set(f"{target} · 等待测速")
-            self.display(f"{target} | 正在刷新", "gray")
+            self.summary.set(f"{target} · {'状态待同步' if self.connection_stale else '当前出口已同步'}")
+            self.display(f"正在查看「{target}」", "gray")
+            self.next_node_sync = 0
         else:
             self.group.set(self.s.group)
-            self._update_agent_pills()
 
     def select_mode(self, new_mode=None):
         if new_mode is None:
@@ -2100,6 +2250,7 @@ class App:
 
     def render(self):
         nodes = members(self.data, self.s.group)
+        threshold = settings_for_group(self.s, self.s.group).threshold
         keys = sorted({region(n) for n in nodes})
         is_stable = active_mode(self.s) == "稳住 IP"
         if keys != self.region_keys:
@@ -2145,9 +2296,12 @@ class App:
         for n in shown:
             delay = self.values.get(n)
             label = metric(delay) if delay else ("超时" if n in self.values else "待测")
-            color_key = latency_color(self.values, n, self.s.threshold)
+            color_key = latency_color(self.values, n, threshold)
             is_active = n == self.current
             state = ("当前" if n in pool_set else "当前 · 池外") if is_active else ""
+            if is_active and self.connection_stale:
+                state = "上次节点"
+                is_active = False
             card_items.append((n, region(n), label, color_key, state, is_active))
 
         if self.s.view_mode == "cards":
@@ -2222,7 +2376,13 @@ class App:
             self.manual_node(node)
 
     def manual_node(self, node):
-        if node and node != self.current:
+        if self.override_cancel is not None or self.runtime_busy:
+            self.display("FlClash 正在应用设置，完成后即可切换节点。", "gray")
+            return
+        if node and node in members(self.data, self.s.group):
+            self.display(f"正在切换「{self.s.group}」到 {node}…", "gray")
+            if self.busy and self.last_launch_kind in ("multi", "measure"):
+                self.invalidate()
             self.launch("manual", node)
 
     def _table_context_menu(self, event):
@@ -2236,18 +2396,20 @@ class App:
         finally:
             self.table_menu.grab_release()
 
-    def launch_multi(self, probe_all=True, groups=None):
+    def launch_multi(self, probe_all=True, groups=None, *, allow_switch=True):
         if self.override_cancel is not None:
             return
         if self.busy:
-            self.pending = ("multi_full" if probe_all else "multi", None, self.generation)
+            if not allow_switch and (not self.pending or self.pending[0] != "manual"):
+                self.pending = ("measure", None, self.generation)
             return
-        requested_groups = tuple(groups or ())
-        domestic_due = time.monotonic() >= self.domestic_next_due
+        requested_groups = None if groups is None else tuple(groups)
+        domestic_due = not allow_switch or time.monotonic() >= self.domestic_next_due
         self.busy = True
-        self.last_launch_kind = "multi"
+        self.last_launch_kind = "multi" if allow_switch else "measure"
         s, generation = self.s, self.generation
         token = self.cancel
+        coordinator = self.probe_coordinator if allow_switch else ProbeCoordinator()
 
         def valid():
             return not token.is_set()
@@ -2258,24 +2420,29 @@ class App:
             try:
                 api = Controller(s)
                 data = api.proxies()
-                available = self.managed_group_names(data, s)
-                selected = tuple(group for group in requested_groups if group in available) if requested_groups else available
+                available = self.managed_group_names(data, s, include_unmonitored=not allow_switch)
+                if not allow_switch and route_policy_support(data, "google", s.group)[1]:
+                    available = tuple(dict.fromkeys((*available, s.group)))
+                selected = available if requested_groups is None else tuple(
+                    group for group in requested_groups if group in available
+                )
                 results = check_groups(
                     s, selected, data, valid,
                     lambda message: emit("progress", message),
                     probe_all=probe_all,
-                    coordinator=self.probe_coordinator,
+                    coordinator=coordinator,
                     max_workers=min(4, max(1, len(selected))),
+                    allow_switch=allow_switch,
                 )
                 data, snapshot_error = reconcile_group_snapshot(data, results, api.proxies)
-                if domestic_due and s.domestic_domains:
-                    emit("domestic_result", probe_domains(s.domestic_domains))
                 for group, result in results.items():
                     if result.error:
                         emit("audit", group, result.error, None)
                     elif result.switch:
                         emit("audit", group, result.switch.reason, result.switch)
-                emit("multi_result", data, results, snapshot_error)
+                emit("multi_result", data, results, snapshot_error, allow_switch)
+                if valid() and domestic_due and s.domestic_domains:
+                    emit("domestic_result", probe_domains(api, s.domestic_domains))
             except Exception as exc:
                 error = str(exc)
                 if s.secret:
@@ -2287,19 +2454,19 @@ class App:
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def launch(self, mode="check", node=None):
+    def launch(self, mode, node=None):
         if self.override_cancel is not None:
             return
         if self.busy:
-            if mode != "check" or self.pending is None:
-                self.pending = (mode, node, self.generation)
+            if mode in ("refresh", "sync") and self.pending and self.pending[0] == "manual":
+                return
+            self.pending = (mode, node, self.generation)
             return
         self.busy = True
         self.last_launch_kind = mode
         previous_delays = self.values.copy() if mode == "manual" else {}
         s, generation = self.s, self.generation
         token = self.cancel
-        full = mode == "full" or self.root.state() not in ("withdrawn", "iconic")
 
         def valid():
             return not token.is_set()
@@ -2308,42 +2475,54 @@ class App:
             def emit(kind, *args):
                 self.events.put((kind, generation, *args))
             try:
+                if mode == "auto_bind":
+                    try:
+                        address, secret, source = discover_controller()
+                        data = Controller(replace(s, api=address, secret=secret)).proxies()
+                    except Exception:
+                        emit("auto_bind_failed")
+                    else:
+                        emit("auto_bound", address, secret, source, data, node)
+                    return
                 api = Controller(s)
                 data = api.proxies()
+                if mode == "sync":
+                    emit("node_snapshot", data)
+                    return
                 group = data.get(s.group, {})
                 current = group.get("now", "")
-                values = {}
                 note = ""
                 switch = None
-                if mode == "bind":
-                    emit("bind_result", data)
-                    return
                 if group.get("type", "").lower() != "selector":
                     note = f"策略组「{s.group}」不可用" if s.group else "请选择监控策略组"
                 elif mode == "refresh":
                     note = "连接成功，节点已刷新"
                 elif mode == "manual":
                     if node not in members(data, s.group):
-                        raise ValueError("节点列表已变化")
-                    if not valid() or current == node:
+                        emit("result", data, None, "节点列表已变化，请重新选择。", False)
                         return
-                    old_delay = previous_delays.get(current)
-                    new_delay = previous_delays.get(node)
-                    api.switch(node)
-                    actual = api.proxies()[s.group]["now"]
-                    if actual != node:
-                        raise ValueError("手动切换后策略组回读与目标不符")
-                    switch = SwitchInfo(current, node, old_delay, new_delay, "手动切换")
-                    current = actual
-                else:
-                    current, values, switch = check(api, data, valid, lambda msg: emit("progress", msg), probe_all=full)
+                    if not valid():
+                        return
+                    if current != node:
+                        try:
+                            api.switch(node)
+                        except Exception:
+                            emit("audit", s.group, "未确认手动切换请求", None)
+                        data, confirmed = confirm_manual_selection(api, s.group, node, data)
+                        if confirmed:
+                            switch = SwitchInfo(current, node, previous_delays.get(current),
+                                                previous_delays.get(node), "手动切换")
+                        else:
+                            emit("audit", s.group, "切换后未能确认目标节点", None)
+                            emit("result", data, None, "切换请求已发送，暂未确认，正在重新读取。", False)
+                            return
+                    else:
+                        note = f"FlClash 当前已使用 {node}"
                 if switch:
                     emit("audit", s.group, switch.reason, switch)
                 elif s.group and not group:
                     emit("audit", s.group, note, None)
-                elif current in values and values[current] is None:
-                    emit("audit", s.group, "当前节点复测失败", None)
-                emit("result", data, current, values, switch, note)
+                emit("result", data, switch, note, True)
             except Exception as exc:
                 error = str(exc)
                 if s.secret:
@@ -2361,6 +2540,34 @@ class App:
         self.tray.title = text[:120]
         self.tray.icon = icon_image(color)
 
+    def sync_focused_node(self):
+        result = self.route_results.get(self.s.group)
+        self.current = self.data.get(self.s.group, {}).get("now", "") or ""
+        self.values = dict(result.values) if result and not self.connection_stale else {}
+        delay = self.values.get(self.current)
+        self.hero_node_var.set(self.current or "未选择节点")
+        self.hero_delay_var.set("超时" if self.current in self.values and delay is None else metric(delay))
+
+    def apply_node_snapshot(self, data, results=None, *, quiet=False):
+        old = self.data
+        changed = (self.connection_stale or old.keys() != data.keys() or any(
+            any(item.get(key) != old[name].get(key) for key in ("type", "now", "all"))
+            for name, item in data.items()
+        ))
+        self.data = data
+        self.connection_stale = False
+        self.monitor_retry_at = 0
+        self.next_node_sync = time.monotonic() + (25 if self.root.state() in ("withdrawn", "iconic") else 5)
+        self.route_results = reconcile_group_measurements(data, self.route_results, results or {})
+        if changed or not quiet:
+            self.group["values"] = tuple(
+                name for name, item in data.items() if item.get("type", "").lower() == "selector")
+            self.sync_focused_node()
+            self.render()
+            if self.active_page == 2:
+                self.refresh_route_settings()
+        return changed
+
     def accept(self, event):
         kind, generation, *args = event
         if kind == "audit":
@@ -2371,24 +2578,34 @@ class App:
             if generation == self.generation:
                 self.next_run = (
                     self.earliest_due()
-                    if self.last_launch_kind == "multi"
+                    if self.last_launch_kind in ("multi", "sync")
                     else time.monotonic() + self.s.interval
                 )
             else:
                 self.next_run = 0
+                self.next_node_sync = 0
+            if self.diagnostic_waiting:
+                self.start_diagnostics()
             if self.pending:
                 mode, node, old = self.pending
                 self.pending = None
                 if old == self.generation:
-                    if mode in ("multi", "multi_full"):
-                        self.launch_multi(probe_all=mode == "multi_full")
+                    if mode == "measure":
+                        self.launch_multi(allow_switch=False)
                     else:
                         self.launch(mode, node)
+                elif mode == "auto_bind":
+                    self.quick_button.configure(text="一键自查" if CONFIG.exists() else "一键连接", state="normal")
             return
         if generation != self.generation:
+            if kind in ("auto_bound", "auto_bind_failed"):
+                self.quick_button.configure(text="一键自查" if CONFIG.exists() else "一键连接", state="normal")
             return
         if kind == "error":
-            self.values.clear()
+            self.monitor_retry_at = time.monotonic() + 15
+            self.connection_stale = True
+            self.route_results.clear()
+            self.sync_focused_node()
             self.hero_node_var.set(self.current or "连接失败")
             self.hero_delay_var.set("—")
             self.summary.set(f"{self.s.group or '未选择策略组'} · 控制器未连通")
@@ -2402,42 +2619,23 @@ class App:
             self.domestic_health = dict(args[0])
             self.domestic_next_due = time.monotonic() + 300
             self.update_route_cards()
+        elif kind == "node_snapshot":
+            if self.apply_node_snapshot(args[0], quiet=True):
+                self.rail_state_var.set("策略组已同步")
+                self.summary.set(f"{self.s.group or '未选择策略组'} · 当前出口已同步")
+                self.display(f"{self.s.group or 'FlClash'} · {self.current or '策略组已刷新'}", "#219b67")
         elif kind == "multi_result":
             data, results = args[:2]
             snapshot_error = args[2] if len(args) > 2 else ""
-            self.data = data
-            self.route_results = {
-                group: result for group, result in {**self.route_results, **results}.items()
-                if group in data
-            }
-            if self.active_page == 2:
-                self.refresh_route_settings()
-            self.group["values"] = tuple(
-                k for k, v in data.items() if v.get("type", "").lower() == "selector"
-            )
-            focus = results.get(self.s.group)
-            if focus:
-                self.current = focus.current
-                self.values = dict(focus.values)
-            else:
-                self.current = data.get(self.s.group, {}).get("now", "")
-                self.values = {
-                    name: value for name, value in self.values.items()
-                    if name in data
-                }
+            scheduled = args[3] if len(args) > 3 else True
+            self.apply_node_snapshot(data, results)
             now = time.monotonic()
-            for group, result in results.items():
-                policy = group_policy(self.s, group)
-                delay = policy["interval"] if not result.error else max(15, policy["interval"])
-                self.route_next_due[group] = now + delay
+            if scheduled:
+                for group, result in results.items():
+                    policy = group_policy(self.s, group)
+                    delay = policy["interval"] if not result.error else max(15, policy["interval"])
+                    self.route_next_due[group] = now + delay
             self.next_run = self.earliest_due()
-            self.render()
-            self._update_agent_pills()
-            delay = metric(self.values.get(self.current))
-            if self.current in self.values and self.values[self.current] is None:
-                delay = "超时"
-            self.hero_node_var.set(self.current or "未选择节点")
-            self.hero_delay_var.set(delay)
             failures = [result for result in results.values() if result.error]
             switches = [result.switch for result in results.values() if result.switch]
             state = "已暂停切换" if self.s.paused else "多组监控中"
@@ -2447,8 +2645,10 @@ class App:
                 f"{len(failures)} 个异常" if results else "暂无托管策略组"
             )
             color = "#db4444" if failures else ("#deab22" if snapshot_error else "#219b67")
+            summary = (f"巡检完成 · {len(results)} 组 · {len(switches)} 次切换"
+                       if scheduled else f"仅测速完成 · {len(results)} 组")
             self.display(
-                f"四路巡检完成 · {len(results)} 组 · {len(switches)} 次切换"
+                summary
                 + (f" · {len(failures)} 组异常" if failures else "")
                 + (f" · {snapshot_error}" if snapshot_error else ""),
                 color,
@@ -2459,10 +2659,29 @@ class App:
                     f"{first.old} → {first.new}",
                     "FlClash 已完成独立策略组自动切换",
                 )
+        elif kind == "auto_bind_failed":
+            self.quick_button.configure(text="一键自查" if CONFIG.exists() else "一键连接", state="normal")
+            self.select_page(3)
+            self.show_diagnostics(error_report(
+                "未能自动连接。请确认 FlClash 已启动，或在设置中手动测试控制器。", "settings"))
+        elif kind == "auto_bound":
+            address, secret, source, data, diagnose = args
+            self.quick_button.configure(text="一键自查" if CONFIG.exists() else "一键连接", state="normal")
+            if self.save(api=address, secret=secret):
+                self.fields["api"].set(address)
+                self.fields["secret"].set(secret)
+                if self.form_timer:
+                    self.root.after_cancel(self.form_timer)
+                    self.form_timer = None
+                self.dirty = False
+                self.bind_source = source
+                self.accept(("bind_result", self.generation, data))
+                if diagnose:
+                    self.start_diagnostics()
         elif kind == "bind_result":
             data = args[0]
             setup_dual = len(args) > 1 and args[1]
-            self.data = data
+            self.apply_node_snapshot(data)
             selectors = tuple(k for k, v in data.items() if v.get("type", "").lower() == "selector")
             self.group["values"] = selectors
             source = self.bind_source or "本地 FlClash"
@@ -2516,46 +2735,45 @@ class App:
                     group_modes={**self.s.group_modes, chosen: policy["mode"]},
                     group_policies=policies,
                 )
-            else:
-                self.pending = ("multi_full", None, self.generation)
             self.group.set(chosen)
-            self._update_agent_pills()
             self.mode_seg.set(active_mode(self.s))
             self._refresh_mode_desc()
-            self.current = data.get(chosen, {}).get("now", "")
-            self.hero_node_var.set(self.current or chosen)
+            self.sync_focused_node()
             self.render()
             self.refresh_runtime(manual=False)
             if setup_dual or all(group in selectors for group in dual_groups):
                 self.select_page(0)
                 self.display(
-                    f"已核验三路分流，正在监控「{chosen}」…" if setup_dual else f"已从 {source} 绑定「{chosen}」，正在测速…",
+                    f"已核验四路分流，正在监控「{chosen}」…" if setup_dual else f"已从 {source} 绑定「{chosen}」，正在测速…",
                     "#219b67",
                 )
             else:
                 self.display(
-                    f"已从 {source} 绑定并选中「{chosen}」；如未应用三路规则，请点击「应用三路分流」",
+                    f"已从 {source} 绑定并选中「{chosen}」；如未应用四路规则，请点击「应用四路分流」",
                     "#219b67",
                 )
         elif kind == "result":
-            self.data, self.current, values, switch, note = args
-            if self.active_page == 2:
-                self.refresh_route_settings()
-            self.values = {n: v for n, v in self.values.items() if n in self.data}
-            self.values.update(values)
-            self.group["values"] = tuple(k for k, v in self.data.items() if v.get("type", "").lower() == "selector")
-            self._update_agent_pills()
-            self.render()
-            delay = metric(self.values.get(self.current))
-            if self.current in self.values and self.values[self.current] is None:
-                delay = "超时"
-            self.hero_node_var.set(self.current or "未选择节点")
-            self.hero_delay_var.set(delay)
-            state = "已暂停切换" if self.s.paused else "监控中"
+            data, switch, note, confirmed = args
+            self.apply_node_snapshot(data)
+            if switch and self.last_launch_kind == "manual":
+                policy = group_policy(self.s, self.s.group)
+                if policy["pinned_node"]:
+                    policy["pinned_node"] = self.current
+                    self.save(group_policies={**self.s.group_policies, self.s.group: policy})
+                    self.update_route_cards()
+                    if self.active_page == 2:
+                        self.refresh_route_settings()
+            if not confirmed:
+                self.next_node_sync = time.monotonic() + 0.8
+            delay = self.hero_delay_var.get()
+            state = "待回读" if not confirmed else ("已暂停切换" if self.s.paused else "已同步")
             self.rail_state_var.set(state)
             areas = "、".join(candidate_regions(self.s, self.current)) or "未选择"
             self.summary.set(f"{self.s.group or '未选择策略组'} · {active_mode(self.s)} · {state} · 候选：{areas}")
-            color = latency_color(self.values, self.current, self.s.threshold)
+            color = "#deab22" if not confirmed else latency_color(
+                self.values, self.current, group_policy(self.s, self.s.group)["threshold"])
+            if switch:
+                note = f"已切换「{self.s.group}」到 {self.current} · {delay}"
             self.display(note or f"{self.s.group or '未选择策略组'} · {self.current or '未知节点'} · {delay} | {active_mode(self.s)} · {state}", color)
             if not note:
                 self.tray.title = f"{self.tray.title} | 候选：{areas}"[:120]
@@ -2565,18 +2783,25 @@ class App:
     def tick(self):
         while not self.events.empty():
             event = self.events.get()
-            if event[0] == "override_progress":
+            if event[0] == "diagnostics_done":
+                _, generation, revision, report = event
+                self.diagnostic_busy = False
+                self.quick_button.configure(text="一键自查" if CONFIG.exists() else "一键连接", state="normal")
+                if generation != self.generation or revision != self.runtime_revision:
+                    report = error_report("检测期间配置发生变化，请重新自查。")
+                self.show_diagnostics(report)
+            elif event[0] == "override_progress":
                 self.display(event[1], "gray")
             elif event[0] in ("override_done", "override_error"):
                 self.override_cancel = None
-                self.setup_button.configure(text="应用三路分流")
+                self.setup_button.configure(text="应用四路分流")
                 self.restore_button.configure(state="normal")
                 if event[0] == "override_error":
                     self.display(event[1], "#db4444")
-                    messagebox.showwarning("三路分流设置未完成", event[1], parent=self.root)
+                    messagebox.showwarning("四路分流设置未完成", event[1], parent=self.root)
                 elif event[1] is None:
                     self.display(event[2], "gray")
-                    messagebox.showinfo("FlClash 三路分流", event[2], parent=self.root)
+                    messagebox.showinfo("FlClash 四路分流", event[2], parent=self.root)
                 else:
                     api, secret, data = event[1]
                     self.fields["api"].set(api)
@@ -2584,14 +2809,14 @@ class App:
                     if self.commit_form():
                         self.accept(("bind_result", self.generation, data, True))
                         messagebox.showinfo(
-                            "三路分流配置完成",
-                            "两个专用策略组、国产直连规则和本地端口均已核验。\n\n"
+                            "四路分流配置完成",
+                            "专用策略组、端口和四路分流规则已核验。\n\n"
                             "FlClash 已切换到规则模式。\n"
                             "Antigravity：127.0.0.1:17890\nCodex：127.0.0.1:17891",
                             parent=self.root,
                         )
             elif event[0] == "runtime_loaded":
-                _, generation, revision, manual, data, proxy, other_target, err = event
+                _, generation, revision, manual, data, proxy, rules, err = event
                 self.runtime_loading = False
                 if generation != self.generation or revision != self.runtime_revision:
                     continue
@@ -2600,10 +2825,15 @@ class App:
                     if manual:
                         self.display(f"读取 FlClash 运行状态失败：{err}", "#db4444")
                 else:
-                    previous_target = self.active_other_target()
-                    self.live_other_target = other_target
+                    previous_state = (self.runtime.get("mode"), self.active_other_target(), self.route_conflicts)
+                    if rules is not None or data.get("mode") != "rule":
+                        self.live_rules = rules
+                        self.live_other_target = match_target(rules) if rules is not None else ""
                     self.apply_runtime(data, proxy)
-                    if previous_target != self.active_other_target() and self.busy:
+                    self.update_live_route_conflicts()
+                    if (previous_state != (self.runtime.get("mode"), self.active_other_target(), self.route_conflicts)
+                            and self.busy and self.last_launch_kind == "multi"
+                            and not (self.pending and self.pending[0] == "manual")):
                         self.invalidate()
                     self.update_route_cards()
                     if self.active_page == 2:
@@ -2678,6 +2908,7 @@ class App:
             elif event[1] == "show":
                 self.root.deiconify()
                 self.root.lift()
+                self.next_node_sync = 0
             elif event[1] == "exit":
                 self.exit_app()
                 return
@@ -2685,19 +2916,29 @@ class App:
                 self.toggle_pause()
             elif event[1] == "update":
                 self.check_updates(manual=True)
+            elif event[1] == "diagnostics":
+                self.start_diagnostics()
             else:
-                self.launch_multi(probe_all=True)
-        if self.override_cancel is None and not self.busy:
+                self.launch_multi(allow_switch=False)
+        now = time.monotonic()
+        connected = CONFIG.exists()
+        if (connected and not self.runtime_busy and self.override_cancel is None
+                and now >= self.runtime_next_due and not self.diagnostic_busy):
+            self.refresh_runtime()
+        if (connected and self.override_cancel is None and not self.busy and not self.runtime_busy
+                and not self.diagnostic_busy and now >= self.monitor_retry_at):
             due = self.due_groups()
             domestic_due = (
                 bool(self.s.domestic_domains)
-                and time.monotonic() >= self.domestic_next_due
+                and now >= self.domestic_next_due
             )
             if due or domestic_due:
                 self.launch_multi(probe_all=False, groups=due)
+            elif now >= self.next_node_sync:
+                self.launch("sync")
             self.next_run = self.earliest_due()
         if self.override_cancel is not None:
-            self.countdown.set("三路分流设置中")
+            self.countdown.set("四路分流设置中")
         elif self.runtime_busy:
             self.countdown.set("应用运行配置")
         elif self.runtime_loading:
@@ -2705,7 +2946,7 @@ class App:
         elif self.busy:
             self.countdown.set("巡检中")
         elif not math.isfinite(self.next_run):
-            self.countdown.set("待绑定")
+            self.countdown.set("读取节点状态" if self.data else "待绑定")
         else:
             self.countdown.set(f"下次巡检 {max(0, math.ceil(self.next_run - time.monotonic()))} 秒")
         self.root.after(180, self.tick)

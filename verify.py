@@ -11,10 +11,12 @@ import tempfile
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from urllib.parse import unquote, urlsplit
+from datetime import datetime
 
 import requests
 import yaml
 
+from diagnostics import run_diagnostics, recent_antigravity_issue
 from flclash_setup import (LABEL, LEGACY_LABELS, ROUTES, SCRIPT_NAME, SetupError, change_override,
                            matching_flclash_pids, read_preferences, verify_live)
 from monitor import _github_get, check_github_update, local_proxy_urls
@@ -23,8 +25,9 @@ from monitor import (Controller, Settings, check, discover_controller, is_newer_
                      load_settings, normalize_controller_url, parse_version, parse_yaml_controller, region,
                      GroupCheckResult, ProbeCoordinator, SwitchInfo, check_groups, group_policy,
                      merge_group_currents, normalize_group_policy, reconcile_group_snapshot,
-                     settings_for_group)
-from main import App, ensure_rule_mode, override_script_text, route_group_options, route_policy_support
+                     settings_for_group, confirm_manual_selection, reconcile_group_measurements)
+from main import (App, ensure_rule_mode, override_script_text, route_group_options, route_policy_support,
+                  verify_applied_routes)
 from ui_kit import NodeCardGrid, ToggleSwitch
 
 
@@ -282,6 +285,67 @@ class FailoverTest(unittest.TestCase):
         self.assertEqual(coordinator.delay(api, "node"), 42)
         self.assertEqual(calls, ["node"])
 
+    def test_retry_reprobes_after_timeout(self):
+        coordinator = ProbeCoordinator(ttl=10)
+        api = SimpleNamespace(s=self.settings, delay=Mock(side_effect=[None, 42]))
+        self.assertIsNone(coordinator.delay(api, "node"))
+        self.assertEqual(coordinator.delay(api, "node"), 42)
+        self.assertEqual(coordinator.delay(api, "node"), 42)
+        self.assertEqual(api.delay.call_count, 2)
+
+    def test_manual_measure_cannot_switch_even_if_current_has_failed(self):
+        self.delays[self.current] = [0, 0]
+        data = Controller(self.settings).proxies()
+        results = check_groups(self.settings, ("选择",), data, lambda: True, lambda _: None, allow_switch=False)
+        self.assertEqual(results["选择"].current, self.current)
+        self.assertEqual(results["选择"].values["东京 02"], 30)
+        self.assertEqual(self.probes.count(self.current), 2)
+        self.assertFalse(self.changes)
+        self.assertFalse(self.config_patches)
+
+    def test_manual_selection_rechecks_stale_controller_without_repeating_the_write(self):
+        api = Controller(self.settings)
+        before = api.proxies()
+        api.switch("东京 02")
+        after = api.proxies()
+        reader = Mock()
+        reader.proxies.side_effect = [before, requests.Timeout(), after]
+        data, confirmed = confirm_manual_selection(reader, "选择", "东京 02", before, Mock())
+        self.assertTrue(confirmed)
+        self.assertEqual(data["选择"]["now"], "东京 02")
+        self.assertEqual(self.changes, ["东京 02"])
+        reader.switch.assert_not_called()
+
+    def test_manual_noop_still_emits_live_snapshot(self):
+        app = App.__new__(App)
+        app.s = self.settings
+        app.override_cancel = None
+        app.busy = False
+        app.generation = 0
+        app.cancel = threading.Event()
+        app.values = {}
+        app.events = Mock()
+        self.current = "东京 02"
+        thread_tools = SimpleNamespace(Thread=lambda target, **_: SimpleNamespace(start=target))
+        with patch("main.threading", thread_tools):
+            app.launch("manual", "东京 02")
+        result = app.events.put.call_args_list[0].args[0]
+        self.assertEqual(result[:2], ("result", 0))
+        self.assertEqual(result[2]["选择"]["now"], "东京 02")
+        self.assertFalse(self.changes)
+
+    def test_live_selection_wins_over_cached_probe_current_without_crossing_groups(self):
+        dataset = Controller(self.settings).proxies()
+        dataset["Other"] = {**dataset["选择"]}
+        dataset["选择"]["now"] = "东京 02"
+        first = GroupCheckResult("选择", "JP/01", {"JP/01": 12, "东京 02": 49}, None, "")
+        second = GroupCheckResult("Other", "JP/01", {"JP/01": 76}, None, "")
+        result = reconcile_group_measurements(dataset, {"选择": first, "Other": second}, {})
+        self.assertEqual(result["选择"].current, "东京 02")
+        self.assertEqual(result["选择"].values["东京 02"], 49)
+        self.assertEqual(result["Other"].current, "JP/01")
+        self.assertEqual(result["Other"].values["JP/01"], 76)
+
     def test_passive_group_probes_use_group_endpoint_without_switching(self):
         proxies = Controller(self.settings).proxies()
         passive_groups = {
@@ -422,6 +486,83 @@ class FailoverTest(unittest.TestCase):
                 load_settings(bad)
 
 
+class DiagnosticsTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.log = Path(self.temp.name) / "language_server.log"
+        self.now = datetime(2026, 12, 7, 15, 10)
+        self.settings = Settings(secret="private-test-token", domestic_domains=("deepseek.com",),
+                                 codex_domains=("openai.com",))
+        self.api = Mock()
+        proxy = {"type": "Vless"}
+        select = lambda endpoint: {"type": "Selector", "now": endpoint, "all": [endpoint]}
+        self.api.proxies.return_value = {
+            "Antigravity 出站": select("日本 A"), "Codex 出站": select("日本 B"),
+            "🚀 节点选择": select("日本 C"), "日本 A": proxy, "日本 B": proxy, "日本 C": proxy,
+            "DIRECT": {"type": "Direct"},
+        }
+        self.api.configs.return_value = {"mode": "rule", "tun": {"enable": True}, "mixed-port": 7890}
+        self.api.rules.return_value = [
+            {"type": "DomainSuffix", "payload": "deepseek.com", "proxy": "DIRECT"},
+            {"type": "GeoSite", "payload": "google", "proxy": "Antigravity 出站"},
+            {"type": "DomainSuffix", "payload": "openai.com", "proxy": "Codex 出站"},
+            {"type": "Match", "proxy": "🚀 节点选择"},
+        ]
+        self.api.delay.return_value = 80
+
+    def report(self):
+        return run_diagnostics(self.settings, controller=lambda _: self.api, log_path=self.log,
+                               port_open=lambda _: True, windows_proxy=lambda: {"enabled": False}, now=self.now)
+
+    def test_diagnostics_pass_without_changing_settings_or_nodes(self):
+        report = self.report()
+        self.assertFalse(report.action)
+        self.assertIn("未发现异常", report.headline)
+        self.assertIn("模型回复请在 Antigravity", report.summary())
+        self.api.delay.assert_any_call("日本 A", url="https://daily-cloudcode-pa.googleapis.com/",
+                                      timeout_ms=4000, expected="404")
+        self.api.delay.assert_any_call("DIRECT", url="https://deepseek.com/",
+                                      timeout_ms=4000, expected="200-499")
+        self.assertTrue(all(call[0] in {"proxies", "configs", "rules", "delay"}
+                            for call in self.api.mock_calls))
+
+    def test_mixed_match_and_recent_region_errors_are_actionable(self):
+        self.log.write_text("W1207 15:09:01 Detected location: CN private-test-token\n", encoding="utf-8")
+        self.api.rules.return_value.insert(3, {"type": "MATCH", "proxy": "DIRECT"})
+        report = self.report()
+        self.assertEqual(report.action, "settings")
+        self.assertEqual(report.ordered_findings[0].title, "其他流量规则")
+        self.assertIn("当前 MATCH 指向「DIRECT」", report.summary())
+        self.assertIn("Google 判定地区为 CN", report.summary())
+        self.assertNotIn(self.settings.secret, report.summary())
+        self.assertEqual(recent_antigravity_issue(self.log, self.now.replace(hour=16)), "")
+
+    def test_auth_failure_with_no_further_reads(self):
+        self.api.proxies.side_effect = ValueError("控制器返回 HTTP 401")
+        report = self.report()
+        self.assertEqual(report.action, "bind")
+        self.assertIn("拒绝认证", report.summary())
+        self.api.configs.assert_not_called()
+        self.api.delay.assert_not_called()
+
+    def test_global_mode_and_broken_service_probe_are_distinct(self):
+        self.api.configs.return_value["mode"] = "global"
+        self.api.delay.side_effect = lambda name, **opts: None if opts["expected"] == "404" else 32
+        report = self.report()
+        self.assertIn("四路规则需要规则模式", report.summary())
+        status = {item.title: item.level for item in report.findings}
+        self.assertEqual(status["Google 通用连通"], "ok")
+        self.assertEqual(status["Antigravity 服务入口"], "warning")
+        self.api.rules.assert_not_called()
+
+    def test_apply_verifies_running_rules_instead_of_only_listener_ports(self):
+        verify_applied_routes(self.api, self.settings)
+        self.api.rules.return_value[-1]["proxy"] = "DIRECT"
+        with self.assertRaisesRegex(SetupError, "其他流量规则未通过核验"):
+            verify_applied_routes(self.api, self.settings)
+
+
 class OverrideTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -492,11 +633,7 @@ class OverrideTest(unittest.TestCase):
         with closing(sqlite3.connect(self.db)) as db, db:
             db.execute("UPDATE scripts SET label=? WHERE id=?", (LEGACY_LABELS[0], script_id))
 
-        updated_source = self.source.replace(
-            "// FlClash 三路分流覆写。监听器仅接受本机连接。",
-            "// FlClash 三路分流覆写。监听器仅接受本机连接。\n// 更新版本标记",
-            1,
-        )
+        updated_source = self.source + "\n// 更新版本标记\n"
         change_override(self.root, updated_source)
         second = managed.read_text(encoding="utf-8")
         self.assertNotEqual(second, first)
@@ -828,6 +965,13 @@ class OtherRouteTest(unittest.TestCase):
 
 
 class WindowLayoutTest(unittest.TestCase):
+    def test_click_uses_displayed_grid_items_during_a_deferred_redraw(self):
+        switch = Mock()
+        grid = SimpleNamespace(_drawn_items=(("已绘制",),), _items=[("待重绘",)],
+                               _index_at=lambda _: 0, _on_switch=switch)
+        NodeCardGrid._on_double(grid, Mock())
+        switch.assert_called_once_with("已绘制")
+
     def test_root_layout_uses_native_pack_without_windows_message_hook(self):
         main_source = (Path(__file__).resolve().parent / "main.py").read_text(encoding="utf-8")
         ui_source = (Path(__file__).resolve().parent / "ui_kit.py").read_text(encoding="utf-8")

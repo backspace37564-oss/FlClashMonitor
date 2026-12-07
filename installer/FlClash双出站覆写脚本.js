@@ -1,4 +1,4 @@
-// FlClash 三路分流覆写。监听器仅接受本机连接。
+// FlClash 四路分流覆写。监听器仅接受本机连接。
 const googleTarget = /* MONITOR_GOOGLE_TARGET */"Antigravity 出站"/* MONITOR_GOOGLE_TARGET_END */;
 const codexTarget = /* MONITOR_CODEX_TARGET */"Codex 出站"/* MONITOR_CODEX_TARGET_END */;
 const otherTarget = /* MONITOR_OTHER_TARGET */"🚀 节点选择"/* MONITOR_OTHER_TARGET_END */;
@@ -78,8 +78,7 @@ function main(config) {
     (rule) => !loopback.includes(rule) && !managedRules.includes(rule) &&
       !/^DOMAIN-KEYWORD,google,/i.test(String(rule))
   );
-  let fallback = existingRules.length - 1;
-  while (fallback >= 0 && !String(existingRules[fallback]).startsWith("MATCH,")) fallback--;
+  const fallback = existingRules.findIndex((rule) => /^MATCH,/i.test(String(rule)));
   if (fallback >= 0) existingRules[fallback] = `MATCH,${otherTarget}`;
   else existingRules.push(`MATCH,${otherTarget}`);
   config.rules = [

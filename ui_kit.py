@@ -938,6 +938,8 @@ class NodeCardGrid(tk.Frame):
         self._on_switch = on_switch
         self._on_copy = on_copy
         self._items = []
+        self._drawn_items = ()
+        self._drawn_geometry = None
         self._hover = -1
         self._cols = 3
         self._menu_node = None
@@ -1026,7 +1028,7 @@ class NodeCardGrid(tk.Frame):
         index = self._index_at(event)
         if index is None:
             return
-        self._menu_node = self._items[index][0]
+        self._menu_node = self._drawn_items[index][0]
         p = self._palette
         self._menu.configure(
             bg=p["card"], fg=p["text"],
@@ -1077,9 +1079,9 @@ class NodeCardGrid(tk.Frame):
         return width, height, margin, gap, card_w, card_h, stride, cols, rows, total_h
 
     def _index_at(self, event):
-        if not self._items:
+        if not self._drawn_items:
             return None
-        width, height, margin, gap, card_w, card_h, stride, cols, rows, total_h = self._geometry()
+        width, height, margin, gap, card_w, card_h, stride, cols, rows, total_h = self._drawn_geometry
         x = self.canvas.canvasx(event.x)
         y = self.canvas.canvasy(event.y)
         if x < margin or y < margin:
@@ -1093,7 +1095,7 @@ class NodeCardGrid(tk.Frame):
         if x > cell_x + card_w or y > cell_y + card_h:
             return None
         index = row * cols + col
-        return index if index < len(self._items) else None
+        return index if index < len(self._drawn_items) else None
 
     def _on_motion(self, event):
         self._activate_wheel()
@@ -1112,7 +1114,7 @@ class NodeCardGrid(tk.Frame):
     def _on_double(self, event):
         index = self._index_at(event)
         if index is not None and self._on_switch:
-            self._on_switch(self._items[index][0])
+            self._on_switch(self._drawn_items[index][0])
 
     def _on_context(self, event):
         self._show_menu(event)
@@ -1123,12 +1125,14 @@ class NodeCardGrid(tk.Frame):
             return
         p = self._palette
         self.canvas.delete("all")
-        width, height, margin, gap, card_w, card_h, stride, cols, rows, total_h = self._geometry()
+        self._drawn_items = tuple(self._items)
+        self._drawn_geometry = self._geometry()
+        width, height, margin, gap, card_w, card_h, stride, cols, rows, total_h = self._drawn_geometry
         self.canvas.configure(scrollregion=(0, 0, width, max(height, total_h)))
         if not self._items:
             self.canvas.create_text(
                 width / 2, 48,
-                text="暂无匹配节点，请调整筛选条件或点击「立即测速」刷新",
+                text="暂无匹配节点，请调整筛选条件或点击「仅测速」刷新",
                 fill=p["muted"], font=FONT, anchor="n",
             )
             return
