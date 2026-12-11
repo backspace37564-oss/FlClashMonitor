@@ -6,7 +6,26 @@ const domesticDomains = /* MONITOR_DOMESTIC_START */[
   "deepseek.com",
   "kimi.com",
   "moonshot.cn",
-  "bigmodel.cn"
+  "bigmodel.cn",
+  "zhipuai.cn",
+  "chatglm.cn",
+  "dashscope.aliyuncs.com",
+  "modelscope.cn",
+  "qianfan.baidubce.com",
+  "aip.baidubce.com",
+  "doubao.com",
+  "ark.cn-beijing.volces.com",
+  "hunyuan.tencentcloudapi.com",
+  "minimax.chat",
+  "minimaxi.com",
+  "stepfun.com",
+  "xf-yun.com",
+  "siliconflow.cn",
+  "baichuan-ai.com",
+  "lingyiwanwu.com",
+  "sensenova.cn",
+  "modelbest.cn",
+  "infini-ai.com"
 ]/* MONITOR_DOMESTIC_END */;
 const codexDomains = /* MONITOR_CODEX_START */[
   "chatgpt.com",
@@ -14,6 +33,7 @@ const codexDomains = /* MONITOR_CODEX_START */[
   "oaistatic.com",
   "oaiusercontent.com"
 ]/* MONITOR_CODEX_END */;
+const legacyManagedRules = /* MONITOR_LEGACY_RULES_START */[]/* MONITOR_LEGACY_RULES_END */;
 
 function main(config) {
   const routes = [
@@ -49,7 +69,7 @@ function main(config) {
     ...routes.map(({ group, ...listener }) => listener),
   ];
   config["find-process-mode"] = "strict";
-  const domesticRules = domesticDomains.map((domain) => `DOMAIN-SUFFIX,${domain},DIRECT`);
+  const domesticRules = [...new Set(domesticDomains)].map((domain) => `DOMAIN-SUFFIX,${domain},DIRECT`);
   const namedCodexRules = codexDomains.map((domain) => `DOMAIN-SUFFIX,${domain},${codexTarget}`);
   const codexSubRules = [
     ...domesticRules,
@@ -59,7 +79,16 @@ function main(config) {
   ];
   const subRules = config["sub-rules"] && typeof config["sub-rules"] === "object"
     ? config["sub-rules"] : {};
+  const domesticStateKey = "monitor-domestic-routing";
+  const previousManagedRules = [...new Set([
+    ...legacyManagedRules,
+    ...(Array.isArray(subRules[domesticStateKey])
+      ? subRules[domesticStateKey].filter((rule) => !/^MATCH,/i.test(String(rule)))
+      : []),
+  ])];
   subRules["codex-routing"] = codexSubRules;
+  // Keep the last owned list in an unused sub-rule so removed domains can be
+  // cleaned on the next run without introducing non-Mihomo config keys.
   config["sub-rules"] = subRules;
   const managedRules = [
     ...domesticRules,
@@ -69,6 +98,7 @@ function main(config) {
     `PROCESS-NAME,cc-switch.exe,${codexTarget}`,
     `PROCESS-NAME,codex.exe,${codexTarget}`,
   ];
+  subRules[domesticStateKey] = [...managedRules, "MATCH,DIRECT"];
   const loopback = [
     "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
     "IP-CIDR6,::1/128,DIRECT,no-resolve",
@@ -76,7 +106,7 @@ function main(config) {
   ];
   const existingRules = (config.rules || []).filter(
     (rule) => !loopback.includes(rule) && !managedRules.includes(rule) &&
-      !/^DOMAIN-KEYWORD,google,/i.test(String(rule))
+      !previousManagedRules.includes(rule)
   );
   const fallback = existingRules.findIndex((rule) => /^MATCH,/i.test(String(rule)));
   if (fallback >= 0) existingRules[fallback] = `MATCH,${otherTarget}`;

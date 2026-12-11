@@ -4,7 +4,7 @@
 #define MyAppName "FlClash 节点监控"
 #define MyAppExeName "FlClashMonitor.exe"
 #ifndef MyAppVersion
-#define MyAppVersion "1.8.1"
+#define MyAppVersion "2.0.0"
 #endif
 #define MyAppPublisher "FlClashMonitor"
 #ifndef MyAppSourceDir

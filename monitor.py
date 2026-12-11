@@ -14,7 +14,7 @@ from urllib.parse import quote, urlsplit
 import requests
 
 
-APP_VERSION = "1.8.1"
+APP_VERSION = "2.0.0"
 DEFAULT_UPDATE_REPO = "backspace37564-oss/FlClashMonitor"
 CORE_MODES = ("rule", "global", "direct")
 CORE_MODE_LABELS = {"rule": "规则", "global": "全局", "direct": "直连"}
@@ -51,6 +51,31 @@ DEFAULT_DOMESTIC_DOMAINS = (
     "kimi.com",
     "moonshot.cn",
     "bigmodel.cn",
+    "zhipuai.cn",
+    "chatglm.cn",
+    "dashscope.aliyuncs.com",
+    "modelscope.cn",
+    "qianfan.baidubce.com",
+    "aip.baidubce.com",
+    "doubao.com",
+    "ark.cn-beijing.volces.com",
+    "hunyuan.tencentcloudapi.com",
+    "minimax.chat",
+    "minimaxi.com",
+    "stepfun.com",
+    "xf-yun.com",
+    "siliconflow.cn",
+    "baichuan-ai.com",
+    "lingyiwanwu.com",
+    "sensenova.cn",
+    "modelbest.cn",
+    "infini-ai.com",
+)
+DOMESTIC_DEFAULTS_VERSION = 2
+LEGACY_DEFAULT_DOMESTIC_DOMAINS = ("deepseek.com", "kimi.com", "moonshot.cn", "bigmodel.cn")
+DOMESTIC_HEALTH_DOMAINS = (
+    "deepseek.com", "kimi.com", "bigmodel.cn", "dashscope.aliyuncs.com",
+    "ark.cn-beijing.volces.com", "minimaxi.com", "stepfun.com", "xf-yun.com",
 )
 DEFAULT_CODEX_DOMAINS = (
     "chatgpt.com",
@@ -80,9 +105,14 @@ class Settings:
     theme_mode: str = "system"
     view_mode: str = "cards"
     hide_timeout: bool = False
+    reduce_motion: bool = False
     route_bindings: dict = field(default_factory=lambda: dict(DEFAULT_ROUTE_BINDINGS))
     group_policies: dict = field(default_factory=dict)
     domestic_domains: tuple = DEFAULT_DOMESTIC_DOMAINS
+    applied_domestic_domains: tuple = ()
+    domestic_rules_verified: bool = False
+    domestic_domain_exclusions: tuple = ()
+    domestic_defaults_version: int = DOMESTIC_DEFAULTS_VERSION
     codex_domains: tuple = DEFAULT_CODEX_DOMAINS
 
 
@@ -108,13 +138,21 @@ def validated(s):
         raise ValueError("节点视图仅支持 cards 或 table")
     if type(s.hide_timeout) is not bool:
         raise ValueError("隐藏超时开关需为布尔值")
+    if type(s.reduce_motion) is not bool:
+        raise ValueError("减少动态效果开关需为布尔值")
+    if type(s.domestic_rules_verified) is not bool:
+        raise ValueError("国产规则核验状态需为布尔值")
     if not isinstance(s.route_bindings, dict):
         raise ValueError("路由绑定配置需为 JSON 对象")
     for slot in ROUTE_ORDER:
         target = s.route_bindings.get(slot, "")
         if not isinstance(target, str) or not target.strip():
             raise ValueError(f"路由 {slot} 必须绑定一个策略组或 DIRECT")
-    for domains, label in ((s.domestic_domains, "国产域名"), (s.codex_domains, "Codex 域名")):
+    if type(s.domestic_defaults_version) is not int:
+        raise ValueError("国产域名清单版本需为整数")
+    for domains, label in ((s.domestic_domains, "国产域名"),
+                           (s.domestic_domain_exclusions, "国产域名排除项"),
+                           (s.codex_domains, "Codex 域名")):
         if not isinstance(domains, tuple):
             raise ValueError(f"{label}配置需为列表")
         for domain in domains:
@@ -131,8 +169,33 @@ def load_settings(raw):
         raise ValueError("配置需为 JSON 对象")
     known = {f.name: raw[f.name] for f in fields(Settings) if f.name in raw}
     known["regions"] = tuple(known.get("regions", ()))
-    known["domestic_domains"] = tuple(known.get("domestic_domains", DEFAULT_DOMESTIC_DOMAINS))
+    def domain_list(key, default=()):
+        value = known.get(key, default)
+        if not isinstance(value, (list, tuple)):
+            raise ValueError(f"{key} 配置需为列表")
+        return tuple(dict.fromkeys(
+            str(domain).strip().lower() for domain in value if str(domain).strip()
+        ))
+
+    known["domestic_domains"] = domain_list("domestic_domains", DEFAULT_DOMESTIC_DOMAINS)
+    known["applied_domestic_domains"] = domain_list("applied_domestic_domains")
+    known["domestic_domain_exclusions"] = domain_list("domestic_domain_exclusions")
     known["codex_domains"] = tuple(known.get("codex_domains", DEFAULT_CODEX_DOMAINS))
+    known["codex_domains"] = domain_list("codex_domains", DEFAULT_CODEX_DOMAINS)
+    version = known.get("domestic_defaults_version", 0)
+    if type(version) is not int:
+        version = 0
+    if version < DOMESTIC_DEFAULTS_VERSION:
+        excluded = set(known["domestic_domain_exclusions"])
+        known["domestic_domains"] = tuple(dict.fromkeys(
+            (*known["domestic_domains"],
+             *(domain for domain in DEFAULT_DOMESTIC_DOMAINS
+               if domain not in LEGACY_DEFAULT_DOMESTIC_DOMAINS and domain not in excluded))
+        ))
+        known["domestic_domain_exclusions"] = tuple(
+            domain for domain in DEFAULT_DOMESTIC_DOMAINS if domain not in known["domestic_domains"]
+        )
+    known["domestic_defaults_version"] = DOMESTIC_DEFAULTS_VERSION
     bindings = dict(DEFAULT_ROUTE_BINDINGS)
     bindings.update(known.get("route_bindings") or {})
     for slot, target in tuple(bindings.items()):

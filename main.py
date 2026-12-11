@@ -22,7 +22,7 @@ from tkinter import ttk, messagebox, filedialog
 
 import pystray
 from PIL import ImageTk
-from diagnostics import LEVELS, error_report, match_target, route_rule_findings, run_diagnostics
+from diagnostics import LEVELS, error_report, explicit_domain_target, match_target, route_rule_findings, run_diagnostics
 from flclash_setup import (
     ROUTES, SCRIPT_NAME, SetupError, change_override, check_current_profile, find_executable, find_root,
     offline_lock, start_flclash, stop_flclash, wait_verify,
@@ -30,6 +30,7 @@ from flclash_setup import (
 from monitor import (
     APP_VERSION, AUTO_GROUP_TYPES, CORE_MODE_LABELS, CORE_MODES, MODES, ROUTE_ORDER, ROUTE_SPECS,
     DEFAULT_DOMESTIC_DOMAINS, DEFAULT_CODEX_DOMAINS, ProbeCoordinator, Settings,
+    DOMESTIC_DEFAULTS_VERSION, DOMESTIC_HEALTH_DOMAINS,
     SwitchInfo, active_mode, candidate_regions, check_github_update, check_groups,
     Controller, detect_system_theme, discover_controller, download_update, effective_group_chain, group_policy,
     confirm_manual_selection, load_settings, members, normalize_group_policy, probe_domains,
@@ -40,6 +41,7 @@ from ui_kit import (
     CardFrame, FONT, FONT_BOLD, FONT_FAMILY, FONT_HERO, FONT_METRIC, FONT_SM, FONT_TITLE,
     FilterChip, NavRailItem, NodeCardGrid, PillButton, RouteStatusCard, ScrollArea, SegmentedControl,
     THEMES, ToggleSwitch, apply_win_titlebar, configure_ttk_style, render_app_icon,
+    system_animations_enabled,
 )
 
 
@@ -80,6 +82,12 @@ def override_script_text(settings=None):
     )
 
 
+def parse_domain_text(value):
+    return tuple(dict.fromkeys(
+        item.strip().lower() for item in re.split(r"[,;\s]+", value) if item.strip()
+    ))
+
+
 def ensure_rule_mode(controller):
     """四路分流依赖 Mihomo 规则模式；应用后自动核对并切换。"""
     runtime = controller.configs()
@@ -90,7 +98,7 @@ def ensure_rule_mode(controller):
 
 def verify_applied_routes(controller, settings):
     ensure_rule_mode(controller)
-    findings = route_rule_findings(settings, controller.rules())
+    findings = route_rule_findings(replace(settings, domestic_rules_verified=True), controller.rules())
     unconfigured = {slot for slot, domains in (("codex", settings.codex_domains),
                                                ("domestic", settings.domestic_domains)) if not domains}
     for slot, result in findings.items():
@@ -208,8 +216,13 @@ class App:
         self.region_chips = {}
         self.region_keys = []
         self.form_timer = None
+        self.group_timing_vars = {}
+        self._loading_group_timing = False
+        self._loading_domains = False
         self.bind_source = ""
         self.override_cancel = None
+        self.pending_applied_domestic_domains = None
+        self.pending_domestic_rules_verified = False
         self.updating = False
         self.runtime = {}
         self.live_other_target = ""
@@ -511,11 +524,11 @@ class App:
         self.group.pack(side="left", fill="x", expand=True, padx=(6, 0))
         self.group.bind("<<ComboboxSelected>>", self.select_group)
 
-        # Row 2: 切换模式（SegmentedControl）
+        # Row 2: 选点策略（SegmentedControl）
         row2 = tk.Frame(cb, bd=0)
         row2.pack(fill="x", pady=(0, 8))
         self._card_frames.append(row2)
-        lbl_m = tk.Label(row2, text="切换模式", font=FONT_BOLD, width=10, anchor="w")
+        lbl_m = tk.Label(row2, text="选点策略", font=FONT_BOLD, width=10, anchor="w")
         lbl_m.pack(side="left")
         self._text_labels.append(lbl_m)
         self.mode_seg = SegmentedControl(
@@ -533,6 +546,39 @@ class App:
         self.mode_desc_lbl.pack(side="left", padx=(12, 0), fill="x", expand=True)
         self._muted_labels.append(self.mode_desc_lbl)
         self._refresh_mode_desc()
+
+        timing_row = tk.Frame(cb, bd=0)
+        timing_row.pack(fill="x", pady=(0, 5))
+        self._card_frames.append(timing_row)
+        timing_label = tk.Label(timing_row, text="当前组巡检", font=FONT_BOLD, width=10, anchor="w")
+        timing_label.pack(side="left")
+        self._text_labels.append(timing_label)
+        for key, label, width in (
+            ("interval", "间隔(秒)", 6),
+            ("threshold", "阈值(ms)", 7),
+            ("speed_delta", "防抖(ms)", 6),
+        ):
+            label_widget = tk.Label(timing_row, text=label, font=FONT_SM)
+            label_widget.pack(side="left", padx=(5, 3))
+            self._text_labels.append(label_widget)
+            var = tk.StringVar()
+            self.group_timing_vars[key] = var
+            entry = ttk.Entry(timing_row, textvariable=var, width=width)
+            entry.pack(side="left")
+            entry.bind("<Return>", lambda _event: self.save_group_timing())
+            entry.bind("<FocusOut>", lambda _event: self.save_group_timing(quiet=True))
+            var.trace_add("write", self._group_timing_changed)
+        self.group_timing_button = PillButton(
+            timing_row, text="保存", command=self.save_group_timing,
+            variant="tonal", padx=10, pady=4,
+        )
+        self.group_timing_button.pack(side="left", padx=(8, 0))
+        self._themed_widgets.append(self.group_timing_button)
+        self.group_timing_state = tk.StringVar()
+        timing_state = tk.Label(cb, textvariable=self.group_timing_state, font=(FONT_FAMILY, 8), anchor="w")
+        timing_state.pack(fill="x", pady=(0, 5))
+        self._muted_labels.append(timing_state)
+        self._refresh_group_timing()
 
         # Row 3: 候选国家 / 地区 FilterChips
         row3_head = tk.Frame(cb, bd=0)
@@ -721,8 +767,6 @@ class App:
 
         labels = [
             ("api", "控制器地址"), ("secret", "Secret"), ("url", "测速 URL"),
-            ("interval", "巡检间隔（秒）"), ("threshold", "超时阈值（毫秒）"),
-            ("speed_delta", "速度优先防抖差值（毫秒）"),
         ]
         for row, (key, label) in enumerate(labels):
             lbl = tk.Label(form, text=label, font=FONT_SM, anchor="w")
@@ -852,7 +896,7 @@ class App:
 
             auto_var = tk.BooleanVar(value=False)
             self.route_auto_vars[slot] = auto_var
-            auto_label = tk.Label(row, text="自动切换", font=FONT_SM)
+            auto_label = tk.Label(row, text="自动执行", font=FONT_SM)
             auto_label.pack(side="left", padx=(0, 0))
             self._text_labels.append(auto_label)
             auto_switch = ToggleSwitch(
@@ -872,6 +916,7 @@ class App:
             self._themed_widgets.append(lock_btn)
 
         self.other_route_hint = tk.StringVar()
+        self.other_route_hint.set("选点策略决定怎么选；自动执行决定是否真的替你切节点。关闭后仅监控测速。")
         route_hint = tk.Label(
             manage_card.body, textvariable=self.other_route_hint,
             font=(FONT_FAMILY, 8), anchor="w", justify="left",
@@ -909,12 +954,31 @@ class App:
             row=1, column=1, columnspan=3, sticky="ew", pady=4
         )
         domain_form.columnconfigure(1, weight=1)
-        save_domains = PillButton(
-            manage_card.body, text="保存分流规则", command=self.save_route_domains,
+        self.domain_status_var = tk.StringVar()
+        domain_status = tk.Label(
+            manage_card.body, textvariable=self.domain_status_var,
+            font=(FONT_FAMILY, 8), anchor="w", justify="left",
+        )
+        domain_status.pack(fill="x", pady=(6, 0))
+        self._muted_labels.append(domain_status)
+        self.domestic_domains_var.trace_add("write", lambda *_: self.update_domain_status())
+        self.codex_domains_var.trace_add("write", lambda *_: self.update_domain_status())
+        domain_buttons = tk.Frame(manage_card.body, bd=0)
+        domain_buttons.pack(fill="x", pady=(7, 0))
+        self._card_frames.append(domain_buttons)
+        restore_domains = PillButton(
+            domain_buttons, text="恢复国产推荐", command=self.restore_recommended_domains,
+            variant="tonal", padx=12, pady=5,
+        )
+        restore_domains.pack(side="left")
+        self._themed_widgets.append(restore_domains)
+        self.save_domains_button = PillButton(
+            domain_buttons, text="保存分流域名", command=self.save_route_domains,
             variant="primary", padx=12, pady=5,
         )
-        save_domains.pack(anchor="e", pady=(7, 0))
-        self._themed_widgets.append(save_domains)
+        self.save_domains_button.pack(side="right")
+        self._themed_widgets.append(self.save_domains_button)
+        self.update_domain_status()
 
         # 卡片：四路分流自动配置
         c2 = CardFrame(host, padx=16, pady=14)
@@ -980,6 +1044,11 @@ class App:
         self.notify = tk.BooleanVar(value=self.s.notify)
         self._add_switch_row(pref_rows, "自动切换节点时发送系统通知", self.notify,
                              lambda: self.save(notify=self.notify.get()))
+        self.reduce_motion = tk.BooleanVar(value=self.s.reduce_motion)
+        self._add_switch_row(
+            pref_rows, "减少动态效果（同时遵循 Windows 动画设置）",
+            self.reduce_motion, self.set_reduce_motion,
+        )
         try:
             enabled = startup_enabled()
         except OSError:
@@ -1184,6 +1253,22 @@ class App:
     def set_theme(self, theme_name):
         self.set_theme_mode(theme_name)
 
+    def set_reduce_motion(self):
+        enabled = bool(self.reduce_motion.get())
+        if self.save(reduce_motion=enabled):
+            self._apply_animation_preferences()
+            self.display(
+                "已减少界面动画，状态颜色与文字反馈保留。" if enabled
+                else "已启用轻量交互动画；Windows 关闭动画时仍会跳过。", "#219b67",
+            )
+
+    def _apply_animation_preferences(self):
+        enabled = system_animations_enabled() and not self.s.reduce_motion
+        for widget in (*self.nav_items, *self._themed_widgets):
+            setter = getattr(widget, "set_animation_enabled", None)
+            if setter:
+                setter(enabled)
+
     def apply_theme(self, theme_name):
         self.effective_theme = theme_name
         p = configure_ttk_style(self.root, theme_name)
@@ -1253,6 +1338,7 @@ class App:
             activeforeground=p["on_primary_container"],
         )
         self._apply_status_colors(self.last_status_color)
+        self._apply_animation_preferences()
         self.render()
         self._refresh_log_table()
 
@@ -1493,6 +1579,7 @@ class App:
                 live_target = self.active_other_target()
                 if live_target and live_target != target:
                     hint = f"实际出口为「{live_target}」。选回该组即可调整当前出口的托管。"
+                hint = "选点策略管怎么选，自动执行管是否切换。" + hint
                 if self.other_route_hint.get() != hint:
                     self.other_route_hint.set(hint)
 
@@ -1569,6 +1656,12 @@ class App:
             self.route_next_due[group] = 0
             self.next_run = self.earliest_due()
             self.render()
+            enabled = policy[key]
+            if key == "monitor_enabled":
+                feedback = "已开启监控，将按该组巡检间隔测速。" if enabled else "已关闭监控与自动执行，不再定时测速或切换。"
+            else:
+                feedback = "已允许按选点策略自动切节点。" if enabled else "已关闭自动执行，只保留监控测速。"
+            self.display(f"{group} · {feedback}", "#219b67")
         self.refresh_route_settings()
 
     def toggle_route_node_lock(self, slot):
@@ -1592,17 +1685,56 @@ class App:
             )
 
     def save_route_domains(self):
-        def parse(value):
-            return tuple(dict.fromkeys(
-                item.strip().lower()
-                for item in re.split(r"[,;\s]+", value)
-                if item.strip()
-            ))
-        domestic = parse(self.domestic_domains_var.get())
-        codex = parse(self.codex_domains_var.get())
-        if self.save(domestic_domains=domestic, codex_domains=codex):
+        domestic = parse_domain_text(self.domestic_domains_var.get())
+        codex = parse_domain_text(self.codex_domains_var.get())
+        exclusions = tuple(domain for domain in DEFAULT_DOMESTIC_DOMAINS if domain not in domestic)
+        if self.save(
+            domestic_domains=domestic,
+            domestic_domain_exclusions=exclusions,
+            domestic_defaults_version=DOMESTIC_DEFAULTS_VERSION,
+            domestic_rules_verified=False,
+            codex_domains=codex,
+        ):
             self.domestic_next_due = 0
-            self.display("分流域名已保存；重新应用覆写后生效。", "#219b67")
+            self.update_domain_status()
+            self.display(
+                f"已保存 {len(domestic)} 个国产直连域名和 {len(codex)} 个 Codex 国际域名；"
+                "重新应用覆写并回读后生效。", "#219b67",
+            )
+            return True
+        self.update_domain_status()
+        return False
+
+    def restore_recommended_domains(self):
+        self._loading_domains = True
+        try:
+            self.domestic_domains_var.set(", ".join(DEFAULT_DOMESTIC_DOMAINS))
+        finally:
+            self._loading_domains = False
+        self.update_domain_status()
+        self.display("已填入国产模型推荐域名，点击“保存分流域名”后才会写入配置。", "#deab22")
+
+    def update_domain_status(self):
+        if not hasattr(self, "domain_status_var"):
+            return
+        domestic = parse_domain_text(self.domestic_domains_var.get())
+        codex = parse_domain_text(self.codex_domains_var.get())
+        if domestic != self.s.domestic_domains or codex != self.s.codex_domains:
+            text = f"待保存 · 当前输入 {len(domestic)} 个国产域名；保存不会自动重启 FlClash"
+        elif self.live_rules is not None and self.runtime.get("mode") == "rule":
+            findings = route_rule_findings(self.s, self.live_rules)
+            stale = set(self.s.applied_domestic_domains) - set(domestic)
+            stale_remaining = any(
+                explicit_domain_target(self.live_rules, domain) == "DIRECT" for domain in stale
+            )
+            if findings["domestic"].level != "ok" or findings["codex"].level != "ok" or stale_remaining:
+                text = "已保存 · 回读发现缺失、冲突或旧 DIRECT 规则残留，请重新应用覆写"
+            else:
+                text = f"已回读确认 · {len(domestic)} 个国产域名固定 DIRECT，Codex 国际规则一致"
+        else:
+            text = "已保存 · 待应用覆写或回读确认；不会把其他国内网站全部直连"
+        if self.domain_status_var.get() != text:
+            self.domain_status_var.set(text)
 
     def active_other_target(self):
         return self.live_other_target if self.runtime.get("mode") == "rule" else ""
@@ -1614,6 +1746,7 @@ class App:
             findings = route_rule_findings(self.s, self.live_rules)
             self.route_conflicts = {slot: finding for slot, finding in findings.items()
                                     if finding.level == "error"}
+        self.update_domain_status()
 
     def managed_group_names(self, proxies, settings=None, *, include_unmonitored=False):
         s = self.s if settings is None else settings
@@ -1873,13 +2006,17 @@ class App:
         if self.updating:
             self.display("正在检查或下载更新，请稍候再配置四路分流。", "gray")
             return
+        if not self.commit_form():
+            return
+        if not restore and not self.save_route_domains():
+            return
         action = "还原订阅覆写" if restore else "应用四路分流"
         if not messagebox.askyesno(action, "此操作会自动重启 FlClash，网络可能暂时中断。继续？",
                                    parent=self.root):
             return
-        if not self.commit_form():
-            return
         settings = self.s
+        self.pending_applied_domestic_domains = () if restore else settings.domestic_domains
+        self.pending_domestic_rules_verified = not restore
         cancel = self.override_cancel = threading.Event()
         self.invalidate()
         self.pending = None
@@ -1903,7 +2040,9 @@ class App:
                 else:
                     progress("未找到 FlClash 程序路径，正在检查配置锁…")
                 with offline_lock(root):
-                    change_override(root, "" if restore else override_script_text(settings), restore=restore)
+                    history_verified = change_override(
+                        root, "" if restore else override_script_text(settings), restore=restore
+                    )
                 if restore:
                     if exe:
                         start_flclash(exe)
@@ -1922,7 +2061,7 @@ class App:
                 progress("正在确认 FlClash 规则模式…")
                 controller = Controller(replace(settings, api=verified[0], secret=verified[1]))
                 verify_applied_routes(controller, settings)
-                self.events.put(("override_done", verified, ""))
+                self.events.put(("override_done", verified, "", history_verified))
             except InterruptedError:
                 self.events.put(("override_done", None, "已停止等待。若覆写已经写入，可重新核验或还原。"))
             except SetupError as exc:
@@ -2038,12 +2177,6 @@ class App:
             self.root.after_cancel(self.form_timer)
             self.form_timer = None
         fields = {k: v.get().strip() for k, v in self.fields.items()}
-        for key in ("interval", "threshold", "speed_delta"):
-            try:
-                fields[key] = int(fields[key])
-            except ValueError:
-                self.status.set("设置未保存：间隔、阈值和防抖差值需要填写整数")
-                return False
         if self.save(**fields):
             self.dirty = False
             return True
@@ -2100,7 +2233,7 @@ class App:
                 self.tray.update_menu()
             return True
         except (TypeError, OSError, ValueError) as exc:
-            self.status.set(f"设置未保存：{exc}")
+            self.display(f"设置未保存：{exc}；输入已保留。", "#db4444")
             return False
 
     def hide(self):
@@ -2122,6 +2255,73 @@ class App:
 
     def select_group(self, _):
         self.activate_group(self.group.get())
+
+    def _group_timing_changed(self, *_):
+        if not self._loading_group_timing and hasattr(self, "group_timing_state"):
+            self.group_timing_state.set(f"未保存 · 将应用于「{self.s.group or '未选择策略组'}」")
+
+    def _refresh_group_timing(self):
+        if not self.group_timing_vars:
+            return
+        policy = group_policy(self.s, self.s.group)
+        self._loading_group_timing = True
+        try:
+            for key in ("interval", "threshold", "speed_delta"):
+                self.group_timing_vars[key].set(str(policy[key]))
+        finally:
+            self._loading_group_timing = False
+        state = "监控开启" if policy["monitor_enabled"] else "监控关闭"
+        state += " · 自动切换开启" if policy["auto_switch_enabled"] else " · 自动切换关闭"
+        self.group_timing_state.set(
+            f"「{self.s.group or '未选择策略组'}」每 {policy['interval']} 秒巡检 · {state}"
+        )
+
+    def save_group_timing(self, quiet=False):
+        if not self.group_timing_vars or self._loading_group_timing:
+            return True
+        group = self.s.group
+        if not group:
+            return False
+        policy = group_policy(self.s, group)
+        current = {key: str(policy[key]) for key in self.group_timing_vars}
+        if all(var.get().strip() == current[key] for key, var in self.group_timing_vars.items()):
+            if not quiet:
+                self._refresh_group_timing()
+            return True
+        values = {}
+        ranges = {"interval": (1, 86400, "巡检间隔"),
+                  "threshold": (1, 120000, "超时阈值"),
+                  "speed_delta": (0, 5000, "防抖差值")}
+        for key, var in self.group_timing_vars.items():
+            low, high, label = ranges[key]
+            try:
+                values[key] = int(var.get().strip())
+                if not low <= values[key] <= high:
+                    raise ValueError
+            except ValueError:
+                message = f"{label}需为 {low}–{high} 的整数；输入已保留，未覆盖原设置。"
+                self.group_timing_state.set(message)
+                self.display(message, "#db4444")
+                return False
+        policies = dict(self.s.group_policies)
+        policies[group] = {**policy, **values}
+        if not self.save(group_policies=policies):
+            self.group_timing_state.set("保存失败 · 输入已保留，原巡检设置未改变")
+            return False
+        self.route_next_due[group] = time.monotonic() + values["interval"]
+        self.next_run = self.earliest_due()
+        self._refresh_group_timing()
+        state = "监控开启" if policy["monitor_enabled"] else "监控关闭，暂不自动巡检"
+        switching = "自动切换开启" if policy["auto_switch_enabled"] else "仅测速，不自动切换"
+        if self.s.paused and policy["auto_switch_enabled"]:
+            switching = "自动切换已全局暂停"
+        message = (
+            f"已保存「{group}」：每 {values['interval']} 秒巡检，阈值 {values['threshold']} ms，"
+            f"防抖 {values['speed_delta']} ms；{state}，{switching}。"
+        )
+        self.group_timing_state.set(message)
+        self.display(message, "#219b67")
+        return True
 
     def focus_route(self, slot):
         self.select_page(0)
@@ -2145,6 +2345,9 @@ class App:
         self.activate_group(target)
 
     def activate_group(self, target):
+        if target != self.s.group and not self.save_group_timing(quiet=True):
+            self.group.set(self.s.group)
+            return
         if self.data.get(target, {}).get("type", "").lower() != "selector":
             self.group.set(self.s.group)
             self.status.set(f"未找到策略组「{target}」，请先在连接与设置页刷新节点")
@@ -2166,6 +2369,7 @@ class App:
         ):
             self.group.set(target)
             self.mode_seg.set(active_mode(self.s))
+            self._refresh_group_timing()
             self._refresh_mode_desc()
             self.sync_focused_node()
             self.render()
@@ -2442,7 +2646,11 @@ class App:
                         emit("audit", group, result.switch.reason, result.switch)
                 emit("multi_result", data, results, snapshot_error, allow_switch)
                 if valid() and domestic_due and s.domestic_domains:
-                    emit("domestic_result", probe_domains(api, s.domestic_domains))
+                    health_domains = tuple(domain for domain in DOMESTIC_HEALTH_DOMAINS
+                                           if domain in s.domestic_domains)
+                    if not health_domains:
+                        health_domains = s.domestic_domains[:4]
+                    emit("domestic_result", probe_domains(api, health_domains))
             except Exception as exc:
                 error = str(exc)
                 if s.secret:
@@ -2807,6 +3015,15 @@ class App:
                     self.fields["api"].set(api)
                     self.fields["secret"].set(secret)
                     if self.commit_form():
+                        if self.pending_applied_domestic_domains is not None:
+                            self.save(
+                                applied_domestic_domains=self.pending_applied_domestic_domains,
+                                domestic_rules_verified=(
+                                    self.pending_domestic_rules_verified
+                                    and len(event) >= 4 and bool(event[3])
+                                ),
+                            )
+                            self.pending_applied_domestic_domains = None
                         self.accept(("bind_result", self.generation, data, True))
                         messagebox.showinfo(
                             "四路分流配置完成",
@@ -2944,11 +3161,26 @@ class App:
         elif self.runtime_loading:
             self.countdown.set("读取运行配置")
         elif self.busy:
-            self.countdown.set("巡检中")
+            self.countdown.set(f"「{self.s.group or 'FlClash'}」测速 / 状态判定中")
         elif not math.isfinite(self.next_run):
             self.countdown.set("读取节点状态" if self.data else "待绑定")
         else:
-            self.countdown.set(f"下次巡检 {max(0, math.ceil(self.next_run - time.monotonic()))} 秒")
+            policy = group_policy(self.s, self.s.group)
+            if not self.s.group:
+                self.countdown.set("请选择要查看的策略组")
+            elif not policy["monitor_enabled"]:
+                self.countdown.set(f"「{self.s.group}」监控已关闭")
+            else:
+                due = self.route_next_due.get(self.s.group)
+                switching = "自动执行全局暂停" if self.s.paused else (
+                    "自动执行开启" if policy["auto_switch_enabled"] else "仅测速"
+                )
+                if due is None:
+                    self.countdown.set(f"「{self.s.group}」等待调度刷新 · {switching}")
+                elif due <= now:
+                    self.countdown.set(f"「{self.s.group}」即将测速 · {switching}")
+                else:
+                    self.countdown.set(f"「{self.s.group}」下次测速 {math.ceil(due - now)} 秒 · {switching}")
         self.root.after(180, self.tick)
 
 

@@ -18,7 +18,7 @@ import yaml
 
 from diagnostics import run_diagnostics, recent_antigravity_issue
 from flclash_setup import (LABEL, LEGACY_LABELS, ROUTES, SCRIPT_NAME, SetupError, change_override,
-                           matching_flclash_pids, read_preferences, verify_live)
+                           inject_legacy_managed_rules, matching_flclash_pids, read_preferences, verify_live)
 from monitor import _github_get, check_github_update, local_proxy_urls
 
 from monitor import (Controller, Settings, check, discover_controller, is_newer_version,
@@ -26,8 +26,8 @@ from monitor import (Controller, Settings, check, discover_controller, is_newer_
                      GroupCheckResult, ProbeCoordinator, SwitchInfo, check_groups, group_policy,
                      merge_group_currents, normalize_group_policy, reconcile_group_snapshot,
                      settings_for_group, confirm_manual_selection, reconcile_group_measurements)
-from main import (App, ensure_rule_mode, override_script_text, route_group_options, route_policy_support,
-                  verify_applied_routes)
+from main import (App, ensure_rule_mode, override_script_text, parse_domain_text,
+                  route_group_options, route_policy_support, verify_applied_routes)
 from ui_kit import NodeCardGrid, ToggleSwitch
 
 
@@ -225,6 +225,83 @@ class FailoverTest(unittest.TestCase):
         for bad in (-1,5001):
             with self.assertRaises(ValueError):
                 load_settings({"speed_delta":bad})
+
+    def test_domestic_defaults_upgrade_preserves_customizations(self):
+        upgraded = load_settings({
+            "domestic_domains": ["DeepSeek.com", " deepseek.com ", "custom-model.cn"],
+        })
+        self.assertIn("dashscope.aliyuncs.com", upgraded.domestic_domains)
+        self.assertIn("xf-yun.com", upgraded.domestic_domains)
+        self.assertIn("custom-model.cn", upgraded.domestic_domains)
+        self.assertEqual(upgraded.domestic_domains.count("deepseek.com"), 1)
+        self.assertEqual(upgraded, load_settings(upgraded.__dict__))
+        legacy_removed = load_settings({"domestic_domains": ["kimi.com", "custom-model.cn"]})
+        self.assertNotIn("deepseek.com", legacy_removed.domestic_domains)
+        self.assertNotIn("moonshot.cn", legacy_removed.domestic_domains)
+        self.assertIn("deepseek.com", legacy_removed.domestic_domain_exclusions)
+        self.assertIn("dashscope.aliyuncs.com", legacy_removed.domestic_domains)
+        removed = load_settings({
+            "domestic_domains": ["kimi.com"],
+            "domestic_domain_exclusions": ["deepseek.com"],
+            "domestic_defaults_version": 2,
+        })
+        self.assertNotIn("deepseek.com", removed.domestic_domains)
+        self.assertEqual(parse_domain_text(" DeepSeek.com;deepseek.com kimi.com "),
+                         ("deepseek.com", "kimi.com"))
+
+    def test_group_timing_targets_the_selected_group_and_rejects_bad_input(self):
+        app = App.__new__(App)
+        app.s = Settings(group="选择", group_policies={"选择": {"interval": 60}})
+        app.group_timing_vars = {
+            "interval": Mock(get=Mock(return_value="120")),
+            "threshold": Mock(get=Mock(return_value="1500")),
+            "speed_delta": Mock(get=Mock(return_value="80")),
+        }
+        app._loading_group_timing = False
+        app.group_timing_state = Mock()
+        app.display = Mock()
+        app._refresh_group_timing = Mock()
+        app.route_next_due = {}
+        app.next_run = 0
+        app.earliest_due = Mock(return_value=123)
+        app.save = Mock(side_effect=lambda **updates: setattr(app, "s", replace(app.s, **updates)) or True)
+        self.assertTrue(app.save_group_timing())
+        self.assertEqual(group_policy(app.s, "选择")["interval"], 120)
+        self.assertGreater(app.route_next_due["选择"], 0)
+        self.assertEqual(app.next_run, 123)
+        self.assertIn("选择", app.display.call_args.args[0])
+        self.assertIn("120 秒", app.display.call_args.args[0])
+        app.group_timing_vars["interval"].get.return_value = "not-a-number"
+        app.save.reset_mock()
+        self.assertFalse(app.save_group_timing(quiet=True))
+        app.save.assert_not_called()
+        self.assertEqual(app.group_timing_vars["interval"].get(), "not-a-number")
+
+    def test_domain_readback_requires_complete_rules_and_no_stale_direct(self):
+        app = App.__new__(App)
+        app.s = Settings(domestic_domains=("deepseek.com",), domestic_rules_verified=True)
+        app.domestic_domains_var = Mock(get=Mock(return_value="deepseek.com"))
+        app.codex_domains_var = Mock(get=Mock(return_value=", ".join(app.s.codex_domains)))
+        app.domain_status_var = Mock()
+        app.domain_status_var.get.return_value = ""
+        app.runtime = {"mode": "rule"}
+        app.live_rules = [
+            {"type": "DomainSuffix", "payload": "deepseek.com", "proxy": "DIRECT"},
+            *({"type": "DomainSuffix", "payload": domain, "proxy": "Codex 出站"}
+              for domain in app.s.codex_domains),
+            {"type": "GeoSite", "payload": "google", "proxy": "Antigravity 出站"},
+            {"type": "Match", "proxy": "🚀 节点选择"},
+        ]
+        app.update_domain_status()
+        self.assertIn("已回读确认", app.domain_status_var.set.call_args.args[0])
+        app.live_rules.pop(0)
+        app.update_domain_status()
+        self.assertIn("重新应用覆写", app.domain_status_var.set.call_args.args[0])
+        app.s = replace(app.s, applied_domestic_domains=("old-custom.cn", "deepseek.com"))
+        app.live_rules.insert(0, {"type": "DomainSuffix", "payload": "deepseek.com", "proxy": "DIRECT"})
+        app.live_rules.insert(0, {"type": "DomainSuffix", "payload": "old-custom.cn", "proxy": "DIRECT"})
+        app.update_domain_status()
+        self.assertIn("残留", app.domain_status_var.set.call_args.args[0])
 
     def test_cancel_before_switch(self):
         api = Controller(self.settings)
@@ -493,6 +570,7 @@ class DiagnosticsTest(unittest.TestCase):
         self.log = Path(self.temp.name) / "language_server.log"
         self.now = datetime(2026, 12, 7, 15, 10)
         self.settings = Settings(secret="private-test-token", domestic_domains=("deepseek.com",),
+                                 domestic_rules_verified=True,
                                  codex_domains=("openai.com",))
         self.api = Mock()
         proxy = {"type": "Vless"}
@@ -773,6 +851,26 @@ class UpdateTest(unittest.TestCase):
         self.assertIn("DOMAIN-SUFFIX,${domain},DIRECT", script)
         self.assertIn("PROCESS-NAME,cc-switch.exe", script)
         self.assertIn("GEOSITE,google", script)
+        self.assertIn("previousManagedRules.includes", script)
+        self.assertIn('subRules[domesticStateKey] = [...managedRules, "MATCH,DIRECT"]', script)
+        self.assertNotIn('!/^DOMAIN-KEYWORD,google,/', script)
+
+    def test_legacy_override_migration_uses_only_marked_rules(self):
+        old = override_script_text(Settings(
+            route_bindings={"google": "Old Google", "codex": "Old Codex",
+                            "domestic": "DIRECT", "other": "Other"},
+            domestic_domains=("removed.cn",),
+        ))
+        updated, verified = inject_legacy_managed_rules(
+            override_script_text(Settings(domestic_domains=("deepseek.com",))), old
+        )
+        self.assertTrue(verified)
+        self.assertIn('DOMAIN-SUFFIX,removed.cn,DIRECT', updated)
+        self.assertIn('DOMAIN-KEYWORD,google,Old Google', updated)
+        _, verified = inject_legacy_managed_rules(
+            override_script_text(Settings()), "function main(config) { return config; }"
+        )
+        self.assertFalse(verified)
 
     def test_other_route_can_select_auto_groups_and_direct(self):
         proxies = {
@@ -819,6 +917,7 @@ class OtherRouteTest(unittest.TestCase):
         self.app.route_next_due = {}
         self.app.refresh_route_settings = Mock()
         self.app.render = Mock()
+        self.app.display = Mock()
         self.app.save = Mock(side_effect=self.save)
 
     def save(self, **updates):
@@ -959,6 +1058,8 @@ class OtherRouteTest(unittest.TestCase):
         switch._var.set.assert_not_called()
         switch._command.assert_not_called()
         switch._enabled = True
+        switch._stop_animation = Mock()
+        switch._animation_enabled = False
         ToggleSwitch._toggle(switch)
         switch._var.set.assert_called_once_with(True)
         switch._command.assert_called_once_with()

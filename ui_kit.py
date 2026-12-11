@@ -1,5 +1,6 @@
 """FlClash Material Design 3 风格桌面 UI 组件库（Tkinter + Pillow）。"""
 import ctypes
+import platform
 from functools import lru_cache
 import tkinter as tk
 from tkinter import ttk
@@ -15,6 +16,31 @@ FONT_BOLD = (FONT_FAMILY, 10, "bold")
 FONT_TITLE = (FONT_FAMILY, 13, "bold")
 FONT_HERO = (FONT_FAMILY, 15, "bold")
 FONT_METRIC = (FONT_FAMILY, 14, "bold")
+
+
+def system_animations_enabled():
+    """Read Windows' client-area animation preference without a polling loop."""
+    if platform.system() != "Windows":
+        return True
+    try:
+        enabled = ctypes.c_bool()
+        return bool(ctypes.windll.user32.SystemParametersInfoW(
+            0x1042, 0, ctypes.byref(enabled), 0
+        )) and enabled.value
+    except (AttributeError, OSError, TypeError, ValueError):
+        return True
+
+
+def mix_color(start, end, fraction):
+    if not (str(start).startswith("#") and str(end).startswith("#")):
+        return end
+    try:
+        a = tuple(int(str(start)[1:][i:i + 2], 16) for i in (0, 2, 4))
+        b = tuple(int(str(end)[1:][i:i + 2], 16) for i in (0, 2, 4))
+    except ValueError:
+        return end
+    values = tuple(round(x + (y - x) * fraction) for x, y in zip(a, b))
+    return "#" + "".join(f"{value:02x}" for value in values)
 
 
 _ICON_PALETTES = {
@@ -407,13 +433,20 @@ class PillButton(tk.Frame):
         self._command = command
         self._disabled = False
         self._hovered = False
+        self._pressed = False
         self._palette = THEMES["dark"]
         self.label = tk.Label(self, text=text, font=font, padx=padx, pady=pady, cursor="hand2")
         self.label.pack(fill="both", expand=True)
         for widget in (self, self.label):
             widget.bind("<Enter>", self._on_enter)
             widget.bind("<Leave>", self._on_leave)
+            widget.bind("<ButtonPress-1>", self._on_press)
             widget.bind("<ButtonRelease-1>", self._on_click)
+
+    def _on_press(self, _=None):
+        if not self._disabled:
+            self._pressed = True
+            self._refresh()
 
     def _on_enter(self, _=None):
         if not self._disabled:
@@ -422,9 +455,12 @@ class PillButton(tk.Frame):
 
     def _on_leave(self, _=None):
         self._hovered = False
+        self._pressed = False
         self._refresh()
 
     def _on_click(self, _=None):
+        self._pressed = False
+        self._refresh()
         if not self._disabled and self._command:
             self._command()
 
@@ -486,6 +522,11 @@ class PillButton(tk.Frame):
             fg = p["text"]
             border = p["border_strong"] if self._hovered else p["border"]
         super().configure(bg=bg, highlightbackground=border, highlightcolor=border)
+        if self._pressed and not self._disabled:
+            bg = p["primary_container"]
+            fg = p["on_primary_container"]
+            border = p["primary"]
+            super().configure(bg=bg, highlightbackground=border, highlightcolor=border)
         self.label.configure(bg=bg, fg=fg)
 
 
@@ -502,8 +543,41 @@ class ToggleSwitch(tk.Canvas):
         self._palette = THEMES["dark"]
         self._bg_key = "card"
         self._enabled = True
+        self._animation_enabled = system_animations_enabled()
+        self._animation_job = None
+        self._animating = False
         self.bind("<ButtonRelease-1>", self._toggle)
-        self._var.trace_add("write", lambda *_: self._draw())
+        self.bind("<Unmap>", self._stop_animation)
+        self._var.trace_add("write", self._on_variable)
+
+    def _on_variable(self, *_):
+        if not self._animating:
+            self._draw()
+
+    def set_animation_enabled(self, enabled):
+        self._animation_enabled = bool(enabled)
+        if not enabled:
+            self._stop_animation()
+
+    def _stop_animation(self, _=None):
+        if self._animation_job is not None:
+            try:
+                self.after_cancel(self._animation_job)
+            except tk.TclError:
+                pass
+            self._animation_job = None
+        self._animating = False
+        if self.winfo_exists():
+            self._draw()
+
+    def destroy(self):
+        if self._animation_job is not None:
+            try:
+                self.after_cancel(self._animation_job)
+            except tk.TclError:
+                pass
+            self._animation_job = None
+        super().destroy()
 
     def set_bg_key(self, key):
         self._bg_key = key
@@ -519,15 +593,43 @@ class ToggleSwitch(tk.Canvas):
     def _toggle(self, _=None):
         if not self._enabled:
             return
+        old = bool(self._var.get())
+        self._stop_animation()
         self._var.set(not self._var.get())
         if self._command:
             self._command()
+        if self._animation_enabled and self.winfo_viewable():
+            self._animating = True
+            w, h = self._sw_w, self._sw_h
+            pad = max(3, h // 7)
+            d = h - pad * 2
+            start = (w - pad - d) if old else pad
+            end = pad if old else (w - pad - d)
+            steps = 6
+
+            def frame(index=1):
+                if not self.winfo_exists() or not self.winfo_viewable():
+                    self._stop_animation()
+                    return
+                try:
+                    self._draw(start + (end - start) * index / steps)
+                    if index < steps:
+                        self._animation_job = self.after(16, lambda: frame(index + 1))
+                    else:
+                        self._animation_job = None
+                        self._animating = False
+                        self._draw()
+                except tk.TclError:
+                    self._animation_job = None
+                    self._animating = False
+
+            frame()
 
     def apply_theme(self, palette):
         self._palette = palette
         self._draw()
 
-    def _draw(self):
+    def _draw(self, thumb_x=None):
         p = self._palette
         self.configure(bg=p.get(self._bg_key, p["card"]))
         self.delete("all")
@@ -538,6 +640,7 @@ class ToggleSwitch(tk.Canvas):
         pad = max(3, h // 7)
         d = h - pad * 2
         x = (w - pad - d) if on else pad
+        x = x if thumb_x is None else thumb_x
         thumb = p["switch_thumb"] if self._enabled else p["muted"]
         self.create_oval(x, pad, x + d, pad + d, fill=thumb, outline="")
 
@@ -664,6 +767,8 @@ class NavRailItem(tk.Frame):
         self._hovered = False
         self._command = command
         self._palette = THEMES["dark"]
+        self._animation_enabled = system_animations_enabled()
+        self._animation_job = None
         self.pill = tk.Frame(self, bd=0, highlightthickness=1, padx=12, pady=8, cursor="hand2")
         self.pill.pack(fill="x", padx=10, pady=3)
         self.icon_lbl = tk.Label(self.pill, text=icon_text, font=(FONT_FAMILY, 11), width=2, cursor="hand2")
@@ -674,6 +779,30 @@ class NavRailItem(tk.Frame):
             w.bind("<Enter>", self._on_enter)
             w.bind("<Leave>", self._on_leave)
             w.bind("<ButtonRelease-1>", self._on_click)
+        self.bind("<Unmap>", self._cancel_animation)
+
+    def set_animation_enabled(self, enabled):
+        self._animation_enabled = bool(enabled)
+        if not enabled:
+            self._cancel_animation()
+
+    def _cancel_animation(self, _=None):
+        if self._animation_job is not None:
+            try:
+                self.after_cancel(self._animation_job)
+            except tk.TclError:
+                pass
+            self._animation_job = None
+        if self.winfo_exists():
+            self._refresh()
+
+    def destroy(self):
+        if self._animation_job is not None:
+            try:
+                self.after_cancel(self._animation_job)
+            except tk.TclError:
+                pass
+        super().destroy()
 
     def _on_enter(self, _=None):
         self._hovered = True
@@ -691,7 +820,33 @@ class NavRailItem(tk.Frame):
         if selected == self._selected:
             return
         self._selected = bool(selected)
-        self._refresh()
+        if not self._animation_enabled or not self.winfo_viewable():
+            self._refresh()
+            return
+        start = self.pill.cget("bg")
+        end = self._palette["primary_container"] if self._selected else self._palette["rail"]
+        if self._animation_job is not None:
+            self.after_cancel(self._animation_job)
+            self._animation_job = None
+        steps = 5
+
+        def frame(index=1):
+            if not self.winfo_exists() or not self.winfo_viewable():
+                self._cancel_animation()
+                return
+            try:
+                bg = mix_color(start, end, index / steps)
+                for widget in (self.pill, self.icon_lbl, self.text_lbl):
+                    widget.configure(bg=bg)
+                if index < steps:
+                    self._animation_job = self.after(16, lambda: frame(index + 1))
+                else:
+                    self._animation_job = None
+                    self._refresh()
+            except tk.TclError:
+                self._animation_job = None
+
+        frame()
 
     def apply_theme(self, palette):
         self._palette = palette

@@ -98,6 +98,9 @@ def route_rule_findings(settings, rules):
     for slot, domains in hosts.items():
         title = ROUTE_SPECS[slot]["title"] + "规则"
         target = bindings[slot]
+        if slot == "domestic" and not getattr(settings, "domestic_rules_verified", False):
+            findings[slot] = Finding(title, "warning", "旧覆写历史尚未核验，请重新应用四路分流。", "settings")
+            continue
         if not domains:
             findings[slot] = Finding(title, "warning", "未配置匹配域名。", "settings")
             continue
@@ -239,9 +242,10 @@ def run_diagnostics(settings, *, controller=Controller, windows_proxy=read_windo
             ))
         elif slot == "domestic":
             probe_tasks.extend((f"国产接口 {domain}", slot, endpoint, f"https://{domain}/", "200-499")
-                               for domain in settings.domestic_domains[:4])
-            if len(settings.domestic_domains) > 4:
-                findings.append(Finding("国产接口采样", "info", "测试前 4 个，分流规则覆盖全部配置域名。"))
+                               for domain in settings.domestic_domains)
+            if len(settings.domestic_domains) > 8:
+                findings.append(Finding("国产接口检查", "info",
+                                        f"全量检查 {len(settings.domestic_domains)} 个域名；无凭据探测可能需要数十秒。"))
         else:
             url = ROUTE_SPECS[slot]["probe_url"]
             probe_tasks.append((f"{title}连通", slot, endpoint, url, "204" if slot == "other" else "200-499"))
@@ -255,7 +259,7 @@ def run_diagnostics(settings, *, controller=Controller, windows_proxy=read_windo
         return Finding(title, "ok", f"目标可达，{delay} ms。")
 
     if probe_tasks:
-        with ThreadPoolExecutor(max_workers=min(6, len(probe_tasks))) as executor:
+        with ThreadPoolExecutor(max_workers=min(8, len(probe_tasks))) as executor:
             findings.extend(executor.map(run_probe, probe_tasks))
     if log_path is None and os.environ.get("APPDATA"):
         log_path = Path(os.environ["APPDATA"]) / "Antigravity" / "logs" / "language_server.log"

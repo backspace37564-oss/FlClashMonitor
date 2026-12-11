@@ -159,6 +159,48 @@ def merged_script(profile, mode, script_id, previous, script):
     )
 
 
+def inject_legacy_managed_rules(script, source):
+    """Migrate only explicitly marked rules from our previous managed script."""
+    if not source:
+        return script, True
+
+    def marker(name, default):
+        end_name = name.replace("_START", "") + "_END"
+        match = re.search(rf"/\* {re.escape(name)} \*/(.*?)/\* {re.escape(end_name)} \*/",
+                          source, flags=re.S)
+        if not match:
+            return default
+        try:
+            return json.loads(match.group(1))
+        except (TypeError, ValueError):
+            return default
+
+    if "MONITOR_DOMESTIC_START" not in source:
+        return script, False
+    domestic = marker("MONITOR_DOMESTIC_START", [])
+    codex = marker("MONITOR_CODEX_START", [])
+    google = marker("MONITOR_GOOGLE_TARGET", "Antigravity 出站")
+    codex_target = marker("MONITOR_CODEX_TARGET", "Codex 出站")
+    domestic = [domain for domain in domestic if isinstance(domain, str)]
+    codex = [domain for domain in codex if isinstance(domain, str)]
+    rules = [
+        *(f"DOMAIN-SUFFIX,{domain},DIRECT" for domain in domestic),
+        f"GEOSITE,google,{google}",
+        f"DOMAIN-KEYWORD,google,{google}",
+        *(f"DOMAIN-SUFFIX,{domain},{codex_target}" for domain in codex),
+        f"PROCESS-NAME,cc-switch.exe,{codex_target}",
+        f"PROCESS-NAME,codex.exe,{codex_target}",
+    ]
+    encoded = json.dumps(rules, ensure_ascii=False)
+    updated = re.sub(
+        r"/\* MONITOR_LEGACY_RULES_START \*/.*?/\* MONITOR_LEGACY_RULES_END \*/",
+        lambda _: "/* MONITOR_LEGACY_RULES_START */" + encoded + "/* MONITOR_LEGACY_RULES_END */",
+        script,
+        flags=re.S,
+    )
+    return updated, True
+
+
 def port_listening(port):
     try:
         with socket.create_connection(("127.0.0.1", port), timeout=0.35):
@@ -322,6 +364,10 @@ def change_override(root, script, *, restore=False):
                 raise SetupError("当前订阅的分流覆写文件缺失，请先使用手动复制入口恢复。")
             old_managed_text = managed_file.read_text(encoding="utf-8-sig")
 
+        history_verified = baseline is None
+        if old_managed_text is not None:
+            script, history_verified = inject_legacy_managed_rules(script, old_managed_text)
+
         # Reapplying updates the managed script while preserving the original baseline.
         merged = (
             merged_script(profile, mode, script_id, previous, script)
@@ -351,6 +397,7 @@ def change_override(root, script, *, restore=False):
             elif old_managed_text is not None:
                 write_atomic(managed_file, old_managed_text)
             raise
+        return history_verified
 
 
 def verify_live(root, bindings=None):
