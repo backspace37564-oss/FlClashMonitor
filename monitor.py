@@ -14,7 +14,7 @@ from urllib.parse import quote, urlsplit
 import requests
 
 
-APP_VERSION = "2.2.0"
+APP_VERSION = "2.2.1"
 DEFAULT_UPDATE_REPO = "backspace37564-oss/FlClashMonitor"
 CORE_MODES = ("rule", "global", "direct")
 CORE_MODE_LABELS = {"rule": "规则", "global": "全局", "direct": "直连"}
@@ -130,7 +130,8 @@ class Settings:
     group_policies: dict = field(default_factory=dict)
     domestic_domains: tuple = DEFAULT_DOMESTIC_DOMAINS
     domestic_probe_domains: tuple = DOMESTIC_HEALTH_DOMAINS
-    probe_panel_expanded: bool = True
+    probe_panel_expanded: bool = False
+    probe_panel_schema: int = 1
     applied_domestic_domains: tuple = ()
     domestic_rules_verified: bool = False
     domestic_domain_exclusions: tuple = ()
@@ -194,6 +195,12 @@ def load_settings(raw):
         raise ValueError("配置需为 JSON 对象")
     known = {f.name: raw[f.name] for f in fields(Settings) if f.name in raw}
     known["regions"] = tuple(known.get("regions", ()))
+    if type(known.get("probe_panel_expanded", False)) is not bool:
+        known["probe_panel_expanded"] = False
+    if (type(known.get("probe_panel_schema", 0)) is not int
+            or known.get("probe_panel_schema", 0) < 1):
+        known["probe_panel_expanded"] = False
+    known["probe_panel_schema"] = 1
     def domain_list(key, default=()):
         value = known.get(key, default)
         if not isinstance(value, (list, tuple)):

@@ -222,7 +222,7 @@ class FailoverTest(unittest.TestCase):
         self.assertEqual(settings.group, "选择")
         self.assertTrue(settings.paused)
         self.assertEqual(settings.theme_mode, "system")
-        self.assertTrue(settings.probe_panel_expanded)
+        self.assertFalse(settings.probe_panel_expanded)
         self.assertEqual(settings.route_bindings["domestic"], "DIRECT")
         self.assertIn("deepseek.com", settings.domestic_domains)
         self.assertEqual(load_settings({}), Settings())
@@ -252,6 +252,29 @@ class FailoverTest(unittest.TestCase):
         self.assertNotIn("deepseek.com", removed.domestic_domains)
         self.assertEqual(parse_domain_text(" DeepSeek.com;deepseek.com kimi.com "),
                          ("deepseek.com", "kimi.com"))
+
+    def test_probe_panel_upgrade_collapses_once_then_preserves_choice(self):
+        self.assertFalse(load_settings({"probe_panel_expanded": True}).probe_panel_expanded)
+        self.assertTrue(load_settings({
+            "probe_panel_expanded": True, "probe_panel_schema": 1,
+        }).probe_panel_expanded)
+        self.assertFalse(load_settings({"probe_panel_expanded": "invalid"}).probe_panel_expanded)
+
+    def test_probe_panel_collapsed_has_no_layout_body(self):
+        app = App.__new__(App)
+        app.s = Settings(probe_panel_expanded=False)
+        app.probe_panel = Mock()
+        app.probe_selector_btn = Mock()
+        app.update_route_cards = Mock()
+        app.domestic_probe_selected_count = 2
+        app._set_probe_panel_visibility()
+        app.probe_panel.pack_forget.assert_called_once_with()
+        app.probe_panel.pack.assert_not_called()
+        self.assertIn("已选 2", app.probe_selector_btn.set_text.call_args.args[0])
+        app.s = replace(app.s, probe_panel_expanded=True)
+        app._set_probe_panel_visibility()
+        app.probe_panel.pack.assert_called_once_with(fill="x", pady=(2, 0))
+        self.assertIn("收起", app.probe_selector_btn.set_text.call_args.args[0])
 
     def test_group_timing_targets_the_selected_group_and_rejects_bad_input(self):
         app = App.__new__(App)
@@ -1085,7 +1108,7 @@ class OtherRouteTest(unittest.TestCase):
         app = self.app
         app.open_probe_selector = Mock()
         app.focus_route("domestic")
-        app.open_probe_selector.assert_called_once_with(expand=True)
+        app.open_probe_selector.assert_called_once_with()
 
     def test_automatic_and_direct_groups_allow_monitor_only(self):
         app = self.app

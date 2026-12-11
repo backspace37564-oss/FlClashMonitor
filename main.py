@@ -496,13 +496,6 @@ class App:
         )
         route_hint.pack(side="right", padx=(0, 10))
         self._muted_labels.append(route_hint)
-        probe_count_header = tk.Label(
-            route_head, textvariable=self.domestic_probe_count,
-            font=(FONT_FAMILY, 8), anchor="e",
-        )
-        probe_count_header.pack(side="right", padx=(0, 10))
-        self._muted_labels.append(probe_count_header)
-
         route_grid = tk.Frame(route_card.body, bd=0)
         route_grid.pack(fill="x")
         self._card_frames.append(route_grid)
@@ -527,6 +520,12 @@ class App:
 
         self.probe_panel = tk.Frame(route_card.body, bd=0)
         self._card_frames.append(self.probe_panel)
+        probe_scope = tk.Label(
+            self.probe_panel, text="仅影响测速与自查，不改变 DIRECT 分流",
+            font=(FONT_FAMILY, 8), anchor="w",
+        )
+        probe_scope.pack(fill="x", pady=(3, 0))
+        self._muted_labels.append(probe_scope)
         probe_grid = tk.Frame(self.probe_panel, bd=0)
         probe_grid.pack(fill="x", pady=(4, 2))
         self._card_frames.append(probe_grid)
@@ -1244,7 +1243,10 @@ class App:
         custom_chip.set_selected(custom_selected)
         custom_chip._refresh()
         count = len(tuple(domain for domain in self.s.domestic_probe_domains if domain in configured))
+        self.domestic_probe_selected_count = count
         self.domestic_probe_count.set(f"已选 {count}/{len(configured)} 个域名")
+        if hasattr(self, "probe_selector_btn"):
+            self._set_probe_panel_visibility()
 
     def _save_probe_domains(self, domains):
         previous = self.s.domestic_probe_domains
@@ -1328,7 +1330,11 @@ class App:
             self.probe_panel.pack(fill="x", pady=(2, 0))
         else:
             self.probe_panel.pack_forget()
-        self.probe_selector_btn.set_text("收起国产测速" if expanded else "国产测速勾选")
+        self.probe_selector_btn.set_text(
+            "收起国产测速 ▾" if expanded
+            else f"国产测速勾选（已选 {getattr(self, 'domestic_probe_selected_count', 0)}）▸"
+        )
+        self.update_route_cards()
 
     def repair_diagnostics(self):
         plan = diagnostic_repair_plan(self.diagnostic_report)
@@ -2087,7 +2093,11 @@ class App:
                     delay = "—" if not total else f"{ok_count}/{total} 可达"
                 card.set_state(
                     status=status, status_color=color, node="DIRECT", delay=delay,
-                    badges=("不自动代理",), selected=False,
+                    badges=(
+                        ("▾ 收起测速" if self.s.probe_panel_expanded else "▸ 勾选测速",)
+                        if slot == "domestic" else ("不自动代理",)
+                    ),
+                    selected=slot == "domestic" and self.s.probe_panel_expanded,
                 )
                 continue
             if target not in self.data:
@@ -2582,7 +2592,7 @@ class App:
 
     def focus_route(self, slot):
         if slot == "domestic":
-            self.open_probe_selector(expand=True)
+            self.open_probe_selector()
             return
         self.select_page(0)
         target = self.s.route_bindings.get(slot, ROUTE_SPECS[slot]["default_group"])
