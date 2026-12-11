@@ -22,13 +22,14 @@ from monitor import Controller, Settings, members, parse_yaml_controller
 
 
 SCRIPT_NAME = "FlClash双出站覆写脚本.js"
-LABEL = "FlClash 节点监控 · 五路分流"
-LEGACY_LABELS = ("FlClash 节点监控 · 双出站", "FlClash 节点监控 · 三路分流")
+LABEL = "FlClash 节点监控 · 六路分流"
+LEGACY_LABELS = ("FlClash 节点监控 · 双出站", "FlClash 节点监控 · 三路分流", "FlClash 节点监控 · 五路分流")
 MARKER = "// FlClashMonitor profile override "
 ROUTES = (
     ("antigravity", "Antigravity 出站", 17890),
     ("codex", "Codex 出站", 17891),
     ("claude", "Claude 出站", 17892),
+    ("muse", "Muse 出站", 17893),
 )
 CONTROLLER = "127.0.0.1:9090"
 SCHEMA_VERSIONS = (23, 26)

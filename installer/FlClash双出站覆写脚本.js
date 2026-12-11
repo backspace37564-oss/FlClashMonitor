@@ -1,7 +1,8 @@
-// FlClash 五路分流覆写。监听器仅接受本机连接。
+// FlClash 六路分流覆写。监听器仅接受本机连接。
 const googleTarget = /* MONITOR_GOOGLE_TARGET */"Antigravity 出站"/* MONITOR_GOOGLE_TARGET_END */;
 const codexTarget = /* MONITOR_CODEX_TARGET */"Codex 出站"/* MONITOR_CODEX_TARGET_END */;
 const claudeTarget = /* MONITOR_CLAUDE_TARGET */"Claude 出站"/* MONITOR_CLAUDE_TARGET_END */;
+const museTarget = /* MONITOR_MUSE_TARGET */"Muse 出站"/* MONITOR_MUSE_TARGET_END */;
 const otherTarget = /* MONITOR_OTHER_TARGET */"🚀 节点选择"/* MONITOR_OTHER_TARGET_END */;
 const domesticDomains = /* MONITOR_DOMESTIC_START */[
   "deepseek.com",
@@ -40,6 +41,11 @@ const claudeDomains = /* MONITOR_CLAUDE_START */[
   "claude.com",
   "claudeusercontent.com"
 ]/* MONITOR_CLAUDE_END */;
+const museDomains = /* MONITOR_MUSE_START */[
+  "api.meta.ai",
+  "dev.meta.ai",
+  "muse.ai"
+]/* MONITOR_MUSE_END */;
 const legacyManagedRules = /* MONITOR_LEGACY_RULES_START */[]/* MONITOR_LEGACY_RULES_END */;
 
 function main(config) {
@@ -47,6 +53,8 @@ function main(config) {
     { name: "antigravity", group: googleTarget, type: "http", listen: "127.0.0.1", port: 17890, proxy: googleTarget },
     { name: "codex", group: codexTarget, type: "http", listen: "127.0.0.1", port: 17891, rule: "codex-routing" },
     { name: "claude", group: claudeTarget, type: "http", listen: "127.0.0.1", port: 17892, proxy: claudeTarget, "allow-lan": false },
+    // Monitor-owned local listener, not an official Muse endpoint or port.
+    { name: "muse", group: museTarget, type: "http", listen: "127.0.0.1", port: 17893, proxy: museTarget, "allow-lan": false },
   ];
   const groups = config["proxy-groups"] || [];
   const listeners = config.listeners || [];
@@ -80,6 +88,7 @@ function main(config) {
   const domesticRules = [...new Set(domesticDomains)].map((domain) => `DOMAIN-SUFFIX,${domain},DIRECT`);
   const namedCodexRules = codexDomains.map((domain) => `DOMAIN-SUFFIX,${domain},${codexTarget}`);
   const namedClaudeRules = claudeDomains.map((domain) => `DOMAIN-SUFFIX,${domain},${claudeTarget}`);
+  const namedMuseRules = museDomains.map((domain) => `DOMAIN-SUFFIX,${domain},${museTarget}`);
   const codexSubRules = [
     ...domesticRules,
     `GEOSITE,google,${googleTarget}`,
@@ -105,6 +114,7 @@ function main(config) {
     `DOMAIN-KEYWORD,google,${googleTarget}`,
     ...namedCodexRules,
     ...namedClaudeRules,
+    ...namedMuseRules,
     `PROCESS-NAME,cc-switch.exe,${codexTarget}`,
     `PROCESS-NAME,codex.exe,${codexTarget}`,
   ];

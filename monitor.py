@@ -16,11 +16,12 @@ import requests
 from quality import ProbeResult
 
 
-APP_VERSION = "2.4.1"
+APP_VERSION = "2.5.0"
 DEFAULT_UPDATE_REPO = "backspace37564-oss/FlClashMonitor"
 CORE_MODES = ("rule", "global", "direct")
 CORE_MODE_LABELS = {"rule": "规则", "global": "全局", "direct": "直连"}
-ROUTE_ORDER = ("google", "codex", "claude", "domestic", "other")
+ROUTE_ORDER = ("google", "codex", "claude", "muse", "domestic", "other")
+RELIABILITY_ROUTES = ("claude", "muse")
 PROTECTED_DEFAULT_GROUPS = ("🚀 节点选择", "♻️ 自动选择")
 ROUTE_SPECS = {
     "google": {
@@ -37,6 +38,11 @@ ROUTE_SPECS = {
         "title": "Claude / Anthropic",
         "default_group": "Claude 出站",
         "probe_url": "https://claude.ai/",
+    },
+    "muse": {
+        "title": "Muse / Meta",
+        "default_group": "Muse 出站",
+        "probe_url": "https://api.meta.ai/v1/models",
     },
     "domestic": {
         "title": "国产模型直连",
@@ -116,6 +122,11 @@ DEFAULT_CLAUDE_DOMAINS = (
     "claude.com",
     "claudeusercontent.com",
 )
+DEFAULT_MUSE_DOMAINS = (
+    "api.meta.ai",
+    "dev.meta.ai",
+    "muse.ai",
+)
 
 
 @dataclass(frozen=True)
@@ -152,6 +163,8 @@ class Settings:
     domestic_defaults_version: int = DOMESTIC_DEFAULTS_VERSION
     codex_domains: tuple = DEFAULT_CODEX_DOMAINS
     claude_domains: tuple = DEFAULT_CLAUDE_DOMAINS
+    muse_domains: tuple = DEFAULT_MUSE_DOMAINS
+    route_cooldowns: dict = field(default_factory=dict)
     extra: dict = field(default_factory=dict)
 
 
@@ -208,6 +221,8 @@ def validated(s):
         raise ValueError("策略组托管配置需为 JSON 对象")
     if not isinstance(s.extra, dict):
         raise ValueError("扩展配置需为 JSON 对象")
+    if not isinstance(s.route_cooldowns, dict):
+        raise ValueError("路由冷却配置需为 JSON 对象")
     return s
 
 
@@ -238,6 +253,7 @@ def load_settings(raw):
     known["codex_domains"] = tuple(known.get("codex_domains", DEFAULT_CODEX_DOMAINS))
     known["codex_domains"] = domain_list("codex_domains", DEFAULT_CODEX_DOMAINS)
     known["claude_domains"] = domain_list("claude_domains", DEFAULT_CLAUDE_DOMAINS)
+    known["muse_domains"] = domain_list("muse_domains", DEFAULT_MUSE_DOMAINS)
     version = known.get("domestic_defaults_version", 0)
     if type(version) is not int:
         version = 0
@@ -284,10 +300,13 @@ def normalize_group_policy(raw, inherited=None):
     regions = raw.get("regions", old_regions.get(group, inherited.get("regions", ())))
     if not isinstance(regions, (list, tuple)):
         regions = ()
-    mode = str(raw.get("mode") or (old_modes.get(group) if isinstance(old_modes, dict) else "") or MODES[0])
+    bindings = inherited.get("route_bindings") or DEFAULT_ROUTE_BINDINGS
+    reliability = group in (bindings.get("claude"), bindings.get("muse"))
+    default_mode = "稳住 IP" if reliability else MODES[0]
+    mode = str(raw.get("mode") or (old_modes.get(group) if isinstance(old_modes, dict) else "") or default_mode)
     if mode not in MODES:
         mode = MODES[0]
-    interval = raw.get("interval", inherited.get("interval", 60))
+    interval = raw.get("interval", 300 if reliability else inherited.get("interval", 60))
     threshold = raw.get("threshold", inherited.get("threshold", 1500))
     speed_delta = raw.get("speed_delta", inherited.get("speed_delta", 80))
     try:
@@ -295,21 +314,22 @@ def normalize_group_policy(raw, inherited=None):
         threshold = min(120000, max(1, int(threshold)))
         speed_delta = min(5000, max(0, int(speed_delta)))
     except (TypeError, ValueError):
-        interval, threshold, speed_delta = 60, 1500, 80
-    bindings = inherited.get("route_bindings") or DEFAULT_ROUTE_BINDINGS
+        interval, threshold, speed_delta = 300 if reliability else 60, 1500, 80
     protected = group in PROTECTED_DEFAULT_GROUPS or group == bindings.get("other")
-    monitor_enabled = bool(raw.get("monitor_enabled", not protected))
+    monitor_enabled = bool(raw.get("monitor_enabled", group != bindings.get("muse") and not protected))
+    auto_default = not protected and not reliability
+    route_slot = next((slot for slot in RELIABILITY_ROUTES if bindings.get(slot) == group), "")
     return {
         "monitor_enabled": monitor_enabled,
-        "auto_switch_enabled": monitor_enabled and bool(raw.get("auto_switch_enabled", not protected)),
+        "auto_switch_enabled": monitor_enabled and bool(raw.get("auto_switch_enabled", auto_default)),
         "pinned_node": str(raw.get("pinned_node") or ""),
         "mode": mode,
         "regions": list(dict.fromkeys(str(region_name) for region_name in regions if region_name)),
         "interval": interval,
         "threshold": threshold,
         "speed_delta": speed_delta,
-        "probe_url": str(raw.get("probe_url") or inherited.get("url") or
-                         "http://www.gstatic.com/generate_204"),
+        "probe_url": str(raw.get("probe_url") or (ROUTE_SPECS.get(route_slot, {}).get("probe_url")
+                         if route_slot else inherited.get("url") or "http://www.gstatic.com/generate_204")),
     }
 
 
@@ -772,6 +792,13 @@ def region(name):
     return "其他"
 
 
+class ServiceProbe(NamedTuple):
+    status: int
+    delay: int
+    headers: dict
+    body: dict
+
+
 class Controller:
     def __init__(self, settings):
         self.s = settings
@@ -783,9 +810,10 @@ class Controller:
         if session is None:
             session = self.local.session = requests.Session()
             session.trust_env = False
+        allow_error = kwargs.pop("allow_error", False)
         response = session.request(method, self.s.api.rstrip("/") + path,
                                    headers=headers, allow_redirects=False, **kwargs)
-        if not 200 <= response.status_code < 300:
+        if not allow_error and not 200 <= response.status_code < 300:
             raise ValueError(f"控制器返回 HTTP {response.status_code}")
         return response
 
@@ -876,6 +904,20 @@ class Controller:
     def switch(self, name):
         self.request("PUT", "/proxies/" + quote(self.s.group, safe=""),
                      json={"name": name}, timeout=5)
+
+    def service_probe(self, endpoint, url, timeout_ms=4000, expected="200-499"):
+        started = time.monotonic()
+        response = self.request(
+            "GET", "/proxies/" + quote(endpoint, safe="") + "/delay",
+            params={"url": url, "timeout": timeout_ms, "expected": expected},
+            timeout=(3, timeout_ms / 1000 + 1), allow_error=True,
+        )
+        elapsed = max(1, round((time.monotonic() - started) * 1000))
+        try:
+            body = response.json()
+        except ValueError:
+            body = {}
+        return ServiceProbe(response.status_code, elapsed, dict(response.headers), body)
 
 
 class ProbeCoordinator:

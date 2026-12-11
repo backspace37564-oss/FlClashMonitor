@@ -18,7 +18,7 @@ import tkinter as tk
 import yaml
 
 from diagnostics import (DiagnosticReport, Finding, diagnostic_repair_plan,
-                         run_diagnostics, recent_antigravity_issue)
+                         retry_after_seconds, run_diagnostics, recent_antigravity_issue)
 from flclash_setup import (LABEL, LEGACY_LABELS, ROUTES, SCRIPT_NAME, SetupError, change_override,
                            inject_legacy_managed_rules, matching_flclash_pids, read_preferences, verify_live)
 from monitor import _github_get, check_github_update, local_proxy_urls
@@ -29,7 +29,7 @@ from monitor import (Controller, Settings, check, discover_controller, is_newer_
                      GroupCheckResult, ProbeCoordinator, SwitchInfo, check_groups, group_policy,
                      merge_group_currents, normalize_group_policy, reconcile_group_snapshot,
                      settings_for_group, confirm_manual_selection, reconcile_group_measurements,
-                     quality_score)
+                     quality_score, ServiceProbe)
 from main import (App, ensure_rule_mode, migrate_legacy_file, override_script_text, parse_domain_text,
                   route_group_options, route_policy_support, verify_applied_routes, write_config_json)
 from ui_kit import FilterChip, NodeCardGrid, ToggleSwitch
@@ -349,6 +349,7 @@ class FailoverTest(unittest.TestCase):
         app.domestic_domains_var = Mock(get=Mock(return_value="deepseek.com"))
         app.codex_domains_var = Mock(get=Mock(return_value=", ".join(app.s.codex_domains)))
         app.claude_domains_var = Mock(get=Mock(return_value=", ".join(app.s.claude_domains)))
+        app.muse_domains_var = Mock(get=Mock(return_value=", ".join(app.s.muse_domains)))
         app.domain_status_var = Mock()
         app.domain_status_var.get.return_value = ""
         app.runtime = {"mode": "rule"}
@@ -358,6 +359,8 @@ class FailoverTest(unittest.TestCase):
               for domain in app.s.codex_domains),
             *({"type": "DomainSuffix", "payload": domain, "proxy": "Claude 出站"}
               for domain in app.s.claude_domains),
+            *({"type": "DomainSuffix", "payload": domain, "proxy": "Muse 出站"}
+              for domain in app.s.muse_domains),
             {"type": "GeoSite", "payload": "google", "proxy": "Antigravity 出站"},
             {"type": "Match", "proxy": "🚀 节点选择"},
         ]
@@ -647,6 +650,7 @@ class DiagnosticsTest(unittest.TestCase):
         self.api.proxies.return_value = {
             "Antigravity 出站": select("日本 A"), "Codex 出站": select("日本 B"),
             "Claude 出站": select("日本 D"), "日本 D": proxy,
+            "Muse 出站": select("日本 M"), "日本 M": proxy,
             "🚀 节点选择": select("日本 C"), "日本 A": proxy, "日本 B": proxy, "日本 C": proxy,
             "DIRECT": {"type": "Direct"},
         }
@@ -657,8 +661,11 @@ class DiagnosticsTest(unittest.TestCase):
             {"type": "DomainSuffix", "payload": "openai.com", "proxy": "Codex 出站"},
             *({"type": "DomainSuffix", "payload": domain, "proxy": "Claude 出站"}
               for domain in self.settings.claude_domains),
+            *({"type": "DomainSuffix", "payload": domain, "proxy": "Muse 出站"}
+              for domain in self.settings.muse_domains),
             {"type": "Match", "proxy": "🚀 节点选择"},
         ]
+        self.api.service_probe.side_effect = lambda *args, **kwargs: ServiceProbe(200, 32, {}, {})
         self.api.delay.return_value = 80
 
     def report(self):
@@ -672,13 +679,15 @@ class DiagnosticsTest(unittest.TestCase):
         self.assertIn("模型回复请在 Antigravity", report.summary())
         self.api.delay.assert_any_call("日本 A", url="https://daily-cloudcode-pa.googleapis.com/",
                                       timeout_ms=4000, expected="404")
-        self.api.delay.assert_any_call("日本 D", url="https://claude.ai/",
-                                      timeout_ms=4000, expected="200-499")
-        self.api.delay.assert_any_call("日本 D", url="https://api.anthropic.com/",
-                                      timeout_ms=4000, expected="200-499")
+        self.api.service_probe.assert_any_call("日本 D", "https://claude.ai/",
+                                              timeout_ms=4000, expected="200-499")
+        self.api.service_probe.assert_any_call("日本 D", "https://api.anthropic.com/",
+                                              timeout_ms=4000, expected="200-499")
+        self.api.service_probe.assert_any_call("日本 M", "https://api.meta.ai/v1/models",
+                                              timeout_ms=4000, expected="200-499")
         self.api.delay.assert_any_call("DIRECT", url="https://deepseek.com/",
                                       timeout_ms=4000, expected="200-499")
-        self.assertTrue(all(call[0] in {"proxies", "configs", "rules", "delay"}
+        self.assertTrue(all(call[0] in {"proxies", "configs", "rules", "delay", "service_probe"}
                             for call in self.api.mock_calls))
 
     def test_mixed_match_and_recent_region_errors_are_actionable(self):
@@ -719,7 +728,7 @@ class DiagnosticsTest(unittest.TestCase):
         self.api.configs.return_value["mode"] = "global"
         self.api.delay.side_effect = lambda name, **opts: None if opts["expected"] == "404" else 32
         report = self.report()
-        self.assertIn("五路规则需要规则模式", report.summary())
+        self.assertIn("六路规则需要规则模式", report.summary())
         status = {item.title: item.level for item in report.findings}
         self.assertEqual(status["Google 通用连通"], "ok")
         self.assertEqual(status["Antigravity 服务入口"], "warning")
@@ -1015,6 +1024,60 @@ class UpdateTest(unittest.TestCase):
         for domain in ("anthropic.com", "claude.ai", "claude.com", "claudeusercontent.com"):
             self.assertIn(f'"{domain}"', script)
 
+    def test_muse_override_is_independent_and_local_only(self):
+        script = override_script_text(Settings())
+        self.assertIn('const museTarget = /* MONITOR_MUSE_TARGET */"Muse 出站"', script)
+        self.assertIn('port: 17893, proxy: museTarget, "allow-lan": false', script)
+        self.assertIn('"api.meta.ai"', script)
+        self.assertIn('"dev.meta.ai"', script)
+        self.assertIn('"muse.ai"', script)
+        self.assertNotIn("useapi.net", script)
+        codex_subrules = script.split("const codexSubRules", 1)[1].split("];", 1)[0]
+        self.assertNotIn("namedMuseRules", codex_subrules)
+
+    def test_reliability_defaults_are_conservative(self):
+        claude = group_policy(Settings(), "Claude 出站")
+        muse = group_policy(Settings(), "Muse 出站")
+        self.assertEqual((claude["interval"], claude["mode"]), (300, "稳住 IP"))
+        self.assertFalse(claude["auto_switch_enabled"])
+        self.assertEqual((muse["interval"], muse["mode"]), (300, "稳住 IP"))
+        self.assertFalse(muse["monitor_enabled"])
+        self.assertFalse(muse["auto_switch_enabled"])
+
+    def test_retry_after_parser_supports_ms_seconds_and_invalid(self):
+        self.assertEqual(retry_after_seconds({"retry-after-ms": "2500"}), 2)
+        self.assertEqual(retry_after_seconds({"retry-after": "3"}), 3)
+        self.assertEqual(retry_after_seconds({"retry-after": "invalid"}), 0)
+
+class ReliabilityDiagnosticsTest(DiagnosticsTest):
+    def test_rate_limit_and_spend_cap_have_distinct_cooldowns(self):
+        self.api.service_probe.side_effect = lambda *args, **kwargs: ServiceProbe(
+            429, 10, {"retry-after-ms": "2500"}, {"error": {"details": {}}}
+        )
+        report = self.report()
+        limited = next(item for item in report.findings if item.code == "service.rate_limit")
+        self.assertEqual(limited.retry_after, 2)
+        self.api.service_probe.side_effect = lambda *args, **kwargs: ServiceProbe(
+            429, 10, {}, {"error": {"details": {"error_code": "enforced_spend_limit_reached"}}}
+        )
+        report = self.report()
+        limited = next(item for item in report.findings if item.code == "service.spend_limit")
+        self.assertEqual(limited.retry_after, 3600)
+        self.api.service_probe.side_effect = lambda *args, **kwargs: ServiceProbe(403, 10, {}, {})
+        report = self.report()
+        permission = next(item for item in report.findings if item.code == "service.permission")
+        self.assertEqual(permission.retry_after, 0)
+
+    def test_cooldown_skips_service_probe(self):
+        self.settings = replace(
+            self.settings,
+            route_cooldowns={"claude": datetime.now().timestamp() + 60},
+        )
+        self.api.service_probe.reset_mock()
+        report = self.report()
+        self.assertTrue(any(item.code == "service.cooldown" for item in report.findings))
+        self.assertFalse(any("claude.ai" in str(call) for call in self.api.service_probe.call_args_list))
+
     def test_quality_requires_samples_and_handles_failures_and_jitter(self):
         for count in (0, 1, 2):
             self.assertIsNone(quality_score([100] * count, 1500)["score"])
@@ -1267,7 +1330,7 @@ class OtherRouteTest(unittest.TestCase):
         app = self.app
         app.data["其他组"].update(type="URLTest", now="日本-01")
         app.s = replace(app.s, group_policies={"其他组": {"monitor_enabled": True}})
-        app.route_cards = {slot: Mock() for slot in ("google", "codex", "claude", "domestic", "other")}
+        app.route_cards = {slot: Mock() for slot in ("google", "codex", "claude", "muse", "domestic", "other")}
         app.domestic_health = {}
         app.route_results = {"其他组": GroupCheckResult("其他组", "旧节点", {"其他组": 42}, None, "")}
         app.update_route_cards()
@@ -1282,7 +1345,7 @@ class OtherRouteTest(unittest.TestCase):
             "DIRECT": {"monitor_enabled": True},
         })
         self.assertEqual(app.due_groups(), ())
-        app.route_cards = {slot: Mock() for slot in ("google", "codex", "claude", "domestic", "other")}
+        app.route_cards = {slot: Mock() for slot in ("google", "codex", "claude", "muse", "domestic", "other")}
         app.domestic_health = {}
         app.route_results = {"DIRECT": GroupCheckResult("DIRECT", "DIRECT", {"DIRECT": 12}, None, "")}
         app.update_route_cards()
@@ -1300,7 +1363,7 @@ class OtherRouteTest(unittest.TestCase):
         app.s = Settings(route_bindings={"other": "DIRECT"}, group_policies={
             "DIRECT": {"monitor_enabled": True},
         })
-        app.route_cards = {slot: Mock() for slot in ("google", "codex", "claude", "domestic", "other")}
+        app.route_cards = {slot: Mock() for slot in ("google", "codex", "claude", "muse", "domestic", "other")}
         app.domestic_health = {}
         app.route_results = {"DIRECT": GroupCheckResult("DIRECT", "DIRECT", {"DIRECT": 12}, None, "")}
         app.update_route_cards()
@@ -1330,7 +1393,7 @@ class OtherRouteTest(unittest.TestCase):
             def set(self, value):
                 self.value = value
 
-        app.route_group_combos = {slot: Combo(values=()) for slot in ("google", "codex", "claude", "other")}
+        app.route_group_combos = {slot: Combo(values=()) for slot in ("google", "codex", "claude", "muse", "other")}
         app.route_monitor_vars = {slot: Mock() for slot in app.route_group_combos}
         app.route_auto_vars = {slot: Mock() for slot in app.route_group_combos}
         for var in app.route_monitor_vars.values():

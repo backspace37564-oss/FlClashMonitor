@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from email.utils import parsedate_to_datetime
 import os
 from pathlib import Path
 import re
@@ -12,7 +13,7 @@ from requests import RequestException
 
 from flclash_setup import ROUTES, port_listening
 from monitor import (
-    APP_VERSION, AUTO_GROUP_TYPES, CORE_MODE_LABELS, ROUTE_ORDER, ROUTE_SPECS,
+    APP_VERSION, AUTO_GROUP_TYPES, CORE_MODE_LABELS, RELIABILITY_ROUTES, ROUTE_ORDER, ROUTE_SPECS,
     Controller, effective_group_chain, group_policy, members, read_windows_proxy_state,
 )
 
@@ -28,6 +29,8 @@ class Finding:
     detail: str
     action: str = ""
     code: str = ""
+    retry_after: float = 0
+    cooldown_kind: str = ""
 
 
 @dataclass(frozen=True)
@@ -76,7 +79,7 @@ def diagnostic_repair_plan(report):
     } for item in report.findings)
     if override:
         return RepairPlan(
-            "override", "应用五路分流并复查",
+            "override", "应用六路分流并复查",
             "保存当前域名与绑定，重新应用本程序覆写；确认后会重启 FlClash。",
         )
     wrong_mode = any(item.code in {"runtime.mode_global", "runtime.mode_direct"}
@@ -91,6 +94,22 @@ def diagnostic_repair_plan(report):
 
 def error_report(detail, action=""):
     return DiagnosticReport(datetime.now(), (Finding("一键自查", "error", detail, action),))
+
+
+def retry_after_seconds(headers):
+    try:
+        if headers.get("retry-after-ms") is not None:
+            return min(3600, max(1, int(float(headers["retry-after-ms"]) / 1000)))
+        if headers.get("retry-after") is not None:
+            value = headers["retry-after"]
+            try:
+                return min(3600, max(1, int(float(value))))
+            except ValueError:
+                dt = parsedate_to_datetime(value)
+                return min(3600, max(1, int((dt - datetime.now(dt.tzinfo)).total_seconds())))
+    except (TypeError, ValueError, OverflowError):
+        pass
+    return 0
 
 
 def match_target(rules):
@@ -123,6 +142,7 @@ def route_rule_findings(settings, rules):
         "google": ("daily-cloudcode-pa.googleapis.com", "aicode.googleapis.com"),
         "codex": settings.codex_domains,
         "claude": settings.claude_domains,
+        "muse": settings.muse_domains,
         "domestic": settings.domestic_domains,
     }
     findings = {}
@@ -130,7 +150,7 @@ def route_rule_findings(settings, rules):
         title = ROUTE_SPECS[slot]["title"] + "规则"
         target = bindings[slot]
         if slot == "domestic" and not getattr(settings, "domestic_rules_verified", False):
-            findings[slot] = Finding(title, "warning", "旧覆写历史尚未核验，请重新应用五路分流。", "settings", "route.stale")
+            findings[slot] = Finding(title, "warning", "旧覆写历史尚未核验，请重新应用六路分流。", "settings", "route.stale")
             continue
         if not domains:
             findings[slot] = Finding(title, "warning", "未配置匹配域名。", "settings", "route.unconfigured")
@@ -213,7 +233,7 @@ def run_diagnostics(settings, *, controller=Controller, windows_proxy=read_windo
               + (f" · 混合端口 {mixed_port}" if type(mixed_port) is int and mixed_port else ""))
     capture_disabled = tun is False and system_proxy is False
     if mode != "rule":
-        detail += "。五路规则需要规则模式。" if mode else "。尚未读到核心运行模式。"
+        detail += "。六路规则需要规则模式。" if mode else "。尚未读到核心运行模式。"
     elif capture_disabled:
         detail += "。应用需要使用专用代理端口，或启用 TUN 或系统代理。"
     runtime_ok = mode == "rule" and not capture_disabled
@@ -228,7 +248,7 @@ def run_diagnostics(settings, *, controller=Controller, windows_proxy=read_windo
         try:
             findings.extend(route_rule_findings(settings, api.rules()).values())
         except READ_ERRORS:
-            findings.append(Finding("分流规则", "warning", "规则读取失败，无法确认五路去向。", "settings", "route.read_error"))
+            findings.append(Finding("分流规则", "warning", "规则读取失败，无法确认六路去向。", "settings", "route.read_error"))
 
     if urlsplit(settings.api).hostname in {"127.0.0.1", "localhost", "::1"}:
         ports = [port for _, _, port in ROUTES]
@@ -279,6 +299,8 @@ def run_diagnostics(settings, *, controller=Controller, windows_proxy=read_windo
                 ("Claude 订阅入口", slot, endpoint, "https://claude.ai/", "200-499"),
                 ("Anthropic API", slot, endpoint, "https://api.anthropic.com/", "200-499"),
             ))
+        elif slot == "muse":
+            probe_tasks.append(("Muse Model API", slot, endpoint, "https://api.meta.ai/v1/models", "200-499"))
         elif slot == "domestic":
             selected = tuple(domain for domain in settings.domestic_probe_domains
                              if domain in settings.domestic_domains)
@@ -294,6 +316,32 @@ def run_diagnostics(settings, *, controller=Controller, windows_proxy=read_windo
 
     def run_probe(item):
         title, slot, endpoint, url, expected = item
+        if slot in RELIABILITY_ROUTES:
+            cooldown = settings.route_cooldowns.get(slot, 0)
+            if cooldown > datetime.now().timestamp():
+                remaining = max(1, round(cooldown - datetime.now().timestamp()))
+                return Finding(title, "info", f"限流冷却中，剩余约 {remaining} 秒；不切节点。", slot,
+                               "service.cooldown", retry_after=remaining,
+                               cooldown_kind=settings.route_cooldowns.get(slot + ":kind", ""))
+            probe = api.service_probe(endpoint, url, timeout_ms=4000, expected=expected)
+            if probe.status == 429:
+                details = (probe.body.get("error") or {}).get("details") or probe.body.get("details") or {}
+                spend_cap = details.get("error_code") == "enforced_spend_limit_reached"
+                retry = retry_after_seconds(probe.headers) or (3600 if spend_cap else 600)
+                kind = "spend_cap" if spend_cap else "rate_limit"
+                detail = ("账户支出/使用上限，暂停探测并等待恢复；不切节点。" if spend_cap
+                          else f"普通限流，冷却 {retry} 秒；不重复探测、不切节点。")
+                return Finding(title, "warning", detail, slot, "service.spend_limit" if spend_cap else "service.rate_limit",
+                               retry_after=retry, cooldown_kind=kind)
+            if probe.status in (401, 403):
+                return Finding(title, "warning", f"HTTP {probe.status}：出口可达，凭据或权限问题；不切节点。", slot,
+                               "service.permission")
+            if probe.status >= 500:
+                return Finding(title, "warning", f"HTTP {probe.status}：服务暂时异常，退避 60 秒。", slot,
+                               "service.transient", retry_after=60, cooldown_kind="transient")
+            if 200 <= probe.status < 500:
+                return Finding(title, "ok", f"目标可达，HTTP {probe.status}，{probe.delay} ms。")
+            return Finding(title, "warning", "未获得预期响应，请查看线路后重试。")
         delay = api.delay(endpoint, url=url, timeout_ms=4000, expected=expected)
         if delay is None:
             return Finding(title, "warning", "未获得预期响应。可查看对应线路，再试一次自查。",
@@ -311,5 +359,6 @@ def run_diagnostics(settings, *, controller=Controller, windows_proxy=read_windo
                             "google" if issue else ""))
     if settings.secret:
         findings = [Finding(item.title.replace(settings.secret, "•••"), item.level,
-                            item.detail.replace(settings.secret, "•••"), item.action) for item in findings]
+                            item.detail.replace(settings.secret, "•••"), item.action, item.code,
+                            item.retry_after, item.cooldown_kind) for item in findings]
     return DiagnosticReport(now, tuple(findings))
