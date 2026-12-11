@@ -39,7 +39,10 @@ from monitor import (
     confirm_manual_selection, load_settings, members, normalize_group_policy, probe_domains,
     reconcile_group_measurements, reconcile_group_snapshot, settings_for_group,
     read_windows_proxy_state, region, resolved_theme, validated,
-    quality_grade, quality_score,
+    quality_grade,
+)
+from quality import (
+    ProbeResult, QualityStore, node_fingerprint, probe_shard, subscription_signature,
 )
 from ui_kit import (
     CardFrame, FONT, FONT_BOLD, FONT_FAMILY, FONT_HERO, FONT_METRIC, FONT_SM, FONT_TITLE,
@@ -215,7 +218,14 @@ class App:
         self.probe_coordinator = ProbeCoordinator()
         self.route_next_due = {}
         self.domestic_health = {}
-        self.quality_history = {}
+        self.quality_store = QualityStore(ROOT / "quality_history.json").load()
+        self.quality_history = self.quality_store.data
+        self.quality_signature = ""
+        self.quality_save_job = None
+        self.quality_pending = False
+        self.quality_skip_count = 0
+        self.quality_progress = {"completed": 0, "total": 0, "current": ""}
+        self.quality_last_full_scan = None
         self.quality_next_due = time.monotonic() + 120
         self.domestic_next_due = 0
         self.last_launch_kind = ""
@@ -530,10 +540,35 @@ class App:
             self.route_cards[slot] = card
             self._themed_widgets.append(card)
         self.quality_card = RouteStatusCard(
-            route_grid, "quality", "Q · 节点质量", command=self.launch_quality_evaluation,
+            route_grid, "quality", "Q · 节点质量", command=self.toggle_quality_panel,
         )
         self.quality_card.grid(row=1, column=2, sticky="nsew", padx=(4, 0), pady=(0, 6))
         self._themed_widgets.append(self.quality_card)
+        self.quality_panel = tk.Frame(route_card.body, bd=0)
+        self._card_frames.append(self.quality_panel)
+        self.quality_detail_var = tk.StringVar(value="至少 3 轮样本出暂定评价，5 轮形成正式评价。")
+        quality_detail = tk.Label(
+            self.quality_panel, textvariable=self.quality_detail_var,
+            font=FONT_SM, anchor="w", justify="left", wraplength=780,
+        )
+        quality_detail.pack(fill="x", pady=(4, 5))
+        self._text_labels.append(quality_detail)
+        quality_actions = tk.Frame(self.quality_panel, bd=0)
+        quality_actions.pack(fill="x")
+        self._card_frames.append(quality_actions)
+        self.quality_run_btn = PillButton(
+            quality_actions, text="立即评估", command=self.launch_quality_evaluation,
+            variant="tonal", padx=10, pady=4,
+        )
+        self.quality_run_btn.pack(side="left")
+        self._themed_widgets.append(self.quality_run_btn)
+        self.quality_fold_btn = PillButton(
+            quality_actions, text="收起详情", command=self.toggle_quality_panel,
+            variant="ghost", padx=10, pady=4,
+        )
+        self.quality_fold_btn.pack(side="left", padx=(6, 0))
+        self._themed_widgets.append(self.quality_fold_btn)
+        self._set_quality_panel_visibility()
 
         self.probe_panel = tk.Frame(route_card.body, bd=0)
         self._card_frames.append(self.probe_panel)
@@ -2073,46 +2108,90 @@ class App:
             return float("inf")
         return min(self.route_next_due.get(group, 0) for group in groups)
 
-    def record_quality_values(self, group, values):
-        history = self.quality_history
+    def route_for_group(self, group):
+        return next((slot for slot in ROUTE_ORDER
+                     if self.s.route_bindings.get(slot) == group), group)
+
+    def record_quality_values(self, group, values, source="light"):
+        route = self.route_for_group(group)
+        url = group_policy(self.s, group)["probe_url"]
         for node, delay in values.items():
-            key = (group, node)
-            if key not in history:
-                history[key] = deque(maxlen=20)
-            history[key].append(delay)
+            status = "success" if type(delay) is int and delay > 0 else "failed"
+            self.quality_store.record(
+                route, self.data.get(node, {}).get("provider-name", ""), node, url,
+                ProbeResult(status, delay if status == "success" else None, "light", url),
+                self.quality_signature, node_fingerprint(self.data.get(node, {})), source=source,
+            )
+        self.schedule_quality_save()
+
+    def schedule_quality_save(self):
+        if self.quality_save_job is not None:
+            return
+        self.quality_save_job = self.root.after(500, self.save_quality_history)
+
+    def save_quality_history(self):
+        self.quality_save_job = None
+        try:
+            self.quality_store.save()
+            self.quality_history = self.quality_store.data
+        except (OSError, tk.TclError) as exc:
+            self.display(f"质量历史暂未保存：{exc}", "#deab22")
 
     def prune_quality_history(self, data):
-        valid = {
-            group: set(members(data, group))
-            for group in (self.s.route_bindings.get(slot, "") for slot in ROUTE_ORDER)
-            if group and group != "DIRECT"
-        }
-        for key in tuple(self.quality_history):
-            group, node = key
-            if group not in valid or node not in valid[group]:
-                self.quality_history.pop(key, None)
+        valid = set()
+        for slot in ROUTE_ORDER:
+            group = self.s.route_bindings.get(slot, "")
+            if not group or group == "DIRECT":
+                continue
+            url = group_policy(self.s, group)["probe_url"]
+            for node in members(data, group):
+                provider = data.get(node, {}).get("provider-name", "")
+                valid.add(QualityStore.key(slot, provider, node, url))
+        self.quality_store.prune(valid)
 
     def quality_for(self, group, node):
-        samples = self.quality_history.get((group, node), ())
-        return quality_score(samples, group_policy(self.s, group)["threshold"])
+        route = self.route_for_group(group)
+        url = group_policy(self.s, group)["probe_url"]
+        return self.quality_store.score(
+            route, self.data.get(node, {}).get("provider-name", ""), node, url,
+            group_policy(self.s, group)["threshold"], self.quality_signature,
+            node_fingerprint(self.data.get(node, {})), now=time.time(),
+        )
 
     def quality_summary(self):
-        scored = [self.quality_for(group, node)["score"] for group, node in self.quality_history]
-        scored = [score for score in scored if score is not None]
+        scored = []
+        for slot in ROUTE_ORDER:
+            group = self.s.route_bindings.get(slot, "")
+            if not group or group == "DIRECT":
+                continue
+            for node in members(self.data, group):
+                result = self.quality_for(group, node)
+                if result["score"] is not None and not result.get("stale"):
+                    scored.append(result["score"])
+        total = sum(1 for key in self.quality_history
+                    if any(item.get("source") == "full" for item in self.quality_history[key]))
         if not scored:
             return {"score": None, "grade": "—", "label": "样本收集中", "count": 0,
-                    "total": len(self.quality_history)}
+                    "total": total}
         average = round(sum(scored) / len(scored))
         grade, label = quality_grade(average)
         return {"score": average, "grade": grade, "label": label,
-                "count": len(scored), "total": len(self.quality_history)}
+                "count": len(scored), "total": total}
 
     def launch_quality_evaluation(self):
         if self.busy or self.override_cancel is not None or self.runtime_busy:
-            self.quality_next_due = time.monotonic() + 120
-            self.display("当前已有巡检任务，全节点评估本轮跳过，稍后重试。", "#deab22")
+            self.quality_pending = True
+            self.quality_skip_count += 1
+            self.quality_next_due = time.monotonic() + (0 if self.quality_skip_count >= 3 else 120)
+            self.display("当前已有巡检任务，全节点评估将分片续跑。", "#deab22")
+            return
+        if not self.data:
+            self.quality_pending = True
+            self.quality_next_due = time.monotonic() + 10
+            self.launch("refresh")
             return
         self.busy = True
+        self.quality_pending = False
         self.last_launch_kind = "quality"
         s, generation = self.s, self.generation
         token = self.cancel
@@ -2123,35 +2202,47 @@ class App:
 
         def worker():
             try:
-                data = Controller(s).proxies()
-                groups = tuple(
-                    group for group in self.managed_group_names(data, s, include_unmonitored=True)
-                    if data.get(group, {}).get("type", "").lower() == "selector"
-                )
-                policies = {
-                    group: {
-                        **group_policy(s, group), "regions": [],
-                        "threshold": min(4000, group_policy(s, group)["threshold"]),
-                    }
-                    for group in groups
-                }
-                quality_settings = replace(s, group_policies=policies)
-                results = check_groups(
-                    quality_settings, groups, data, valid,
-                    lambda message: self.events.put(("progress", generation, message)),
-                    probe_all=True, coordinator=ProbeCoordinator(), max_workers=1,
-                    allow_switch=False,
-                )
-                self.events.put(("quality_result", generation, results, ""))
+                data = self.data
+                signature = subscription_signature(data, s.route_bindings)
+                shards = {}
+                for slot in ROUTE_ORDER:
+                    if slot == "domestic":
+                        continue
+                    group = s.route_bindings.get(slot, "")
+                    if data.get(group, {}).get("type", "").lower() != "selector":
+                        continue
+                    url = group_policy(s, group)["probe_url"]
+                    shards.setdefault(url, []).append((slot, group))
+                total = len(shards)
+                for completed, (url, groups) in enumerate(shards.items(), start=1):
+                    if not valid():
+                        self.quality_pending = True
+                        break
+                    results = probe_shard(s, groups, data, valid, Controller)
+                    self.events.put((
+                        "quality_result", generation, signature, results,
+                        completed, total, url, "",
+                    ))
             except Exception as exc:
                 error = str(exc)
                 if s.secret:
                     error = error.replace(s.secret, "•••")
-                self.events.put(("quality_result", generation, {}, error))
+                self.events.put(("quality_result", generation, self.quality_signature, {}, 0, 0, "", error))
             finally:
                 self.events.put(("done", generation))
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def toggle_quality_panel(self):
+        expanded = not self.s.quality_panel_expanded
+        if self.save(quality_panel_expanded=expanded):
+            self._set_quality_panel_visibility()
+
+    def _set_quality_panel_visibility(self):
+        if self.s.quality_panel_expanded:
+            self.quality_panel.pack(fill="x", pady=(2, 0))
+        else:
+            self.quality_panel.pack_forget()
 
     def update_route_cards(self):
         if not hasattr(self, "route_cards"):
@@ -2278,7 +2369,15 @@ class App:
             node=(f"{summary['grade']} · {score} 分 · {summary['label']}" if score is not None
                   else "至少 3 轮样本后评分"),
             delay=f"{summary['count']}/{summary['total']} 节点",
-            badges=("30分钟自动", "点击重评", "按当前阈值"), selected=False,
+            badges=("30分钟自动", "点击展开" if not self.s.quality_panel_expanded else "点击收起", "仅建议"),
+            selected=self.s.quality_panel_expanded,
+        )
+        progress = self.quality_progress
+        last = self.quality_last_full_scan.strftime("%H:%M:%S") if self.quality_last_full_scan else "尚未完成"
+        self.quality_detail_var.set(
+            f"样本：不足 <3 · 暂定 3–4 · 正式 ≥5；中位数 + MAD，成功率/延迟/稳定性 50/30/20。\n"
+            f"本轮分片：{progress.get('completed', 0)}/{progress.get('total', 0)} · "
+            f"最近完成：{last} · 评分只作建议，不自动切换。"
         )
 
     def apply_runtime(self, data, proxy):
@@ -2576,6 +2675,9 @@ class App:
         return False
 
     def invalidate(self):
+        if self.last_launch_kind == "quality":
+            self.quality_pending = True
+            self.quality_next_due = time.monotonic() + 10
         self.cancel.set()
         self.cancel = threading.Event()
         self.generation += 1
@@ -2912,6 +3014,8 @@ class App:
                 quality["label"] if quality["score"] is None
                 else f"{quality['label']} {quality['score']}"
             )
+            if quality.get("stale"):
+                quality_text, quality_label = "过期", "数据过期"
             card_items.append((n, region(n), label, color_key, state, is_active,
                                quality_text, quality_label))
 
@@ -3168,6 +3272,7 @@ class App:
             for name, item in data.items()
         ))
         self.data = data
+        self.quality_signature = subscription_signature(data, self.s.route_bindings)
         self.prune_quality_history(data)
         self.connection_stale = False
         self.monitor_retry_at = 0
@@ -3397,15 +3502,29 @@ class App:
             if switch and self.s.notify:
                 self.tray.notify(self.current, "FlClash 已切换节点")
         elif kind == "quality_result":
-            results, error = args
+            signature, results, completed, total, url, error = args
+            if signature != self.quality_signature:
+                return
             if error:
+                self.quality_pending = True
                 self.quality_next_due = time.monotonic() + 120
                 self.display(f"全节点评估失败：{error}", "#db4444")
             else:
-                for group, result in results.items():
-                    self.record_quality_values(group, result.values)
-                self.quality_next_due = time.monotonic() + 1800
-                self.display("全节点质量评估完成，仅更新评分，未切换节点。", "#219b67")
+                for (route, node), result in results.items():
+                    group = self.s.route_bindings.get(route, "")
+                    self.quality_store.record(
+                        route, self.data.get(node, {}).get("provider-name", ""), node, result.url,
+                        result, signature, node_fingerprint(self.data.get(node, {})), source="full",
+                    )
+                self.schedule_quality_save()
+                self.quality_progress = {"completed": completed, "total": total, "current": url}
+                if completed >= total:
+                    self.quality_last_full_scan = datetime.now()
+                    self.quality_skip_count = 0
+                    self.quality_pending = False
+                    interval = 3600 if self.root.state() in ("withdrawn", "iconic") else 1800
+                    self.quality_next_due = time.monotonic() + interval
+                    self.display("全节点质量评估完成，仅更新评分，未切换节点。", "#219b67")
             self.render()
 
     def tick(self):

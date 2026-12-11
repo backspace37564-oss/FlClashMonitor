@@ -13,6 +13,8 @@ release/
 
 # 本地配置与临时文件
 config.json
+quality_history.json
+quality_history.tmp
 *.tmp
 *.log
 

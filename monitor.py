@@ -13,9 +13,10 @@ from statistics import pstdev
 from urllib.parse import quote, urlsplit
 
 import requests
+from quality import ProbeResult
 
 
-APP_VERSION = "2.3.0"
+APP_VERSION = "2.4.0"
 DEFAULT_UPDATE_REPO = "backspace37564-oss/FlClashMonitor"
 CORE_MODES = ("rule", "global", "direct")
 CORE_MODE_LABELS = {"rule": "规则", "global": "全局", "direct": "直连"}
@@ -144,6 +145,7 @@ class Settings:
     domestic_probe_domains: tuple = DOMESTIC_HEALTH_DOMAINS
     probe_panel_expanded: bool = False
     probe_panel_schema: int = 1
+    quality_panel_expanded: bool = False
     applied_domestic_domains: tuple = ()
     domestic_rules_verified: bool = False
     domestic_domain_exclusions: tuple = ()
@@ -180,6 +182,8 @@ def validated(s):
         raise ValueError("国产规则核验状态需为布尔值")
     if type(s.probe_panel_expanded) is not bool:
         raise ValueError("国产测速面板展开状态需为布尔值")
+    if type(s.quality_panel_expanded) is not bool:
+        raise ValueError("质量详情展开状态需为布尔值")
     if not isinstance(s.route_bindings, dict):
         raise ValueError("路由绑定配置需为 JSON 对象")
     for slot in ROUTE_ORDER:
@@ -829,6 +833,10 @@ class Controller:
         return data
 
     def delay(self, name, *, url=None, timeout_ms=None, expected=None):
+        result = self.delay_result(name, url=url, timeout_ms=timeout_ms, expected=expected)
+        return result.delay if result.status == "success" else None
+
+    def delay_result(self, name, *, url=None, timeout_ms=None, expected=None):
         timeout = max(3000, self.s.threshold) if timeout_ms is None else timeout_ms
         params = {"timeout": timeout, "url": url or self.s.url}
         if expected:
@@ -838,9 +846,28 @@ class Controller:
                                     params=params,
                                     timeout=(3, timeout / 1000 + 1))
             value = response.json()["delay"]
-            return value if type(value) is int and value > 0 else None
-        except (requests.RequestException, ValueError, KeyError, TypeError):
-            return None
+            if type(value) is int and value > 0:
+                return ProbeResult("success", value, "node", params["url"])
+            return ProbeResult("failed", None, "node", params["url"])
+        except requests.Timeout:
+            return ProbeResult("timeout", None, "node", params["url"])
+        except requests.RequestException:
+            return ProbeResult("skipped", None, "node", params["url"])
+        except (ValueError, KeyError, TypeError):
+            return ProbeResult("failed", None, "node", params["url"])
+
+    def group_delay(self, group, *, url=None, timeout_ms=15000, expected=None):
+        params = {"timeout": timeout_ms, "url": url or self.s.url}
+        if expected:
+            params["expected"] = expected
+        response = self.request(
+            "GET", "/group/" + quote(group, safe="") + "/delay",
+            params=params, timeout=(3, timeout_ms / 1000 + 1),
+        )
+        value = response.json()
+        if not isinstance(value, dict):
+            raise ValueError("invalid group delay response")
+        return value
 
     def switch(self, name):
         self.request("PUT", "/proxies/" + quote(self.s.group, safe=""),

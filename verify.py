@@ -33,6 +33,8 @@ from monitor import (Controller, Settings, check, discover_controller, is_newer_
 from main import (App, ensure_rule_mode, override_script_text, parse_domain_text,
                   route_group_options, route_policy_support, verify_applied_routes)
 from ui_kit import FilterChip, NodeCardGrid, ToggleSwitch
+from quality import (ProbeResult, QualityStore, probe_shard, probe_url_hash,
+                     quality_score as robust_quality_score, subscription_signature)
 
 
 class FailoverTest(unittest.TestCase):
@@ -995,17 +997,25 @@ class UpdateTest(unittest.TestCase):
     def test_quality_history_prunes_removed_subscription_nodes(self):
         app = App.__new__(App)
         app.s = Settings(group="选择", route_bindings={"other": "选择"})
-        app.quality_history = {}
-        app.record_quality_values("选择", {"日本": 100, "旧节点": 200})
-        app.record_quality_values("选择", {"日本": 110, "旧节点": None})
-        app.record_quality_values("选择", {"日本": 120, "旧节点": 300})
+        app.quality_store = QualityStore(Path(tempfile.mkdtemp()) / "quality.json").load()
+        app.quality_history = app.quality_store.data
+        app.quality_signature = "test-signature"
+        app.data = {
+            "选择": {"type": "Selector", "all": ["日本", "旧节点"], "now": "日本"},
+            "日本": {"type": "Vless"}, "旧节点": {"type": "Vless"},
+        }
+        app.schedule_quality_save = Mock()
+        app.record_quality_values("选择", {"日本": 100, "旧节点": 200}, source="full")
+        app.record_quality_values("选择", {"日本": 110, "旧节点": None}, source="full")
+        app.record_quality_values("选择", {"日本": 120, "旧节点": 300}, source="full")
         self.assertIsNotNone(app.quality_for("选择", "日本")["score"])
-        app.prune_quality_history({
+        app.data = {
             "选择": {"type": "Selector", "all": ["日本"], "now": "日本"},
             "日本": {"type": "Vless"},
-        })
-        self.assertIn(("选择", "日本"), app.quality_history)
-        self.assertNotIn(("选择", "旧节点"), app.quality_history)
+        }
+        app.prune_quality_history(app.data)
+        self.assertTrue(any("日本" in key for key in app.quality_history))
+        self.assertFalse(any("旧节点" in key for key in app.quality_history))
         self.assertGreater(app.quality_summary()["score"], 0)
 
     def test_full_quality_evaluation_is_read_only_and_ignores_regions(self):
@@ -1013,17 +1023,23 @@ class UpdateTest(unittest.TestCase):
         app.busy = False
         app.override_cancel = None
         app.runtime_busy = False
-        app.s = Settings(group="选择")
+        app.s = Settings(group="选择", route_bindings={"other": "选择"})
         app.generation = 1
         app.cancel = threading.Event()
         app.display = Mock()
         app.events = Mock()
         app.managed_group_names = Mock(return_value=("选择",))
+        app.quality_pending = False
+        app.quality_skip_count = 0
         data = {
             "选择": {"type": "Selector", "all": ["日本"], "now": "日本"},
             "日本": {"type": "Vless"},
         }
-        results = {"选择": GroupCheckResult("选择", "日本", {"日本": 100}, None, "")}
+        app.data = data
+        app.quality_signature = subscription_signature(data, app.s.route_bindings)
+        app.quality_store = QualityStore(Path(tempfile.mkdtemp()) / "quality-full.json").load()
+        app.quality_history = app.quality_store.data
+        results = {("other", "日本"): ProbeResult("success", 100, "group", "https://example.com/")}
 
         class ImmediateThread:
             def __init__(self, target, daemon):
@@ -1031,17 +1047,12 @@ class UpdateTest(unittest.TestCase):
             def start(self):
                 self.target()
 
-        with patch("main.Controller") as controller, \
-                patch("main.check_groups", return_value=results) as checks, \
+        with patch("main.probe_shard", return_value=results) as checks, \
                 patch("main.threading.Thread", ImmediateThread):
-            controller.return_value.proxies.return_value = data
             app.launch_quality_evaluation()
         options = checks.call_args
-        self.assertFalse(options.kwargs["allow_switch"])
-        self.assertEqual(options.kwargs["max_workers"], 1)
-        quality_settings = options.args[0]
-        self.assertEqual(group_policy(quality_settings, "选择")["regions"], [])
-        self.assertLessEqual(group_policy(quality_settings, "选择")["threshold"], 4000)
+        self.assertEqual(options.args[1], [("other", "选择")])
+        self.assertEqual(options.args[2], data)
         self.assertEqual(app.events.put.call_args_list[-2].args[0][0], "quality_result")
         self.assertEqual(app.events.put.call_args_list[-1].args[0][0], "done")
 
@@ -1320,6 +1331,95 @@ class OtherRouteTest(unittest.TestCase):
         ToggleSwitch._toggle(switch)
         switch._var.set.assert_called_once_with(True)
         switch._command.assert_called_once_with()
+
+
+class QualityEngineTest(unittest.TestCase):
+    def sample_data(self):
+        return {
+            "A": {"type": "Selector", "all": ["n1", "n2"], "now": "n1"},
+            "B": {"type": "Selector", "all": ["n1"], "now": "n1"},
+            "n1": {"type": "Vless"}, "n2": {"type": "Vless"},
+        }
+
+    def test_group_probe_deduplicates_union(self):
+        data = self.sample_data()
+        api = Mock()
+        api.s = SimpleNamespace(url="https://example.com/", threshold=1500)
+        api.group_delay.return_value = {"n1": 100, "n2": 200}
+        results = probe_shard(Settings(), [("other", "A"), ("codex", "B")], data,
+                              lambda: True, lambda _settings: api)
+        self.assertEqual(len(results), 3)
+        api.group_delay.assert_called_once()
+        api.delay_result.assert_not_called()
+        self.assertEqual(results[("other", "n1")].source, "group")
+        self.assertEqual(results[("codex", "n1")].delay, 100)
+
+    def test_missing_nodes_are_filled_and_transport_is_not_a_sample(self):
+        data = self.sample_data()
+        api = Mock()
+        api.s = SimpleNamespace(url="https://example.com/", threshold=1500)
+        api.group_delay.return_value = {"n1": 100}
+        api.delay_result.side_effect = [
+            ProbeResult("success", 220, "node", "https://example.com/"),
+        ]
+        results = probe_shard(Settings(), [("other", "A"), ("codex", "B")], data,
+                              lambda: True, lambda _settings: api)
+        self.assertEqual(results[("other", "n2")].source, "node")
+        api.delay_result.assert_called_once()
+        with tempfile.TemporaryDirectory() as folder:
+            store = QualityStore(Path(folder) / "quality.json").load()
+            store.record("other", "", "n2", "https://example.com/",
+                         ProbeResult("skipped", None, "node", "https://example.com/"),
+                         "sig", {}, source="full")
+            self.assertEqual(store.data, {})
+
+    def test_group_failure_falls_back_to_node_results(self):
+        data = self.sample_data()
+        api = Mock()
+        api.s = SimpleNamespace(url="https://example.com/", threshold=1500)
+        api.group_delay.side_effect = requests.Timeout()
+        api.delay_result.side_effect = lambda node, url: (
+            ProbeResult("timeout" if node == "n1" else "success",
+                        None if node == "n1" else 200, "node", url)
+        )
+        results = probe_shard(Settings(), [("other", "A")], data, lambda: True, lambda _settings: api)
+        self.assertEqual(results[("other", "n1")].status, "timeout")
+        self.assertEqual(results[("other", "n2")].status, "success")
+
+    def test_quality_store_separates_light_and_persists_without_secret(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "quality.json"
+            store = QualityStore(path).load()
+            fingerprint = {"server": "example", "port": 443, "type": "Vless", "provider": "p"}
+            for delay in (100, 120, 140):
+                store.record("other", "p", "n1", "https://example.com/",
+                             ProbeResult("success", delay, "group", "https://example.com/"),
+                             "sig", fingerprint, source="full")
+            for _ in range(5):
+                store.record("other", "p", "n1", "https://example.com/",
+                             ProbeResult("success", 1, "light", "https://example.com/"),
+                             "sig", fingerprint, source="light")
+            store.save()
+            self.assertNotIn("secret", path.read_text(encoding="utf-8"))
+            loaded = QualityStore(path).load()
+            result = loaded.score("other", "p", "n1", "https://example.com/", 1500,
+                                  "sig", fingerprint)
+            self.assertEqual(result["count"], 3)
+            self.assertNotEqual(result["median"], 1)
+
+    def test_robust_score_confidence_gates_and_stale(self):
+        samples = [{"status": "success", "delay": 100, "time": 100} for _ in range(3)]
+        self.assertEqual(robust_quality_score(samples, 1500)["label"], "暂定")
+        self.assertEqual(robust_quality_score(samples + samples[:2], 1500)["grade"], "A")
+        failures = [{"status": "success" if index < 3 else "failed",
+                     "delay": 100 if index else None, "time": 100} for index in range(5)]
+        self.assertFalse(robust_quality_score(failures, 1500)["recommend"])
+        self.assertEqual(robust_quality_score(
+            [{"status": "failed", "delay": None, "time": 100} for _ in range(3)], 1500
+        )["label"], "不可用")
+        self.assertTrue(robust_quality_score(samples, 1500, now=10000)["stale"])
+        self.assertEqual(probe_url_hash("https://example.com/?token=a"),
+                         probe_url_hash("https://example.com/?token=b"))
 
 
 class WindowLayoutTest(unittest.TestCase):
