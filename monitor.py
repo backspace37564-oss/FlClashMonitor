@@ -14,7 +14,7 @@ from urllib.parse import quote, urlsplit
 import requests
 
 
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.1.0"
 DEFAULT_UPDATE_REPO = "backspace37564-oss/FlClashMonitor"
 CORE_MODES = ("rule", "global", "direct")
 CORE_MODE_LABELS = {"rule": "规则", "global": "全局", "direct": "直连"}
@@ -74,8 +74,28 @@ DEFAULT_DOMESTIC_DOMAINS = (
 DOMESTIC_DEFAULTS_VERSION = 2
 LEGACY_DEFAULT_DOMESTIC_DOMAINS = ("deepseek.com", "kimi.com", "moonshot.cn", "bigmodel.cn")
 DOMESTIC_HEALTH_DOMAINS = (
-    "deepseek.com", "kimi.com", "bigmodel.cn", "dashscope.aliyuncs.com",
-    "ark.cn-beijing.volces.com", "minimaxi.com", "stepfun.com", "xf-yun.com",
+    "deepseek.com", "kimi.com", "moonshot.cn", "bigmodel.cn", "zhipuai.cn", "chatglm.cn",
+    "dashscope.aliyuncs.com", "doubao.com", "ark.cn-beijing.volces.com",
+    "minimax.chat", "minimaxi.com", "stepfun.com", "xf-yun.com",
+)
+DOMESTIC_PROVIDERS = (
+    ("deepseek", "DeepSeek", ("deepseek.com",)),
+    ("kimi", "Kimi / Moonshot", ("kimi.com", "moonshot.cn")),
+    ("zhipu", "智谱 / ChatGLM", ("bigmodel.cn", "zhipuai.cn", "chatglm.cn")),
+    ("qwen", "通义 / 百炼", ("dashscope.aliyuncs.com",)),
+    ("modelscope", "ModelScope", ("modelscope.cn",)),
+    ("baidu", "百度千帆", ("qianfan.baidubce.com", "aip.baidubce.com")),
+    ("doubao", "豆包 / 火山方舟", ("doubao.com", "ark.cn-beijing.volces.com")),
+    ("hunyuan", "腾讯混元", ("hunyuan.tencentcloudapi.com",)),
+    ("minimax", "MiniMax", ("minimax.chat", "minimaxi.com")),
+    ("stepfun", "阶跃星辰", ("stepfun.com",)),
+    ("spark", "讯飞星火", ("xf-yun.com",)),
+    ("siliconflow", "SiliconFlow", ("siliconflow.cn",)),
+    ("baichuan", "百川", ("baichuan-ai.com",)),
+    ("lingyi", "零一万物", ("lingyiwanwu.com",)),
+    ("sensenova", "商汤", ("sensenova.cn",)),
+    ("modelbest", "面壁", ("modelbest.cn",)),
+    ("infini", "无问芯穹", ("infini-ai.com",)),
 )
 DEFAULT_CODEX_DOMAINS = (
     "chatgpt.com",
@@ -109,6 +129,7 @@ class Settings:
     route_bindings: dict = field(default_factory=lambda: dict(DEFAULT_ROUTE_BINDINGS))
     group_policies: dict = field(default_factory=dict)
     domestic_domains: tuple = DEFAULT_DOMESTIC_DOMAINS
+    domestic_probe_domains: tuple = DOMESTIC_HEALTH_DOMAINS
     applied_domestic_domains: tuple = ()
     domestic_rules_verified: bool = False
     domestic_domain_exclusions: tuple = ()
@@ -151,6 +172,7 @@ def validated(s):
     if type(s.domestic_defaults_version) is not int:
         raise ValueError("国产域名清单版本需为整数")
     for domains, label in ((s.domestic_domains, "国产域名"),
+                           (s.domestic_probe_domains, "国产测速域名"),
                            (s.domestic_domain_exclusions, "国产域名排除项"),
                            (s.codex_domains, "Codex 域名")):
         if not isinstance(domains, tuple):
@@ -178,6 +200,7 @@ def load_settings(raw):
         ))
 
     known["domestic_domains"] = domain_list("domestic_domains", DEFAULT_DOMESTIC_DOMAINS)
+    known["domestic_probe_domains"] = domain_list("domestic_probe_domains", DOMESTIC_HEALTH_DOMAINS)
     known["applied_domestic_domains"] = domain_list("applied_domestic_domains")
     known["domestic_domain_exclusions"] = domain_list("domestic_domain_exclusions")
     known["codex_domains"] = tuple(known.get("codex_domains", DEFAULT_CODEX_DOMAINS))

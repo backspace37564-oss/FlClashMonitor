@@ -16,12 +16,14 @@ from datetime import datetime
 import requests
 import yaml
 
-from diagnostics import run_diagnostics, recent_antigravity_issue
+from diagnostics import (DiagnosticReport, Finding, diagnostic_repair_plan,
+                         run_diagnostics, recent_antigravity_issue)
 from flclash_setup import (LABEL, LEGACY_LABELS, ROUTES, SCRIPT_NAME, SetupError, change_override,
                            inject_legacy_managed_rules, matching_flclash_pids, read_preferences, verify_live)
 from monitor import _github_get, check_github_update, local_proxy_urls
 
 from monitor import (Controller, Settings, check, discover_controller, is_newer_version,
+                     DOMESTIC_HEALTH_DOMAINS, DOMESTIC_PROVIDERS,
                      load_settings, normalize_controller_url, parse_version, parse_yaml_controller, region,
                      GroupCheckResult, ProbeCoordinator, SwitchInfo, check_groups, group_policy,
                      merge_group_currents, normalize_group_policy, reconcile_group_snapshot,
@@ -614,6 +616,21 @@ class DiagnosticsTest(unittest.TestCase):
         self.assertIn("当前 MATCH 指向「DIRECT」", report.summary())
         self.assertIn("Google 判定地区为 CN", report.summary())
         self.assertNotIn(self.settings.secret, report.summary())
+
+    def test_domestic_diagnostics_probe_only_selected_domains(self):
+        self.settings = replace(
+            self.settings,
+            domestic_domains=("deepseek.com", "kimi.com"),
+            domestic_probe_domains=("deepseek.com",),
+        )
+        self.api.delay.reset_mock()
+        report = self.report()
+        self.api.delay.assert_any_call("DIRECT", url="https://deepseek.com/",
+                                      timeout_ms=4000, expected="200-499")
+        domestic_calls = [call for call in self.api.delay.call_args_list
+                          if len(call.args) > 1 and "kimi.com" in str(call.kwargs.get("url", ""))]
+        self.assertFalse(domestic_calls)
+        self.assertIn("已选择 1/2 个域名", report.summary())
         self.assertEqual(recent_antigravity_issue(self.log, self.now.replace(hour=16)), "")
 
     def test_auth_failure_with_no_further_reads(self):
@@ -871,6 +888,114 @@ class UpdateTest(unittest.TestCase):
             override_script_text(Settings()), "function main(config) { return config; }"
         )
         self.assertFalse(verified)
+
+    def test_probe_selection_does_not_change_direct_routes(self):
+        app = App.__new__(App)
+        app.s = Settings(domestic_domains=("deepseek.com", "kimi.com"), domestic_probe_domains=())
+        app.domestic_probe_vars = {key: Mock() for key, _label, _domains in DOMESTIC_PROVIDERS}
+        for var in app.domestic_probe_vars.values():
+            var.get.return_value = False
+        app.domestic_probe_vars["deepseek"].get.return_value = True
+        app.custom_probe_var = Mock(get=Mock(return_value=False))
+        app.custom_probe_domains = ()
+        app.domestic_next_due = 1
+        app.domestic_health = {"old": {}}
+        app._refresh_domestic_probe_vars = Mock()
+        app.update_route_cards = Mock()
+        app.display = Mock()
+        app.save = Mock(side_effect=lambda **updates: setattr(app, "s", replace(app.s, **updates)) or True)
+        self.assertTrue(app.save_domestic_probe_selection())
+        self.assertEqual(app.s.domestic_domains, ("deepseek.com", "kimi.com"))
+        self.assertEqual(app.s.domestic_probe_domains, ("deepseek.com",))
+        script = override_script_text(app.s)
+        self.assertIn('"deepseek.com"', script)
+        self.assertIn('"kimi.com"', script)
+        app._save_probe_domains = Mock(return_value=True)
+        app.select_domestic_probe_preset("all")
+        self.assertEqual(set(app._save_probe_domains.call_args.args[0]), {"deepseek.com", "kimi.com"})
+        app.select_domestic_probe_preset("recommended")
+        self.assertEqual(set(app._save_probe_domains.call_args.args[0]),
+                         set(DOMESTIC_HEALTH_DOMAINS) & {"deepseek.com", "kimi.com"})
+        app.select_domestic_probe_preset("none")
+        self.assertEqual(app._save_probe_domains.call_args.args[0], ())
+
+    def test_repair_plan_uses_structured_codes_only(self):
+        cases = {
+            "runtime.mode_global": "rule_mode",
+            "runtime.mode_direct": "rule_mode",
+            "route.mismatch": "override",
+            "route.incomplete": "override",
+            "route.stale": "override",
+            "route.other_mismatch": "override",
+            "runtime.capture_disabled": None,
+            "runtime.unknown": None,
+            "route.unconfigured": None,
+            "route.read_error": None,
+            "": None,
+        }
+        for code, expected in cases.items():
+            with self.subTest(code=code):
+                report = DiagnosticReport(datetime.now(), (
+                    Finding("运行模式", "warning", "全局模式，含描述性文字", "settings", code),
+                ))
+                plan = diagnostic_repair_plan(report)
+                self.assertEqual(plan.kind if plan else None, expected)
+
+    def test_rule_mode_repair_runs_once_and_rechecks_without_override(self):
+        app = App.__new__(App)
+        app.diagnostic_report = DiagnosticReport(datetime.now(), (
+            Finding("运行模式", "warning", "全局模式", "settings", "runtime.mode_global"),
+        ))
+        app.diagnostic_busy = False
+        app.diagnostic_repairing = False
+        app.override_cancel = None
+        app.root = Mock()
+        app.s = Settings()
+        app.generation, app.runtime_revision = 3, 4
+        app.quick_button = Mock()
+        app._set_diagnostic_selection_enabled = Mock()
+        app.show_diagnostics = Mock()
+        app.configure_override = Mock()
+        app.events = Mock()
+        checked = DiagnosticReport(datetime.now(), ())
+
+        class ImmediateThread:
+            def __init__(self, target, daemon):
+                self.target = target
+            def start(self):
+                self.target()
+
+        with patch("main.messagebox.askyesno", return_value=True) as confirm, \
+                patch("main.Controller") as controller, \
+                patch("main.run_diagnostics", return_value=checked) as recheck, \
+                patch("main.threading.Thread", ImmediateThread):
+            app.repair_diagnostics()
+            app.repair_diagnostics()
+        confirm.assert_called_once()
+        controller.return_value.set_mode.assert_called_once_with("rule")
+        recheck.assert_called_once_with(app.s)
+        app.configure_override.assert_not_called()
+        self.assertEqual(app.events.put.call_args.args[0][0], "diagnostics_done")
+
+    def test_override_repair_has_one_confirmation_and_no_duplicate_write(self):
+        app = App.__new__(App)
+        app.diagnostic_report = DiagnosticReport(datetime.now(), (
+            Finding("国产模型直连规则", "warning", "待核验", "settings", "route.stale"),
+        ))
+        app.diagnostic_busy = False
+        app.diagnostic_repairing = False
+        app.diagnostic_waiting = False
+        app.override_cancel = None
+        app.root = Mock()
+        app._set_diagnostic_selection_enabled = Mock()
+        app.configure_override = Mock(side_effect=lambda confirmed: setattr(app, "override_cancel", object()))
+        with patch("main.messagebox.askyesno", return_value=True) as confirm:
+            app.repair_diagnostics()
+            app.repair_diagnostics()
+        confirm.assert_called_once()
+        app.configure_override.assert_called_once_with(confirmed=True)
+        self.assertTrue(app.diagnostic_repairing)
+        self.assertTrue(app.diagnostic_waiting)
 
     def test_other_route_can_select_auto_groups_and_direct(self):
         proxies = {

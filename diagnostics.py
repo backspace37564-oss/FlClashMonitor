@@ -27,6 +27,7 @@ class Finding:
     level: str
     detail: str
     action: str = ""
+    code: str = ""
 
 
 @dataclass(frozen=True)
@@ -57,6 +58,35 @@ class DiagnosticReport:
                  self.headline, ""]
         lines.extend(f"[{LEVELS[item.level]}] {item.title}  {item.detail}" for item in self.ordered_findings)
         return "\n".join(lines)
+
+
+@dataclass(frozen=True)
+class RepairPlan:
+    kind: str
+    summary: str
+    detail: str
+
+
+def diagnostic_repair_plan(report):
+    """Return only repairs whose scope and ownership are known from the report."""
+    if not report:
+        return None
+    override = any(item.code in {
+        "route.mismatch", "route.incomplete", "route.stale", "route.other_mismatch",
+    } for item in report.findings)
+    if override:
+        return RepairPlan(
+            "override", "应用四路分流并复查",
+            "保存当前域名与绑定，重新应用本程序覆写；确认后会重启 FlClash。",
+        )
+    wrong_mode = any(item.code in {"runtime.mode_global", "runtime.mode_direct"}
+                     for item in report.findings)
+    if wrong_mode:
+        return RepairPlan(
+            "rule_mode", "切换规则模式并复查",
+            "只把 Mihomo 出站模式改为规则，不重启 FlClash，不切换节点或 TUN。",
+        )
+    return None
 
 
 def error_report(detail, action=""):
@@ -99,30 +129,30 @@ def route_rule_findings(settings, rules):
         title = ROUTE_SPECS[slot]["title"] + "规则"
         target = bindings[slot]
         if slot == "domestic" and not getattr(settings, "domestic_rules_verified", False):
-            findings[slot] = Finding(title, "warning", "旧覆写历史尚未核验，请重新应用四路分流。", "settings")
+            findings[slot] = Finding(title, "warning", "旧覆写历史尚未核验，请重新应用四路分流。", "settings", "route.stale")
             continue
         if not domains:
-            findings[slot] = Finding(title, "warning", "未配置匹配域名。", "settings")
+            findings[slot] = Finding(title, "warning", "未配置匹配域名。", "settings", "route.unconfigured")
             continue
         pairs = [(host, explicit_domain_target(rules, host)) for host in domains]
         mismatched = [(host, actual) for host, actual in pairs if actual and actual != target]
         if mismatched:
             host, actual = mismatched[0]
-            findings[slot] = Finding(title, "error", f"{host} 可读规则指向「{actual}」，设置为「{target}」。", "settings")
+            findings[slot] = Finding(title, "error", f"{host} 可读规则指向「{actual}」，设置为「{target}」。", "settings", "route.mismatch")
         elif all(actual for _, actual in pairs):
-            findings[slot] = Finding(title, "ok", f"可读域名规则指向「{target}」。")
+            findings[slot] = Finding(title, "ok", f"可读域名规则指向「{target}」。", code="route.ok")
         else:
             count = sum(bool(actual) for _, actual in pairs)
             findings[slot] = Finding(title, "warning", f"确认 {count}/{len(pairs)} 条域名规则。"
-                                     "若使用规则集，请核对实际连接。", "settings")
+                                     "若使用规则集，请核对实际连接。", "settings", "route.incomplete")
     target = bindings["other"]
     live = match_target(rules)
     if live == target:
-        findings["other"] = Finding("其他流量规则", "ok", f"运行中的 MATCH 指向「{live}」。")
+        findings["other"] = Finding("其他流量规则", "ok", f"运行中的 MATCH 指向「{live}」。", code="route.ok")
     elif live:
-        findings["other"] = Finding("其他流量规则", "error", f"当前 MATCH 指向「{live}」，待应用「{target}」。", "settings")
+        findings["other"] = Finding("其他流量规则", "error", f"当前 MATCH 指向「{live}」，待应用「{target}」。", "settings", "route.other_mismatch")
     else:
-        findings["other"] = Finding("其他流量规则", "warning", "运行规则中没有可确认的 MATCH。", "settings")
+        findings["other"] = Finding("其他流量规则", "warning", "运行规则中没有可确认的 MATCH。", "settings", "route.incomplete")
     return findings
 
 
@@ -186,15 +216,18 @@ def run_diagnostics(settings, *, controller=Controller, windows_proxy=read_windo
     elif capture_disabled:
         detail += "。应用需要使用专用代理端口，或启用 TUN 或系统代理。"
     runtime_ok = mode == "rule" and not capture_disabled
+    runtime_code = ("runtime.ok" if runtime_ok else
+                    "runtime.capture_disabled" if mode == "rule" else
+                    f"runtime.mode_{mode}" if mode in ("global", "direct") else "runtime.unknown")
     findings.append(Finding("运行模式", "ok" if runtime_ok else "warning", detail,
-                            "" if runtime_ok else "settings"))
+                            "" if runtime_ok else "settings", runtime_code))
 
     bindings = settings.route_bindings
     if mode == "rule":
         try:
             findings.extend(route_rule_findings(settings, api.rules()).values())
         except READ_ERRORS:
-            findings.append(Finding("分流规则", "warning", "规则读取失败，无法确认四路去向。", "settings"))
+            findings.append(Finding("分流规则", "warning", "规则读取失败，无法确认四路去向。", "settings", "route.read_error"))
 
     if urlsplit(settings.api).hostname in {"127.0.0.1", "localhost", "::1"}:
         ports = [port for _, _, port in ROUTES]
@@ -241,11 +274,14 @@ def run_diagnostics(settings, *, controller=Controller, windows_proxy=read_windo
                 ("Antigravity 服务入口", slot, endpoint, "https://daily-cloudcode-pa.googleapis.com/", "404"),
             ))
         elif slot == "domestic":
+            selected = tuple(domain for domain in settings.domestic_probe_domains
+                             if domain in settings.domestic_domains)
             probe_tasks.extend((f"国产接口 {domain}", slot, endpoint, f"https://{domain}/", "200-499")
-                               for domain in settings.domestic_domains)
-            if len(settings.domestic_domains) > 8:
-                findings.append(Finding("国产接口检查", "info",
-                                        f"全量检查 {len(settings.domestic_domains)} 个域名；无凭据探测可能需要数十秒。"))
+                               for domain in selected)
+            findings.append(Finding(
+                "国产接口检查", "info",
+                f"已选择 {len(selected)}/{len(settings.domestic_domains)} 个域名；选择只影响测速，不改变 DIRECT 分流。",
+            ))
         else:
             url = ROUTE_SPECS[slot]["probe_url"]
             probe_tasks.append((f"{title}连通", slot, endpoint, url, "204" if slot == "other" else "200-499"))

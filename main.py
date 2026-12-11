@@ -22,14 +22,17 @@ from tkinter import ttk, messagebox, filedialog
 
 import pystray
 from PIL import ImageTk
-from diagnostics import LEVELS, error_report, explicit_domain_target, match_target, route_rule_findings, run_diagnostics
+from diagnostics import (
+    LEVELS, diagnostic_repair_plan, error_report, explicit_domain_target, match_target,
+    route_rule_findings, run_diagnostics,
+)
 from flclash_setup import (
     ROUTES, SCRIPT_NAME, SetupError, change_override, check_current_profile, find_executable, find_root,
     offline_lock, start_flclash, stop_flclash, wait_verify,
 )
 from monitor import (
     APP_VERSION, AUTO_GROUP_TYPES, CORE_MODE_LABELS, CORE_MODES, MODES, ROUTE_ORDER, ROUTE_SPECS,
-    DEFAULT_DOMESTIC_DOMAINS, DEFAULT_CODEX_DOMAINS, ProbeCoordinator, Settings,
+    DEFAULT_DOMESTIC_DOMAINS, DEFAULT_CODEX_DOMAINS, DOMESTIC_PROVIDERS, ProbeCoordinator, Settings,
     DOMESTIC_DEFAULTS_VERSION, DOMESTIC_HEALTH_DOMAINS,
     SwitchInfo, active_mode, candidate_regions, check_github_update, check_groups,
     Controller, detect_system_theme, discover_controller, download_update, effective_group_chain, group_policy,
@@ -233,6 +236,7 @@ class App:
         self.next_node_sync = 0
         self.connection_stale = False
         self.diagnostic_busy = False
+        self.diagnostic_repairing = False
         self.diagnostic_waiting = False
         self.diagnostic_report = None
         self.runtime_busy = False
@@ -1096,7 +1100,7 @@ class App:
         card = CardFrame(page, padx=16, pady=14)
         card.pack(fill="both", expand=True)
         self._themed_widgets.append(card)
-        self._add_card_header(card.body, "一键自查", "检查连接、分流规则和业务入口。自查不会切换节点或重启 FlClash。")
+        self._add_card_header(card.body, "一键自查", "自查不改变节点或重启 FlClash；异常修复需单独确认。")
         row = tk.Frame(card.body, bd=0)
         row.pack(fill="x", pady=(10, 8))
         self._card_frames.append(row)
@@ -1111,6 +1115,71 @@ class App:
         self.diagnostic_next_btn = PillButton(row, text="", command=self.diagnostic_next,
                                               variant="primary", padx=9, pady=5)
         self._themed_widgets.extend((self.diagnostic_copy_btn, self.diagnostic_next_btn))
+        self.diagnostic_repair_btn = PillButton(
+            row, text="一键修复并复查", command=self.repair_diagnostics,
+            variant="primary", padx=9, pady=5,
+        )
+        self._themed_widgets.append(self.diagnostic_repair_btn)
+
+        selection = tk.Frame(card.body, bd=0)
+        selection.pack(fill="x", pady=(2, 8))
+        self._card_frames.append(selection)
+        selection_hint = tk.Label(
+            selection, text="国产直连测试（只影响测速与自查，不改变 DIRECT 分流）",
+            font=FONT_SM, anchor="w",
+        )
+        selection_hint.pack(fill="x")
+        self._text_labels.append(selection_hint)
+        provider_grid = tk.Frame(selection, bd=0)
+        provider_grid.pack(fill="x", pady=(4, 2))
+        self._card_frames.append(provider_grid)
+        for column in range(4):
+            provider_grid.columnconfigure(column, weight=1, uniform="diagnostic-provider")
+        self.domestic_probe_vars = {}
+        self.diagnostic_selection_controls = []
+        known_domains = set()
+        for index, (key, label, domains) in enumerate(DOMESTIC_PROVIDERS):
+            known_domains.update(domains)
+            var = tk.BooleanVar(value=bool(set(domains) & set(self.s.domestic_probe_domains)))
+            self.domestic_probe_vars[key] = var
+            check = ttk.Checkbutton(
+                provider_grid, text=label, variable=var,
+                command=self.save_domestic_probe_selection,
+            )
+            check.grid(row=index // 4, column=index % 4, sticky="w", pady=2)
+            self.diagnostic_selection_controls.append(check)
+        self.custom_probe_domains = tuple(
+            domain for domain in self.s.domestic_domains if domain not in known_domains
+        )
+        self.custom_probe_var = tk.BooleanVar(value=False)
+        self.domestic_probe_vars["custom"] = self.custom_probe_var
+        self.custom_probe_label = tk.StringVar()
+        custom_check = ttk.Checkbutton(
+            provider_grid, textvariable=self.custom_probe_label,
+            variable=self.custom_probe_var, command=self.save_domestic_probe_selection,
+        )
+        custom_check.grid(row=(len(DOMESTIC_PROVIDERS) - 1) // 4 + 1, column=0, sticky="w", pady=2)
+        self.diagnostic_selection_controls.append(custom_check)
+        selection_actions = tk.Frame(selection, bd=0)
+        selection_actions.pack(fill="x", pady=(3, 0))
+        self._card_frames.append(selection_actions)
+        for text, mode in (("全选当前", "all"), ("推荐", "recommended"), ("清空", "none")):
+            button = PillButton(
+                selection_actions, text=text,
+                command=lambda value=mode: self.select_domestic_probe_preset(value),
+                variant="ghost", padx=8, pady=3,
+            )
+            button.pack(side="left", padx=(0, 5))
+            self._themed_widgets.append(button)
+            self.diagnostic_selection_controls.append(button)
+        self.domestic_probe_count = tk.StringVar()
+        count_label = tk.Label(
+            selection_actions, textvariable=self.domestic_probe_count,
+            font=(FONT_FAMILY, 8), anchor="e",
+        )
+        count_label.pack(side="right")
+        self._muted_labels.append(count_label)
+        self._refresh_domestic_probe_vars()
         body = tk.Frame(card.body, bd=0)
         body.pack(fill="both", expand=True)
         self._card_frames.append(body)
@@ -1121,13 +1190,111 @@ class App:
         self.diagnostic_text.configure(yscrollcommand=scrollbar.set)
         self.diagnostic_text.pack(side="left", fill="both", expand=True)
 
+    def _refresh_domestic_probe_vars(self):
+        if not hasattr(self, "domestic_probe_vars"):
+            return
+        configured = set(self.s.domestic_domains)
+        selected = set(self.s.domestic_probe_domains)
+        known = set()
+        for key, _label, domains in DOMESTIC_PROVIDERS:
+            known.update(domains)
+            provider_domains = configured & set(domains)
+            self.domestic_probe_vars[key].set(bool(provider_domains) and provider_domains <= selected)
+        self.custom_probe_domains = tuple(domain for domain in self.s.domestic_domains if domain not in known)
+        self.custom_probe_var.set(bool(set(self.custom_probe_domains) & selected))
+        self.custom_probe_label.set(f"自定义域名（{len(self.custom_probe_domains)}）")
+        count = len(tuple(domain for domain in self.s.domestic_probe_domains if domain in configured))
+        self.domestic_probe_count.set(f"已选 {count}/{len(configured)} 个域名")
+
+    def _save_probe_domains(self, domains):
+        selected = tuple(domain for domain in self.s.domestic_domains if domain in set(domains))
+        if self.save(domestic_probe_domains=selected):
+            self.domestic_next_due = 0
+            self.domestic_health = {}
+            self._refresh_domestic_probe_vars()
+            self.update_route_cards()
+            self.display(
+                f"已选择 {len(selected)} 个国产直连测试域名；DIRECT 分流配置未改变。点击一键自查按新选择检测。",
+                "#219b67",
+            )
+            return True
+        self._refresh_domestic_probe_vars()
+        return False
+
+    def save_domestic_probe_selection(self):
+        selected = set()
+        for key, _label, domains in DOMESTIC_PROVIDERS:
+            if self.domestic_probe_vars[key].get():
+                selected.update(domains)
+        if self.custom_probe_var.get():
+            selected.update(self.custom_probe_domains)
+        return self._save_probe_domains(selected)
+
+    def select_domestic_probe_preset(self, mode):
+        if mode == "all":
+            domains = self.s.domestic_domains
+        elif mode == "recommended":
+            recommended_providers = [set(domains) for _key, _label, domains in DOMESTIC_PROVIDERS
+                                     if set(domains) & set(DOMESTIC_HEALTH_DOMAINS)]
+            domains = tuple(domain for domain in self.s.domestic_domains
+                            if any(domain in provider for provider in recommended_providers))
+        else:
+            domains = ()
+        return self._save_probe_domains(domains)
+
+    def _set_diagnostic_selection_enabled(self, enabled):
+        for control in self.diagnostic_selection_controls:
+            control.configure(state="normal" if enabled else "disabled")
+
+    def repair_diagnostics(self):
+        plan = diagnostic_repair_plan(self.diagnostic_report)
+        if not plan or self.diagnostic_busy or self.diagnostic_repairing or self.override_cancel is not None:
+            return
+        self.diagnostic_repairing = True
+        if not messagebox.askyesno("一键修复", plan.detail + "\n\n继续？", parent=self.root):
+            self.diagnostic_repairing = False
+            return
+        if plan.kind == "override":
+            self.diagnostic_waiting = True
+            self._set_diagnostic_selection_enabled(False)
+            self.configure_override(confirmed=True)
+            if self.override_cancel is None:
+                self.diagnostic_waiting = False
+                self.diagnostic_repairing = False
+                self._set_diagnostic_selection_enabled(True)
+            return
+        self.diagnostic_busy = True
+        self.quick_button.configure(text="修复并复查…", state="disabled")
+        self._set_diagnostic_selection_enabled(False)
+        self.show_diagnostics(None)
+        settings = self.s
+        generation, revision = self.generation, self.runtime_revision
+
+        def worker():
+            stage = "切换规则模式"
+            try:
+                Controller(settings).set_mode("rule")
+                stage = "复查"
+                report = run_diagnostics(settings)
+            except Exception as exc:
+                detail = str(exc)
+                if settings.secret:
+                    detail = detail.replace(settings.secret, "•••")
+                report = error_report(f"{stage}失败：{detail}", "settings")
+            self.events.put(("diagnostics_done", generation, revision, report))
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def quick_action(self):
         if not CONFIG.exists():
             self.bind_flclash(diagnose=True)
         else:
             self.start_diagnostics()
 
-    def start_diagnostics(self):
+    def start_diagnostics(self, after_repair=False):
+        if self.diagnostic_repairing and not after_repair:
+            self.display("正在修复并复查，请稍候。", "gray")
+            return
         self.root.deiconify()
         self.root.lift()
         self.select_page(3)
@@ -1144,6 +1311,7 @@ class App:
         if self.diagnostic_waiting:
             return
         self.diagnostic_busy = True
+        self._set_diagnostic_selection_enabled(False)
         settings = self.s
         generation, revision = self.generation, self.runtime_revision
 
@@ -1161,11 +1329,14 @@ class App:
         self.diagnostic_title.set(report.headline if report else "正在读取并检测…")
         self.diagnostic_copy_btn.configure(state="normal" if report else "disabled")
         self.diagnostic_next_btn.pack_forget()
+        self.diagnostic_repair_btn.pack_forget()
         action_labels = {"bind": "重新连接", "settings": "打开连接与设置",
                          **{key: "查看" + ROUTE_SPECS[key]["title"] for key in ("google", "codex", "other")}}
         if report and report.action in action_labels:
             self.diagnostic_next_btn.set_text(action_labels[report.action])
             self.diagnostic_next_btn.pack(side="right", padx=(0, 8))
+        if report and not self.diagnostic_busy and not self.diagnostic_repairing and diagnostic_repair_plan(report):
+            self.diagnostic_repair_btn.pack(side="right", padx=(0, 8))
         self.diagnostic_text.configure(state="normal")
         self.diagnostic_text.delete("1.0", "end")
         if report:
@@ -1696,6 +1867,7 @@ class App:
             codex_domains=codex,
         ):
             self.domestic_next_due = 0
+            self._refresh_domestic_probe_vars()
             self.update_domain_status()
             self.display(
                 f"已保存 {len(domestic)} 个国产直连域名和 {len(codex)} 个 Codex 国际域名；"
@@ -1826,7 +1998,7 @@ class App:
                         delay = "超时" if target in values and values[target] is None else metric(values.get(target))
                         color = latency_color(values, target, policy["threshold"])
                 else:
-                    status = "待验证" if not total else ("直连" if ok_count == total else "部分异常")
+                    status = "未选择" if not total else ("直连" if ok_count == total else "部分异常")
                     color = "gray" if not total else ("#219b67" if ok_count == total else "#deab22")
                     delay = "—" if not total else f"{ok_count}/{total} 可达"
                 card.set_state(
@@ -1999,7 +2171,7 @@ class App:
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def configure_override(self, restore=False):
+    def configure_override(self, restore=False, confirmed=False):
         if self.override_cancel is not None:
             self.override_cancel.set()
             return
@@ -2011,8 +2183,9 @@ class App:
         if not restore and not self.save_route_domains():
             return
         action = "还原订阅覆写" if restore else "应用四路分流"
-        if not messagebox.askyesno(action, "此操作会自动重启 FlClash，网络可能暂时中断。继续？",
-                                   parent=self.root):
+        if not confirmed and not messagebox.askyesno(
+            action, "此操作会自动重启 FlClash，网络可能暂时中断。继续？", parent=self.root
+        ):
             return
         settings = self.s
         self.pending_applied_domestic_domains = () if restore else settings.domestic_domains
@@ -2645,11 +2818,9 @@ class App:
                     elif result.switch:
                         emit("audit", group, result.switch.reason, result.switch)
                 emit("multi_result", data, results, snapshot_error, allow_switch)
-                if valid() and domestic_due and s.domestic_domains:
-                    health_domains = tuple(domain for domain in DOMESTIC_HEALTH_DOMAINS
+                if valid() and domestic_due and s.domestic_probe_domains:
+                    health_domains = tuple(domain for domain in s.domestic_probe_domains
                                            if domain in s.domestic_domains)
-                    if not health_domains:
-                        health_domains = s.domestic_domains[:4]
                     emit("domestic_result", probe_domains(api, health_domains))
             except Exception as exc:
                 error = str(exc)
@@ -2793,7 +2964,7 @@ class App:
                 self.next_run = 0
                 self.next_node_sync = 0
             if self.diagnostic_waiting:
-                self.start_diagnostics()
+                self.start_diagnostics(after_repair=self.diagnostic_repairing)
             if self.pending:
                 mode, node, old = self.pending
                 self.pending = None
@@ -2994,6 +3165,15 @@ class App:
             if event[0] == "diagnostics_done":
                 _, generation, revision, report = event
                 self.diagnostic_busy = False
+                retry_repair = self.diagnostic_repairing and (
+                    generation != self.generation or revision != self.runtime_revision
+                )
+                self.diagnostic_repairing = False
+                self._set_diagnostic_selection_enabled(True)
+                self.runtime_next_due = 0
+                if retry_repair:
+                    self.start_diagnostics()
+                    continue
                 self.quick_button.configure(text="一键自查" if CONFIG.exists() else "一键连接", state="normal")
                 if generation != self.generation or revision != self.runtime_revision:
                     report = error_report("检测期间配置发生变化，请重新自查。")
@@ -3005,9 +3185,17 @@ class App:
                 self.setup_button.configure(text="应用四路分流")
                 self.restore_button.configure(state="normal")
                 if event[0] == "override_error":
+                    if self.diagnostic_repairing:
+                        self.diagnostic_repairing = False
+                        self.diagnostic_waiting = False
+                        self._set_diagnostic_selection_enabled(True)
+                        self.show_diagnostics(error_report("一键修复未完成：" + event[1], "settings"))
                     self.display(event[1], "#db4444")
                     messagebox.showwarning("四路分流设置未完成", event[1], parent=self.root)
                 elif event[1] is None:
+                    self.diagnostic_repairing = False
+                    self.diagnostic_waiting = False
+                    self._set_diagnostic_selection_enabled(True)
                     self.display(event[2], "gray")
                     messagebox.showinfo("FlClash 四路分流", event[2], parent=self.root)
                 else:
@@ -3146,7 +3334,7 @@ class App:
                 and not self.diagnostic_busy and now >= self.monitor_retry_at):
             due = self.due_groups()
             domestic_due = (
-                bool(self.s.domestic_domains)
+                bool(self.s.domestic_probe_domains)
                 and now >= self.domestic_next_due
             )
             if due or domestic_due:
