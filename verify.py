@@ -30,8 +30,8 @@ from monitor import (Controller, Settings, check, discover_controller, is_newer_
                      merge_group_currents, normalize_group_policy, reconcile_group_snapshot,
                      settings_for_group, confirm_manual_selection, reconcile_group_measurements,
                      quality_score)
-from main import (App, ensure_rule_mode, override_script_text, parse_domain_text,
-                  route_group_options, route_policy_support, verify_applied_routes)
+from main import (App, ensure_rule_mode, migrate_legacy_file, override_script_text, parse_domain_text,
+                  route_group_options, route_policy_support, verify_applied_routes, write_config_json)
 from ui_kit import FilterChip, NodeCardGrid, ToggleSwitch
 from quality import (ProbeResult, QualityStore, probe_shard, probe_url_hash,
                      quality_score as robust_quality_score, subscription_signature)
@@ -234,6 +234,40 @@ class FailoverTest(unittest.TestCase):
         for bad in (-1,5001):
             with self.assertRaises(ValueError):
                 load_settings({"speed_delta":bad})
+
+    def test_unknown_options_and_previous_config_are_preserved(self):
+        settings = load_settings({"future_option": {"v": 1}, "group": "选择"})
+        self.assertEqual(settings.extra["future_option"], {"v": 1})
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "config.json"
+            path.write_text(json.dumps({"future_option": {"v": 1}, "group": "旧组"}), encoding="utf-8")
+            write_config_json(path, settings)
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(raw["future_option"], {"v": 1})
+            self.assertNotIn("extra", raw)
+            backup = json.loads(path.with_suffix(".backup.json").read_text(encoding="utf-8"))
+            self.assertEqual(backup["group"], "旧组")
+            self.assertEqual(backup["future_option"], {"v": 1})
+
+    def test_migration_never_overwrites_or_deletes_user_files(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "source.json"
+            destination = Path(folder) / "dest.json"
+            source.write_text('{"group":"old"}', encoding="utf-8")
+            migrate_legacy_file(source, destination)
+            self.assertEqual(json.loads(destination.read_text())["group"], "old")
+            self.assertTrue(source.exists())
+            destination.write_text('{"group":"new"}', encoding="utf-8")
+            migrate_legacy_file(source, destination)
+            self.assertEqual(json.loads(destination.read_text())["group"], "new")
+
+    def test_config_read_failure_blocks_overwrite(self):
+        app = App.__new__(App)
+        app.config_read_failed = True
+        app.s = Settings()
+        app.display = Mock()
+        self.assertFalse(app.save(interval=30))
+        self.assertIn("保护原文件", app.display.call_args.args[0])
 
     def test_domestic_defaults_upgrade_preserves_customizations(self):
         upgraded = load_settings({

@@ -16,7 +16,7 @@ import requests
 from quality import ProbeResult
 
 
-APP_VERSION = "2.4.0"
+APP_VERSION = "2.4.1"
 DEFAULT_UPDATE_REPO = "backspace37564-oss/FlClashMonitor"
 CORE_MODES = ("rule", "global", "direct")
 CORE_MODE_LABELS = {"rule": "规则", "global": "全局", "direct": "直连"}
@@ -152,6 +152,7 @@ class Settings:
     domestic_defaults_version: int = DOMESTIC_DEFAULTS_VERSION
     codex_domains: tuple = DEFAULT_CODEX_DOMAINS
     claude_domains: tuple = DEFAULT_CLAUDE_DOMAINS
+    extra: dict = field(default_factory=dict)
 
 
 def validated(s):
@@ -205,6 +206,8 @@ def validated(s):
                 raise ValueError(f"{label}中含无效域名：{domain}")
     if not isinstance(s.group_policies, dict):
         raise ValueError("策略组托管配置需为 JSON 对象")
+    if not isinstance(s.extra, dict):
+        raise ValueError("扩展配置需为 JSON 对象")
     return s
 
 
@@ -212,6 +215,7 @@ def load_settings(raw):
     if not isinstance(raw, dict):
         raise ValueError("配置需为 JSON 对象")
     known = {f.name: raw[f.name] for f in fields(Settings) if f.name in raw}
+    known["extra"] = {key: value for key, value in raw.items() if key not in {f.name for f in fields(Settings)}}
     known["regions"] = tuple(known.get("regions", ()))
     if type(known.get("probe_panel_expanded", False)) is not bool:
         known["probe_panel_expanded"] = False

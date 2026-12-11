@@ -6,6 +6,7 @@ import math
 import queue
 import re
 import subprocess
+import shutil
 import tempfile
 import webbrowser
 import winreg
@@ -53,7 +54,46 @@ from ui_kit import (
 
 
 ROOT = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
-CONFIG = ROOT / "config.json"
+CONFIG_DIR = Path(
+    os.environ.get("FLCLASHMONITOR_CONFIG_DIR")
+    or (os.environ.get("APPDATA") or str(ROOT))
+) / "FlClashMonitor"
+DEFAULT_CONFIG = CONFIG_DIR / "config.json"
+CONFIG = DEFAULT_CONFIG
+
+
+def migrate_legacy_file(source, destination):
+    """Copy once without overwriting or deleting the user's existing file."""
+    if not source.is_file() or destination.exists():
+        return
+    if source.resolve() == destination.resolve():
+        return
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    tmp = destination.with_suffix(".migration.tmp")
+    shutil.copyfile(source, tmp)
+    os.replace(tmp, destination)
+
+
+def migrate_user_files():
+    if CONFIG != DEFAULT_CONFIG:
+        return
+    for name in ("config.json", "quality_history.json"):
+        migrate_legacy_file(ROOT / name, CONFIG_DIR / name)
+
+
+def write_config_json(path, settings):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        backup = path.with_suffix(".backup.json")
+        backup_tmp = path.with_suffix(".backup.tmp")
+        backup_tmp.write_bytes(path.read_bytes())
+        os.replace(backup_tmp, backup)
+    payload = asdict(settings)
+    payload.pop("extra", None)
+    payload = {**settings.extra, **payload}
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def override_script_text(settings=None):
@@ -198,15 +238,18 @@ def route_policy_support(proxies, slot, group):
 
 class App:
     def __init__(self, root):
+        migrate_user_files()
         self.root = root
         self.s = Settings()
+        self.config_read_failed = False
         warning = ""
         if CONFIG.exists():
             try:
                 cfg = json.loads(CONFIG.read_text(encoding="utf-8-sig"))
                 self.s = load_settings(cfg)
             except (ValueError, TypeError, OSError) as exc:
-                warning = f"配置读取失败：{exc}"
+                self.config_read_failed = True
+                warning = f"配置读取失败：{exc}。原文件已保留，未修改设置。"
         self.effective_theme = resolved_theme(self.s)
         self.data = {}
         self.values = {}
@@ -218,7 +261,7 @@ class App:
         self.probe_coordinator = ProbeCoordinator()
         self.route_next_due = {}
         self.domestic_health = {}
-        self.quality_store = QualityStore(ROOT / "quality_history.json").load()
+        self.quality_store = QualityStore(CONFIG.with_name("quality_history.json")).load()
         self.quality_history = self.quality_store.data
         self.quality_signature = ""
         self.quality_save_job = None
@@ -2684,13 +2727,14 @@ class App:
         self.next_run = 0
 
     def save(self, **updates):
+        if self.config_read_failed:
+            self.display("配置读取失败，已停止自动保存以保护原文件。请先修复或恢复配置。", "#db4444")
+            return False
         try:
             old = self.s
             s = validated(replace(old, **updates))
             if s != old or not CONFIG.exists():
-                tmp = CONFIG.with_suffix(".tmp")
-                tmp.write_text(json.dumps(asdict(s), ensure_ascii=False, indent=2), encoding="utf-8")
-                os.replace(tmp, CONFIG)
+                write_config_json(CONFIG, s)
                 self.s = s
                 affected = (
                     "group", "regions", "api", "url", "secret", "threshold",
