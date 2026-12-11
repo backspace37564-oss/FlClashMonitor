@@ -237,6 +237,7 @@ class App:
         self.connection_stale = False
         self.diagnostic_busy = False
         self.diagnostic_repairing = False
+        self.probe_selector = None
         self.diagnostic_waiting = False
         self.diagnostic_report = None
         self.runtime_busy = False
@@ -481,10 +482,16 @@ class App:
         route_title = tk.Label(route_head, text="流量去向", font=FONT_BOLD, anchor="w")
         route_title.pack(side="left")
         self._text_labels.append(route_title)
-        route_hint = tk.Label(
-            route_head, text="四路独立托管 · 点击卡片查看对应节点", font=(FONT_FAMILY, 8), anchor="e"
+        self.probe_selector_btn = PillButton(
+            route_head, text="国产测速勾选", command=self.open_probe_selector,
+            variant="tonal", padx=10, pady=4,
         )
-        route_hint.pack(side="right")
+        self.probe_selector_btn.pack(side="right")
+        self._themed_widgets.append(self.probe_selector_btn)
+        route_hint = tk.Label(
+            route_head, text="四路独立托管", font=(FONT_FAMILY, 8), anchor="e"
+        )
+        route_hint.pack(side="right", padx=(0, 10))
         self._muted_labels.append(route_hint)
 
         route_grid = tk.Frame(route_card.body, bd=0)
@@ -1245,6 +1252,94 @@ class App:
     def _set_diagnostic_selection_enabled(self, enabled):
         for control in self.diagnostic_selection_controls:
             control.configure(state="normal" if enabled else "disabled")
+        self.probe_selector_btn.configure(state="normal" if enabled else "disabled")
+        if hasattr(self, "_probe_selector_parts"):
+            *_prefix, buttons, checks = self._probe_selector_parts
+            for control in checks + buttons[:-1]:
+                control.configure(state="normal" if enabled else "disabled")
+
+    def close_probe_selector(self):
+        if self.probe_selector is not None:
+            try:
+                self.probe_selector.destroy()
+            except tk.TclError:
+                pass
+            self.probe_selector = None
+
+    def open_probe_selector(self):
+        if self.diagnostic_busy or self.diagnostic_repairing:
+            self.display("正在自查或修复，完成后再调整国产测速选择。", "gray")
+            return
+        if self.probe_selector is not None:
+            self.probe_selector.deiconify()
+            self.probe_selector.lift()
+            self.probe_selector.focus_set()
+            return
+        window = tk.Toplevel(self.root)
+        self.probe_selector = window
+        window.title("国产模型直连测速勾选")
+        window.geometry("700x430")
+        window.resizable(False, False)
+        window.protocol("WM_DELETE_WINDOW", self.close_probe_selector)
+        card = CardFrame(window, padx=16, pady=14)
+        card.pack(fill="both", expand=True, padx=12, pady=12)
+        title = tk.Label(card.body, text="选择要测速的国产模型", font=FONT_TITLE, anchor="w")
+        title.pack(fill="x")
+        hint = tk.Label(
+            card.body, text="只影响卡片测速和一键自查，不改变这些域名的 DIRECT 分流。",
+            font=FONT_SM, anchor="w",
+        )
+        hint.pack(fill="x", pady=(3, 10))
+        grid = tk.Frame(card.body, bd=0)
+        grid.pack(fill="x")
+        for column in range(3):
+            grid.columnconfigure(column, weight=1, uniform="quick-probe-provider")
+        checks = []
+        for index, (key, label, _domains) in enumerate(DOMESTIC_PROVIDERS):
+            check = ttk.Checkbutton(
+                grid, text=label, variable=self.domestic_probe_vars[key],
+                command=self.save_domestic_probe_selection,
+            )
+            check.grid(row=index // 3, column=index % 3, sticky="w", pady=5)
+            checks.append(check)
+        custom = ttk.Checkbutton(
+            grid, textvariable=self.custom_probe_label, variable=self.custom_probe_var,
+            command=self.save_domestic_probe_selection,
+        )
+        custom.grid(row=(len(DOMESTIC_PROVIDERS) - 1) // 3 + 1, column=0, sticky="w", pady=5)
+        checks.append(custom)
+        actions = tk.Frame(card.body, bd=0)
+        actions.pack(fill="x", pady=(10, 4))
+        buttons = []
+        for text, mode in (("全选当前", "all"), ("推荐", "recommended"), ("清空", "none")):
+            button = PillButton(
+                actions, text=text, command=lambda value=mode: self.select_domestic_probe_preset(value),
+                variant="tonal", padx=10, pady=4,
+            )
+            button.pack(side="left", padx=(0, 7))
+            buttons.append(button)
+        count = tk.Label(actions, textvariable=self.domestic_probe_count, font=FONT_SM, anchor="e")
+        count.pack(side="right")
+        done = PillButton(card.body, text="完成", command=self.close_probe_selector, variant="primary")
+        done.pack(side="bottom", anchor="e", pady=(8, 0))
+        buttons.append(done)
+        self._probe_selector_parts = (window, card, title, hint, grid, actions, count, buttons, checks)
+        self._apply_probe_selector_theme()
+        apply_win_titlebar(window, self.effective_theme == "dark")
+
+    def _apply_probe_selector_theme(self):
+        if self.probe_selector is None or not hasattr(self, "_probe_selector_parts"):
+            return
+        window, card, title, hint, grid, actions, count, buttons, _checks = self._probe_selector_parts
+        p = self.palette
+        window.configure(bg=p["bg"])
+        card.apply_theme(p)
+        for widget in (title, hint, count):
+            widget.configure(bg=p["card"], fg=p["text"] if widget is title else p["muted"])
+        for widget in (grid, actions):
+            widget.configure(bg=p["card"])
+        for button in buttons:
+            button.apply_theme(p)
 
     def repair_diagnostics(self):
         plan = diagnostic_repair_plan(self.diagnostic_report)
@@ -1510,6 +1605,7 @@ class App:
         )
         self._apply_status_colors(self.last_status_color)
         self._apply_animation_preferences()
+        self._apply_probe_selector_theme()
         self.render()
         self._refresh_log_table()
 
@@ -2424,6 +2520,7 @@ class App:
                 self.root.after_cancel(self.form_timer)
                 self.form_timer = None
             self.dirty = False
+        self.close_probe_selector()
         self.root.withdraw()
 
     def select_group(self, _):
@@ -2497,6 +2594,9 @@ class App:
         return True
 
     def focus_route(self, slot):
+        if slot == "domestic":
+            self.open_probe_selector()
+            return
         self.select_page(0)
         target = self.s.route_bindings.get(slot, ROUTE_SPECS[slot]["default_group"])
         if slot == "other":

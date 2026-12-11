@@ -1068,6 +1068,12 @@ class OtherRouteTest(unittest.TestCase):
         app.update_route_policy("other", "monitor_enabled")
         self.assertEqual(app.due_groups(), ())
 
+    def test_domestic_card_opens_quick_probe_selector(self):
+        app = self.app
+        app.open_probe_selector = Mock()
+        app.focus_route("domestic")
+        app.open_probe_selector.assert_called_once_with()
+
     def test_automatic_and_direct_groups_allow_monitor_only(self):
         app = self.app
         for name, kind in (("其他组", "URLTest"), ("其他组", "Fallback"),
