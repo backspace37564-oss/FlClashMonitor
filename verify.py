@@ -28,7 +28,8 @@ from monitor import (Controller, Settings, check, discover_controller, is_newer_
                      load_settings, normalize_controller_url, parse_version, parse_yaml_controller, region,
                      GroupCheckResult, ProbeCoordinator, SwitchInfo, check_groups, group_policy,
                      merge_group_currents, normalize_group_policy, reconcile_group_snapshot,
-                     settings_for_group, confirm_manual_selection, reconcile_group_measurements)
+                     settings_for_group, confirm_manual_selection, reconcile_group_measurements,
+                     quality_score)
 from main import (App, ensure_rule_mode, override_script_text, parse_domain_text,
                   route_group_options, route_policy_support, verify_applied_routes)
 from ui_kit import FilterChip, NodeCardGrid, ToggleSwitch
@@ -224,6 +225,8 @@ class FailoverTest(unittest.TestCase):
         self.assertEqual(settings.theme_mode, "system")
         self.assertFalse(settings.probe_panel_expanded)
         self.assertEqual(settings.route_bindings["domestic"], "DIRECT")
+        self.assertEqual(settings.route_bindings["claude"], "Claude 出站")
+        self.assertIn("claude.com", settings.claude_domains)
         self.assertIn("deepseek.com", settings.domestic_domains)
         self.assertEqual(load_settings({}), Settings())
         for bad in (-1,5001):
@@ -309,6 +312,7 @@ class FailoverTest(unittest.TestCase):
         app.s = Settings(domestic_domains=("deepseek.com",), domestic_rules_verified=True)
         app.domestic_domains_var = Mock(get=Mock(return_value="deepseek.com"))
         app.codex_domains_var = Mock(get=Mock(return_value=", ".join(app.s.codex_domains)))
+        app.claude_domains_var = Mock(get=Mock(return_value=", ".join(app.s.claude_domains)))
         app.domain_status_var = Mock()
         app.domain_status_var.get.return_value = ""
         app.runtime = {"mode": "rule"}
@@ -316,6 +320,8 @@ class FailoverTest(unittest.TestCase):
             {"type": "DomainSuffix", "payload": "deepseek.com", "proxy": "DIRECT"},
             *({"type": "DomainSuffix", "payload": domain, "proxy": "Codex 出站"}
               for domain in app.s.codex_domains),
+            *({"type": "DomainSuffix", "payload": domain, "proxy": "Claude 出站"}
+              for domain in app.s.claude_domains),
             {"type": "GeoSite", "payload": "google", "proxy": "Antigravity 出站"},
             {"type": "Match", "proxy": "🚀 节点选择"},
         ]
@@ -604,6 +610,7 @@ class DiagnosticsTest(unittest.TestCase):
         select = lambda endpoint: {"type": "Selector", "now": endpoint, "all": [endpoint]}
         self.api.proxies.return_value = {
             "Antigravity 出站": select("日本 A"), "Codex 出站": select("日本 B"),
+            "Claude 出站": select("日本 D"), "日本 D": proxy,
             "🚀 节点选择": select("日本 C"), "日本 A": proxy, "日本 B": proxy, "日本 C": proxy,
             "DIRECT": {"type": "Direct"},
         }
@@ -612,6 +619,8 @@ class DiagnosticsTest(unittest.TestCase):
             {"type": "DomainSuffix", "payload": "deepseek.com", "proxy": "DIRECT"},
             {"type": "GeoSite", "payload": "google", "proxy": "Antigravity 出站"},
             {"type": "DomainSuffix", "payload": "openai.com", "proxy": "Codex 出站"},
+            *({"type": "DomainSuffix", "payload": domain, "proxy": "Claude 出站"}
+              for domain in self.settings.claude_domains),
             {"type": "Match", "proxy": "🚀 节点选择"},
         ]
         self.api.delay.return_value = 80
@@ -627,6 +636,10 @@ class DiagnosticsTest(unittest.TestCase):
         self.assertIn("模型回复请在 Antigravity", report.summary())
         self.api.delay.assert_any_call("日本 A", url="https://daily-cloudcode-pa.googleapis.com/",
                                       timeout_ms=4000, expected="404")
+        self.api.delay.assert_any_call("日本 D", url="https://claude.ai/",
+                                      timeout_ms=4000, expected="200-499")
+        self.api.delay.assert_any_call("日本 D", url="https://api.anthropic.com/",
+                                      timeout_ms=4000, expected="200-499")
         self.api.delay.assert_any_call("DIRECT", url="https://deepseek.com/",
                                       timeout_ms=4000, expected="200-499")
         self.assertTrue(all(call[0] in {"proxies", "configs", "rules", "delay"}
@@ -670,7 +683,7 @@ class DiagnosticsTest(unittest.TestCase):
         self.api.configs.return_value["mode"] = "global"
         self.api.delay.side_effect = lambda name, **opts: None if opts["expected"] == "404" else 32
         report = self.report()
-        self.assertIn("四路规则需要规则模式", report.summary())
+        self.assertIn("五路规则需要规则模式", report.summary())
         status = {item.title: item.level for item in report.findings}
         self.assertEqual(status["Google 通用连通"], "ok")
         self.assertEqual(status["Antigravity 服务入口"], "warning")
@@ -955,6 +968,83 @@ class UpdateTest(unittest.TestCase):
         self.assertEqual(app.s.domestic_probe_domains, ("deepseek.com",))
         self.assertIn("已恢复上次勾选", app.display.call_args.args[0])
 
+    def test_claude_override_has_independent_group_listener_and_rules(self):
+        script = override_script_text(Settings())
+        self.assertIn('const claudeTarget = /* MONITOR_CLAUDE_TARGET */"Claude 出站"', script)
+        self.assertIn('port: 17892, proxy: claudeTarget, "allow-lan": false', script)
+        codex_subrules = script.split("const codexSubRules", 1)[1].split("];", 1)[0]
+        self.assertNotIn("namedClaudeRules", codex_subrules)
+        managed = script.split("const managedRules", 1)[1]
+        self.assertIn("...namedClaudeRules", managed)
+        for domain in ("anthropic.com", "claude.ai", "claude.com", "claudeusercontent.com"):
+            self.assertIn(f'"{domain}"', script)
+
+    def test_quality_requires_samples_and_handles_failures_and_jitter(self):
+        for count in (0, 1, 2):
+            self.assertIsNone(quality_score([100] * count, 1500)["score"])
+        good = quality_score([100, 100, 100, 100, 100], 1500)
+        jitter = quality_score([50, 500, 100, 1000, None], 1500)
+        failed = quality_score([None, None, None], 1500)
+        self.assertGreaterEqual(good["score"], 85)
+        self.assertLess(jitter["score"], good["score"])
+        self.assertEqual(failed["score"], 0)
+        self.assertEqual(failed["grade"], "D")
+        self.assertGreater(quality_score([100, 100, 100], 1500)["score"],
+                           quality_score([100, 100, 100], 100)["score"])
+
+    def test_quality_history_prunes_removed_subscription_nodes(self):
+        app = App.__new__(App)
+        app.s = Settings(group="选择", route_bindings={"other": "选择"})
+        app.quality_history = {}
+        app.record_quality_values("选择", {"日本": 100, "旧节点": 200})
+        app.record_quality_values("选择", {"日本": 110, "旧节点": None})
+        app.record_quality_values("选择", {"日本": 120, "旧节点": 300})
+        self.assertIsNotNone(app.quality_for("选择", "日本")["score"])
+        app.prune_quality_history({
+            "选择": {"type": "Selector", "all": ["日本"], "now": "日本"},
+            "日本": {"type": "Vless"},
+        })
+        self.assertIn(("选择", "日本"), app.quality_history)
+        self.assertNotIn(("选择", "旧节点"), app.quality_history)
+        self.assertGreater(app.quality_summary()["score"], 0)
+
+    def test_full_quality_evaluation_is_read_only_and_ignores_regions(self):
+        app = App.__new__(App)
+        app.busy = False
+        app.override_cancel = None
+        app.runtime_busy = False
+        app.s = Settings(group="选择")
+        app.generation = 1
+        app.cancel = threading.Event()
+        app.display = Mock()
+        app.events = Mock()
+        app.managed_group_names = Mock(return_value=("选择",))
+        data = {
+            "选择": {"type": "Selector", "all": ["日本"], "now": "日本"},
+            "日本": {"type": "Vless"},
+        }
+        results = {"选择": GroupCheckResult("选择", "日本", {"日本": 100}, None, "")}
+
+        class ImmediateThread:
+            def __init__(self, target, daemon):
+                self.target = target
+            def start(self):
+                self.target()
+
+        with patch("main.Controller") as controller, \
+                patch("main.check_groups", return_value=results) as checks, \
+                patch("main.threading.Thread", ImmediateThread):
+            controller.return_value.proxies.return_value = data
+            app.launch_quality_evaluation()
+        options = checks.call_args
+        self.assertFalse(options.kwargs["allow_switch"])
+        self.assertEqual(options.kwargs["max_workers"], 1)
+        quality_settings = options.args[0]
+        self.assertEqual(group_policy(quality_settings, "选择")["regions"], [])
+        self.assertLessEqual(group_policy(quality_settings, "选择")["threshold"], 4000)
+        self.assertEqual(app.events.put.call_args_list[-2].args[0][0], "quality_result")
+        self.assertEqual(app.events.put.call_args_list[-1].args[0][0], "done")
+
     def test_repair_plan_uses_structured_codes_only(self):
         cases = {
             "runtime.mode_global": "rule_mode",
@@ -1132,7 +1222,7 @@ class OtherRouteTest(unittest.TestCase):
         app = self.app
         app.data["其他组"].update(type="URLTest", now="日本-01")
         app.s = replace(app.s, group_policies={"其他组": {"monitor_enabled": True}})
-        app.route_cards = {slot: Mock() for slot in ("google", "codex", "domestic", "other")}
+        app.route_cards = {slot: Mock() for slot in ("google", "codex", "claude", "domestic", "other")}
         app.domestic_health = {}
         app.route_results = {"其他组": GroupCheckResult("其他组", "旧节点", {"其他组": 42}, None, "")}
         app.update_route_cards()
@@ -1147,7 +1237,7 @@ class OtherRouteTest(unittest.TestCase):
             "DIRECT": {"monitor_enabled": True},
         })
         self.assertEqual(app.due_groups(), ())
-        app.route_cards = {slot: Mock() for slot in ("google", "codex", "domestic", "other")}
+        app.route_cards = {slot: Mock() for slot in ("google", "codex", "claude", "domestic", "other")}
         app.domestic_health = {}
         app.route_results = {"DIRECT": GroupCheckResult("DIRECT", "DIRECT", {"DIRECT": 12}, None, "")}
         app.update_route_cards()
@@ -1165,7 +1255,7 @@ class OtherRouteTest(unittest.TestCase):
         app.s = Settings(route_bindings={"other": "DIRECT"}, group_policies={
             "DIRECT": {"monitor_enabled": True},
         })
-        app.route_cards = {slot: Mock() for slot in ("google", "codex", "domestic", "other")}
+        app.route_cards = {slot: Mock() for slot in ("google", "codex", "claude", "domestic", "other")}
         app.domestic_health = {}
         app.route_results = {"DIRECT": GroupCheckResult("DIRECT", "DIRECT", {"DIRECT": 12}, None, "")}
         app.update_route_cards()
@@ -1195,7 +1285,7 @@ class OtherRouteTest(unittest.TestCase):
             def set(self, value):
                 self.value = value
 
-        app.route_group_combos = {slot: Combo(values=()) for slot in ("google", "codex", "other")}
+        app.route_group_combos = {slot: Combo(values=()) for slot in ("google", "codex", "claude", "other")}
         app.route_monitor_vars = {slot: Mock() for slot in app.route_group_combos}
         app.route_auto_vars = {slot: Mock() for slot in app.route_group_combos}
         for var in app.route_monitor_vars.values():

@@ -9,16 +9,17 @@ import threading
 import re
 import time
 import unicodedata
+from statistics import pstdev
 from urllib.parse import quote, urlsplit
 
 import requests
 
 
-APP_VERSION = "2.2.1"
+APP_VERSION = "2.3.0"
 DEFAULT_UPDATE_REPO = "backspace37564-oss/FlClashMonitor"
 CORE_MODES = ("rule", "global", "direct")
 CORE_MODE_LABELS = {"rule": "规则", "global": "全局", "direct": "直连"}
-ROUTE_ORDER = ("google", "codex", "domestic", "other")
+ROUTE_ORDER = ("google", "codex", "claude", "domestic", "other")
 PROTECTED_DEFAULT_GROUPS = ("🚀 节点选择", "♻️ 自动选择")
 ROUTE_SPECS = {
     "google": {
@@ -30,6 +31,11 @@ ROUTE_SPECS = {
         "title": "Codex 国际",
         "default_group": "Codex 出站",
         "probe_url": "https://chatgpt.com/robots.txt",
+    },
+    "claude": {
+        "title": "Claude / Anthropic",
+        "default_group": "Claude 出站",
+        "probe_url": "https://claude.ai/",
     },
     "domestic": {
         "title": "国产模型直连",
@@ -103,6 +109,12 @@ DEFAULT_CODEX_DOMAINS = (
     "oaistatic.com",
     "oaiusercontent.com",
 )
+DEFAULT_CLAUDE_DOMAINS = (
+    "anthropic.com",
+    "claude.ai",
+    "claude.com",
+    "claudeusercontent.com",
+)
 
 
 @dataclass(frozen=True)
@@ -137,6 +149,7 @@ class Settings:
     domestic_domain_exclusions: tuple = ()
     domestic_defaults_version: int = DOMESTIC_DEFAULTS_VERSION
     codex_domains: tuple = DEFAULT_CODEX_DOMAINS
+    claude_domains: tuple = DEFAULT_CLAUDE_DOMAINS
 
 
 def validated(s):
@@ -178,7 +191,8 @@ def validated(s):
     for domains, label in ((s.domestic_domains, "国产域名"),
                            (s.domestic_probe_domains, "国产测速域名"),
                            (s.domestic_domain_exclusions, "国产域名排除项"),
-                           (s.codex_domains, "Codex 域名")):
+                           (s.codex_domains, "Codex 域名"),
+                           (s.claude_domains, "Claude 域名")):
         if not isinstance(domains, tuple):
             raise ValueError(f"{label}配置需为列表")
         for domain in domains:
@@ -215,6 +229,7 @@ def load_settings(raw):
     known["domestic_domain_exclusions"] = domain_list("domestic_domain_exclusions")
     known["codex_domains"] = tuple(known.get("codex_domains", DEFAULT_CODEX_DOMAINS))
     known["codex_domains"] = domain_list("codex_domains", DEFAULT_CODEX_DOMAINS)
+    known["claude_domains"] = domain_list("claude_domains", DEFAULT_CLAUDE_DOMAINS)
     version = known.get("domestic_defaults_version", 0)
     if type(version) is not int:
         version = 0
@@ -1068,3 +1083,34 @@ def probe_domains(api, domains, timeout_ms=4000):
 
     with ThreadPoolExecutor(max_workers=min(4, len(unique))) as executor:
         return {domain: {"ok": ok, "detail": detail} for domain, ok, detail in executor.map(probe, unique)}
+
+
+def quality_grade(score):
+    if score >= 85:
+        return "A", "优秀"
+    if score >= 70:
+        return "B", "良好"
+    if score >= 55:
+        return "C", "一般"
+    return "D", "较差"
+
+
+def quality_score(samples, threshold):
+    """Score recent probe rounds without treating a single RTT as node quality."""
+    values = list(samples)
+    count = len(values)
+    if count < 3:
+        return {"score": None, "grade": "—", "label": "样本不足", "count": count}
+    successful = [value for value in values if type(value) is int and value > 0]
+    success_ratio = len(successful) / count
+    if successful:
+        mean = sum(successful) / len(successful)
+        latency_ratio = max(0.0, min(1.0, 1 - mean / (max(1, threshold) * 2)))
+        stability_ratio = 0.5 if len(successful) < 5 else (
+            max(0.0, min(1.0, 1 - pstdev(successful) / mean)) if mean > 0 else 0.0
+        )
+    else:
+        latency_ratio = stability_ratio = 0.0
+    score = round(55 * success_ratio + 30 * latency_ratio + 15 * stability_ratio)
+    grade, label = quality_grade(score)
+    return {"score": score, "grade": grade, "label": label, "count": count}

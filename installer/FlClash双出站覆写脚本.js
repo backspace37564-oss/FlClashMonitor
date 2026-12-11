@@ -1,6 +1,7 @@
-// FlClash 四路分流覆写。监听器仅接受本机连接。
+// FlClash 五路分流覆写。监听器仅接受本机连接。
 const googleTarget = /* MONITOR_GOOGLE_TARGET */"Antigravity 出站"/* MONITOR_GOOGLE_TARGET_END */;
 const codexTarget = /* MONITOR_CODEX_TARGET */"Codex 出站"/* MONITOR_CODEX_TARGET_END */;
+const claudeTarget = /* MONITOR_CLAUDE_TARGET */"Claude 出站"/* MONITOR_CLAUDE_TARGET_END */;
 const otherTarget = /* MONITOR_OTHER_TARGET */"🚀 节点选择"/* MONITOR_OTHER_TARGET_END */;
 const domesticDomains = /* MONITOR_DOMESTIC_START */[
   "deepseek.com",
@@ -33,12 +34,19 @@ const codexDomains = /* MONITOR_CODEX_START */[
   "oaistatic.com",
   "oaiusercontent.com"
 ]/* MONITOR_CODEX_END */;
+const claudeDomains = /* MONITOR_CLAUDE_START */[
+  "anthropic.com",
+  "claude.ai",
+  "claude.com",
+  "claudeusercontent.com"
+]/* MONITOR_CLAUDE_END */;
 const legacyManagedRules = /* MONITOR_LEGACY_RULES_START */[]/* MONITOR_LEGACY_RULES_END */;
 
 function main(config) {
   const routes = [
     { name: "antigravity", group: googleTarget, type: "http", listen: "127.0.0.1", port: 17890, proxy: googleTarget },
     { name: "codex", group: codexTarget, type: "http", listen: "127.0.0.1", port: 17891, rule: "codex-routing" },
+    { name: "claude", group: claudeTarget, type: "http", listen: "127.0.0.1", port: 17892, proxy: claudeTarget, "allow-lan": false },
   ];
   const groups = config["proxy-groups"] || [];
   const listeners = config.listeners || [];
@@ -71,6 +79,7 @@ function main(config) {
   config["find-process-mode"] = "strict";
   const domesticRules = [...new Set(domesticDomains)].map((domain) => `DOMAIN-SUFFIX,${domain},DIRECT`);
   const namedCodexRules = codexDomains.map((domain) => `DOMAIN-SUFFIX,${domain},${codexTarget}`);
+  const namedClaudeRules = claudeDomains.map((domain) => `DOMAIN-SUFFIX,${domain},${claudeTarget}`);
   const codexSubRules = [
     ...domesticRules,
     `GEOSITE,google,${googleTarget}`,
@@ -95,6 +104,7 @@ function main(config) {
     `GEOSITE,google,${googleTarget}`,
     `DOMAIN-KEYWORD,google,${googleTarget}`,
     ...namedCodexRules,
+    ...namedClaudeRules,
     `PROCESS-NAME,cc-switch.exe,${codexTarget}`,
     `PROCESS-NAME,codex.exe,${codexTarget}`,
   ];

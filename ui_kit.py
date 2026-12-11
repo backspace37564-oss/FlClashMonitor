@@ -1373,7 +1373,7 @@ class NodeCardGrid(tk.Frame):
                 index = row * cols + col
                 if index >= len(self._items):
                     break
-                name, area, delay_text, color_key, state_text, is_active = self._items[index]
+                name, area, delay_text, color_key, state_text, is_active, quality_text, _quality_label = self._items[index]
                 x1 = margin + col * (card_w + gap)
                 y1 = margin + row * stride
                 x2 = x1 + card_w
@@ -1414,6 +1414,8 @@ class NodeCardGrid(tk.Frame):
                     font=self._small_font, anchor="w",
                 )
                 ink = p["status_inks"].get(color_key, p["muted"])
+                if quality_text:
+                    delay_text = f"{quality_text} · {delay_text}"
                 self.canvas.create_text(
                     x2 - 12, y2 - 16.5, text=delay_text, fill=ink,
                     font=self._delay_font, anchor="e",

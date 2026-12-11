@@ -4,7 +4,7 @@
 #define MyAppName "FlClash 节点监控"
 #define MyAppExeName "FlClashMonitor.exe"
 #ifndef MyAppVersion
-#define MyAppVersion "2.2.1"
+#define MyAppVersion "2.3.0"
 #endif
 #define MyAppPublisher "FlClashMonitor"
 #ifndef MyAppSourceDir
@@ -54,7 +54,7 @@ Source: "使用说明.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
-Name: "{autoprograms}\{#MyAppName}\FlClash 四路分流覆写脚本"; Filename: "{app}\FlClash双出站覆写脚本.js"
+Name: "{autoprograms}\{#MyAppName}\FlClash 五路分流覆写脚本"; Filename: "{app}\FlClash双出站覆写脚本.js"
 Name: "{autoprograms}\{#MyAppName}\使用说明"; Filename: "{app}\使用说明.md"
 Name: "{autoprograms}\{#MyAppName}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon

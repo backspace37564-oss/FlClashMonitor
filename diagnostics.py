@@ -76,7 +76,7 @@ def diagnostic_repair_plan(report):
     } for item in report.findings)
     if override:
         return RepairPlan(
-            "override", "应用四路分流并复查",
+            "override", "应用五路分流并复查",
             "保存当前域名与绑定，重新应用本程序覆写；确认后会重启 FlClash。",
         )
     wrong_mode = any(item.code in {"runtime.mode_global", "runtime.mode_direct"}
@@ -122,6 +122,7 @@ def route_rule_findings(settings, rules):
     hosts = {
         "google": ("daily-cloudcode-pa.googleapis.com", "aicode.googleapis.com"),
         "codex": settings.codex_domains,
+        "claude": settings.claude_domains,
         "domestic": settings.domestic_domains,
     }
     findings = {}
@@ -129,7 +130,7 @@ def route_rule_findings(settings, rules):
         title = ROUTE_SPECS[slot]["title"] + "规则"
         target = bindings[slot]
         if slot == "domestic" and not getattr(settings, "domestic_rules_verified", False):
-            findings[slot] = Finding(title, "warning", "旧覆写历史尚未核验，请重新应用四路分流。", "settings", "route.stale")
+            findings[slot] = Finding(title, "warning", "旧覆写历史尚未核验，请重新应用五路分流。", "settings", "route.stale")
             continue
         if not domains:
             findings[slot] = Finding(title, "warning", "未配置匹配域名。", "settings", "route.unconfigured")
@@ -212,7 +213,7 @@ def run_diagnostics(settings, *, controller=Controller, windows_proxy=read_windo
               + (f" · 混合端口 {mixed_port}" if type(mixed_port) is int and mixed_port else ""))
     capture_disabled = tun is False and system_proxy is False
     if mode != "rule":
-        detail += "。四路规则需要规则模式。" if mode else "。尚未读到核心运行模式。"
+        detail += "。五路规则需要规则模式。" if mode else "。尚未读到核心运行模式。"
     elif capture_disabled:
         detail += "。应用需要使用专用代理端口，或启用 TUN 或系统代理。"
     runtime_ok = mode == "rule" and not capture_disabled
@@ -227,12 +228,12 @@ def run_diagnostics(settings, *, controller=Controller, windows_proxy=read_windo
         try:
             findings.extend(route_rule_findings(settings, api.rules()).values())
         except READ_ERRORS:
-            findings.append(Finding("分流规则", "warning", "规则读取失败，无法确认四路去向。", "settings", "route.read_error"))
+            findings.append(Finding("分流规则", "warning", "规则读取失败，无法确认五路去向。", "settings", "route.read_error"))
 
     if urlsplit(settings.api).hostname in {"127.0.0.1", "localhost", "::1"}:
         ports = [port for _, _, port in ROUTES]
         listening = [str(port) for port in ports if port_open(port)]
-        detail = "两个专用端口均可连接。" if len(listening) == len(ports) else (
+        detail = f"{len(ports)} 个专用端口均可连接。" if len(listening) == len(ports) else (
             f"可连接：{'、'.join(listening) or '无'}。仅使用 TUN 分流时也可检查实际应用出口。")
         findings.append(Finding("专用代理端口", "ok" if len(listening) == len(ports) else "info", detail))
 
@@ -272,6 +273,11 @@ def run_diagnostics(settings, *, controller=Controller, windows_proxy=read_windo
             probe_tasks.extend((
                 ("Google 通用连通", slot, endpoint, "https://www.gstatic.com/generate_204", "204"),
                 ("Antigravity 服务入口", slot, endpoint, "https://daily-cloudcode-pa.googleapis.com/", "404"),
+            ))
+        elif slot == "claude":
+            probe_tasks.extend((
+                ("Claude 订阅入口", slot, endpoint, "https://claude.ai/", "200-499"),
+                ("Anthropic API", slot, endpoint, "https://api.anthropic.com/", "200-499"),
             ))
         elif slot == "domestic":
             selected = tuple(domain for domain in settings.domestic_probe_domains

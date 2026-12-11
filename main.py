@@ -39,6 +39,7 @@ from monitor import (
     confirm_manual_selection, load_settings, members, normalize_group_policy, probe_domains,
     reconcile_group_measurements, reconcile_group_snapshot, settings_for_group,
     read_windows_proxy_state, region, resolved_theme, validated,
+    quality_grade, quality_score,
 )
 from ui_kit import (
     CardFrame, FONT, FONT_BOLD, FONT_FAMILY, FONT_HERO, FONT_METRIC, FONT_SM, FONT_TITLE,
@@ -59,6 +60,7 @@ def override_script_text(settings=None):
     for slot, marker in (
         ("google", "GOOGLE"),
         ("codex", "CODEX"),
+        ("claude", "CLAUDE"),
         ("other", "OTHER"),
     ):
         target = json.dumps(settings.route_bindings.get(slot, ROUTE_SPECS[slot]["default_group"]),
@@ -71,15 +73,22 @@ def override_script_text(settings=None):
         )
     domestic = json.dumps(list(settings.domestic_domains), ensure_ascii=False, indent=2)
     codex = json.dumps(list(settings.codex_domains), ensure_ascii=False, indent=2)
+    claude = json.dumps(list(settings.claude_domains), ensure_ascii=False, indent=2)
     text = re.sub(
         r"/\* MONITOR_DOMESTIC_START \*/.*?/\* MONITOR_DOMESTIC_END \*/",
         lambda _: "/* MONITOR_DOMESTIC_START */" + domestic + "/* MONITOR_DOMESTIC_END */",
         text,
         flags=re.S,
     )
-    return re.sub(
+    text = re.sub(
         r"/\* MONITOR_CODEX_START \*/.*?/\* MONITOR_CODEX_END \*/",
         lambda _: "/* MONITOR_CODEX_START */" + codex + "/* MONITOR_CODEX_END */",
+        text,
+        flags=re.S,
+    )
+    return re.sub(
+        r"/\* MONITOR_CLAUDE_START \*/.*?/\* MONITOR_CLAUDE_END \*/",
+        lambda _: "/* MONITOR_CLAUDE_START */" + claude + "/* MONITOR_CLAUDE_END */",
         text,
         flags=re.S,
     )
@@ -92,7 +101,7 @@ def parse_domain_text(value):
 
 
 def ensure_rule_mode(controller):
-    """四路分流依赖 Mihomo 规则模式；应用后自动核对并切换。"""
+    """五路分流依赖 Mihomo 规则模式；应用后自动核对并切换。"""
     runtime = controller.configs()
     if runtime.get("mode") != "rule":
         runtime = controller.set_mode("rule")
@@ -103,6 +112,7 @@ def verify_applied_routes(controller, settings):
     ensure_rule_mode(controller)
     findings = route_rule_findings(replace(settings, domestic_rules_verified=True), controller.rules())
     unconfigured = {slot for slot, domains in (("codex", settings.codex_domains),
+                                               ("claude", settings.claude_domains),
                                                ("domestic", settings.domestic_domains)) if not domains}
     for slot, result in findings.items():
         if slot not in unconfigured and result.level != "ok":
@@ -205,6 +215,8 @@ class App:
         self.probe_coordinator = ProbeCoordinator()
         self.route_next_due = {}
         self.domestic_health = {}
+        self.quality_history = {}
+        self.quality_next_due = time.monotonic() + 120
         self.domestic_next_due = 0
         self.last_launch_kind = ""
         self.log_filter = "all"
@@ -492,31 +504,36 @@ class App:
         self.probe_selector_btn.pack(side="right")
         self._themed_widgets.append(self.probe_selector_btn)
         route_hint = tk.Label(
-            route_head, text="四路独立托管", font=(FONT_FAMILY, 8), anchor="e"
+            route_head, text="五路独立托管", font=(FONT_FAMILY, 8), anchor="e"
         )
         route_hint.pack(side="right", padx=(0, 10))
         self._muted_labels.append(route_hint)
         route_grid = tk.Frame(route_card.body, bd=0)
         route_grid.pack(fill="x")
         self._card_frames.append(route_grid)
-        route_grid.columnconfigure(0, weight=1, uniform="route-card")
-        route_grid.columnconfigure(1, weight=1, uniform="route-card")
+        for column in range(3):
+            route_grid.columnconfigure(column, weight=1, uniform="route-card")
         route_grid.rowconfigure(0, weight=1, uniform="route-row")
         route_grid.rowconfigure(1, weight=1, uniform="route-row")
         self.route_cards = {}
-        icons = {"google": "G · ", "codex": "C · ", "domestic": "CN · ", "other": "↗ · "}
+        icons = {"google": "G · ", "codex": "C · ", "claude": "A · ", "domestic": "CN · ", "other": "↗ · "}
         for index, slot in enumerate(ROUTE_ORDER):
             card = RouteStatusCard(
                 route_grid, slot, icons[slot] + ROUTE_SPECS[slot]["title"],
                 command=lambda key=slot: self.focus_route(key),
             )
             card.grid(
-                row=index // 2, column=index % 2, sticky="nsew",
-                padx=(0 if index % 2 == 0 else 5, 5 if index % 2 == 0 else 0),
+                row=index // 3, column=index % 3, sticky="nsew",
+                padx=(0 if index % 3 == 0 else 4, 4 if index % 3 < 2 else 0),
                 pady=(0, 6),
             )
             self.route_cards[slot] = card
             self._themed_widgets.append(card)
+        self.quality_card = RouteStatusCard(
+            route_grid, "quality", "Q · 节点质量", command=self.launch_quality_evaluation,
+        )
+        self.quality_card.grid(row=1, column=2, sticky="nsew", padx=(4, 0), pady=(0, 6))
+        self._themed_widgets.append(self.quality_card)
 
         self.probe_panel = tk.Frame(route_card.body, bd=0)
         self._card_frames.append(self.probe_panel)
@@ -748,11 +765,12 @@ class App:
         self.table_card = CardFrame(self.node_host, padx=1, pady=1)
         self._themed_widgets.append(self.table_card)
         self.table = ttk.Treeview(
-            self.table_card.body, columns=("name", "region", "delay", "active"), show="headings"
+            self.table_card.body, columns=("name", "region", "quality", "delay", "active"), show="headings"
         )
         self._table_rows = {}
         for col, title, width in zip(
-            self.table["columns"], ("节点（双击切换）", "地区", "延迟", "当前"), (340, 90, 100, 86)
+            self.table["columns"], ("节点（双击切换）", "地区", "质量", "延迟", "当前"),
+            (280, 80, 105, 85, 86),
         ):
             self.table.heading(col, text=title)
             if col != "active":
@@ -939,7 +957,7 @@ class App:
         self.route_auto_vars = {}
         self.route_auto_switches = {}
         self.route_lock_buttons = {}
-        for slot in ("google", "codex", "other"):
+        for slot in ("google", "codex", "claude", "other"):
             row = tk.Frame(manage_card.body, bd=0)
             row.pack(fill="x", pady=5)
             self._card_frames.append(row)
@@ -1025,6 +1043,13 @@ class App:
         ttk.Entry(domain_form, textvariable=self.codex_domains_var).grid(
             row=1, column=1, columnspan=3, sticky="ew", pady=4
         )
+        d3 = tk.Label(domain_form, text="Claude 域名", font=FONT_SM, width=14, anchor="w")
+        d3.grid(row=2, column=0, sticky="w", pady=4)
+        self._text_labels.append(d3)
+        self.claude_domains_var = tk.StringVar(value=", ".join(self.s.claude_domains))
+        ttk.Entry(domain_form, textvariable=self.claude_domains_var).grid(
+            row=2, column=1, columnspan=3, sticky="ew", pady=4
+        )
         domain_form.columnconfigure(1, weight=1)
         self.domain_status_var = tk.StringVar()
         domain_status = tk.Label(
@@ -1035,6 +1060,7 @@ class App:
         self._muted_labels.append(domain_status)
         self.domestic_domains_var.trace_add("write", lambda *_: self.update_domain_status())
         self.codex_domains_var.trace_add("write", lambda *_: self.update_domain_status())
+        self.claude_domains_var.trace_add("write", lambda *_: self.update_domain_status())
         domain_buttons = tk.Frame(manage_card.body, bd=0)
         domain_buttons.pack(fill="x", pady=(7, 0))
         self._card_frames.append(domain_buttons)
@@ -1052,19 +1078,19 @@ class App:
         self._themed_widgets.append(self.save_domains_button)
         self.update_domain_status()
 
-        # 卡片：四路分流自动配置
+        # 卡片：五路分流自动配置
         c2 = CardFrame(host, padx=16, pady=14)
         c2.pack(fill="x", pady=(0, 12), padx=(0, 6))
         self._themed_widgets.append(c2)
         self._add_card_header(
             c2.body,
-            "四路分流覆写",
+            "五路分流覆写",
             "自动关闭并重启 FlClash，配置 Google、Codex 国际和国产直连规则",
         )
         s_btns = tk.Frame(c2.body, bd=0)
         s_btns.pack(fill="x", pady=(8, 0))
         self._card_frames.append(s_btns)
-        self.setup_button = PillButton(s_btns, text="应用四路分流", command=self.configure_override, variant="primary", padx=14, pady=6)
+        self.setup_button = PillButton(s_btns, text="应用五路分流", command=self.configure_override, variant="primary", padx=14, pady=6)
         self.setup_button.pack(side="left", padx=(0, 8))
         self._themed_widgets.append(self.setup_button)
         self.restore_button = PillButton(
@@ -1657,7 +1683,7 @@ class App:
     def exit_app(self):
         if self.override_cancel is not None:
             self.override_cancel.set()
-            self.display("正在结束四路分流设置，请稍候再退出。", "gray")
+            self.display("正在结束五路分流设置，请稍候再退出。", "gray")
             return
         self.invalidate()
         self.tray.stop()
@@ -1804,7 +1830,7 @@ class App:
     def refresh_route_settings(self):
         if not hasattr(self, "route_group_combos"):
             return
-        for slot in ("google", "codex", "other"):
+        for slot in ("google", "codex", "claude", "other"):
             combo = self.route_group_combos[slot]
             options = route_group_options(self.data, slot)
             if tuple(combo["values"]) != options:
@@ -1948,6 +1974,7 @@ class App:
     def save_route_domains(self):
         domestic = parse_domain_text(self.domestic_domains_var.get())
         codex = parse_domain_text(self.codex_domains_var.get())
+        claude = parse_domain_text(self.claude_domains_var.get())
         exclusions = tuple(domain for domain in DEFAULT_DOMESTIC_DOMAINS if domain not in domestic)
         if self.save(
             domestic_domains=domestic,
@@ -1955,12 +1982,13 @@ class App:
             domestic_defaults_version=DOMESTIC_DEFAULTS_VERSION,
             domestic_rules_verified=False,
             codex_domains=codex,
+            claude_domains=claude,
         ):
             self.domestic_next_due = 0
             self._refresh_domestic_probe_vars()
             self.update_domain_status()
             self.display(
-                f"已保存 {len(domestic)} 个国产直连域名和 {len(codex)} 个 Codex 国际域名；"
+                f"已保存 {len(domestic)} 个国产、{len(codex)} 个 Codex 和 {len(claude)} 个 Claude 域名；"
                 "重新应用覆写并回读后生效。", "#219b67",
             )
             return True
@@ -1981,7 +2009,8 @@ class App:
             return
         domestic = parse_domain_text(self.domestic_domains_var.get())
         codex = parse_domain_text(self.codex_domains_var.get())
-        if domestic != self.s.domestic_domains or codex != self.s.codex_domains:
+        claude = parse_domain_text(self.claude_domains_var.get())
+        if domestic != self.s.domestic_domains or codex != self.s.codex_domains or claude != self.s.claude_domains:
             text = f"待保存 · 当前输入 {len(domestic)} 个国产域名；保存不会自动重启 FlClash"
         elif self.live_rules is not None and self.runtime.get("mode") == "rule":
             findings = route_rule_findings(self.s, self.live_rules)
@@ -1989,10 +2018,11 @@ class App:
             stale_remaining = any(
                 explicit_domain_target(self.live_rules, domain) == "DIRECT" for domain in stale
             )
-            if findings["domestic"].level != "ok" or findings["codex"].level != "ok" or stale_remaining:
+            if (findings["domestic"].level != "ok" or findings["codex"].level != "ok"
+                    or findings["claude"].level != "ok" or stale_remaining):
                 text = "已保存 · 回读发现缺失、冲突或旧 DIRECT 规则残留，请重新应用覆写"
             else:
-                text = f"已回读确认 · {len(domestic)} 个国产域名固定 DIRECT，Codex 国际规则一致"
+                text = f"已回读确认 · 国产 DIRECT、Codex 与 Claude 规则一致"
         else:
             text = "已保存 · 待应用覆写或回读确认；不会把其他国内网站全部直连"
         if self.domain_status_var.get() != text:
@@ -2042,6 +2072,86 @@ class App:
         if not groups:
             return float("inf")
         return min(self.route_next_due.get(group, 0) for group in groups)
+
+    def record_quality_values(self, group, values):
+        history = self.quality_history
+        for node, delay in values.items():
+            key = (group, node)
+            if key not in history:
+                history[key] = deque(maxlen=20)
+            history[key].append(delay)
+
+    def prune_quality_history(self, data):
+        valid = {
+            group: set(members(data, group))
+            for group in (self.s.route_bindings.get(slot, "") for slot in ROUTE_ORDER)
+            if group and group != "DIRECT"
+        }
+        for key in tuple(self.quality_history):
+            group, node = key
+            if group not in valid or node not in valid[group]:
+                self.quality_history.pop(key, None)
+
+    def quality_for(self, group, node):
+        samples = self.quality_history.get((group, node), ())
+        return quality_score(samples, group_policy(self.s, group)["threshold"])
+
+    def quality_summary(self):
+        scored = [self.quality_for(group, node)["score"] for group, node in self.quality_history]
+        scored = [score for score in scored if score is not None]
+        if not scored:
+            return {"score": None, "grade": "—", "label": "样本收集中", "count": 0,
+                    "total": len(self.quality_history)}
+        average = round(sum(scored) / len(scored))
+        grade, label = quality_grade(average)
+        return {"score": average, "grade": grade, "label": label,
+                "count": len(scored), "total": len(self.quality_history)}
+
+    def launch_quality_evaluation(self):
+        if self.busy or self.override_cancel is not None or self.runtime_busy:
+            self.quality_next_due = time.monotonic() + 120
+            self.display("当前已有巡检任务，全节点评估本轮跳过，稍后重试。", "#deab22")
+            return
+        self.busy = True
+        self.last_launch_kind = "quality"
+        s, generation = self.s, self.generation
+        token = self.cancel
+        self.display("正在只读评估全部节点，不会切换节点…", "gray")
+
+        def valid():
+            return not token.is_set()
+
+        def worker():
+            try:
+                data = Controller(s).proxies()
+                groups = tuple(
+                    group for group in self.managed_group_names(data, s, include_unmonitored=True)
+                    if data.get(group, {}).get("type", "").lower() == "selector"
+                )
+                policies = {
+                    group: {
+                        **group_policy(s, group), "regions": [],
+                        "threshold": min(4000, group_policy(s, group)["threshold"]),
+                    }
+                    for group in groups
+                }
+                quality_settings = replace(s, group_policies=policies)
+                results = check_groups(
+                    quality_settings, groups, data, valid,
+                    lambda message: self.events.put(("progress", generation, message)),
+                    probe_all=True, coordinator=ProbeCoordinator(), max_workers=1,
+                    allow_switch=False,
+                )
+                self.events.put(("quality_result", generation, results, ""))
+            except Exception as exc:
+                error = str(exc)
+                if s.secret:
+                    error = error.replace(s.secret, "•••")
+                self.events.put(("quality_result", generation, {}, error))
+            finally:
+                self.events.put(("done", generation))
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def update_route_cards(self):
         if not hasattr(self, "route_cards"):
@@ -2154,6 +2264,22 @@ class App:
                 node=display_node or target, delay=delay,
                 badges=badges, selected=self.s.group == target,
             )
+        if not hasattr(self, "quality_card"):
+            return
+        summary = self.quality_summary()
+        evaluating = self.busy and self.last_launch_kind == "quality"
+        score = summary["score"]
+        color = "gray" if score is None else (
+            "#219b67" if score >= 70 else ("#deab22" if score >= 55 else "#db4444")
+        )
+        self.quality_card.set_state(
+            status="评估中" if evaluating else ("质量总评" if score is not None else "样本收集中"),
+            status_color=color,
+            node=(f"{summary['grade']} · {score} 分 · {summary['label']}" if score is not None
+                  else "至少 3 轮样本后评分"),
+            delay=f"{summary['count']}/{summary['total']} 节点",
+            badges=("30分钟自动", "点击重评", "按当前阈值"), selected=False,
+        )
 
     def apply_runtime(self, data, proxy):
         self.runtime = data if isinstance(data, dict) else {}
@@ -2270,13 +2396,13 @@ class App:
             self.override_cancel.set()
             return
         if self.updating:
-            self.display("正在检查或下载更新，请稍候再配置四路分流。", "gray")
+            self.display("正在检查或下载更新，请稍候再配置五路分流。", "gray")
             return
         if not self.commit_form():
             return
         if not restore and not self.save_route_domains():
             return
-        action = "还原订阅覆写" if restore else "应用四路分流"
+        action = "还原订阅覆写" if restore else "应用五路分流"
         if not confirmed and not messagebox.askyesno(
             action, "此操作会自动重启 FlClash，网络可能暂时中断。继续？", parent=self.root
         ):
@@ -2321,7 +2447,7 @@ class App:
                     progress("覆写已写入，正在重新启动 FlClash…")
                     start_flclash(exe)
                     started = True
-                progress("正在核验四路分流…" if exe else "覆写已写入，请手动打开 FlClash 以完成核验。")
+                progress("正在核验五路分流…" if exe else "覆写已写入，请手动打开 FlClash 以完成核验。")
                 verified = wait_verify(
                     root, cancel, progress, bindings=settings.route_bindings
                 )
@@ -2336,7 +2462,7 @@ class App:
             except (OSError, ValueError, TypeError, KeyError):
                 self.events.put(("override_error", "无法读取或更新 FlClash 数据。程序已尝试恢复 FlClash；如未打开，请手动启动。"))
             except Exception:
-                self.events.put(("override_error", "四路分流设置未完成。程序已尝试恢复 FlClash；请检查版本、订阅和数据权限。"))
+                self.events.put(("override_error", "五路分流设置未完成。程序已尝试恢复 FlClash；请检查版本、订阅和数据权限。"))
             finally:
                 if stopped and not started and exe:
                     try:
@@ -2467,7 +2593,7 @@ class App:
                 affected = (
                     "group", "regions", "api", "url", "secret", "threshold",
                     "group_modes", "paused", "route_bindings", "group_policies",
-                    "domestic_domains", "codex_domains",
+                    "domestic_domains", "codex_domains", "claude_domains",
                 )
                 if any(getattr(old, k) != getattr(s, k) for k in affected):
                     self.invalidate()
@@ -2487,7 +2613,8 @@ class App:
                     self.route_next_due.clear()
                     self.group["values"] = ()
                     self.render()
-                elif old.route_bindings != s.route_bindings or old.codex_domains != s.codex_domains or old.domestic_domains != s.domestic_domains:
+                elif (old.route_bindings != s.route_bindings or old.codex_domains != s.codex_domains
+                      or old.claude_domains != s.claude_domains or old.domestic_domains != s.domestic_domains):
                     self.update_live_route_conflicts()
                 for group in tuple(self.route_results):
                     if group_policy(old, group)["probe_url"] != group_policy(s, group)["probe_url"]:
@@ -2776,7 +2903,17 @@ class App:
             if is_active and self.connection_stale:
                 state = "上次节点"
                 is_active = False
-            card_items.append((n, region(n), label, color_key, state, is_active))
+            quality = self.quality_for(self.s.group, n)
+            quality_text = (
+                f"n{quality['count']}" if quality["score"] is None and quality["count"]
+                else "" if quality["score"] is None else f"{quality['grade']}{quality['score']}"
+            )
+            quality_label = (
+                quality["label"] if quality["score"] is None
+                else f"{quality['label']} {quality['score']}"
+            )
+            card_items.append((n, region(n), label, color_key, state, is_active,
+                               quality_text, quality_label))
 
         if self.s.view_mode == "cards":
             self.card_grid.set_items(card_items)
@@ -2793,8 +2930,8 @@ class App:
         for name, row in new_rows.items():
             if row == old_rows.get(name):
                 continue
-            area, delay, color, state, active = row
-            values = (name, area, delay, state)
+            area, delay, color, state, active, quality_text, quality_label = row
+            values = (name, area, quality_label, delay, state)
             tags = (color, "active") if active else (color,)
             if name in old_rows:
                 self.table.item(name, values=values, tags=tags)
@@ -3031,6 +3168,7 @@ class App:
             for name, item in data.items()
         ))
         self.data = data
+        self.prune_quality_history(data)
         self.connection_stale = False
         self.monitor_retry_at = 0
         self.next_node_sync = time.monotonic() + (25 if self.root.state() in ("withdrawn", "iconic") else 5)
@@ -3104,6 +3242,8 @@ class App:
             data, results = args[:2]
             snapshot_error = args[2] if len(args) > 2 else ""
             scheduled = args[3] if len(args) > 3 else True
+            for group, result in results.items():
+                self.record_quality_values(group, result.values)
             self.apply_node_snapshot(data, results)
             now = time.monotonic()
             if scheduled:
@@ -3176,12 +3316,12 @@ class App:
             chosen = self.s.group
             dual_groups = tuple(
                 self.s.route_bindings.get(slot, ROUTE_SPECS[slot]["default_group"])
-                for slot in ("google", "codex")
+                for slot in ("google", "codex", "claude")
             )
             if setup_dual and chosen not in dual_groups:
                 chosen = dual_groups[0]
             if chosen not in selectors:
-                for preferred in ("Antigravity 出站", "Codex 出站"):
+                for preferred in ("Antigravity 出站", "Codex 出站", "Claude 出站"):
                     if preferred in selectors:
                         chosen = preferred
                         break
@@ -3220,17 +3360,18 @@ class App:
             if setup_dual or all(group in selectors for group in dual_groups):
                 self.select_page(0)
                 self.display(
-                    f"已核验四路分流，正在监控「{chosen}」…" if setup_dual else f"已从 {source} 绑定「{chosen}」，正在测速…",
+                    f"已核验五路分流，正在监控「{chosen}」…" if setup_dual else f"已从 {source} 绑定「{chosen}」，正在测速…",
                     "#219b67",
                 )
             else:
                 self.display(
-                    f"已从 {source} 绑定并选中「{chosen}」；如未应用四路规则，请点击「应用四路分流」",
+                    f"已从 {source} 绑定并选中「{chosen}」；如未应用五路规则，请点击「应用五路分流」",
                     "#219b67",
                 )
         elif kind == "result":
             data, switch, note, confirmed = args
             self.apply_node_snapshot(data)
+            self.record_quality_values(self.s.group, self.values)
             if switch and self.last_launch_kind == "manual":
                 policy = group_policy(self.s, self.s.group)
                 if policy["pinned_node"]:
@@ -3255,6 +3396,17 @@ class App:
                 self.tray.title = f"{self.tray.title} | 候选：{areas}"[:120]
             if switch and self.s.notify:
                 self.tray.notify(self.current, "FlClash 已切换节点")
+        elif kind == "quality_result":
+            results, error = args
+            if error:
+                self.quality_next_due = time.monotonic() + 120
+                self.display(f"全节点评估失败：{error}", "#db4444")
+            else:
+                for group, result in results.items():
+                    self.record_quality_values(group, result.values)
+                self.quality_next_due = time.monotonic() + 1800
+                self.display("全节点质量评估完成，仅更新评分，未切换节点。", "#219b67")
+            self.render()
 
     def tick(self):
         while not self.events.empty():
@@ -3279,7 +3431,7 @@ class App:
                 self.display(event[1], "gray")
             elif event[0] in ("override_done", "override_error"):
                 self.override_cancel = None
-                self.setup_button.configure(text="应用四路分流")
+                self.setup_button.configure(text="应用五路分流")
                 self.restore_button.configure(state="normal")
                 if event[0] == "override_error":
                     if self.diagnostic_repairing:
@@ -3288,13 +3440,13 @@ class App:
                         self._set_diagnostic_selection_enabled(True)
                         self.show_diagnostics(error_report("一键修复未完成：" + event[1], "settings"))
                     self.display(event[1], "#db4444")
-                    messagebox.showwarning("四路分流设置未完成", event[1], parent=self.root)
+                    messagebox.showwarning("五路分流设置未完成", event[1], parent=self.root)
                 elif event[1] is None:
                     self.diagnostic_repairing = False
                     self.diagnostic_waiting = False
                     self._set_diagnostic_selection_enabled(True)
                     self.display(event[2], "gray")
-                    messagebox.showinfo("FlClash 四路分流", event[2], parent=self.root)
+                    messagebox.showinfo("FlClash 五路分流", event[2], parent=self.root)
                 else:
                     api, secret, data = event[1]
                     self.fields["api"].set(api)
@@ -3311,8 +3463,8 @@ class App:
                             self.pending_applied_domestic_domains = None
                         self.accept(("bind_result", self.generation, data, True))
                         messagebox.showinfo(
-                            "四路分流配置完成",
-                            "专用策略组、端口和四路分流规则已核验。\n\n"
+                            "五路分流配置完成",
+                            "专用策略组、端口和五路分流规则已核验。\n\n"
                             "FlClash 已切换到规则模式。\n"
                             "Antigravity：127.0.0.1:17890\nCodex：127.0.0.1:17891",
                             parent=self.root,
@@ -3424,6 +3576,10 @@ class App:
                 self.launch_multi(allow_switch=False)
         now = time.monotonic()
         connected = CONFIG.exists()
+        if (connected and self.override_cancel is None and not self.busy
+                and not self.runtime_busy and not self.diagnostic_busy
+                and now >= self.quality_next_due):
+            self.launch_quality_evaluation()
         if (connected and not self.runtime_busy and self.override_cancel is None
                 and now >= self.runtime_next_due and not self.diagnostic_busy):
             self.refresh_runtime()
@@ -3440,13 +3596,16 @@ class App:
                 self.launch("sync")
             self.next_run = self.earliest_due()
         if self.override_cancel is not None:
-            self.countdown.set("四路分流设置中")
+            self.countdown.set("五路分流设置中")
         elif self.runtime_busy:
             self.countdown.set("应用运行配置")
         elif self.runtime_loading:
             self.countdown.set("读取运行配置")
         elif self.busy:
-            self.countdown.set(f"「{self.s.group or 'FlClash'}」测速 / 状态判定中")
+            self.countdown.set(
+                "全节点质量评估中（只读）" if self.last_launch_kind == "quality"
+                else f"「{self.s.group or 'FlClash'}」测速 / 状态判定中"
+            )
         elif not math.isfinite(self.next_run):
             self.countdown.set("读取节点状态" if self.data else "待绑定")
         else:
