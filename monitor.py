@@ -14,7 +14,7 @@ from urllib.parse import quote, urlsplit
 import requests
 
 
-APP_VERSION = "2.1.1"
+APP_VERSION = "2.2.0"
 DEFAULT_UPDATE_REPO = "backspace37564-oss/FlClashMonitor"
 CORE_MODES = ("rule", "global", "direct")
 CORE_MODE_LABELS = {"rule": "规则", "global": "全局", "direct": "直连"}
@@ -130,6 +130,7 @@ class Settings:
     group_policies: dict = field(default_factory=dict)
     domestic_domains: tuple = DEFAULT_DOMESTIC_DOMAINS
     domestic_probe_domains: tuple = DOMESTIC_HEALTH_DOMAINS
+    probe_panel_expanded: bool = True
     applied_domestic_domains: tuple = ()
     domestic_rules_verified: bool = False
     domestic_domain_exclusions: tuple = ()
@@ -163,6 +164,8 @@ def validated(s):
         raise ValueError("减少动态效果开关需为布尔值")
     if type(s.domestic_rules_verified) is not bool:
         raise ValueError("国产规则核验状态需为布尔值")
+    if type(s.probe_panel_expanded) is not bool:
+        raise ValueError("国产测速面板展开状态需为布尔值")
     if not isinstance(s.route_bindings, dict):
         raise ValueError("路由绑定配置需为 JSON 对象")
     for slot in ROUTE_ORDER:

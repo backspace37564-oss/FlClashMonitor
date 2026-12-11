@@ -711,14 +711,48 @@ class FilterChip(tk.Frame):
         self._hovered = False
         self._command = command
         self._palette = THEMES["dark"]
+        self._enabled = True
+        self._animation_enabled = system_animations_enabled()
+        self._animation_job = None
         self.label = tk.Label(self, text=key, font=FONT_SM, padx=10, pady=4, cursor="hand2")
         self.label.pack()
         for w in (self, self.label):
             w.bind("<Enter>", self._on_enter)
             w.bind("<Leave>", self._on_leave)
             w.bind("<ButtonRelease-1>", self._on_click)
+        self.bind("<Unmap>", self._cancel_animation)
+
+    def set_enabled(self, enabled):
+        self._cancel_animation(refresh=False)
+        self._enabled = bool(enabled)
+        cursor = "hand2" if self._enabled else "arrow"
+        self.configure(cursor=cursor)
+        self.label.configure(cursor=cursor)
+        self._refresh()
+
+    def set_animation_enabled(self, enabled):
+        self._animation_enabled = bool(enabled)
+        if not enabled:
+            self._cancel_animation()
+
+    def _cancel_animation(self, _=None, refresh=True):
+        if self._animation_job is not None:
+            try:
+                self.after_cancel(self._animation_job)
+            except tk.TclError:
+                pass
+            self._animation_job = None
+        if refresh and self.winfo_exists():
+            self._refresh()
+
+    def destroy(self):
+        self._cancel_animation(refresh=False)
+        super().destroy()
 
     def _on_enter(self, _=None):
+        if not self._enabled:
+            return
+        self._cancel_animation(refresh=False)
         self._hovered = True
         self._refresh()
 
@@ -727,26 +761,59 @@ class FilterChip(tk.Frame):
         self._refresh()
 
     def _on_click(self, _=None):
-        if self._command:
+        if self._enabled and self._command:
             self._command(self.key)
 
     def set_selected(self, selected: bool):
         if selected == self._selected:
             return
+        start = self.label.cget("bg")
+        self._cancel_animation(refresh=False)
         self._selected = bool(selected)
-        self._refresh()
+        self._refresh(background=False)
+        if not self._animation_enabled or not self.winfo_viewable():
+            self._refresh()
+            return
+        p = self._palette
+        end = p["primary_container"] if self._selected else (
+            p["card_hover"] if self._hovered else p["card_alt"]
+        )
+        steps = 5
+
+        def frame(index=1):
+            if not self.winfo_exists() or not self.winfo_viewable():
+                self._cancel_animation()
+                return
+            try:
+                bg = mix_color(start, end, index / steps)
+                super(FilterChip, self).configure(bg=bg)
+                self.label.configure(bg=bg)
+                if index < steps:
+                    self._animation_job = self.after(16, lambda: frame(index + 1))
+                else:
+                    self._animation_job = None
+                    self._refresh()
+            except tk.TclError:
+                self._animation_job = None
+
+        frame()
 
     def apply_theme(self, palette):
+        self._cancel_animation(refresh=False)
         self._palette = palette
         self._refresh()
 
-    def _refresh(self):
+    def _refresh(self, background=True):
         p = self._palette
-        if self._selected:
+        if not self._enabled:
+            bg = p["card_alt"]
+            fg = p["subtle"]
+            border = p["border"]
+        elif self._selected:
             bg = p["primary_container"]
             fg = p["on_primary_container"]
             border = p["primary"]
-            text = f"● {self.key}"
+            text = f"✓ {self.key}"
             font = (FONT_FAMILY, 9, "bold")
         else:
             bg = p["card_hover"] if self._hovered else p["card_alt"]
@@ -754,8 +821,13 @@ class FilterChip(tk.Frame):
             border = p["border_strong"] if self._hovered else p["border"]
             text = self.key
             font = FONT_SM
-        super().configure(bg=bg, highlightbackground=border, highlightcolor=border)
-        self.label.configure(bg=bg, fg=fg, text=text, font=font)
+        text = f"✓ {self.key}" if self._selected else self.key
+        font = (FONT_FAMILY, 9, "bold") if self._selected else FONT_SM
+        if background:
+            super().configure(bg=bg)
+            self.label.configure(bg=bg)
+        super().configure(highlightbackground=border, highlightcolor=border)
+        self.label.configure(fg=fg, text=text, font=font)
 
 
 class NavRailItem(tk.Frame):

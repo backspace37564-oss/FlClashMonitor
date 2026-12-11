@@ -237,7 +237,6 @@ class App:
         self.connection_stale = False
         self.diagnostic_busy = False
         self.diagnostic_repairing = False
-        self.probe_selector = None
         self.diagnostic_waiting = False
         self.diagnostic_report = None
         self.runtime_busy = False
@@ -473,6 +472,10 @@ class App:
         self.status_label.configure(wraplength=max(260, width - 28))
 
     def _build_monitor_page(self, page):
+        self.domestic_probe_count = tk.StringVar()
+        self.domestic_probe_vars = {}
+        self.domestic_probe_chips = {}
+        self.probe_preset_buttons = []
         route_card = CardFrame(page, padx=14, pady=11)
         route_card.pack(fill="x", pady=(0, 10))
         self._themed_widgets.append(route_card)
@@ -493,6 +496,12 @@ class App:
         )
         route_hint.pack(side="right", padx=(0, 10))
         self._muted_labels.append(route_hint)
+        probe_count_header = tk.Label(
+            route_head, textvariable=self.domestic_probe_count,
+            font=(FONT_FAMILY, 8), anchor="e",
+        )
+        probe_count_header.pack(side="right", padx=(0, 10))
+        self._muted_labels.append(probe_count_header)
 
         route_grid = tk.Frame(route_card.body, bd=0)
         route_grid.pack(fill="x")
@@ -515,6 +524,59 @@ class App:
             )
             self.route_cards[slot] = card
             self._themed_widgets.append(card)
+
+        self.probe_panel = tk.Frame(route_card.body, bd=0)
+        self._card_frames.append(self.probe_panel)
+        probe_grid = tk.Frame(self.probe_panel, bd=0)
+        probe_grid.pack(fill="x", pady=(4, 2))
+        self._card_frames.append(probe_grid)
+        for column in range(6):
+            probe_grid.columnconfigure(column, weight=1, uniform="inline-probe-provider")
+        short_labels = {
+            "deepseek": "DeepSeek", "kimi": "Kimi", "zhipu": "智谱", "qwen": "通义",
+            "modelscope": "ModelScope", "baidu": "千帆", "doubao": "豆包",
+            "hunyuan": "混元", "minimax": "MiniMax", "stepfun": "阶跃",
+            "spark": "星火", "siliconflow": "SiliconFlow", "baichuan": "百川",
+            "lingyi": "零一", "sensenova": "商汤", "modelbest": "面壁", "infini": "无问芯穹",
+        }
+        for index, (key, _label, _domains) in enumerate(DOMESTIC_PROVIDERS):
+            var = tk.BooleanVar(value=False)
+            self.domestic_probe_vars[key] = var
+            chip = FilterChip(
+                probe_grid, short_labels[key],
+                command=lambda _text, provider=key: self.toggle_domestic_provider(provider),
+            )
+            chip.grid(row=index // 6, column=index % 6, sticky="w", padx=2, pady=2)
+            self.domestic_probe_chips[key] = chip
+            self._themed_widgets.append(chip)
+        self.custom_probe_var = tk.BooleanVar(value=False)
+        self.domestic_probe_vars["custom"] = self.custom_probe_var
+        custom_chip = FilterChip(
+            probe_grid, "自定义", command=lambda _text: self.toggle_domestic_provider("custom")
+        )
+        custom_chip.grid(row=2, column=5, sticky="w", padx=2, pady=2)
+        self.domestic_probe_chips["custom"] = custom_chip
+        self._themed_widgets.append(custom_chip)
+        probe_actions = tk.Frame(self.probe_panel, bd=0)
+        probe_actions.pack(fill="x", pady=(3, 0))
+        self._card_frames.append(probe_actions)
+        for text, mode in (("全选当前", "all"), ("推荐", "recommended"), ("清空", "none")):
+            button = PillButton(
+                probe_actions, text=text,
+                command=lambda value=mode: self.select_domestic_probe_preset(value),
+                variant="ghost", padx=8, pady=3,
+            )
+            button.pack(side="left", padx=(0, 4))
+            self.probe_preset_buttons.append(button)
+            self._themed_widgets.append(button)
+        probe_count = tk.Label(
+            probe_actions, textvariable=self.domestic_probe_count,
+            font=(FONT_FAMILY, 8), anchor="e",
+        )
+        probe_count.pack(side="right")
+        self._muted_labels.append(probe_count)
+        self._refresh_domestic_probe_vars()
+        self._set_probe_panel_visibility()
 
         # 策略与地区控制卡片
         ctrl_card = CardFrame(page, padx=14, pady=12)
@@ -1137,56 +1199,21 @@ class App:
         )
         selection_hint.pack(fill="x")
         self._text_labels.append(selection_hint)
-        provider_grid = tk.Frame(selection, bd=0)
-        provider_grid.pack(fill="x", pady=(4, 2))
-        self._card_frames.append(provider_grid)
-        for column in range(4):
-            provider_grid.columnconfigure(column, weight=1, uniform="diagnostic-provider")
-        self.domestic_probe_vars = {}
-        self.diagnostic_selection_controls = []
-        known_domains = set()
-        for index, (key, label, domains) in enumerate(DOMESTIC_PROVIDERS):
-            known_domains.update(domains)
-            var = tk.BooleanVar(value=bool(set(domains) & set(self.s.domestic_probe_domains)))
-            self.domestic_probe_vars[key] = var
-            check = ttk.Checkbutton(
-                provider_grid, text=label, variable=var,
-                command=self.save_domestic_probe_selection,
-            )
-            check.grid(row=index // 4, column=index % 4, sticky="w", pady=2)
-            self.diagnostic_selection_controls.append(check)
-        self.custom_probe_domains = tuple(
-            domain for domain in self.s.domestic_domains if domain not in known_domains
-        )
-        self.custom_probe_var = tk.BooleanVar(value=False)
-        self.domestic_probe_vars["custom"] = self.custom_probe_var
-        self.custom_probe_label = tk.StringVar()
-        custom_check = ttk.Checkbutton(
-            provider_grid, textvariable=self.custom_probe_label,
-            variable=self.custom_probe_var, command=self.save_domestic_probe_selection,
-        )
-        custom_check.grid(row=(len(DOMESTIC_PROVIDERS) - 1) // 4 + 1, column=0, sticky="w", pady=2)
-        self.diagnostic_selection_controls.append(custom_check)
         selection_actions = tk.Frame(selection, bd=0)
         selection_actions.pack(fill="x", pady=(3, 0))
         self._card_frames.append(selection_actions)
-        for text, mode in (("全选当前", "all"), ("推荐", "recommended"), ("清空", "none")):
-            button = PillButton(
-                selection_actions, text=text,
-                command=lambda value=mode: self.select_domestic_probe_preset(value),
-                variant="ghost", padx=8, pady=3,
-            )
-            button.pack(side="left", padx=(0, 5))
-            self._themed_widgets.append(button)
-            self.diagnostic_selection_controls.append(button)
-        self.domestic_probe_count = tk.StringVar()
+        self.diagnostic_edit_probe_btn = PillButton(
+            selection_actions, text="修改勾选",
+            command=lambda: self.open_probe_selector(expand=True), variant="tonal", padx=9, pady=4,
+        )
+        self.diagnostic_edit_probe_btn.pack(side="left")
+        self._themed_widgets.append(self.diagnostic_edit_probe_btn)
         count_label = tk.Label(
             selection_actions, textvariable=self.domestic_probe_count,
             font=(FONT_FAMILY, 8), anchor="e",
         )
         count_label.pack(side="right")
         self._muted_labels.append(count_label)
-        self._refresh_domestic_probe_vars()
         body = tk.Frame(card.body, bd=0)
         body.pack(fill="both", expand=True)
         self._card_frames.append(body)
@@ -1206,14 +1233,21 @@ class App:
         for key, _label, domains in DOMESTIC_PROVIDERS:
             known.update(domains)
             provider_domains = configured & set(domains)
-            self.domestic_probe_vars[key].set(bool(provider_domains) and provider_domains <= selected)
+            value = bool(provider_domains) and provider_domains <= selected
+            self.domestic_probe_vars[key].set(value)
+            self.domestic_probe_chips[key].set_selected(value)
         self.custom_probe_domains = tuple(domain for domain in self.s.domestic_domains if domain not in known)
-        self.custom_probe_var.set(bool(set(self.custom_probe_domains) & selected))
-        self.custom_probe_label.set(f"自定义域名（{len(self.custom_probe_domains)}）")
+        custom_selected = bool(set(self.custom_probe_domains) & selected)
+        self.custom_probe_var.set(custom_selected)
+        custom_chip = self.domestic_probe_chips["custom"]
+        custom_chip.key = f"自定义({len(self.custom_probe_domains)})"
+        custom_chip.set_selected(custom_selected)
+        custom_chip._refresh()
         count = len(tuple(domain for domain in self.s.domestic_probe_domains if domain in configured))
         self.domestic_probe_count.set(f"已选 {count}/{len(configured)} 个域名")
 
     def _save_probe_domains(self, domains):
+        previous = self.s.domestic_probe_domains
         selected = tuple(domain for domain in self.s.domestic_domains if domain in set(domains))
         if self.save(domestic_probe_domains=selected):
             self.domestic_next_due = 0
@@ -1226,7 +1260,28 @@ class App:
             )
             return True
         self._refresh_domestic_probe_vars()
+        if self.s.domestic_probe_domains == previous:
+            self.display("保存失败，已恢复上次勾选；DIRECT 分流未改变。", "#db4444")
+        else:
+            self.display("选择已写入，但部分界面反馈未完成；已按最新配置刷新。", "#deab22")
         return False
+
+    def toggle_domestic_provider(self, key):
+        if self.diagnostic_busy or self.diagnostic_repairing:
+            return
+        var = self.domestic_probe_vars[key]
+        var.set(not var.get())
+        if self._save_probe_domains(
+            {domain for provider, _label, domains in DOMESTIC_PROVIDERS
+             if self.domestic_probe_vars[provider].get() for domain in domains}
+            | (set(self.custom_probe_domains) if self.custom_probe_var.get() else set())
+        ):
+            label = self.domestic_probe_chips[key].key
+            self.display(
+                f"{label} · {'已选中' if var.get() else '已取消'} · "
+                f"{self.domestic_probe_count.get()} · DIRECT 分流不变",
+                "#219b67",
+            )
 
     def save_domestic_probe_selection(self):
         selected = set()
@@ -1250,96 +1305,30 @@ class App:
         return self._save_probe_domains(domains)
 
     def _set_diagnostic_selection_enabled(self, enabled):
-        for control in self.diagnostic_selection_controls:
-            control.configure(state="normal" if enabled else "disabled")
+        for chip in self.domestic_probe_chips.values():
+            chip.set_enabled(enabled)
+        for button in self.probe_preset_buttons:
+            button.configure(state="normal" if enabled else "disabled")
         self.probe_selector_btn.configure(state="normal" if enabled else "disabled")
-        if hasattr(self, "_probe_selector_parts"):
-            *_prefix, buttons, checks = self._probe_selector_parts
-            for control in checks + buttons[:-1]:
-                control.configure(state="normal" if enabled else "disabled")
+        self.diagnostic_edit_probe_btn.configure(state="normal" if enabled else "disabled")
 
-    def close_probe_selector(self):
-        if self.probe_selector is not None:
-            try:
-                self.probe_selector.destroy()
-            except tk.TclError:
-                pass
-            self.probe_selector = None
-
-    def open_probe_selector(self):
+    def open_probe_selector(self, expand=None):
         if self.diagnostic_busy or self.diagnostic_repairing:
             self.display("正在自查或修复，完成后再调整国产测速选择。", "gray")
             return
-        if self.probe_selector is not None:
-            self.probe_selector.deiconify()
-            self.probe_selector.lift()
-            self.probe_selector.focus_set()
-            return
-        window = tk.Toplevel(self.root)
-        self.probe_selector = window
-        window.title("国产模型直连测速勾选")
-        window.geometry("700x430")
-        window.resizable(False, False)
-        window.protocol("WM_DELETE_WINDOW", self.close_probe_selector)
-        card = CardFrame(window, padx=16, pady=14)
-        card.pack(fill="both", expand=True, padx=12, pady=12)
-        title = tk.Label(card.body, text="选择要测速的国产模型", font=FONT_TITLE, anchor="w")
-        title.pack(fill="x")
-        hint = tk.Label(
-            card.body, text="只影响卡片测速和一键自查，不改变这些域名的 DIRECT 分流。",
-            font=FONT_SM, anchor="w",
-        )
-        hint.pack(fill="x", pady=(3, 10))
-        grid = tk.Frame(card.body, bd=0)
-        grid.pack(fill="x")
-        for column in range(3):
-            grid.columnconfigure(column, weight=1, uniform="quick-probe-provider")
-        checks = []
-        for index, (key, label, _domains) in enumerate(DOMESTIC_PROVIDERS):
-            check = ttk.Checkbutton(
-                grid, text=label, variable=self.domestic_probe_vars[key],
-                command=self.save_domestic_probe_selection,
-            )
-            check.grid(row=index // 3, column=index % 3, sticky="w", pady=5)
-            checks.append(check)
-        custom = ttk.Checkbutton(
-            grid, textvariable=self.custom_probe_label, variable=self.custom_probe_var,
-            command=self.save_domestic_probe_selection,
-        )
-        custom.grid(row=(len(DOMESTIC_PROVIDERS) - 1) // 3 + 1, column=0, sticky="w", pady=5)
-        checks.append(custom)
-        actions = tk.Frame(card.body, bd=0)
-        actions.pack(fill="x", pady=(10, 4))
-        buttons = []
-        for text, mode in (("全选当前", "all"), ("推荐", "recommended"), ("清空", "none")):
-            button = PillButton(
-                actions, text=text, command=lambda value=mode: self.select_domestic_probe_preset(value),
-                variant="tonal", padx=10, pady=4,
-            )
-            button.pack(side="left", padx=(0, 7))
-            buttons.append(button)
-        count = tk.Label(actions, textvariable=self.domestic_probe_count, font=FONT_SM, anchor="e")
-        count.pack(side="right")
-        done = PillButton(card.body, text="完成", command=self.close_probe_selector, variant="primary")
-        done.pack(side="bottom", anchor="e", pady=(8, 0))
-        buttons.append(done)
-        self._probe_selector_parts = (window, card, title, hint, grid, actions, count, buttons, checks)
-        self._apply_probe_selector_theme()
-        apply_win_titlebar(window, self.effective_theme == "dark")
+        desired = (not self.s.probe_panel_expanded) if expand is None else bool(expand)
+        if desired:
+            self.select_page(0)
+        if self.save(probe_panel_expanded=desired):
+            self._set_probe_panel_visibility()
 
-    def _apply_probe_selector_theme(self):
-        if self.probe_selector is None or not hasattr(self, "_probe_selector_parts"):
-            return
-        window, card, title, hint, grid, actions, count, buttons, _checks = self._probe_selector_parts
-        p = self.palette
-        window.configure(bg=p["bg"])
-        card.apply_theme(p)
-        for widget in (title, hint, count):
-            widget.configure(bg=p["card"], fg=p["text"] if widget is title else p["muted"])
-        for widget in (grid, actions):
-            widget.configure(bg=p["card"])
-        for button in buttons:
-            button.apply_theme(p)
+    def _set_probe_panel_visibility(self):
+        expanded = self.s.probe_panel_expanded
+        if expanded:
+            self.probe_panel.pack(fill="x", pady=(2, 0))
+        else:
+            self.probe_panel.pack_forget()
+        self.probe_selector_btn.set_text("收起国产测速" if expanded else "国产测速勾选")
 
     def repair_diagnostics(self):
         plan = diagnostic_repair_plan(self.diagnostic_report)
@@ -1605,7 +1594,6 @@ class App:
         )
         self._apply_status_colors(self.last_status_color)
         self._apply_animation_preferences()
-        self._apply_probe_selector_theme()
         self.render()
         self._refresh_log_table()
 
@@ -2520,7 +2508,6 @@ class App:
                 self.root.after_cancel(self.form_timer)
                 self.form_timer = None
             self.dirty = False
-        self.close_probe_selector()
         self.root.withdraw()
 
     def select_group(self, _):
@@ -2595,7 +2582,7 @@ class App:
 
     def focus_route(self, slot):
         if slot == "domestic":
-            self.open_probe_selector()
+            self.open_probe_selector(expand=True)
             return
         self.select_page(0)
         target = self.s.route_bindings.get(slot, ROUTE_SPECS[slot]["default_group"])

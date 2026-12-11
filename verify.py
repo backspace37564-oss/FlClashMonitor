@@ -14,6 +14,7 @@ from urllib.parse import unquote, urlsplit
 from datetime import datetime
 
 import requests
+import tkinter as tk
 import yaml
 
 from diagnostics import (DiagnosticReport, Finding, diagnostic_repair_plan,
@@ -30,7 +31,7 @@ from monitor import (Controller, Settings, check, discover_controller, is_newer_
                      settings_for_group, confirm_manual_selection, reconcile_group_measurements)
 from main import (App, ensure_rule_mode, override_script_text, parse_domain_text,
                   route_group_options, route_policy_support, verify_applied_routes)
-from ui_kit import NodeCardGrid, ToggleSwitch
+from ui_kit import FilterChip, NodeCardGrid, ToggleSwitch
 
 
 class FailoverTest(unittest.TestCase):
@@ -221,6 +222,7 @@ class FailoverTest(unittest.TestCase):
         self.assertEqual(settings.group, "选择")
         self.assertTrue(settings.paused)
         self.assertEqual(settings.theme_mode, "system")
+        self.assertTrue(settings.probe_panel_expanded)
         self.assertEqual(settings.route_bindings["domestic"], "DIRECT")
         self.assertIn("deepseek.com", settings.domestic_domains)
         self.assertEqual(load_settings({}), Settings())
@@ -919,6 +921,17 @@ class UpdateTest(unittest.TestCase):
         app.select_domestic_probe_preset("none")
         self.assertEqual(app._save_probe_domains.call_args.args[0], ())
 
+    def test_probe_selection_save_failure_restores_committed_state(self):
+        app = App.__new__(App)
+        app.s = Settings(domestic_domains=("deepseek.com",), domestic_probe_domains=("deepseek.com",))
+        app.save = Mock(return_value=False)
+        app._refresh_domestic_probe_vars = Mock()
+        app.display = Mock()
+        self.assertFalse(app._save_probe_domains(set()))
+        self.assertEqual(app.s.domestic_domains, ("deepseek.com",))
+        self.assertEqual(app.s.domestic_probe_domains, ("deepseek.com",))
+        self.assertIn("已恢复上次勾选", app.display.call_args.args[0])
+
     def test_repair_plan_uses_structured_codes_only(self):
         cases = {
             "runtime.mode_global": "rule_mode",
@@ -1072,7 +1085,7 @@ class OtherRouteTest(unittest.TestCase):
         app = self.app
         app.open_probe_selector = Mock()
         app.focus_route("domestic")
-        app.open_probe_selector.assert_called_once_with()
+        app.open_probe_selector.assert_called_once_with(expand=True)
 
     def test_automatic_and_direct_groups_allow_monitor_only(self):
         app = self.app
@@ -1197,6 +1210,25 @@ class OtherRouteTest(unittest.TestCase):
 
 
 class WindowLayoutTest(unittest.TestCase):
+    def test_filter_chip_rapid_changes_keep_one_animation_job(self):
+        root = tk.Tk()
+        root.withdraw()
+        chip = FilterChip(root, "DeepSeek")
+        chip.winfo_viewable = Mock(return_value=True)
+        chip.after = Mock(return_value="animation-job")
+        chip.after_cancel = Mock()
+        chip.set_animation_enabled(True)
+        for _ in range(10):
+            chip.set_selected(not chip._selected)
+        self.assertEqual(chip.after_cancel.call_count, 9)
+        self.assertEqual(chip.after.call_count, 10)
+        chip.set_animation_enabled(False)
+        chip.after.reset_mock()
+        chip.set_selected(not chip._selected)
+        chip.after.assert_not_called()
+        self.assertIn("✓" if chip._selected else "DeepSeek", chip.label.cget("text"))
+        root.destroy()
+
     def test_click_uses_displayed_grid_items_during_a_deferred_redraw(self):
         switch = Mock()
         grid = SimpleNamespace(_drawn_items=(("已绘制",),), _items=[("待重绘",)],
