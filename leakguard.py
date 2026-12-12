@@ -1,0 +1,241 @@
+"""Read-only leak-surface audit helpers.
+
+These helpers never write configuration, never switch nodes, and never store
+real egress IP addresses. They classify observable routing/capture signals and
+leave unverifiable surfaces explicitly marked.
+"""
+
+from typing import NamedTuple
+
+from monitor import AUTO_GROUP_TYPES, RELIABILITY_ROUTES, ROUTE_ORDER, core_mode
+import hashlib
+import json
+
+
+class LeakItem(NamedTuple):
+    code: str
+    level: str
+    title: str
+    detail: str
+    action: str = "settings"
+    evidence_layer: str = "config"
+
+
+def resolve_terminal(name, proxies, max_depth=8):
+    """Resolve a selector chain to DIRECT/blocked/node/unknown without writing."""
+    seen = set()
+    current = str(name or "")
+    if not current:
+        return "", "unknown"
+    for _ in range(max_depth):
+        if current in seen:
+            return current, "loop"
+        seen.add(current)
+        item = proxies.get(current) or {}
+        kind = str(item.get("type", "")).replace("-", "").lower()
+        upper = current.upper()
+        if upper == "DIRECT" or kind == "direct":
+            return "DIRECT", "direct"
+        if upper in {"REJECT", "REJECT-DROP"} or kind in {"reject", "rejectdrop"}:
+            return current, "blocked"
+        if kind in ("pass", "compatible", "dns", "relay", "loadbalance", "rematch"):
+            return current, "unknown"
+        nxt = item.get("now")
+        if not nxt:
+            is_group = "all" in item or kind in ("selector", *AUTO_GROUP_TYPES)
+            return current, "node" if kind and not is_group else "unknown"
+        if nxt == current or nxt in seen:
+            return current, "loop"
+        current = str(nxt)
+    return current, "depth_limit"
+
+
+def audit_capture(runtime):
+    tun = runtime.get("tun") if isinstance(runtime.get("tun"), dict) else {}
+    tun_enabled = tun.get("enable") is True
+    items = []
+    if type(tun.get("enable")) is not bool:
+        items.append(LeakItem("leak.capture_unverified", "warning", "接管状态待确认",
+                              "未读到 TUN 状态，无法判断系统流量是否经过代理。"))
+    if tun_enabled:
+        if tun.get("strict-route") is not True:
+            items.append(LeakItem(
+                "leak.tun_strict_route", "warning", "TUN 严格路由",
+                "TUN 已启用，但未确认 strict-route 已开启。请在 FlClash 中核对绕行风险。",
+            ))
+        hijack = {str(x).strip().lower() for x in (tun.get("dns-hijack") or [])}
+        if not hijack.intersection(("any:53", "udp://any:53")):
+            items.append(LeakItem(
+                "leak.dns_hijack_udp", "warning", "DNS 劫持 UDP",
+                "TUN 已启用但 dns-hijack 缺少 any:53；明文 DNS 可能未被接管。",
+            ))
+        if "tcp://any:53" not in hijack:
+            items.append(LeakItem(
+                "leak.dns_hijack_tcp", "warning", "DNS 劫持 TCP",
+                "TUN 已启用但 dns-hijack 缺少 tcp://any:53；TCP/53 回退可能未被接管。",
+            ))
+    if runtime.get("ipv6") is True:
+        items.append(LeakItem(
+            "leak.ipv6_core", "warning", "核心 IPv6",
+            "顶层 ipv6 已开启；若 TUN/路由未完整接管 IPv6，可能泄漏真实 IPv6。请核对，不自动关闭。",
+        ))
+    dns = runtime.get("dns") if isinstance(runtime.get("dns"), dict) else {}
+    if dns.get("ipv6") is True:
+        items.append(LeakItem(
+            "leak.ipv6_dns", "warning", "DNS IPv6",
+            "dns.ipv6 已开启；AAAA 查询路径需单独验证，不能等同于业务 IPv6 已接管。",
+        ))
+    process_mode = str(runtime.get("find-process-mode") or "").lower()
+    if process_mode == "off":
+        items.append(LeakItem(
+            "leak.process_mode_off", "info", "进程匹配关闭",
+            "find-process-mode 为 off；进程规则不会生效。若依赖进程规则保护路由，请核对。",
+        ))
+    return items
+
+
+def audit_mode(runtime, proxies):
+    mode = core_mode(runtime)
+    if mode == "direct":
+        return [LeakItem("leak.mode_direct", "error", "核心处于直连模式",
+                         "默认出站会直连，六路分流未生效。切换到规则模式后请重新自查。")]
+    if mode != "global":
+        return []
+    terminal, kind = resolve_terminal("GLOBAL", proxies)
+    if kind == "direct":
+        return [LeakItem("leak.global_direct", "error", "全局组当前直连",
+                         "GLOBAL 终点是 DIRECT，六路分流未生效。")]
+    if kind != "node":
+        return [LeakItem("leak.global_unknown", "warning", "全局出口待确认",
+                         "无法确认 GLOBAL 的代理终点。请检查核心模式和全局组。")]
+    return [LeakItem("leak.global_proxy", "info", "全局组出口",
+                     f"当前全局组落到 {terminal}。各独立组的探测仅代表指定节点的连通性。")]
+
+
+def audit_match(rules, proxies):
+    target = ""
+    for rule in rules:
+        if (rule.get("extra") or {}).get("disabled"):
+            continue
+        if str(rule.get("type", "")).lower() == "match":
+            target = str(rule.get("proxy", ""))
+            break
+    if not target:
+        return [LeakItem("leak.match_missing", "warning", "兜底规则",
+                         "运行规则中没有可确认的 MATCH；未命中流量去向未验证。")]
+    terminal, kind = resolve_terminal(target, proxies)
+    if kind == "direct":
+        return [LeakItem("leak.match_direct", "error", "兜底直连",
+                         f"MATCH 最终落到 DIRECT；未命中的 AI 认证/辅助域名可能直连。目标：{target}。")]
+    if kind == "blocked":
+        return [LeakItem("leak.match_blocked", "warning", "兜底拒绝",
+                         f"MATCH 最终落到 {terminal}；未命中流量会被拒绝，不是泄漏但可能不可用。")]
+    if kind in {"unknown", "loop", "depth_limit"}:
+        return [LeakItem("leak.match_unverified", "info", "兜底未验证",
+                         f"MATCH 目标 {target} 的当前终端无法确认；不能判定安全。")]
+    return []
+
+
+def audit_reliability(settings, proxies):
+    items = []
+    terminals = {}
+    for slot in ("google", "codex", *RELIABILITY_ROUTES):
+        target = settings.route_bindings.get(slot, "")
+        terminals[slot] = resolve_terminal(target, proxies)
+    for slot in RELIABILITY_ROUTES:
+        target = settings.route_bindings.get(slot, "")
+        terminal, kind = terminals[slot]
+        title = "Claude 出口" if slot == "claude" else "Muse 出口"
+        if kind == "direct":
+            items.append(LeakItem(
+                f"leak.{slot}_direct", "error", title,
+                f"{target} 当前终端为 DIRECT；{title}可能直连泄漏真实 IP。", slot,
+            ))
+        elif kind == "blocked":
+            items.append(LeakItem(
+                f"leak.{slot}_blocked", "warning", title,
+                f"{target} 当前终端为 {terminal}；服务可能不可用，不是泄漏。", slot,
+            ))
+        elif kind in {"unknown", "loop", "depth_limit"}:
+            items.append(LeakItem(
+                f"leak.{slot}_unverified", "warning", title,
+                f"{target} 当前终端无法确认；不能判定出口安全。", slot,
+            ))
+        else:
+            item = proxies.get(target) or {}
+            if str(item.get("type", "")).lower() != "selector":
+                items.append(LeakItem(
+                    f"leak.{slot}_not_selector", "warning", title,
+                    f"{target} 不是独立 Selector；自动组可能改变出口地区。", slot,
+                ))
+            for other in (("google", "codex", "claude") if slot == "muse" else ("google", "codex")):
+                other_terminal, other_kind = terminals[other]
+                if other_kind == "node" and terminal == other_terminal:
+                    items.append(LeakItem(
+                        f"leak.{slot}_reused_{other}", "warning", title,
+                        f"{title}与 {other} 当前落到同一节点 {terminal}；独立出口边界需核对。", slot,
+                    ))
+            node = proxies.get(terminal) or {}
+            if node.get("udp") is False:
+                items.append(LeakItem(
+                    f"leak.{slot}_udp_hint", "info", title,
+                    f"当前节点 {terminal} 标记 udp:false；QUIC/WebRTC 可能失败或回退，不能据此确认泄漏。",
+                    slot,
+                ))
+    return items
+
+
+def static_advisories():
+    """Surfaces this tool cannot判定; always shown as unverified guidance."""
+    return [
+        LeakItem("leak.adv_browser_doh", "info", "浏览器私有 DoH",
+                 "浏览器 Secure DNS/私有 DoH 可能绕过系统 DNS；本工具无法判定，请在浏览器设置中核对。",
+                 "settings", "external"),
+        LeakItem("leak.adv_webrtc", "info", "WebRTC/STUN",
+                 "未启用 TUN 完整接管时，WebRTC/STUN 可能暴露本地或真实 IP；本工具无法判定 ICE 候选。",
+                 "settings", "external"),
+        LeakItem("leak.adv_os_bypass", "info", "系统级绕过",
+                 "操作系统防火墙、路由、其他代理或进程绕过不在本工具可判定范围；请自行核对。",
+                 "settings", "external"),
+        LeakItem("leak.adv_ipv6_os", "info", "TUN 外 IPv6",
+                 "TUN 外的 IPv6 路由/接口状态无法由本工具确认；顶层 ipv6 告警不等同于已验证。",
+                 "settings", "external"),
+    ]
+
+
+def fingerprint_config(runtime, rules, bindings=None, proxies=None):
+    """Stale-result guard key; excludes Secret/subscription URL/node credentials."""
+    tun = runtime.get("tun") if isinstance(runtime.get("tun"), dict) else {}
+    dns = runtime.get("dns") if isinstance(runtime.get("dns"), dict) else {}
+    bindings = bindings or {}
+    proxies = proxies or {}
+    def route_identity(group, slot=None):
+        node, kind = resolve_terminal(group, proxies)
+        group_item = proxies.get(group) or {}
+        group_type = str(group_item.get("type") or "").lower().replace("-", "")
+        if slot == "other" and group_type in AUTO_GROUP_TYPES:
+            # An expected change between two proxy members must not invalidate
+            # unrelated checks. A fallback to DIRECT/blocked/unknown still must.
+            return group_type, kind, tuple(sorted(group_item.get("all") or ()))
+        item = proxies.get(node) or {}
+        # Endpoint metadata is hashed locally, never placed in the user report.
+        return node, kind, tuple(item.get(k) for k in ("type", "provider-name", "server", "port"))
+
+    payload = {
+        "mode": core_mode(runtime),
+        "ipv6": runtime.get("ipv6"),
+        "find-process-mode": runtime.get("find-process-mode"),
+        "tun": {key: tun.get(key) for key in ("enable", "strict-route", "dns-hijack")},
+        "dns": {key: dns.get(key) for key in ("enable", "enhanced-mode", "ipv6")},
+        "routes": [(slot, bindings.get(slot), route_identity(bindings.get(slot), slot))
+                   for slot in ROUTE_ORDER],
+        "global": route_identity("GLOBAL") if core_mode(runtime) == "global" else None,
+        "rules": [
+            (str(rule.get("type", "")), str(rule.get("payload", "")), str(rule.get("proxy", "")),
+             bool((rule.get("extra") or {}).get("disabled")))
+            for rule in rules or []
+        ] if rules is not None else None,
+    }
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    ).hexdigest()[:16]

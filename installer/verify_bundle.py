@@ -1,0 +1,70 @@
+"""Validate locally built artifacts without running the EXE or touching user data."""
+
+import argparse
+import hashlib
+import marshal
+from pathlib import Path
+import re
+
+from PyInstaller.archive.readers import CArchiveReader
+
+
+ROOT = Path(__file__).resolve().parents[1]
+MODULES = ("main", "monitor", "diagnostics", "egress_probe", "leakguard", "quality",
+           "flclash_setup", "config_store", "update_guard", "ui_kit")
+SCRIPT = "installer/FlClash双出站覆写脚本.js"
+
+
+def verify_binary(binary):
+    """Compare source and code objects in this build's interpreter, including nested functions."""
+    archive = CArchiveReader(str(binary))
+    members = {name.replace("\\", "/"): name for name in archive.toc}
+    unexpected = [name for name in members if Path(name).suffix.lower() in
+                  {".sqlite", ".db", ".log", ".json", ".yaml", ".yml", ".env"}]
+    if unexpected:
+        raise ValueError(f"Unexpected data files in executable: {len(unexpected)}")
+    if archive.extract(members[SCRIPT]) != (ROOT / SCRIPT).read_bytes():
+        raise ValueError("Bundled override differs from installer source")
+    pyz = archive.open_embedded_archive("PYZ.pyz")
+    for name in MODULES:
+        # Only local, just-built PyInstaller archives from our build pipeline are trusted here.
+        actual = marshal.loads(archive.extract("main")) if name == "main" else pyz.extract(name)
+        if actual is None:
+            raise ValueError(f"Missing product module: {name}")
+        expected = compile((ROOT / f"{name}.py").read_bytes(), actual.co_filename, "exec",
+                           dont_inherit=True, optimize=0)
+        if expected != actual:
+            raise ValueError(f"Stale product module: {name}")
+    print(f"OK: {len(MODULES)} compiled product modules, exact override, no user data files")
+
+
+def sha256(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def verify_release(binary, version):
+    if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+        raise ValueError("Invalid release version")
+    release = ROOT / "release"
+    artifacts = [release / f"FlClashMonitor-{kind}-v{version}.exe" for kind in ("Setup", "Portable")]
+    digests = [sha256(path) for path in artifacts]
+    if digests[1] != sha256(binary) or digests[0] == digests[1]:
+        raise ValueError("Incorrect release artifact pairing")
+    manifest = release / f"FlClashMonitor-v{version}-SHA256SUMS.txt"
+    lines = [f"{digest}  {path.name}\n" for digest, path in zip(digests, artifacts, strict=True)]
+    manifest.write_text("".join(lines), encoding="ascii", newline="\n")
+    print("".join(lines), end="")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("--release-version")
+    args = parser.parse_args()
+    verify_binary(args.binary)
+    if args.release_version:
+        verify_release(args.binary, args.release_version)

@@ -50,31 +50,51 @@ const legacyManagedRules = /* MONITOR_LEGACY_RULES_START */[]/* MONITOR_LEGACY_R
 
 function main(config) {
   const routes = [
-    { name: "antigravity", group: googleTarget, type: "http", listen: "127.0.0.1", port: 17890, proxy: googleTarget },
-    { name: "codex", group: codexTarget, type: "http", listen: "127.0.0.1", port: 17891, rule: "codex-routing" },
+    { name: "antigravity", group: googleTarget, type: "http", listen: "127.0.0.1", port: 17890, proxy: googleTarget, "allow-lan": false },
+    { name: "codex", group: codexTarget, type: "http", listen: "127.0.0.1", port: 17891, rule: "codex-routing", "allow-lan": false },
     { name: "claude", group: claudeTarget, type: "http", listen: "127.0.0.1", port: 17892, proxy: claudeTarget, "allow-lan": false },
     // Monitor-owned local listener, not an official Muse endpoint or port.
     { name: "muse", group: museTarget, type: "http", listen: "127.0.0.1", port: 17893, proxy: museTarget, "allow-lan": false },
   ];
   const groups = config["proxy-groups"] || [];
   const listeners = config.listeners || [];
-  // Route names belong to this override. Replace an older layout in place so
-  // upgrades from proxy-based listeners to rule-based listeners stay idempotent.
-  const owned = (listener) => routes.some((route) => route.name === listener.name);
+  // A previously generated sub-rule alone does not prove listener ownership.
+  const listenerKeys = new Set(["name", "port", "listen", "type", "allow-lan", "proxy", "rule"]);
+  const owned = (listener) => routes.some((route) =>
+    route.name === listener.name && route.port === Number(listener.port) &&
+    listener.type === "http" && listener.listen === "127.0.0.1" &&
+    listener["allow-lan"] === false && Object.keys(listener).every((key) => listenerKeys.has(key)) &&
+    (route.rule ? listener.rule === route.rule && !listener.proxy :
+      listener.proxy === route.proxy && !listener.rule));
   const reserved = ["port", "mixed-port", "socks-port", "redir-port", "tproxy-port"];
+  if (new Set(routes.map((route) => route.group)).size !== routes.length ||
+      routes.some((route) => route.group === otherTarget ||
+        groups.some((group) => group.name === route.group && group.type !== "select") ||
+        (config.proxies || []).some((node) => node.name === route.group))) return config;
   if (routes.some((route) =>
     reserved.some((key) => Number(config[key]) === route.port) ||
     listeners.some((listener) =>
-      Number(listener.port) === route.port && !owned(listener)
+      (Number(listener.port) === route.port || listener.name === route.name) && !owned(listener)
     )
   )) return config;
+  const subRules = config["sub-rules"] && typeof config["sub-rules"] === "object"
+    ? config["sub-rules"] : {};
+  const domesticStateKey = "monitor-domestic-routing";
+  const previousState = subRules[domesticStateKey];
+  if (previousState !== undefined &&
+      (!Array.isArray(previousState) || previousState[previousState.length - 1] !== "MATCH,DIRECT" ||
+       !previousState.some((rule) => String(rule).startsWith("GEOSITE,google,")) ||
+       !listeners.some((item) => item.name === "codex" && owned(item)))) return config;
+  if (subRules["codex-routing"] !== undefined && (!previousState ||
+      !Array.isArray(subRules["codex-routing"]) ||
+      subRules["codex-routing"][subRules["codex-routing"].length - 1] !== `MATCH,${codexTarget}`)) return config;
 
   const choices = [...new Set((config.proxies || []).map((node) => node.name).filter(Boolean))];
   const providers = Object.keys(config["proxy-providers"] || {});
   if (!choices.length && !providers.length) return config;
   config["proxy-groups"] = [
-    ...groups.filter((group) => !routes.some((route) => group.name === route.group)),
-    ...routes.map((route) => ({
+    ...groups,
+    ...routes.filter((route) => !groups.some((group) => group.name === route.group)).map((route) => ({
       name: route.group, type: "select",
       ...(choices.length ? { proxies: choices } : {}),
       ...(providers.length ? { use: providers } : {}),
@@ -91,13 +111,10 @@ function main(config) {
   const namedMuseRules = museDomains.map((domain) => `DOMAIN-SUFFIX,${domain},${museTarget}`);
   const codexSubRules = [
     ...domesticRules,
-    `GEOSITE,google,${googleTarget}`,
     ...namedCodexRules,
+    `GEOSITE,google,${googleTarget}`,
     `MATCH,${codexTarget}`,
   ];
-  const subRules = config["sub-rules"] && typeof config["sub-rules"] === "object"
-    ? config["sub-rules"] : {};
-  const domesticStateKey = "monitor-domestic-routing";
   const previousManagedRules = [...new Set([
     ...legacyManagedRules,
     ...(Array.isArray(subRules[domesticStateKey])
@@ -110,12 +127,10 @@ function main(config) {
   config["sub-rules"] = subRules;
   const managedRules = [
     ...domesticRules,
-    `GEOSITE,google,${googleTarget}`,
-    `DOMAIN-KEYWORD,google,${googleTarget}`,
     ...namedCodexRules,
     ...namedClaudeRules,
     ...namedMuseRules,
-    `PROCESS-NAME,cc-switch.exe,${codexTarget}`,
+    `GEOSITE,google,${googleTarget}`,
     `PROCESS-NAME,codex.exe,${codexTarget}`,
   ];
   subRules[domesticStateKey] = [...managedRules, "MATCH,DIRECT"];

@@ -1,10 +1,18 @@
 """使用回环模拟控制器运行回归测试。"""
 import json
+import hashlib
+import gc
+import math
+import random
+import re
+import shutil
 import sqlite3
+import subprocess
 import threading
+import time
 import unittest
 from contextlib import closing
-from dataclasses import replace
+from dataclasses import asdict, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import tempfile
@@ -18,9 +26,11 @@ import tkinter as tk
 import yaml
 
 from diagnostics import (DiagnosticReport, Finding, diagnostic_repair_plan,
-                         retry_after_seconds, run_diagnostics, recent_antigravity_issue)
-from flclash_setup import (LABEL, LEGACY_LABELS, ROUTES, SCRIPT_NAME, SetupError, change_override,
-                           inject_legacy_managed_rules, matching_flclash_pids, read_preferences, verify_live)
+                         diagnostic_export_payload, retry_after_seconds, run_diagnostics,
+                         recent_antigravity_issue)
+from flclash_setup import (LABEL, LEGACY_LABELS, LISTENER_SLOT, ROUTES, SCRIPT_NAME, SetupError,
+                           change_override, inject_legacy_managed_rules, matching_flclash_pids,
+                           read_preferences, verify_live)
 from monitor import _github_get, check_github_update, local_proxy_urls
 
 from monitor import (Controller, Settings, check, discover_controller, is_newer_version,
@@ -29,12 +39,18 @@ from monitor import (Controller, Settings, check, discover_controller, is_newer_
                      GroupCheckResult, ProbeCoordinator, SwitchInfo, check_groups, group_policy,
                      merge_group_currents, normalize_group_policy, reconcile_group_snapshot,
                      settings_for_group, confirm_manual_selection, reconcile_group_measurements,
-                     quality_score, ServiceProbe)
+                     quality_score, quality_grade, ServiceProbe, normalize_cooldowns,
+                     route_cooldown_remaining, validated)
 from main import (App, ensure_rule_mode, migrate_legacy_file, override_script_text, parse_domain_text,
                   route_group_options, route_policy_support, verify_applied_routes, write_config_json)
 from ui_kit import FilterChip, NodeCardGrid, ToggleSwitch
-from quality import (ProbeResult, QualityStore, probe_shard, probe_url_hash,
+from quality import (ProbeResult, QualityStore, grade_for_score, probe_shard, probe_url_hash,
                      quality_score as robust_quality_score, subscription_signature)
+from update_guard import (download_dest, safe_asset_name, sha256_file, upgrade_script_text,
+                          validate_download_url, verify_file_digest)
+from leakguard import (audit_capture, audit_match, audit_reliability, fingerprint_config,
+                       resolve_terminal, static_advisories)
+from egress_probe import compare_egress, probe_egress
 
 
 class FailoverTest(unittest.TestCase):
@@ -654,7 +670,13 @@ class DiagnosticsTest(unittest.TestCase):
             "🚀 节点选择": select("日本 C"), "日本 A": proxy, "日本 B": proxy, "日本 C": proxy,
             "DIRECT": {"type": "Direct"},
         }
-        self.api.configs.return_value = {"mode": "rule", "tun": {"enable": True}, "mixed-port": 7890}
+        self.api.configs.return_value = {
+            "mode": "rule", "mixed-port": 7890, "ipv6": False,
+            "find-process-mode": "strict",
+            "tun": {"enable": True, "strict-route": True,
+                    "dns-hijack": ["any:53", "tcp://any:53"]},
+            "dns": {"ipv6": False},
+        }
         self.api.rules.return_value = [
             {"type": "DomainSuffix", "payload": "deepseek.com", "proxy": "DIRECT"},
             {"type": "GeoSite", "payload": "google", "proxy": "Antigravity 出站"},
@@ -671,6 +693,56 @@ class DiagnosticsTest(unittest.TestCase):
     def report(self):
         return run_diagnostics(self.settings, controller=lambda _: self.api, log_path=self.log,
                                port_open=lambda _: True, windows_proxy=lambda: {"enabled": False}, now=self.now)
+
+    def test_alternate_controller_warning(self):
+        self.api.configs.return_value = {
+            **self.api.configs.return_value,
+            "external-controller-unix": "/tmp/flclash.sock",
+        }
+        report = run_diagnostics(
+            self.settings, controller=Mock(return_value=self.api),
+            windows_proxy=lambda: {"enabled": True}, port_open=lambda port: True,
+            log_path=self.log, now=self.now,
+        )
+        self.assertTrue(any(item.code == "runtime.alternate_controller"
+                            for item in report.findings))
+
+    def test_nonloopback_controller_warning(self):
+        self.api.configs.return_value = {
+            **self.api.configs.return_value,
+            "external-controller": "0.0.0.0:9090",
+        }
+        report = run_diagnostics(
+            self.settings, controller=Mock(return_value=self.api),
+            windows_proxy=lambda: {"enabled": True}, port_open=lambda port: True,
+            log_path=self.log, now=self.now,
+        )
+        self.assertTrue(any(item.code == "runtime.controller_nonloopback"
+                            for item in report.findings))
+
+    def test_export_allowlist_redacts_secret(self):
+        settings = Settings(secret="private-test-token")
+        report = DiagnosticReport(datetime.now(), (
+            Finding("标题 private-test-token", "error", "详情 private-test-token",
+                    "claude", "service.rate_limit", retry_after=60,
+                    cooldown_kind="rate_limit"),
+        ))
+        payload = diagnostic_export_payload(report, settings)
+        text = json.dumps(payload, ensure_ascii=False)
+        self.assertNotIn("private-test-token", text)
+        self.assertNotIn("secret", text)
+        self.assertEqual(payload["findings"][0]["code"], "service.rate_limit")
+        self.assertEqual(payload["findings"][0]["retry_after"], 60)
+        self.assertIn("route_bindings", payload)
+
+    def test_export_redacts_urls(self):
+        report = DiagnosticReport(datetime.now(), (
+            Finding("订阅", "warning", "订阅 https://example.com/sub?token=abc 失败",
+                    "settings", "route.read_error"),
+        ))
+        text = json.dumps(diagnostic_export_payload(report, Settings()), ensure_ascii=False)
+        self.assertNotIn("token=abc", text)
+        self.assertNotIn("https://example.com", text)
 
     def test_diagnostics_pass_without_changing_settings_or_nodes(self):
         report = self.report()
@@ -734,11 +806,31 @@ class DiagnosticsTest(unittest.TestCase):
         self.assertEqual(status["Antigravity 服务入口"], "warning")
         self.api.rules.assert_not_called()
 
+    def test_mixed_case_mode_and_changed_rules_rechecked_at_end(self):
+        self.api.configs.return_value["mode"] = "Rule"
+        report = self.report()
+        self.assertTrue(report.evidence)
+        self.assertNotIn("route.result_stale", {item.code for item in report.findings})
+        verify_applied_routes(self.api, self.settings)
+        self.api.set_mode.assert_not_called()
+        rules = self.api.rules.return_value
+        self.api.rules.side_effect = [rules, list(reversed(rules))]
+        changed = self.report()
+        self.assertFalse(changed.evidence)
+        self.assertEqual(changed.findings[0].code, "route.result_stale")
+        self.assertIsNone(diagnostic_repair_plan(changed))
+
     def test_apply_verifies_running_rules_instead_of_only_listener_ports(self):
         verify_applied_routes(self.api, self.settings)
         self.api.rules.return_value[-1]["proxy"] = "DIRECT"
         with self.assertRaisesRegex(SetupError, "其他流量规则未通过核验"):
             verify_applied_routes(self.api, self.settings)
+
+
+    def test_missing_history_never_masks_wrong_domestic_target(self):
+        self.api.rules.return_value[0]["proxy"] = "Codex 出站"
+        with self.assertRaises(SetupError):
+            verify_applied_routes(self.api, replace(self.settings, domestic_rules_verified=False))
 
 
 class OverrideTest(unittest.TestCase):
@@ -796,10 +888,58 @@ class OverrideTest(unittest.TestCase):
 
                 change_override(self.root, self.source)
                 self.assertEqual(self.profiles(), installed)
+                self.assertEqual(managed.read_text(encoding="utf-8").count(
+                    self.old_script.read_text(encoding="utf-8")), 1)
                 self.assertEqual(read_preferences(self.root)[2], controller)
                 change_override(self.root, "", restore=True)
                 self.assertEqual(self.profiles(), before)
+                self.assertFalse(managed.exists())
                 self.assertEqual(self.old_script.read_text(encoding="utf-8"), "const main = (config) => config;")
+
+    @patch("flclash_setup.port_listening", return_value=False)
+    def test_repair_requires_our_own_existing_override_at_preflight_and_write(self, _):
+        from flclash_setup import check_current_profile
+        original = self.profiles()
+        with self.assertRaisesRegex(SetupError, "没有可确认"):
+            check_current_profile(self.root, managed_only=True)
+        with self.assertRaisesRegex(SetupError, "没有可确认"):
+            change_override(self.root, self.source, managed_only=True)
+        self.assertEqual(original, self.profiles())
+        change_override(self.root, self.source)
+        managed = check_current_profile(self.root, managed_only=True)
+        change_override(self.root, self.source, managed_only=True, expected_profile=managed)
+        self.assertEqual(self.profiles()[0][3], managed[2])
+
+    @patch("flclash_setup.port_listening", return_value=False)
+    def test_external_changes_block_reapply_before_stopping_and_survive_restore(self, _):
+        from flclash_setup import check_current_profile
+        before = self.profiles()
+        change_override(self.root, self.source)
+        managed = self.root / "scripts" / f"{self.profiles()[0][3]}.js"
+        edited = managed.read_bytes() + b"\n// user modification"
+        managed.write_bytes(edited)
+        with self.assertRaisesRegex(SetupError, "外部修改"):
+            check_current_profile(self.root)
+        with self.assertRaisesRegex(SetupError, "外部修改"):
+            change_override(self.root, self.source)
+        check_current_profile(self.root, restore=True)
+        change_override(self.root, "", restore=True)
+        self.assertEqual(self.profiles(), before)
+        self.assertEqual(managed.read_bytes(), edited)
+
+    @patch("flclash_setup.port_listening", return_value=False)
+    def test_restore_keeps_files_and_rows_referenced_by_other_profiles(self, _):
+        change_override(self.root, self.source)
+        sid = self.profiles()[0][3]
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("UPDATE profiles SET extend_type='script', script_id=? WHERE id=2", (sid,))
+        with self.assertRaisesRegex(SetupError, "共用"):
+            change_override(self.root, self.source)
+        change_override(self.root, "", restore=True)
+        self.assertTrue((self.root / "scripts" / f"{sid}.js").is_file())
+        self.assertEqual(self.profiles()[1][3], sid)
+        with closing(sqlite3.connect(self.db)) as db:
+            self.assertIsNotNone(db.execute("SELECT 1 FROM scripts WHERE id=?", (sid,)).fetchone())
 
     @patch("flclash_setup.port_listening", return_value=False)
     def test_reapply_updates_managed_script_and_accepts_legacy_label(self, _):
@@ -826,6 +966,30 @@ class OverrideTest(unittest.TestCase):
         before, prefs = self.profiles(), self.prefs.read_bytes()
         with self.assertRaisesRegex(SetupError, "17890"):
             change_override(self.root, self.source)
+        self.assertEqual(self.profiles(), before)
+        self.assertEqual(self.prefs.read_bytes(), prefs)
+
+    @patch("flclash_setup.port_listening", return_value=False)
+    def test_existing_controller_fields_survive_custom_local_ports(self, ports):
+        for address, secret in (("", "fixture"), ("127.0.0.1:9517", "")):
+            prefs = json.loads(self.prefs.read_bytes())
+            config = json.loads(prefs["flutter.config"])
+            config["patchClashConfig"].update({"external-controller": address, "secret": secret})
+            prefs["flutter.config"] = json.dumps(config)
+            self.prefs.write_text(json.dumps(prefs), encoding="utf-8")
+            change_override(self.root, self.source)
+            result = read_preferences(self.root)[2]
+            self.assertEqual(result["external-controller"], address or "127.0.0.1:9090")
+            ports.assert_any_call(9517 if address else 9090)
+            if secret:
+                self.assertEqual(result["secret"], secret)
+            else:
+                self.assertEqual(len(result["secret"]), 32)
+
+    def test_profile_swap_before_write_never_modifies_the_new_subscription(self):
+        before, prefs = self.profiles(), self.prefs.read_bytes()
+        with self.assertRaisesRegex(SetupError, "关联已变化"):
+            change_override(self.root, self.source, expected_profile=(2, "standard", None, 23))
         self.assertEqual(self.profiles(), before)
         self.assertEqual(self.prefs.read_bytes(), prefs)
 
@@ -891,27 +1055,28 @@ class OverrideTest(unittest.TestCase):
 
 
 class UpdateTest(unittest.TestCase):
-    @patch("monitor.local_proxy_urls", return_value=("http://127.0.0.1:7890", "http://127.0.0.1:17890"))
+    @patch("monitor.requests.utils.get_environ_proxies", return_value={"https": "http://127.0.0.1:9988"})
+    @patch("monitor.local_proxy_urls")
     @patch("monitor.requests.Session")
-    def test_proxy_refused_falls_back_to_direct(self, factory, _):
-        sessions = []
-
-        def session():
-            context = Mock()
-            sessions.append(context)
-            wrapper = Mock()
-            wrapper.__enter__ = Mock(return_value=context)
-            wrapper.__exit__ = Mock(return_value=False)
-            if len(sessions) < 4:
-                context.get.side_effect = requests.exceptions.ProxyError("WinError 10061")
-            return wrapper
-
-        factory.side_effect = session
-        self.assertIs(_github_get("https://api.github.com/"), sessions[-1].get.return_value)
-        self.assertEqual([s.trust_env for s in sessions], [True, False, False, False])
-        self.assertEqual([s.get.call_args.kwargs["proxies"] for s in sessions],
-                         [None, {"http": "http://127.0.0.1:7890", "https": "http://127.0.0.1:7890"},
-                          {"http": "http://127.0.0.1:17890", "https": "http://127.0.0.1:17890"}, None])
+    def test_proxy_refusal_never_uses_ai_ports_or_direct(self, factory, local, env):
+        session = factory.return_value.__enter__.return_value
+        session.get.side_effect = requests.exceptions.ProxyError("WinError 10061")
+        with self.assertRaises(requests.exceptions.ProxyError):
+            _github_get("https://api.github.com/")
+        local.assert_not_called()
+        session.get.assert_called_once()
+        self.assertFalse(session.trust_env)
+        self.assertEqual(session.get.call_args.kwargs["proxies"]["https"], "http://127.0.0.1:9988")
+        env.return_value = {}
+        local.return_value = ("http://127.0.0.1:7890",)
+        with self.assertRaises(requests.exceptions.ProxyError):
+            _github_get("https://api.github.com/")
+        self.assertEqual(session.get.call_count, 2)
+        self.assertEqual(session.get.call_args.kwargs["proxies"]["https"], "http://127.0.0.1:7890")
+        local.return_value = ()
+        session.get.side_effect = None
+        self.assertIs(_github_get("https://api.github.com/"), session.get.return_value)
+        self.assertIsNone(session.get.call_args.kwargs["proxies"])
 
     def test_reads_distinct_proxy_ports(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -920,6 +1085,8 @@ class UpdateTest(unittest.TestCase):
             urls = local_proxy_urls([("fixture", config)])
             self.assertEqual(urls[:2], ("http://127.0.0.1:9988", "http://127.0.0.1:8877"))
             self.assertNotIn("http://127.0.0.1:9090", urls)
+            config.write_text("port: 17890\nmixed-port: 17891\n")
+            self.assertEqual(local_proxy_urls([("fixture", config)]), ())
 
     @patch("monitor._github_get")
     def test_api_connection_failure_falls_back_to_release_page(self, get):
@@ -949,7 +1116,8 @@ class UpdateTest(unittest.TestCase):
         self.assertIn('const codexTarget = /* MONITOR_CODEX_TARGET */"Codex Group"', script)
         self.assertIn('const otherTarget = /* MONITOR_OTHER_TARGET */"DIRECT"', script)
         self.assertIn("DOMAIN-SUFFIX,${domain},DIRECT", script)
-        self.assertIn("PROCESS-NAME,cc-switch.exe", script)
+        self.assertNotIn("PROCESS-NAME,cc-switch.exe", script)
+        self.assertNotIn("DOMAIN-KEYWORD,google", script)
         self.assertIn("GEOSITE,google", script)
         self.assertIn("previousManagedRules.includes", script)
         self.assertIn('subRules[domesticStateKey] = [...managedRules, "MATCH,DIRECT"]', script)
@@ -1045,8 +1213,10 @@ class UpdateTest(unittest.TestCase):
         self.assertFalse(muse["auto_switch_enabled"])
 
     def test_retry_after_parser_supports_ms_seconds_and_invalid(self):
-        self.assertEqual(retry_after_seconds({"retry-after-ms": "2500"}), 2)
+        self.assertEqual(retry_after_seconds({"retry-after-ms": "2500"}), 3)
         self.assertEqual(retry_after_seconds({"retry-after": "3"}), 3)
+        self.assertEqual(retry_after_seconds({"retry-after": "7200"}), 7200)
+        self.assertEqual(retry_after_seconds({"retry-after": "999999"}), 86400)
         self.assertEqual(retry_after_seconds({"retry-after": "invalid"}), 0)
 
 class ReliabilityDiagnosticsTest(DiagnosticsTest):
@@ -1056,7 +1226,7 @@ class ReliabilityDiagnosticsTest(DiagnosticsTest):
         )
         report = self.report()
         limited = next(item for item in report.findings if item.code == "service.rate_limit")
-        self.assertEqual(limited.retry_after, 2)
+        self.assertEqual(limited.retry_after, 3)
         self.api.service_probe.side_effect = lambda *args, **kwargs: ServiceProbe(
             429, 10, {}, {"error": {"details": {"error_code": "enforced_spend_limit_reached"}}}
         )
@@ -1158,7 +1328,7 @@ class ReliabilityDiagnosticsTest(DiagnosticsTest):
             "runtime.mode_global": "rule_mode",
             "runtime.mode_direct": "rule_mode",
             "route.mismatch": "override",
-            "route.incomplete": "override",
+            "route.incomplete": None,
             "route.stale": "override",
             "route.other_mismatch": "override",
             "runtime.capture_disabled": None,
@@ -1171,7 +1341,7 @@ class ReliabilityDiagnosticsTest(DiagnosticsTest):
             with self.subTest(code=code):
                 report = DiagnosticReport(datetime.now(), (
                     Finding("运行模式", "warning", "全局模式，含描述性文字", "settings", code),
-                ))
+                ), "fixture-evidence")
                 plan = diagnostic_repair_plan(report)
                 self.assertEqual(plan.kind if plan else None, expected)
 
@@ -1179,7 +1349,7 @@ class ReliabilityDiagnosticsTest(DiagnosticsTest):
         app = App.__new__(App)
         app.diagnostic_report = DiagnosticReport(datetime.now(), (
             Finding("运行模式", "warning", "全局模式", "settings", "runtime.mode_global"),
-        ))
+        ), "fixture-evidence")
         app.diagnostic_busy = False
         app.diagnostic_repairing = False
         app.override_cancel = None
@@ -1201,11 +1371,13 @@ class ReliabilityDiagnosticsTest(DiagnosticsTest):
 
         with patch("main.messagebox.askyesno", return_value=True) as confirm, \
                 patch("main.Controller") as controller, \
+                patch("main.require_current_evidence") as evidence, \
                 patch("main.run_diagnostics", return_value=checked) as recheck, \
                 patch("main.threading.Thread", ImmediateThread):
             app.repair_diagnostics()
             app.repair_diagnostics()
         confirm.assert_called_once()
+        evidence.assert_called_once_with(controller.return_value, app.s, "fixture-evidence")
         controller.return_value.set_mode.assert_called_once_with("rule")
         recheck.assert_called_once_with(app.s)
         app.configure_override.assert_not_called()
@@ -1215,19 +1387,19 @@ class ReliabilityDiagnosticsTest(DiagnosticsTest):
         app = App.__new__(App)
         app.diagnostic_report = DiagnosticReport(datetime.now(), (
             Finding("国产模型直连规则", "warning", "待核验", "settings", "route.stale"),
-        ))
+        ), "fixture-evidence")
         app.diagnostic_busy = False
         app.diagnostic_repairing = False
         app.diagnostic_waiting = False
         app.override_cancel = None
         app.root = Mock()
         app._set_diagnostic_selection_enabled = Mock()
-        app.configure_override = Mock(side_effect=lambda confirmed: setattr(app, "override_cancel", object()))
+        app.configure_override = Mock(side_effect=lambda **_: setattr(app, "override_cancel", object()))
         with patch("main.messagebox.askyesno", return_value=True) as confirm:
             app.repair_diagnostics()
             app.repair_diagnostics()
         confirm.assert_called_once()
-        app.configure_override.assert_called_once_with(confirmed=True)
+        app.configure_override.assert_called_once_with(confirmed=True, repair_evidence="fixture-evidence")
         self.assertTrue(app.diagnostic_repairing)
         self.assertTrue(app.diagnostic_waiting)
 
@@ -1522,6 +1694,10 @@ class QualityEngineTest(unittest.TestCase):
 class WindowLayoutTest(unittest.TestCase):
     def test_filter_chip_rapid_changes_keep_one_animation_job(self):
         root = tk.Tk()
+        # Tk interpreters must be finalized on the thread that created them.
+        # Mocked animation callbacks can form cycles even after destroy().
+        self.addCleanup(gc.collect)
+        self.addCleanup(root.destroy)
         root.withdraw()
         chip = FilterChip(root, "DeepSeek")
         chip.winfo_viewable = Mock(return_value=True)
@@ -1537,7 +1713,6 @@ class WindowLayoutTest(unittest.TestCase):
         chip.set_selected(not chip._selected)
         chip.after.assert_not_called()
         self.assertIn("✓" if chip._selected else "DeepSeek", chip.label.cget("text"))
-        root.destroy()
 
     def test_click_uses_displayed_grid_items_during_a_deferred_redraw(self):
         switch = Mock()
@@ -1580,6 +1755,806 @@ class WindowLayoutTest(unittest.TestCase):
         self.assertIsNone(grid._resize_job)
         self.assertEqual(grid._cols, 3)
         grid._schedule_redraw.assert_called_once_with()
+
+
+class OverrideRenderTest(unittest.TestCase):
+    def test_custom_domains_all_injected(self):
+        settings = replace(
+            Settings(),
+            domestic_domains=("custom.direct.test",),
+            codex_domains=("custom.codex.test",),
+            claude_domains=("custom.claude.test",),
+            muse_domains=("custom.muse.test",),
+        )
+        script = override_script_text(settings)
+        for domain in ("custom.direct.test", "custom.codex.test",
+                       "custom.claude.test", "custom.muse.test"):
+            self.assertIn(domain, script)
+        self.assertNotIn("api.meta.ai", script)
+        self.assertNotIn("claude.ai", script)
+        self.assertNotIn("chatgpt.com", script)
+
+    def test_marker_missing_rejected(self):
+        source = (Path(__file__).with_name("installer") / SCRIPT_NAME).read_text(encoding="utf-8-sig")
+        bad = source.replace("/* MONITOR_MUSE_START */", "/* MONITOR_MUSE_MISSING */", 1)
+        with patch.object(Path, "read_text", return_value=bad):
+            with self.assertRaises(ValueError):
+                override_script_text(Settings())
+
+    def test_marker_duplicate_rejected(self):
+        source = (Path(__file__).with_name("installer") / SCRIPT_NAME).read_text(encoding="utf-8-sig")
+        block = re.search(r"/\* MONITOR_MUSE_START \*/.*?/\* MONITOR_MUSE_END \*/",
+                          source, flags=re.S).group(0)
+        bad = source.replace(block, block + "\n" + block, 1)
+        with patch.object(Path, "read_text", return_value=bad):
+            with self.assertRaises(ValueError):
+                override_script_text(Settings())
+
+
+class VerifyLiveBindingTest(unittest.TestCase):
+    def write_config(self, root, groups):
+        listeners = []
+        for name, _group, port in ROUTES:
+            item = dict(name=name, port=port, type="http", listen="127.0.0.1")
+            if name == "codex":
+                item["rule"] = "codex-routing"
+            else:
+                item["proxy"] = groups[name]
+            listeners.append(item)
+        config = {"external-controller": "127.0.0.1:9090", "secret": "fixture",
+                  "listeners": listeners}
+        (root / "config.yaml").write_text(yaml.safe_dump(config, allow_unicode=True), encoding="utf-8")
+
+    def proxies(self, groups):
+        data = {group: {"type": "Selector", "all": ["Test"], "now": "Test"}
+                for group in groups.values()}
+        data["Test"] = {"type": "Socks5"}
+        return data
+
+    def test_custom_bindings_matrix(self):
+        bindings = {"google": "G", "codex": "C", "claude": "CL", "muse": "MU"}
+        groups = {"antigravity": "G", "codex": "C", "claude": "CL", "muse": "MU"}
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            self.write_config(root, groups)
+            with patch("flclash_setup.Controller") as controller, \
+                    patch("flclash_setup.port_listening", return_value=True):
+                controller.return_value.proxies.return_value = self.proxies(groups)
+                self.assertEqual(verify_live(root, bindings=bindings)[:2],
+                                 ("http://127.0.0.1:9090", "fixture"))
+                for name in LISTENER_SLOT:
+                    with self.subTest(listener=name):
+                        wrong = dict(groups)
+                        wrong[name] = "Wrong"
+                        self.write_config(root, wrong)
+                        if name == "codex":
+                            config = yaml.safe_load((root / "config.yaml").read_text(encoding="utf-8"))
+                            for item in config["listeners"]:
+                                if item["name"] == "codex":
+                                    item["rule"] = "wrong-routing"
+                            (root / "config.yaml").write_text(
+                                yaml.safe_dump(config, allow_unicode=True), encoding="utf-8")
+                        with self.assertRaises(SetupError):
+                            verify_live(root, bindings=bindings)
+                self.write_config(root, groups)
+                with self.assertRaises(SetupError):
+                    verify_live(root, bindings={**bindings, "claude": ""})
+
+    def test_misordered_codex_subrules_fail_before_controller_call(self):
+        settings = Settings()
+        groups = {name: group for name, group, _port in ROUTES}
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            self.write_config(root, groups)
+            path = root / "config.yaml"
+            config = yaml.safe_load(path.read_text(encoding="utf-8"))
+            config["external-controller"] = "127.0.0.1:9123"
+            config["sub-rules"] = {"codex-routing": ["MATCH,DIRECT", "MATCH,Codex 出站"]}
+            path.write_text(yaml.safe_dump(config, allow_unicode=True), encoding="utf-8")
+            with patch("flclash_setup.Controller") as api, patch("flclash_setup.port_listening", return_value=True):
+                with self.assertRaisesRegex(SetupError, "分流顺序"):
+                    verify_live(root, settings=settings)
+                api.assert_not_called()
+                config["sub-rules"]["codex-routing"] = [
+                    *(f"DOMAIN-SUFFIX,{domain},DIRECT" for domain in settings.domestic_domains),
+                    *(f"DOMAIN-SUFFIX,{domain},Codex 出站" for domain in settings.codex_domains),
+                    "GEOSITE,google,Antigravity 出站", "MATCH,Codex 出站",
+                ]
+                path.write_text(yaml.safe_dump(config, allow_unicode=True), encoding="utf-8")
+                api.return_value.proxies.return_value = self.proxies(groups)
+                self.assertEqual(verify_live(root, settings=settings)[0], "http://127.0.0.1:9123")
+
+    def test_default_bindings_pass(self):
+        groups = {name: group for name, group, _port in ROUTES}
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            self.write_config(root, groups)
+            with patch("flclash_setup.Controller") as controller, \
+                    patch("flclash_setup.port_listening", return_value=True):
+                controller.return_value.proxies.return_value = self.proxies(groups)
+                self.assertEqual(verify_live(root)[:2], ("http://127.0.0.1:9090", "fixture"))
+
+
+class ConfigWriteGuardTest(unittest.TestCase):
+    def test_corrupted_config_preserves_backup(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "config.json"
+            backup = path.with_suffix(".backup.json")
+            path.write_text("{bad", encoding="utf-8")
+            backup.write_text('{"old": true}', encoding="utf-8")
+            before, backup_before = path.read_bytes(), backup.read_bytes()
+            with self.assertRaisesRegex(ValueError, "config.backup.json"):
+                write_config_json(path, Settings())
+            self.assertEqual(path.read_bytes(), before)
+            self.assertEqual(backup.read_bytes(), backup_before)
+
+    def test_success_backs_up_old_parseable(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "config.json"
+            old = '{"group": "Old", "future_option": {"v": 1}}'
+            path.write_text(old, encoding="utf-8")
+            write_config_json(path, Settings(group="New", extra={"future_option": {"v": 1}}))
+            self.assertEqual(path.with_suffix(".backup.json").read_text(encoding="utf-8"), old)
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(raw["group"], "New")
+            self.assertEqual(raw["future_option"], {"v": 1})
+
+
+class CooldownTest(unittest.TestCase):
+    def test_normalize_prunes_expired_and_orphan(self):
+        raw = {"claude": 1001, "claude:kind": "rate_limit",
+               "muse": 999, "muse:kind": "spend_cap",
+               "orphan:kind": "rate_limit", "bad": "x"}
+        self.assertEqual(normalize_cooldowns(raw, now=1000),
+                         {"claude": 1001, "claude:kind": "rate_limit"})
+
+    def test_validated_rejects_invalid_cooldown(self):
+        for value in ("x", None, True, -1, math.nan, math.inf):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    validated(Settings(route_cooldowns={"claude": value}))
+        with self.assertRaises(ValueError):
+            validated(Settings(route_cooldowns={"claude:kind": "unknown"}))
+
+    def test_load_sanitizes_derived_cooldowns(self):
+        settings = load_settings({"route_cooldowns": {
+            "claude": "x", "muse": time.time() + 60, "muse:kind": "spend_cap",
+        }})
+        self.assertNotIn("claude", settings.route_cooldowns)
+        self.assertIn("muse", settings.route_cooldowns)
+        self.assertEqual(route_cooldown_remaining(
+            Settings(route_cooldowns={"claude": "x"}), "claude"), 0)
+
+    def diagnostic_app(self, cooldowns):
+        app = App.__new__(App)
+        app.s = Settings(route_cooldowns=cooldowns)
+        app.save = Mock()
+        app.diagnostic_title = Mock()
+        app.diagnostic_copy_btn = Mock()
+        app.diagnostic_export_btn = Mock()
+        app.diagnostic_next_btn = Mock()
+        app.diagnostic_repair_btn = Mock()
+        app.diagnostic_text = Mock()
+        app.diagnostic_busy = False
+        app.diagnostic_repairing = False
+        return app
+
+    def test_show_diagnostics_only_extends_cooldown(self):
+        report = DiagnosticReport(datetime.now(), (
+            Finding("Claude", "warning", "limited", "claude", "service.rate_limit",
+                    retry_after=60, cooldown_kind="rate_limit"),
+        ))
+        app = self.diagnostic_app({"claude": time.time() + 300, "claude:kind": "spend_cap"})
+        app.show_diagnostics(report)
+        app.save.assert_not_called()
+        app = self.diagnostic_app({"claude": time.time() + 10, "claude:kind": "rate_limit"})
+        app.show_diagnostics(report)
+        app.save.assert_called_once()
+        saved = app.save.call_args.kwargs["route_cooldowns"]
+        self.assertGreater(saved["claude"], time.time() + 50)
+
+
+class ReliabilityProbeTest(unittest.TestCase):
+    def test_reliability_paused_only_current(self):
+        settings = Settings(
+            group="Claude 出站",
+            route_bindings={"claude": "Claude 出站"},
+            group_policies={"Claude 出站": {"monitor_enabled": True,
+                                            "auto_switch_enabled": False,
+                                            "regions": ["其他"]}},
+        )
+        s = settings_for_group(settings, "Claude 出站")
+        proxies = {"Claude 出站": {"type": "Selector", "all": ["A", "B"], "now": "A"},
+                   "A": {"type": "Vmess"}, "B": {"type": "Vmess"}}
+        calls = []
+        api = SimpleNamespace(s=s, delay=lambda node: calls.append(node) or None,
+                              switch=Mock(), proxies=Mock())
+        check(api, proxies, lambda: True, lambda message: None,
+              probe_all=False, allow_switch=True)
+        self.assertEqual(calls, ["A", "A"])
+        api.switch.assert_not_called()
+
+    def test_normal_measure_still_probes_pool(self):
+        settings = Settings(
+            group="其他组",
+            route_bindings={"other": "其他组"},
+            group_policies={"其他组": {"monitor_enabled": True,
+                                       "auto_switch_enabled": True,
+                                       "regions": ["其他"]}},
+        )
+        s = settings_for_group(settings, "其他组")
+        proxies = {"其他组": {"type": "Selector", "all": ["A", "B"], "now": "A"},
+                   "A": {"type": "Vmess"}, "B": {"type": "Vmess"}}
+        calls = []
+        api = SimpleNamespace(s=s, delay=lambda node: calls.append(node) or None,
+                              switch=Mock(), proxies=Mock())
+        check(api, proxies, lambda: True, lambda message: None,
+              probe_all=False, allow_switch=False)
+        self.assertEqual(calls, ["A", "A", "B"])
+        api.switch.assert_not_called()
+
+
+class NodeOverrideTest(unittest.TestCase):
+    def run_node(self, script, config):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+        code = (
+            "const fs=require('fs');"
+            "const source=fs.readFileSync(0,'utf8');"
+            "const main=new Function(source+'; return main;')();"
+            "const config=JSON.parse(process.argv[process.argv.length-1]);"
+            "process.stdout.write(JSON.stringify(main(config)));"
+        )
+        proc = subprocess.run(
+            [node, "-e", code, json.dumps(config, ensure_ascii=False)],
+            input=script, capture_output=True, text=True, encoding="utf-8", timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return json.loads(proc.stdout)
+
+    def base_config(self):
+        return {
+            "proxies": [{"name": "N1"}],
+            "proxy-providers": {"provider": {}},
+            "proxy-groups": [{"name": "User Group", "type": "select", "proxies": ["N1"]}],
+            "rules": ["DOMAIN-SUFFIX,example.com,User Group", "MATCH,Old"],
+            "listeners": [{"name": "user", "port": 7890, "type": "http"}],
+            "sub-rules": {},
+        }
+
+    def test_existing_selector_options_and_filters_survive_repeated_application(self):
+        config = self.base_config()
+        saved = {"name": "Claude 出站", "type": "select", "use": ["provider"], "filter": "JP",
+                 "exclude-filter": "experimental", "icon": "local.png"}
+        config["proxy-groups"].append(saved)
+        script = override_script_text(Settings())
+        first = self.run_node(script, config)
+        self.assertEqual([g for g in first["proxy-groups"] if g["name"] == saved["name"]], [saved])
+        self.assertEqual(self.run_node(script, first), first)
+
+    def test_custom_listener_and_group_collisions_preserve_the_whole_input(self):
+        script = override_script_text(Settings())
+        for section, collision in (
+            ("listeners", {"name": "claude", "port": 18888, "type": "http"}),
+            ("listeners", {"name": "custom", "port": "17893", "type": "http"}),
+            ("proxy-groups", {"name": "Codex 出站", "type": "url-test"}),
+            ("proxies", {"name": "Muse 出站"}),
+        ):
+            config = self.base_config()
+            config[section].append(collision)
+            self.assertEqual(self.run_node(script, config), config)
+        config = self.base_config()
+        config["mixed-port"] = 17891
+        self.assertEqual(self.run_node(script, config), config)
+
+    def test_unrelated_listener_with_stale_marker_is_not_replaced(self):
+        script = override_script_text(Settings())
+        for patch_fields in ({"proxy": "User Group"}, {"authentication": ["fixture"]}, {"allow-lan": True}):
+            config = self.run_node(script, self.base_config())
+            next(item for item in config["listeners"] if item["name"] == "claude").update(patch_fields)
+            self.assertEqual(self.run_node(script, config), config)
+
+    def test_previous_override_can_mutate_input_without_returning_it(self):
+        from flclash_setup import merged_script
+        source = merged_script(1, "script", 11, "function main(config) { config.mine = 42; }",
+                               override_script_text(Settings()))
+        output = self.run_node(source, self.base_config())
+        self.assertEqual(output["mine"], 42)
+        self.assertIn("codex-routing", output["sub-rules"])
+
+    def test_custom_rules_order_and_user_group(self):
+        settings = replace(
+            Settings(),
+            route_bindings={"google": "G", "codex": "C", "claude": "CL",
+                            "muse": "MU", "other": "O"},
+            domestic_domains=("direct.test",),
+            codex_domains=("codex.test",),
+            claude_domains=("claude.test",),
+            muse_domains=("muse.test",),
+        )
+        out = self.run_node(override_script_text(settings), self.base_config())
+        rules = out["rules"]
+        self.assertIn("DOMAIN-SUFFIX,muse.test,MU", rules)
+        self.assertIn("DOMAIN-SUFFIX,claude.test,CL", rules)
+        self.assertIn("DOMAIN-SUFFIX,direct.test,DIRECT", rules)
+        self.assertIn("GEOSITE,google,G", rules)
+        self.assertIn("MATCH,O", rules)
+        self.assertFalse(any("DOMAIN-KEYWORD,google" in rule for rule in rules))
+        self.assertFalse(any("cc-switch.exe" in rule for rule in rules))
+        self.assertLess(rules.index("DOMAIN-SUFFIX,muse.test,MU"),
+                        rules.index("GEOSITE,google,G"))
+        self.assertLess(rules.index("DOMAIN-SUFFIX,claude.test,CL"),
+                        rules.index("GEOSITE,google,G"))
+        self.assertIn("User Group", [group["name"] for group in out["proxy-groups"]])
+        self.assertIn("DOMAIN-SUFFIX,example.com,User Group", rules)
+        for listener in out["listeners"]:
+            if listener["name"] in {"antigravity", "codex", "claude", "muse"}:
+                self.assertIs(listener.get("allow-lan"), False)
+        codex_sub = out["sub-rules"]["codex-routing"]
+        self.assertLess(codex_sub.index("DOMAIN-SUFFIX,codex.test,C"),
+                        codex_sub.index("GEOSITE,google,G"))
+
+    def test_idempotent_and_removed_domain_cleanup(self):
+        first = replace(Settings(), domestic_domains=("old.direct.test",))
+        second = replace(Settings(), domestic_domains=("new.direct.test",))
+        config = self.base_config()
+        out1 = self.run_node(override_script_text(first), config)
+        out2 = self.run_node(override_script_text(second), out1)
+        out3 = self.run_node(override_script_text(second), out2)
+        self.assertEqual(out2, out3)
+        self.assertIn("DOMAIN-SUFFIX,new.direct.test,DIRECT", out2["rules"])
+        self.assertNotIn("DOMAIN-SUFFIX,old.direct.test,DIRECT", out2["rules"])
+        self.assertIn("User Group", [group["name"] for group in out2["proxy-groups"]])
+
+    def test_user_rules_with_different_target_preserved(self):
+        config = self.base_config()
+        user_rules = [
+            "DOMAIN-KEYWORD,google,User Group",
+            "PROCESS-NAME,cc-switch.exe,User Group",
+            "DOMAIN-SUFFIX,deepseek.com,User Group",
+        ]
+        config["rules"] = user_rules + config["rules"]
+        out = self.run_node(override_script_text(Settings()), config)
+        for rule in user_rules:
+            self.assertIn(rule, out["rules"])
+
+
+class QualityCompatibilityTest(unittest.TestCase):
+    def test_grade_alias(self):
+        for score in (0, 54, 55, 69, 70, 84, 85, 100):
+            self.assertEqual(quality_grade(score), grade_for_score(score))
+
+    def test_adapter_matches_robust_score(self):
+        samples = [100, 100, 100, 100, 100]
+        converted = [{"status": "success", "delay": value, "time": 0} for value in samples]
+        adapter = quality_score(samples, 1500)
+        robust = robust_quality_score(converted, 1500)
+        for key in ("score", "grade", "count"):
+            self.assertEqual(adapter[key], robust[key])
+
+    def test_light_samples_not_persisted(self):
+        app = App.__new__(App)
+        app.quality_store = Mock()
+        app.record_quality_values("G", {"N": 100}, source="light")
+        app.quality_store.record.assert_not_called()
+
+    def test_corrupt_history_preserved(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "quality_history.json"
+            path.write_text("{bad", encoding="utf-8")
+            store = QualityStore(path).load()
+            self.assertEqual(store.data, {})
+            self.assertFalse(path.exists())
+            self.assertTrue(list(Path(folder).glob("quality_history.json.corrupt-*")))
+            self.assertIn("损坏副本", store.load_warning)
+
+
+class RepairWhitelistTest(unittest.TestCase):
+    def test_non_repairable_codes(self):
+        for code in ("service.permission", "service.rate_limit", "service.spend_limit",
+                     "service.transient", "route.read_error", "runtime.capture_disabled"):
+            with self.subTest(code=code):
+                report = DiagnosticReport(datetime.now(), (
+                    Finding("item", "warning", "detail", "claude", code),
+                ), "fixture-evidence")
+                self.assertIsNone(diagnostic_repair_plan(report))
+
+    def test_repairable_codes(self):
+        report = DiagnosticReport(datetime.now(), (
+            Finding("item", "error", "detail", "settings", "route.mismatch"),
+        ), "fixture-evidence")
+        self.assertEqual(diagnostic_repair_plan(report).kind, "override")
+        report = DiagnosticReport(datetime.now(), (
+            Finding("item", "warning", "detail", "settings", "runtime.mode_global"),
+        ), "fixture-evidence")
+        self.assertEqual(diagnostic_repair_plan(report).kind, "rule_mode")
+
+
+class DocumentationConsistencyTest(unittest.TestCase):
+    def test_six_routes_and_central_config(self):
+        readme = Path(__file__).with_name("README.md").read_text(encoding="utf-8")
+        guide = (Path(__file__).with_name("installer") / "使用说明.md").read_text(encoding="utf-8")
+        self.assertIn("六个去向", readme)
+        self.assertIn("六个去向", guide)
+        self.assertNotIn("五个代理去向", readme)
+        self.assertNotIn("四个去向", guide)
+        self.assertIn(r"%APPDATA%\FlClashMonitor", guide)
+        self.assertNotIn(r"%LOCALAPPDATA%\FlClashMonitor\config.json", guide)
+
+
+class CharacterizationTest(unittest.TestCase):
+    def test_config_migration_idempotent(self):
+        settings = Settings(group="G", extra={"future_option": {"x": 1}},
+                            route_cooldowns={"claude": time.time() + 60,
+                                             "claude:kind": "rate_limit"})
+        raw = asdict(settings)
+        extra = raw.pop("extra")
+        raw = {**extra, **raw}
+        first = load_settings(raw)
+        second = load_settings(asdict(first))
+        self.assertEqual(first, second)
+        self.assertEqual(second.extra["future_option"], {"x": 1})
+
+    def test_config_random_mutations_never_crash(self):
+        rng = random.Random(20261212)
+        base = asdict(Settings())
+        values = [None, "x", 123, -1, True, [], {}, math.nan, math.inf, "  "]
+        for _ in range(200):
+            raw = dict(base)
+            key = rng.choice(list(raw))
+            action = rng.randrange(3)
+            if action == 0:
+                raw[key] = rng.choice(values)
+            elif action == 1:
+                del raw[key]
+            else:
+                raw[key] = rng.choice(values)
+                raw["unknown_nested"] = {"a": [1, {"b": rng.choice(values)}]}
+            try:
+                settings = load_settings(raw)
+            except (ValueError, TypeError):
+                continue
+            self.assertIsInstance(settings, Settings)
+
+    def test_override_render_deterministic(self):
+        self.assertEqual(override_script_text(Settings()), override_script_text(Settings()))
+        custom = replace(Settings(), muse_domains=("muse.test",), claude_domains=("claude.test"))
+        self.assertEqual(override_script_text(custom), override_script_text(custom))
+
+    def test_extra_cannot_override_known_fields(self):
+        settings = load_settings({
+            "api": "http://127.0.0.1:9090",
+            "extra": {"api": "http://evil.example", "update_repo": "evil/repo"},
+        })
+        self.assertEqual(settings.api, "http://127.0.0.1:9090")
+        self.assertEqual(settings.extra["api"], "http://evil.example")
+
+
+class UpdateGuardTest(unittest.TestCase):
+    def test_asset_name_whitelist(self):
+        self.assertEqual(safe_asset_name("FlClashMonitor-Setup-v3.0.0.exe"),
+                         "FlClashMonitor-Setup-v3.0.0.exe")
+        for name in ("../x.exe", "x/y.exe", "x.exe;rm", "x.txt", "a" * 101, "..exe",
+                     "CON.exe", "nul.EXE", "COM1.exe", "a.exe\n", "a.exe ", "a\x00.exe"):
+            with self.subTest(name=name):
+                with self.assertRaises(ValueError):
+                    safe_asset_name(name)
+
+    def test_download_dest_within_tmp(self):
+        with tempfile.TemporaryDirectory() as folder:
+            dest = download_dest(folder, "setup.exe")
+            self.assertEqual(dest.parent, Path(folder).resolve())
+            self.assertEqual(dest.suffix, ".exe")
+
+    def test_url_whitelist(self):
+        for url in ("https://github.com/o/r/releases/download/v1/a.exe",
+                    "https://objects.githubusercontent.com/github-production/a.exe",
+                    "https://GITHUB.COM/o/r/releases/download/v1/a.exe"):
+            self.assertEqual(validate_download_url(url), url)
+        for url in ("http://github.com/a.exe", "https://evil.com/a.exe",
+                    "https://user@github.com/a.exe", "https://github.com.evil.com/a.exe",
+                    "https://github.com:8443/a.exe", "https://github.com\n.evil/a.exe",
+                    "https://github.com\\@evil/a.exe", "https://@github.com/a.exe",
+                    "https://github.com./a.exe", "https://github.com/o/%2e%2e/a.exe"):
+            with self.subTest(url=url):
+                with self.assertRaises(ValueError):
+                    validate_download_url(url)
+
+    def test_digest_verify(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "a.exe"
+            path.write_bytes(b"payload")
+            digest = sha256_file(path)
+            self.assertEqual(verify_file_digest(path, "sha256:" + digest), digest)
+            self.assertEqual(verify_file_digest(path, digest.upper()), digest)
+            with self.assertRaises(ValueError):
+                verify_file_digest(path, "0" * 64)
+
+    def test_upgrade_script_parameterized(self):
+        script = upgrade_script_text()
+        self.assertIn("param([int]$PidToWait, [string]$Installer, [string]$Target, [string]$ExpectedSha256, [string]$OriginalSha256)", script)
+        self.assertIn("Copy-Item -LiteralPath $Installer -Destination $TempFile", script)
+        self.assertIn("Security.Cryptography.SHA256", script)
+        self.assertLess(script.index("Test-MonitorBinary $TempFile $ExpectedSha256"),
+                        script.index("[System.IO.File]::Replace"))
+        self.assertNotIn("Copy-Item -LiteralPath $Installer -Destination $Target", script)
+        self.assertNotIn("'{", script)
+
+    def test_download_update_verifies_digest(self):
+        from monitor import download_update
+        response = SimpleNamespace(
+            status_code=200, headers={}, close=lambda: None,
+            iter_content=lambda chunk_size: [b"payload"],
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            dest = Path(folder) / "a.exe"
+            digest = hashlib.sha256(b"payload").hexdigest()
+            with patch("monitor._github_get", return_value=response):
+                download_update("https://github.com/o/r/a.exe", dest, expected_digest=digest)
+            self.assertEqual(dest.read_bytes(), b"payload")
+            with patch("monitor._github_get", return_value=response):
+                with self.assertRaises(ValueError):
+                    download_update("https://github.com/o/r/a.exe", dest, expected_digest="0" * 64)
+            self.assertFalse(dest.with_suffix(".exe.part").exists())
+
+    def test_download_requires_digest(self):
+        from monitor import download_update
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaises(ValueError):
+                download_update("https://github.com/o/r/a.exe", Path(folder) / "a.exe")
+
+    def test_download_size_mismatch_rejected(self):
+        from monitor import download_update
+        response = SimpleNamespace(status_code=200, headers={}, close=lambda: None,
+                                   iter_content=lambda chunk_size: [b"payload"])
+        digest = hashlib.sha256(b"payload").hexdigest()
+        with tempfile.TemporaryDirectory() as folder:
+            with patch("monitor._github_get", return_value=response):
+                with self.assertRaises(ValueError):
+                    download_update("https://github.com/o/r/a.exe", Path(folder) / "a.exe",
+                                    expected_digest=digest, expected_size=999)
+
+    def test_download_redirect_revalidated(self):
+        from monitor import download_update
+        digest = hashlib.sha256(b"payload").hexdigest()
+        redirect = SimpleNamespace(status_code=302, headers={"Location": "http://evil/a.exe"},
+                                   close=lambda: None)
+        with tempfile.TemporaryDirectory() as folder:
+            with patch("monitor._github_get", return_value=redirect) as getter:
+                with self.assertRaises(ValueError):
+                    download_update("https://github.com/o/r/a.exe", Path(folder) / "a.exe",
+                                    expected_digest=digest)
+                self.assertEqual(getter.call_count, 1)
+        ok_redirect = SimpleNamespace(
+            status_code=302,
+            headers={"Location": "https://objects.githubusercontent.com/github-production/a.exe"},
+            close=lambda: None,
+        )
+        final = SimpleNamespace(status_code=200, headers={}, close=lambda: None,
+                                iter_content=lambda chunk_size: [b"payload"])
+        with tempfile.TemporaryDirectory() as folder:
+            dest = Path(folder) / "a.exe"
+            with patch("monitor._github_get", side_effect=[ok_redirect, final]):
+                download_update("https://github.com/o/r/a.exe", dest, expected_digest=digest)
+            self.assertEqual(dest.read_bytes(), b"payload")
+
+
+class BackupRestoreTest(unittest.TestCase):
+    def make_app(self):
+        app = App.__new__(App)
+        app.root = Mock()
+        app.s = Settings(group="Old")
+        app.commit_form = Mock(return_value=True)
+        app.refresh_route_settings = Mock()
+        app.render = Mock()
+        app.display = Mock()
+
+        def save(**updates):
+            app.s = replace(app.s, **updates)
+            return True
+
+        app.save = Mock(side_effect=save)
+        return app
+
+    def test_backup_and_restore_roundtrip(self):
+        app = self.make_app()
+        with tempfile.TemporaryDirectory() as folder:
+            config = Path(folder) / "config.json"
+            backup = Path(folder) / "backup.json"
+            write_config_json(backup, Settings(group="New", extra={"future": 1}))
+            with patch("main.CONFIG", config), \
+                    patch("main.filedialog.askopenfilename", return_value=str(backup)), \
+                    patch("main.messagebox.askyesno", return_value=True):
+                app.restore_config()
+            self.assertEqual(app.s.group, "New")
+            self.assertEqual(app.s.extra["future"], 1)
+            self.assertTrue(list(Path(folder).glob("config.pre-restore-*.json")))
+
+    def test_backup_writes_parseable_config(self):
+        app = self.make_app()
+        with tempfile.TemporaryDirectory() as folder:
+            backup = Path(folder) / "backup.json"
+            with patch("main.filedialog.asksaveasfilename", return_value=str(backup)):
+                app.backup_config()
+            self.assertEqual(load_settings(json.loads(backup.read_text(encoding="utf-8"))).group,
+                             "Old")
+
+    def test_restore_preserves_user_deletions(self):
+        app = self.make_app()
+        app.s = replace(app.s, domestic_domains=("deepseek.com",),
+                        domestic_domain_exclusions=("kimi.com",))
+        with tempfile.TemporaryDirectory() as folder:
+            config = Path(folder) / "config.json"
+            backup = Path(folder) / "backup.json"
+            write_config_json(backup, Settings(group="New",
+                                               domestic_domains=("deepseek.com", "kimi.com")))
+            with patch("main.CONFIG", config), \
+                    patch("main.filedialog.askopenfilename", return_value=str(backup)), \
+                    patch("main.messagebox.askyesno", return_value=True):
+                app.restore_config()
+            self.assertNotIn("kimi.com", app.s.domestic_domains)
+            self.assertIn("kimi.com", app.s.domestic_domain_exclusions)
+
+    def test_restore_cancel_and_invalid_do_not_save(self):
+        app = self.make_app()
+        with tempfile.TemporaryDirectory() as folder:
+            backup = Path(folder) / "backup.json"
+            write_config_json(backup, Settings(group="New"))
+            with patch("main.filedialog.askopenfilename", return_value=str(backup)), \
+                    patch("main.messagebox.askyesno", return_value=False):
+                app.restore_config()
+            app.save.assert_not_called()
+            backup.write_text("{bad", encoding="utf-8")
+            with patch("main.filedialog.askopenfilename", return_value=str(backup)):
+                app.restore_config()
+            app.save.assert_not_called()
+
+
+class LeakGuardTest(unittest.TestCase):
+    def proxies(self):
+        return {
+            "Claude 出站": {"type": "Selector", "now": "日本 D", "all": ["日本 D"]},
+            "Muse 出站": {"type": "Selector", "now": "日本 M", "all": ["日本 M"]},
+            "Antigravity 出站": {"type": "Selector", "now": "日本 A", "all": ["日本 A"]},
+            "Codex 出站": {"type": "Selector", "now": "日本 B", "all": ["日本 B"]},
+            "日本 D": {"type": "Vless"}, "日本 M": {"type": "Vless"},
+            "日本 A": {"type": "Vless"}, "日本 B": {"type": "Vless"},
+            "DIRECT": {"type": "Direct"},
+        }
+
+    def test_resolve_terminal(self):
+        proxies = self.proxies()
+        self.assertEqual(resolve_terminal("Claude 出站", proxies), ("日本 D", "node"))
+        proxies["Claude 出站"]["now"] = "DIRECT"
+        self.assertEqual(resolve_terminal("Claude 出站", proxies), ("DIRECT", "direct"))
+        proxies["Claude 出站"]["now"] = "REJECT"
+        self.assertEqual(resolve_terminal("Claude 出站", proxies)[1], "blocked")
+        proxies["Claude 出站"]["now"] = "Claude 出站"
+        self.assertEqual(resolve_terminal("Claude 出站", proxies)[1], "loop")
+
+    def test_audit_capture(self):
+        runtime = {"tun": {"enable": True}, "ipv6": True, "dns": {"ipv6": True}}
+        codes = {item.code for item in audit_capture(runtime)}
+        self.assertIn("leak.tun_strict_route", codes)
+        self.assertIn("leak.dns_hijack_udp", codes)
+        self.assertIn("leak.dns_hijack_tcp", codes)
+        self.assertIn("leak.ipv6_core", codes)
+        self.assertIn("leak.ipv6_dns", codes)
+        safe = {"tun": {"enable": True, "strict-route": True,
+                        "dns-hijack": ["any:53", "tcp://any:53"]},
+                "ipv6": False, "dns": {"ipv6": False}}
+        self.assertEqual(audit_capture(safe), [])
+        self.assertEqual(audit_capture({"tun": {"enable": False}}), [])
+
+    def test_audit_match(self):
+        proxies = self.proxies()
+        rules = [{"type": "Match", "proxy": "DIRECT"}]
+        self.assertEqual(audit_match(rules, proxies)[0].code, "leak.match_direct")
+        rules = [{"type": "Match", "proxy": "Claude 出站"}]
+        self.assertEqual(audit_match(rules, proxies), [])
+        proxies["Claude 出站"]["now"] = "DIRECT"
+        self.assertEqual(audit_match(rules, proxies)[0].code, "leak.match_direct")
+
+    def test_audit_reliability(self):
+        settings = Settings()
+        proxies = self.proxies()
+        self.assertEqual(audit_reliability(settings, proxies), [])
+        proxies["Claude 出站"]["now"] = "DIRECT"
+        codes = {item.code for item in audit_reliability(settings, proxies)}
+        self.assertIn("leak.claude_direct", codes)
+        proxies["Claude 出站"]["now"] = "日本 A"
+        codes = {item.code for item in audit_reliability(settings, proxies)}
+        self.assertIn("leak.claude_reused_google", codes)
+        proxies["Claude 出站"]["now"] = "日本 D"
+        proxies["日本 D"]["udp"] = False
+        codes = {item.code for item in audit_reliability(settings, proxies)}
+        self.assertIn("leak.claude_udp_hint", codes)
+
+    def test_static_advisories_are_unverified(self):
+        items = static_advisories()
+        self.assertTrue(all(item.level == "info" for item in items))
+        self.assertTrue(all(item.evidence_layer == "external" for item in items))
+
+    def test_fingerprint_stable_and_sensitive(self):
+        runtime = {"mode": "rule", "tun": {"enable": True}, "dns": {"ipv6": False}}
+        rules = [{"type": "Match", "proxy": "G"}]
+        first = fingerprint_config(runtime, rules)
+        self.assertEqual(first, fingerprint_config(dict(runtime), list(rules)))
+        self.assertNotEqual(first, fingerprint_config({**runtime, "ipv6": True}, rules))
+        self.assertNotEqual(first, fingerprint_config(runtime, [{"type": "Match", "proxy": "DIRECT"}]))
+
+
+class EgressProbeTest(unittest.TestCase):
+    def fake_session(self, ip="1.1.1.1"):
+        session = Mock()
+        session.get.return_value = Mock(status_code=200, headers={})
+        session.get.return_value.iter_content.return_value = [b'{"ip":"' + ip.encode() + b'"}']
+        return session
+
+    def test_probe_returns_fingerprint_not_ip(self):
+        session = self.fake_session()
+        result = probe_egress(17892, session_factory=lambda: session)
+        self.assertEqual(len(result), 16)
+        self.assertNotIn("1.1.1.1", result)
+        kwargs = session.get.call_args.kwargs
+        self.assertEqual(kwargs["proxies"]["https"], "http://127.0.0.1:17892")
+        self.assertFalse(kwargs["allow_redirects"])
+
+    def test_probe_discards_reserved_or_non_public_addresses(self):
+        for ip in ("203.0.113.7", "192.168.1.1", "127.0.0.1", "100.64.0.1", "224.0.0.1", "::1"):
+            session = self.fake_session(ip)
+            self.assertIsNone(probe_egress(17892, session_factory=lambda current=session: current))
+
+    def test_probe_failure_is_skipped(self):
+        session = Mock()
+        session.get.side_effect = requests.Timeout("timeout")
+        self.assertIsNone(probe_egress(17892, session_factory=lambda: session))
+
+    def test_probe_rejects_redirect_auth_rate_limit_and_bad_body(self):
+        for status in (302, 401, 403, 429):
+            session = Mock()
+            session.get.return_value = Mock(status_code=status, headers={})
+            self.assertIsNone(probe_egress(17892, session_factory=lambda current=session: current))
+        session = Mock()
+        session.get.return_value = Mock(status_code=200)
+        session.get.return_value.iter_content.return_value = [b'{"ip":"not-an-ip"}']
+        self.assertIsNone(probe_egress(17892, session_factory=lambda: session))
+        session = Mock()
+        session.get.return_value = Mock(status_code=200)
+        session.get.return_value.iter_content.return_value = [b"x" * 1000] * 5
+        self.assertIsNone(probe_egress(17892, session_factory=lambda: session))
+
+    def test_probe_fingerprint_is_salted(self):
+        session = self.fake_session()
+        result = probe_egress(17892, session_factory=lambda: session)
+        plain = hashlib.sha256(b"1.1.1.1").hexdigest()[:16]
+        self.assertNotEqual(result, plain)
+
+    def test_probe_meta_retry_and_headers(self):
+        session = Mock()
+        session.get.return_value = Mock(status_code=429, headers={"Retry-After": "120"})
+        fingerprint, retry = probe_egress(17892, session_factory=lambda: session, return_meta=True)
+        self.assertIsNone(fingerprint)
+        self.assertEqual(retry, 120)
+        session = self.fake_session()
+        probe_egress(17892, session_factory=lambda: session)
+        headers = session.get.call_args.kwargs["headers"]
+        self.assertNotIn("Authorization", headers)
+        self.assertNotIn("Cookie", headers)
+        self.assertFalse(session.get.call_args.kwargs["allow_redirects"])
+
+    def test_compare_egress(self):
+        self.assertEqual(compare_egress({}, {})[0], "skipped")
+        self.assertEqual(compare_egress({"claude": "a"}, {"claude": "b"})[0], "changed")
+        self.assertEqual(compare_egress({"claude": "a", "muse": "a"}, {})[0], "same")
+        self.assertEqual(compare_egress({"claude": "a"}, {})[0], "partial")
+
+
+def load_tests(loader, tests, pattern):
+    import test_regressions
+    tests.addTests(loader.loadTestsFromModule(test_regressions))
+    return tests
 
 
 if __name__ == "__main__":

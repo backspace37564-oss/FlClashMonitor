@@ -4,7 +4,7 @@
 #define MyAppName "FlClash 节点监控"
 #define MyAppExeName "FlClashMonitor.exe"
 #ifndef MyAppVersion
-#define MyAppVersion "2.5.0"
+#define MyAppVersion "3.2.0"
 #endif
 #define MyAppPublisher "FlClashMonitor"
 #ifndef MyAppSourceDir
@@ -35,12 +35,12 @@ UninstallDisplayName={#MyAppName}
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
-CloseApplications=force
-CloseApplicationsFilter=*.exe
+CloseApplications=yes
+CloseApplicationsFilter={#MyAppExeName}
 RestartApplications=no
 
 [Languages]
-Name: "chinesesimp"; MessagesFile: "ChineseSimplified.isl"
+Name: "chinesesimp"; MessagesFile: "ChineseSimplified.isl,ChineseSupplement.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
@@ -87,21 +87,6 @@ begin
     Result := PrepareMonitorLaunch();
 end;
 
-function PrepareToInstall(var NeedsRestart: Boolean): String;
-var
-  ExePath, PsCmd: string;
-  ResultCode: Integer;
-begin
-  Result := '';
-  ExePath := ExpandConstant('{app}\{#MyAppExeName}');
-  if FileExists(ExePath) then
-  begin
-    PsCmd := '-NoProfile -WindowStyle Hidden -Command "Get-Process FlClashMonitor -EA SilentlyContinue | Where-Object { $_.Path -eq ''' + ExePath + ''' } | Stop-Process -Force"';
-    Exec('powershell.exe', PsCmd, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Sleep(500);
-  end;
-end;
-
 function BuildStartupCommand(ExePath: string): string;
 begin
   if Pos(' ', ExePath) > 0 then
@@ -116,7 +101,8 @@ var
 begin
   if CurStep = ssPostInstall then
   begin
-    if WizardIsTaskSelected('autostart') then
+    { Silent upgrades keep the current startup preference. }
+    if (not WizardSilent) and WizardIsTaskSelected('autostart') then
     begin
       ExePath := ExpandConstant('{app}\{#MyAppExeName}');
       RegWriteStringValue(HKEY_CURRENT_USER, RunKey, RunName, BuildStartupCommand(ExePath));
@@ -126,7 +112,7 @@ end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
-  ConfigPath, ExePath, ExistingCmd: string;
+  ConfigPath, CentralDir, CentralConfig, ExePath, ExistingCmd: string;
 begin
   if CurUninstallStep = usPostUninstall then
   begin
@@ -145,6 +131,22 @@ begin
       if (not UninstallSilent) and
          (MsgBox(ExpandConstant('{cm:DeleteConfigConfirm}'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES) then
         DeleteFile(ConfigPath);
+    end;
+
+    CentralDir := ExpandConstant('{userappdata}\FlClashMonitor');
+    CentralConfig := CentralDir + '\config.json';
+    if FileExists(CentralConfig) then
+    begin
+      if (not UninstallSilent) and
+         (MsgBox('是否同时删除中央配置与质量历史？' + #13#10 +
+                 CentralDir + #13#10 +
+                 '默认保留；删除后不可恢复。', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES) then
+      begin
+        DeleteFile(CentralConfig);
+        DeleteFile(CentralDir + '\config.backup.json');
+        DeleteFile(CentralDir + '\quality_history.json');
+        RemoveDir(CentralDir);
+      end;
     end;
 
     RemoveDir(ExpandConstant('{app}'));

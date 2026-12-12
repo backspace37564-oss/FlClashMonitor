@@ -39,7 +39,7 @@ def mix_color(start, end, fraction):
         b = tuple(int(str(end)[1:][i:i + 2], 16) for i in (0, 2, 4))
     except ValueError:
         return end
-    values = tuple(round(x + (y - x) * fraction) for x, y in zip(a, b))
+    values = tuple(round(x + (y - x) * fraction) for x, y in zip(a, b, strict=True))
     return "#" + "".join(f"{value:02x}" for value in values)
 
 
@@ -548,7 +548,7 @@ class ToggleSwitch(tk.Canvas):
         self._animating = False
         self.bind("<ButtonRelease-1>", self._toggle)
         self.bind("<Unmap>", self._stop_animation)
-        self._var.trace_add("write", self._on_variable)
+        self._trace_token = self._var.trace_add("write", self._on_variable)
 
     def _on_variable(self, *_):
         if not self._animating:
@@ -571,6 +571,12 @@ class ToggleSwitch(tk.Canvas):
             self._draw()
 
     def destroy(self):
+        if self._trace_token is not None:
+            try:
+                self._var.trace_remove("write", self._trace_token)
+            except tk.TclError:
+                pass
+            self._trace_token = None
         if self._animation_job is not None:
             try:
                 self.after_cancel(self._animation_job)
@@ -655,6 +661,11 @@ class SegmentedControl(tk.Frame):
         self._command = command
         self._bg_key = bg_key
         self._allow_reselect = allow_reselect
+        self.configure(takefocus=True)
+        self.bind("<Left>", lambda _: self._move(-1))
+        self.bind("<Right>", lambda _: self._move(1))
+        self.bind("<Return>", lambda _: self._select(self._value))
+        self.bind("<space>", lambda _: self._select(self._value))
         self._palette = THEMES["dark"]
         self._buttons = {}
         self._hover = None
@@ -670,8 +681,15 @@ class SegmentedControl(tk.Frame):
         self._hover = val
         self._refresh()
 
+    def _move(self, direction):
+        keys = list(self._buttons)
+        if not keys:
+            return
+        index = keys.index(self._value) if self._value in keys else (-1 if direction > 0 else 0)
+        self._select(keys[(index + direction) % len(keys)])
+
     def _select(self, val):
-        if val != self._value or self._allow_reselect:
+        if val in self._buttons and (val != self._value or self._allow_reselect):
             self._value = val
             self._refresh()
             if self._command:
@@ -813,14 +831,10 @@ class FilterChip(tk.Frame):
             bg = p["primary_container"]
             fg = p["on_primary_container"]
             border = p["primary"]
-            text = f"✓ {self.key}"
-            font = (FONT_FAMILY, 9, "bold")
         else:
             bg = p["card_hover"] if self._hovered else p["card_alt"]
             fg = p["text"] if self._hovered else p["muted"]
             border = p["border_strong"] if self._hovered else p["border"]
-            text = self.key
-            font = FONT_SM
         text = f"✓ {self.key}" if self._selected else self.key
         font = (FONT_FAMILY, 9, "bold") if self._selected else FONT_SM
         if background:
@@ -963,10 +977,11 @@ class CardFrame(tk.Frame):
 
 
 class RouteStatusCard(tk.Frame):
-    """Compact, clickable route card used by the four-route dashboard."""
+    """Compact, clickable route card used by the six-route dashboard."""
 
     def __init__(self, master, route_key, title, command=None):
-        super().__init__(master, bd=0, highlightthickness=1, cursor="hand2")
+        super().__init__(master, bd=0, highlightthickness=1, cursor="hand2" if command else "arrow",
+                         takefocus=bool(command))
         self.route_key = route_key
         self._command = command
         self._palette = THEMES["dark"]
@@ -997,9 +1012,15 @@ class RouteStatusCard(tk.Frame):
 
         for widget in (self, body, top, self.title, self.state, self.node, bottom,
                        self.delay, self.badges):
+            if not command:
+                widget.configure(cursor="arrow")
+                continue
             widget.bind("<ButtonRelease-1>", self._click)
             widget.bind("<Enter>", self._enter)
             widget.bind("<Leave>", self._leave)
+        if command:
+            self.bind("<Return>", self._click)
+            self.bind("<space>", self._click)
         self._refresh()
 
     def _click(self, _=None):
@@ -1023,9 +1044,11 @@ class RouteStatusCard(tk.Frame):
             for widget in self.badges.winfo_children():
                 widget.destroy()
             for text in badges:
-                badge = tk.Label(self.badges, text=text, font=(FONT_FAMILY, 8), padx=6, pady=2, cursor="hand2")
+                badge = tk.Label(self.badges, text=text, font=(FONT_FAMILY, 8), padx=6, pady=2,
+                                 cursor="hand2" if self._command else "arrow")
                 badge.pack(side="left", padx=(5, 0))
-                badge.bind("<ButtonRelease-1>", self._click)
+                if self._command:
+                    badge.bind("<ButtonRelease-1>", self._click)
         self._status, self._status_color, self._node, self._delay, self._badges, self._selected = state
         self._refresh()
 
@@ -1060,9 +1083,6 @@ class RouteStatusCard(tk.Frame):
             )
 
 
-_ACTIVE_SCROLL = None
-
-
 class ScrollArea(tk.Frame):
     """支持平滑滚轮与自适应宽度的垂直滚动区域。"""
 
@@ -1088,9 +1108,13 @@ class ScrollArea(tk.Frame):
         if not getattr(root, "_scroll_wheel_bound", False):
             root._scroll_wheel_bound = True
             root.bind_all("<MouseWheel>", _dispatch_mousewheel)
-        self.bind("<Enter>", self._activate_wheel)
-        self.canvas.bind("<Enter>", self._activate_wheel)
-        self.inner.bind("<Enter>", self._activate_wheel)
+
+    def protect_combobox(self, combo):
+        # Intercept before the Tk class binding can change and save the selection.
+        def on_wheel(event):
+            self.scroll_delta(event.delta)
+            return "break"
+        combo.bind("<MouseWheel>", on_wheel)
 
     def _sync_scrollregion(self, _=None):
         if self._scrollregion_job is None:
@@ -1124,17 +1148,16 @@ class ScrollArea(tk.Frame):
     def _on_canvas_width(self, width):
         pass
 
-    def _activate_wheel(self, _=None):
-        global _ACTIVE_SCROLL
-        _ACTIVE_SCROLL = self
-
     def scroll_delta(self, delta):
         if not self.winfo_ismapped():
             return
         bbox = self.canvas.bbox("all")
         if not bbox or (bbox[3] - bbox[1]) <= self.canvas.winfo_height():
             return
-        self.canvas.yview_scroll(int(-1 * (delta / 120)), "units")
+        units = wheel_units(self, delta)
+        if not units:
+            return
+        self.canvas.yview_scroll(units, "units")
 
     def apply_theme(self, palette):
         self._palette = palette
@@ -1145,14 +1168,30 @@ class ScrollArea(tk.Frame):
         self.scrollbar.configure(style="Card.Vertical.TScrollbar" if self._bg_key == "card" else "Vertical.TScrollbar")
 
 
+def wheel_units(area, delta):
+    partial = getattr(area, "_wheel_remainder", 0)
+    if partial * delta < 0:
+        partial = 0
+    partial += delta
+    steps = int(partial / 120)
+    area._wheel_remainder = partial - steps * 120
+    return -steps
+
+
 def _dispatch_mousewheel(event):
-    area = _ACTIVE_SCROLL
-    if area is not None:
-        try:
-            if area.winfo_exists() and area.winfo_ismapped():
-                area.scroll_delta(event.delta)
-        except tk.TclError:
-            pass
+    # Follow the actual event target. A Treeview or Text handles its own wheel.
+    area = event.widget
+    while area is not None:
+        if isinstance(area, (ttk.Treeview, tk.Text, ttk.Combobox)):
+            return
+        if isinstance(area, (ScrollArea, NodeCardGrid)):
+            try:
+                if area.winfo_exists() and area.winfo_ismapped():
+                    area.scroll_delta(event.delta)
+            except tk.TclError:
+                pass
+            return
+        area = getattr(area, "master", None)
 
 
 class NodeCardGrid(tk.Frame):
@@ -1166,6 +1205,7 @@ class NodeCardGrid(tk.Frame):
         self._on_copy = on_copy
         self._items = []
         self._drawn_items = ()
+        self._item_context = None
         self._drawn_geometry = None
         self._hover = -1
         self._cols = 3
@@ -1192,8 +1232,6 @@ class NodeCardGrid(tk.Frame):
         self.canvas.bind("<Leave>", self._on_leave)
         self.canvas.bind("<Double-1>", self._on_double)
         self.canvas.bind("<Button-3>", self._on_context)
-        for widget in (self, self.canvas):
-            widget.bind("<Enter>", self._activate_wheel)
 
         self._menu = tk.Menu(self, tearoff=0)
         self._menu.add_command(label="立即切换到此节点", command=self._menu_switch)
@@ -1202,10 +1240,6 @@ class NodeCardGrid(tk.Frame):
         if not getattr(root, "_scroll_wheel_bound", False):
             root._scroll_wheel_bound = True
             root.bind_all("<MouseWheel>", _dispatch_mousewheel)
-
-    def _activate_wheel(self, _=None):
-        global _ACTIVE_SCROLL
-        _ACTIVE_SCROLL = self
 
     def _scroll(self, *args):
         self.canvas.yview(*args)
@@ -1216,7 +1250,10 @@ class NodeCardGrid(tk.Frame):
             return
         if self.canvas.yview() == (0.0, 1.0):
             return
-        self.canvas.yview_scroll(int(-1 * (delta / 120)), "units")
+        units = wheel_units(self, delta)
+        if not units:
+            return
+        self.canvas.yview_scroll(units, "units")
         self._schedule_redraw()
 
     def _schedule_resize(self, event):
@@ -1266,8 +1303,15 @@ class NodeCardGrid(tk.Frame):
         finally:
             self._menu.grab_release()
 
-    def set_items(self, items):
-        if items != self._items:
+    def set_items(self, items, *, context=None):
+        changed_context = context != self._item_context
+        if changed_context:
+            self._item_context = context
+            self._drawn_items = ()
+            self._menu_node = None
+            self._hover = -1
+            self.canvas.yview_moveto(0)
+        if changed_context or items != self._items:
             self._items = list(items)
             self._schedule_redraw()
 
@@ -1325,7 +1369,6 @@ class NodeCardGrid(tk.Frame):
         return index if index < len(self._drawn_items) else None
 
     def _on_motion(self, event):
-        self._activate_wheel()
         index = self._index_at(event)
         if index != self._hover:
             self._hover = index

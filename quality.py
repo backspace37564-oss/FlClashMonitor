@@ -4,8 +4,13 @@ from collections import deque
 from dataclasses import dataclass
 import hashlib
 import json
+import math
+import os
 from pathlib import Path
 from statistics import median
+import tempfile
+import threading
+from functools import lru_cache
 import time
 from urllib.parse import urlsplit, urlunsplit
 
@@ -24,6 +29,16 @@ def probe_url_hash(url):
     return hashlib.sha256(safe.encode("utf-8")).hexdigest()[:16]
 
 
+def grade_for_score(score):
+    if score >= 85:
+        return "A", "优秀"
+    if score >= 70:
+        return "B", "良好"
+    if score >= 55:
+        return "C", "一般"
+    return "D", "较差"
+
+
 def node_fingerprint(item):
     return {
         "server": item.get("server", ""),
@@ -31,6 +46,24 @@ def node_fingerprint(item):
         "type": item.get("type", ""),
         "provider": item.get("provider-name", item.get("provider", "")),
     }
+
+
+@lru_cache(maxsize=2048)
+def _hash_identity(value):
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()[:32]
+
+
+def _identity(fingerprint):
+    if isinstance(fingerprint, str) and len(fingerprint) == 32:
+        return fingerprint
+    return _hash_identity(json.dumps(fingerprint, ensure_ascii=False, sort_keys=True,
+                                     separators=(",", ":")))
+
+
+class QualitySnapshotChanged(ValueError):
+    def __init__(self, snapshot):
+        super().__init__("订阅节点已变化，已丢弃本批结果，稍后重新评估。")
+        self.snapshot = snapshot
 
 
 def subscription_signature(proxies, bindings):
@@ -50,15 +83,17 @@ def quality_score(samples, threshold, now=None):
     """Score full-scan samples with robust median/MAD and confidence gates."""
     values = list(samples)
     count = len(values)
+    latest = max((item.get("time", 0) for item in values), default=0)
+    stale = bool(now and latest and now - latest > 7200)
     if count < 3:
         return {"score": None, "grade": "—", "label": "样本不足", "count": count,
-                "recommend": False, "stale": False}
+                "recommend": False, "stale": stale}
     successful = [item["delay"] for item in values if item.get("status") == "success"
                   and type(item.get("delay")) is int and item["delay"] > 0]
     success_ratio = len(successful) / count
     if not successful:
         return {"score": 0, "grade": "D", "label": "不可用", "count": count,
-                "recommend": False, "stale": False}
+                "recommend": False, "stale": stale}
     center = median(successful)
     deviations = [abs(value - center) for value in successful]
     mad = median(deviations)
@@ -80,10 +115,33 @@ def quality_score(samples, threshold, now=None):
     if not recommend and count >= 5:
         label = "较差"
         grade = "D"
-    latest = max((item.get("time", 0) for item in values), default=0)
-    stale = bool(now and latest and now - latest > 7200)
     return {"score": score, "grade": grade, "label": label, "count": count,
-            "recommend": recommend, "stale": stale, "median": round(center, 1)}
+            "recommend": recommend and not stale, "stale": stale, "median": round(center, 1)}
+
+
+def _pack_sample(item, anchor):
+    """Keep one standalone row per key. Older rows can reuse its endpoint identity."""
+    if (item is anchor or item.get("signature") != anchor.get("signature")
+            or item.get("fingerprint") != anchor.get("fingerprint")):
+        return item
+    code = item["delay"] if item["status"] == "success" else -1 if item["status"] == "failed" else 0
+    packed = [round(item["time"] * 1000), code]
+    if item.get("source") != anchor.get("source"):
+        packed.append(item.get("source"))
+    return packed
+
+
+def _unpack_sample(item, anchor):
+    if isinstance(item, dict):
+        return item
+    if (not isinstance(anchor, dict) or not isinstance(item, list) or len(item) not in (2, 3)
+            or type(item[0]) is not int or not 0 <= item[0] < 10**15
+            or type(item[1]) is not int or not -1 <= item[1] <= 600000):
+        return {}
+    code = item[1]
+    return {**anchor, "time": item[0] / 1000,
+            "status": "success" if code > 0 else "timeout" if code == 0 else "failed",
+            "delay": code if code > 0 else None, "source": item[2] if len(item) == 3 else anchor.get("source")}
 
 
 class QualityStore:
@@ -92,26 +150,76 @@ class QualityStore:
         self.max_bytes = max_bytes
         self.data = {}
         self.dirty = False
+        self.load_warning = ""
+        self.save_blocked = False
 
     def load(self):
         self.data = {}
+        self.load_warning = ""
+        self.save_blocked = False
+        self.dirty = False
         try:
-            if self.path.stat().st_size > self.max_bytes:
+            size = self.path.stat().st_size
+            if size > max(self.max_bytes, 8 * 1024 * 1024):
+                self.save_blocked = True
+                self.load_warning = "质量历史过大，已保留原文件。本次评分只在内存中保留。"
                 return self
+            if size > self.max_bytes:
+                self.dirty = True
+                self.load_warning = "质量历史超过保存上限，下次保存时将优先保留近期评分样本。"
             raw = json.loads(self.path.read_text(encoding="utf-8"))
             if not isinstance(raw, dict):
-                return self
+                raise ValueError("质量历史格式错误")
             for key, samples in raw.items():
-                if not isinstance(samples, list):
+                if not isinstance(samples, list) or not samples:
                     continue
-                valid = [item for item in samples if isinstance(item, dict)
-                         and item.get("status") in {"success", "failed", "timeout"}
-                         and type(item.get("time")) in (int, float)]
+                expanded = (_unpack_sample(item, samples[-1]) for item in samples[-20:])
+                valid = [item for item in expanded if isinstance(item, dict)
+                         and item.get("status") in ("success", "failed", "timeout")
+                         and type(item.get("time")) in (int, float) and 0 <= item["time"] < 10**12
+                         and math.isfinite(item["time"])
+                         and (item["status"] != "success" or
+                              (type(item.get("delay")) is int and 0 < item["delay"] <= 600000))]
                 if valid:
-                    self.data[key] = deque(valid[-20:], maxlen=20)
-        except (OSError, ValueError, TypeError):
+                    # v3.1 samples stored endpoint coordinates. Migrate in memory,
+                    # retain old scores and only serialize the opaque identifier.
+                    samples = deque(maxlen=20)
+                    for item in valid[-20:]:
+                        if not isinstance(item.get("fingerprint"), str):
+                            item["fingerprint"] = _identity(item.get("fingerprint"))
+                            self.dirty = True
+                        samples.append(item)
+                    self.data[key] = samples
+        except FileNotFoundError:
+            pass
+        except OSError:
+            self.save_blocked = True
+            self.load_warning = "质量历史暂时无法读取，已保留原文件。本次评分只在内存中保留。"
+        except (ValueError, TypeError, OverflowError, RecursionError):
             self.data = {}
+            if self._preserve_corrupt():
+                self.load_warning = "节点质量历史读取失败，已保留损坏副本并重置评分历史。"
+            else:
+                self.save_blocked = True
+                self.load_warning = "质量历史异常，无法备份原文件。本次评分只在内存中保留。"
         return self
+
+    def _preserve_corrupt(self):
+        try:
+            if not self.path.exists():
+                return
+            target = self.path.with_name(f"{self.path.name}.corrupt-{time.time_ns()}")
+            self.path.replace(target)
+            corrupts = sorted(
+                self.path.parent.glob(f"{self.path.name}.corrupt-*"),
+                key=lambda item: item.stat().st_mtime,
+                reverse=True,
+            )
+            for old in corrupts[3:]:
+                old.unlink(missing_ok=True)
+            return True
+        except OSError:
+            return False
 
     @staticmethod
     def key(route, provider, node, url):
@@ -123,17 +231,29 @@ class QualityStore:
         key = self.key(route, provider, node, url)
         if key not in self.data:
             self.data[key] = deque(maxlen=20)
-        self.data[key].append({
+        window = self.data[key]
+        if len(window) == window.maxlen and window[0].get("source") == "full":
+            # Frequent lightweight checks must not wipe the last five full scans.
+            if sum(item.get("source") == "full" for item in window) <= 5:
+                for index, item in enumerate(window):
+                    if item.get("source") != "full":
+                        del window[index]
+                        break
+        window.append({
             "status": result.status, "delay": result.delay, "time": time.time(),
-            "source": source, "signature": signature, "fingerprint": fingerprint,
+            "source": source, "signature": signature, "fingerprint": _identity(fingerprint),
         })
         self.dirty = True
 
     def samples(self, route, provider, node, url, signature, fingerprint, source="full"):
         key = self.key(route, provider, node, url)
-        return [item for item in self.data.get(key, ())
+        entries = self.data.get(key)
+        if not entries:
+            return []
+        identity = _identity(fingerprint)
+        return [item for item in entries
                 if item.get("source") == source and item.get("signature") == signature
-                and item.get("fingerprint") == fingerprint]
+                and item.get("fingerprint") == identity]
 
     def score(self, route, provider, node, url, threshold, signature, fingerprint, now=None):
         samples = self.samples(route, provider, node, url, signature, fingerprint)
@@ -147,52 +267,112 @@ class QualityStore:
                 self.dirty = True
 
     def save(self):
-        if not self.dirty:
+        if self.save_blocked or not self.dirty:
             return
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {key: list(samples) for key, samples in self.data.items()}
-        encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        while len(encoded) > self.max_bytes and payload:
-            oldest = min(payload, key=lambda key: max(
-                (item.get("time", 0) for item in payload[key]), default=0
-            ))
-            payload.pop(oldest)
-            encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        # First reserve a scorable window for each retained key, then distribute
+        # spare bytes across the newest keys. Count UTF-8 bytes including framing.
+        def encode(value):
+            return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+        rows = sorted(((key, samples) for key, samples in self.data.items() if samples),
+                      key=lambda row: row[1][-1]["time"], reverse=True)
+        parts = {}
+        pending = []
+        remaining = self.max_bytes - 2
+        for key, samples in rows:
+            if remaining < 10:
+                break
+            anchor = samples[-1]
+            full = [i for i in range(len(samples) - 1, -1, -1)
+                    if samples[i].get("source") == "full"
+                    and samples[i].get("signature") == anchor.get("signature")
+                    and samples[i].get("fingerprint") == anchor.get("fingerprint")]
+            selected = {len(samples) - 1, *full[:3]}
+            first = {i: encode(_pack_sample(samples[i], anchor)) for i in selected}
+            key_bytes = encode(key)
+            cost = len(key_bytes) + 3 + bool(parts) + sum(map(len, first.values())) + len(first) - 1
+            if cost > remaining:
+                continue
+            parts[key_bytes] = first
+            remaining -= cost
+            extra = [*full[3:5], *(i for i in range(len(samples) - 2, -1, -1)
+                                    if i not in selected and i not in full[3:5])]
+            pending.append((samples, first, extra))
+        for offset in range(19):
+            if remaining < 5:
+                break
+            more = False
+            for samples, first, extra in pending:
+                if offset >= len(extra):
+                    continue
+                more = True
+                i = extra[offset]
+                value = encode(_pack_sample(samples[i], samples[-1]))
+                if len(value) + 1 <= remaining:
+                    first[i] = value
+                    remaining -= len(value) + 1
+            if not more:
+                break
+        encoded = b"{" + b",".join(k + b":[" + b",".join(v[i] for i in sorted(v)) + b"]"
+                                   for k, v in parts.items()) + b"}"
         if len(encoded) > self.max_bytes:
             return
-        tmp = self.path.with_suffix(".tmp")
-        tmp.write_bytes(encoded)
-        tmp.replace(self.path)
-        self.data = {key: deque(samples[-20:], maxlen=20) for key, samples in payload.items()}
+        fd, name = tempfile.mkstemp(dir=self.path.parent, prefix=".quality-", suffix=".tmp")
+        tmp = Path(name)
+        try:
+            with os.fdopen(fd, "wb") as fp:
+                fp.write(encoded)
+            tmp.replace(self.path)
+        finally:
+            tmp.unlink(missing_ok=True)
+        # Disk trimming must not erase the live confidence window for large pools.
         self.dirty = False
 
 
-def probe_shard(settings, groups, proxies, valid, controller_cls):
+def probe_shard(settings, groups, proxies, valid, controller_cls, *, expected_signature=None, skip_nodes=()):
     """Probe one URL union with one group request when possible, then fill gaps."""
-    from monitor import Controller, members, settings_for_group
+    from monitor import ProbeUnavailable, members, settings_for_group
 
     groups = tuple(groups)
     if not groups:
         return {}
-    by_group = {group: set(members(proxies, group)) for _route, group in groups}
+    by_group = {group: set(members(proxies, group)).difference(skip_nodes) for _route, group in groups}
     union = set().union(*by_group.values()) if by_group else set()
     if not union:
         return {}
     if not valid():
         return {}
-    best = max(groups, key=lambda item: len(by_group[item[1]] & union))
+    # A mixed group request would also test DIRECT and nested selectors.
+    safe_groups = [pair for pair in groups if by_group[pair[1]] and
+                   by_group[pair[1]] == set(proxies[pair[1]].get("all") or ())]
+    best = max(safe_groups or groups, key=lambda item: len(by_group[item[1]] & union))
     best_group = best[1]
     api = controller_cls(settings_for_group(settings, best_group))
     url = api.s.url
+
+    def check_snapshot():
+        if expected_signature is not None and valid():
+            fresh = api.proxies()
+            if subscription_signature(fresh, settings.route_bindings) != expected_signature:
+                raise QualitySnapshotChanged(fresh)
+
+    check_snapshot()
+    if not valid():
+        return {}
     found = {}
     try:
-        response = api.group_delay(best_group, url=url, timeout_ms=max(15000, api.s.threshold * 2 + 10000))
+        response = api.group_delay(
+            best_group, url=url, timeout_ms=min(45000, max(15000, api.s.threshold * 2 + 10000))
+        ) if safe_groups else {}
         if not isinstance(response, dict):
             raise ValueError("invalid group delay response")
         for node, delay in response.items():
             if node in union and type(delay) is int and delay > 0:
                 found[node] = ProbeResult("success", delay, "group", url)
-    except Exception:
+    except ProbeUnavailable:
+        raise
+    except (OSError, ValueError, TypeError, KeyError):
         found = {}
 
     missing = sorted(union - found.keys())
@@ -201,16 +381,33 @@ def probe_shard(settings, groups, proxies, valid, controller_cls):
         for node in by_group[group]:
             if node in found:
                 results[(route, node)] = found[node]
-    if not missing:
+    if not missing or not valid():
+        check_snapshot()
         return results
 
     from concurrent.futures import ThreadPoolExecutor
+    stop = threading.Event()
+
     def fallback(node):
-        return node, api.delay_result(node, url=url) if valid() else ProbeResult("cancelled", None, "node", url)
+        if stop.is_set() or not valid():
+            return node, ProbeResult("cancelled", None, "node", url)
+        try:
+            return node, api.delay_result(node, url=url)
+        except ProbeUnavailable as exc:
+            stop.set()
+            return node, exc
+
     with ThreadPoolExecutor(max_workers=min(8, len(missing))) as executor:
         fallback_results = dict(executor.map(fallback, missing))
+    check_snapshot()
     for route, group in groups:
         for node in by_group[group]:
-            if node in fallback_results:
-                results[(route, node)] = fallback_results[node]
+            sample = fallback_results.get(node)
+            if isinstance(sample, ProbeResult) and sample.status != "cancelled":
+                results[(route, node)] = sample
+    errors = [value for value in fallback_results.values() if isinstance(value, ProbeUnavailable)]
+    if errors:
+        error = max(errors, key=lambda exc: exc.retry_after)
+        error.partial_results = results
+        raise error
     return results

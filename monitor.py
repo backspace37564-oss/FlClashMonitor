@@ -1,7 +1,11 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass, field, fields, replace
+from datetime import datetime
+from email.utils import parsedate_to_datetime
 from functools import lru_cache
 import json
+import math
 import os
 from pathlib import Path
 from typing import NamedTuple
@@ -9,19 +13,26 @@ import threading
 import re
 import time
 import unicodedata
-from statistics import pstdev
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, urljoin, urlsplit
 
 import requests
-from quality import ProbeResult
+from quality import ProbeResult, grade_for_score, node_fingerprint, quality_score as robust_quality_score
+from update_guard import (MAX_UPDATE_BYTES, normalize_digest, release_kind, releases_page,
+                          validate_download_url, validate_release_asset, verify_file_digest)
 
 
-APP_VERSION = "2.5.0"
+APP_VERSION = "3.2.0"
 DEFAULT_UPDATE_REPO = "backspace37564-oss/FlClashMonitor"
 CORE_MODES = ("rule", "global", "direct")
 CORE_MODE_LABELS = {"rule": "规则", "global": "全局", "direct": "直连"}
 ROUTE_ORDER = ("google", "codex", "claude", "muse", "domestic", "other")
 RELIABILITY_ROUTES = ("claude", "muse")
+COOLDOWN_KINDS = ("rate_limit", "spend_cap", "transient")
+COOLDOWN_KIND_LABELS = {
+    "rate_limit": "限流",
+    "spend_cap": "支出上限",
+    "transient": "服务异常",
+}
 PROTECTED_DEFAULT_GROUPS = ("🚀 节点选择", "♻️ 自动选择")
 ROUTE_SPECS = {
     "google": {
@@ -154,6 +165,7 @@ class Settings:
     group_policies: dict = field(default_factory=dict)
     domestic_domains: tuple = DEFAULT_DOMESTIC_DOMAINS
     domestic_probe_domains: tuple = DOMESTIC_HEALTH_DOMAINS
+    domestic_timeout_ms: int = 4000
     probe_panel_expanded: bool = False
     probe_panel_schema: int = 1
     quality_panel_expanded: bool = False
@@ -168,10 +180,65 @@ class Settings:
     extra: dict = field(default_factory=dict)
 
 
+def route_domain_conflicts(settings):
+    """A suffix in two independently routed groups cannot satisfy both policies."""
+    owners = {}
+    conflicts = {}
+    for slot, domains in (
+        ("google", ("google.com", "googleapis.com", "googleusercontent.com", "gstatic.com")),
+        ("codex", settings.codex_domains), ("claude", settings.claude_domains),
+        ("muse", settings.muse_domains), ("domestic", settings.domestic_domains),
+    ):
+        for domain in domains:
+            owners.setdefault(domain.lower().rstrip("."), set()).add(slot)
+    for host, slots in owners.items():
+        suffix = host
+        while "." in suffix:
+            involved = slots | owners.get(suffix, set())
+            if len(involved) > 1:
+                names = "、".join(ROUTE_SPECS[k]["title"] for k in ROUTE_ORDER if k in involved)
+                detail = f"{host} 同时匹配{names}，请删除重复或相互包含的域名。"
+                for key in involved:
+                    conflicts.setdefault(key, detail)
+            suffix = suffix.partition(".")[2]
+    return conflicts
+
+
+def validate_route_domains(settings):
+    conflicts = route_domain_conflicts(settings)
+    if conflicts:
+        raise ValueError(next(iter(conflicts.values())))
+    return settings
+
+
+def domestic_probe_targets(settings):
+    if "domestic" in route_domain_conflicts(settings):
+        return ()
+    enabled = set(settings.domestic_domains)
+    return tuple(d for d in settings.domestic_probe_domains if d in enabled)
+
+
 def validated(s):
+    for name in ("group", "secret"):
+        if not isinstance(getattr(s, name), str):
+            raise ValueError("策略组和控制器凭据需为字符串")
+    for name in ("notify", "paused", "auto_check_update"):
+        if type(getattr(s, name)) is not bool:
+            raise ValueError(f"{name} 需为布尔值")
+    if type(s.domestic_timeout_ms) is not int or s.domestic_timeout_ms not in (4000, 8000, 15000, 30000):
+        raise ValueError("国产接口超时可选 4、8、15 或 30 秒")
+    if not isinstance(s.group_modes, dict) or not isinstance(s.group_regions, dict):
+        raise ValueError("策略组模式和地区配置需为 JSON 对象")
+    if (not isinstance(s.regions, tuple) or any(not isinstance(r, str) for r in s.regions)
+            or any(not isinstance(v, (list, tuple)) or any(not isinstance(r, str) for r in v)
+                   for v in s.group_regions.values())):
+        raise ValueError("候选地区需为文本列表")
     for url in (s.api, s.url):
+        if not isinstance(url, str):
+            raise ValueError("控制器地址和测速 URL 需为字符串")
         parsed = urlsplit(url)
-        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        if (parsed.scheme not in ("http", "https") or not parsed.hostname
+                or parsed.username is not None or parsed.password is not None):
             raise ValueError("请输入完整的 HTTP 或 HTTPS 地址")
         _ = parsed.port  # 校验显式端口
     for value, low, high, label in [(s.interval, 1, 86400, "巡检间隔（秒）"),
@@ -179,9 +246,11 @@ def validated(s):
                                      (s.speed_delta, 0, 5000, "防抖差值（毫秒）")]:
         if type(value) is not int or not low <= value <= high:
             raise ValueError(f"{label}应为 {low}–{high} 的整数")
-    repo = (s.update_repo or "").strip()
-    if repo and not re.match(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", repo):
-        raise ValueError("GitHub 仓库格式应为 用户名/仓库名")
+    if not isinstance(s.update_repo, str):
+        raise ValueError("GitHub 仓库需为字符串")
+    repo = s.update_repo.strip()
+    if repo:
+        releases_page(repo)
     if s.theme not in ("dark", "light"):
         raise ValueError("界面主题仅支持 dark 或 light")
     if s.theme_mode not in ("system", "dark", "light"):
@@ -200,17 +269,31 @@ def validated(s):
         raise ValueError("质量详情展开状态需为布尔值")
     if not isinstance(s.route_bindings, dict):
         raise ValueError("路由绑定配置需为 JSON 对象")
+    used = set()
     for slot in ROUTE_ORDER:
         target = s.route_bindings.get(slot, "")
         if not isinstance(target, str) or not target.strip():
             raise ValueError(f"路由 {slot} 必须绑定一个策略组或 DIRECT")
+        if target != target.strip() or any(c in target for c in ",\r\n\0"):
+            raise ValueError(f"{ROUTE_SPECS[slot]['title']} 的组名包含分流规则不支持的字符")
+        if slot == "domestic" and target != "DIRECT":
+            raise ValueError("国产模型必须绑定 DIRECT")
+        if target == "DIRECT" and slot in ("domestic", "other"):
+            continue
+        if target.upper() in {"GLOBAL", "DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE"}:
+            raise ValueError(f"{ROUTE_SPECS[slot]['title']} 需要独立策略组")
+        if target in used:
+            raise ValueError(f"「{target}」已绑定其他路由，请使用独立策略组")
+        used.add(target)
     if type(s.domestic_defaults_version) is not int:
         raise ValueError("国产域名清单版本需为整数")
     for domains, label in ((s.domestic_domains, "国产域名"),
                            (s.domestic_probe_domains, "国产测速域名"),
+                           (s.applied_domestic_domains, "上次应用的国产域名"),
                            (s.domestic_domain_exclusions, "国产域名排除项"),
                            (s.codex_domains, "Codex 域名"),
-                           (s.claude_domains, "Claude 域名")):
+                           (s.claude_domains, "Claude 域名"),
+                           (s.muse_domains, "Muse 域名")):
         if not isinstance(domains, tuple):
             raise ValueError(f"{label}配置需为列表")
         for domain in domains:
@@ -219,38 +302,102 @@ def validated(s):
                 raise ValueError(f"{label}中含无效域名：{domain}")
     if not isinstance(s.group_policies, dict):
         raise ValueError("策略组托管配置需为 JSON 对象")
+    for group, policy in s.group_policies.items():
+        if not isinstance(group, str) or not group or not isinstance(policy, dict):
+            raise ValueError("策略组托管项需为具名 JSON 对象")
+        for key in ("monitor_enabled", "auto_switch_enabled"):
+            if key in policy and type(policy[key]) is not bool:
+                raise ValueError("监控和自动执行开关需为布尔值")
+        if "probe_url" in policy:
+            url = policy["probe_url"]
+            if not isinstance(url, str):
+                raise ValueError("策略组测速地址格式错误")
+            parsed = urlsplit(url)
+            if (parsed.scheme not in ("http", "https") or not parsed.hostname
+                    or parsed.username is not None or parsed.password is not None):
+                raise ValueError("请使用不含账号与密码的 HTTP 或 HTTPS 策略组测速地址")
+            _ = parsed.port
     if not isinstance(s.extra, dict):
         raise ValueError("扩展配置需为 JSON 对象")
     if not isinstance(s.route_cooldowns, dict):
         raise ValueError("路由冷却配置需为 JSON 对象")
+    for key, value in s.route_cooldowns.items():
+        if not isinstance(key, str):
+            raise ValueError("路由冷却键需为字符串")
+        if key.endswith(":kind"):
+            route = key[:-5]
+            if route not in s.route_cooldowns:
+                raise ValueError("路由冷却原因缺少对应冷却时间")
+            if not isinstance(value, str) or value not in COOLDOWN_KINDS:
+                raise ValueError("路由冷却原因需为已知枚举")
+        else:
+            if (isinstance(value, bool) or type(value) not in (int, float)
+                    or not math.isfinite(value) or value < 0):
+                raise ValueError("路由冷却时间需为有限非负数")
     return s
+
+
+def normalize_cooldowns(raw, now=None):
+    """Keep only finite future cooldowns and their known reason labels."""
+    if not isinstance(raw, dict):
+        return {}
+    now = time.time() if now is None else now
+    kept = {}
+    for key, value in raw.items():
+        if not isinstance(key, str) or key.endswith(":kind"):
+            continue
+        if (isinstance(value, bool) or type(value) not in (int, float)
+                or not math.isfinite(value) or value < 0):
+            continue
+        if value > now:
+            kept[key] = value
+    for key, value in raw.items():
+        if (isinstance(key, str) and key.endswith(":kind") and key[:-5] in kept
+                and isinstance(value, str) and value in COOLDOWN_KINDS):
+            kept[key] = value
+    return kept
 
 
 def load_settings(raw):
     if not isinstance(raw, dict):
         raise ValueError("配置需为 JSON 对象")
-    known = {f.name: raw[f.name] for f in fields(Settings) if f.name in raw}
-    known["extra"] = {key: value for key, value in raw.items() if key not in {f.name for f in fields(Settings)}}
+    names = {f.name for f in fields(Settings)}
+    known = {name: raw[name] for name in names if name in raw}
+    unknown = {key: value for key, value in raw.items() if key not in names}
+    legacy_extra = raw.get("extra") if isinstance(raw.get("extra"), dict) else {}
+    known["extra"] = {**legacy_extra, **unknown}
+    # Only recover presentation preferences. Never activate an embedded API,
+    # update repository, or automatic switching policy from extension data.
+    for key in ("theme", "theme_mode", "view_mode", "reduce_motion", "hide_timeout"):
+        if key not in known and key in legacy_extra:
+            known[key] = legacy_extra[key]
+    for key in ("route_bindings", "group_policies", "group_modes", "group_regions"):
+        if key in known and not isinstance(known[key], dict):
+            raise ValueError(f"{key} 需为 JSON 对象")
+    if not isinstance(known.get("regions", ()), (list, tuple)):
+        raise ValueError("候选地区需为列表")
     known["regions"] = tuple(known.get("regions", ()))
     if type(known.get("probe_panel_expanded", False)) is not bool:
         known["probe_panel_expanded"] = False
     if (type(known.get("probe_panel_schema", 0)) is not int
             or known.get("probe_panel_schema", 0) < 1):
         known["probe_panel_expanded"] = False
-    known["probe_panel_schema"] = 1
+    if type(known.get("probe_panel_schema")) is not int or known["probe_panel_schema"] < 1:
+        known["probe_panel_schema"] = 1
     def domain_list(key, default=()):
         value = known.get(key, default)
         if not isinstance(value, (list, tuple)):
             raise ValueError(f"{key} 配置需为列表")
+        if not all(isinstance(domain, str) for domain in value):
+            raise ValueError(f"{key} 需为域名文本列表")
         return tuple(dict.fromkeys(
-            str(domain).strip().lower() for domain in value if str(domain).strip()
+            domain.strip().lower() for domain in value if domain.strip()
         ))
 
     known["domestic_domains"] = domain_list("domestic_domains", DEFAULT_DOMESTIC_DOMAINS)
     known["domestic_probe_domains"] = domain_list("domestic_probe_domains", DOMESTIC_HEALTH_DOMAINS)
     known["applied_domestic_domains"] = domain_list("applied_domestic_domains")
     known["domestic_domain_exclusions"] = domain_list("domestic_domain_exclusions")
-    known["codex_domains"] = tuple(known.get("codex_domains", DEFAULT_CODEX_DOMAINS))
     known["codex_domains"] = domain_list("codex_domains", DEFAULT_CODEX_DOMAINS)
     known["claude_domains"] = domain_list("claude_domains", DEFAULT_CLAUDE_DOMAINS)
     known["muse_domains"] = domain_list("muse_domains", DEFAULT_MUSE_DOMAINS)
@@ -267,26 +414,34 @@ def load_settings(raw):
         known["domestic_domain_exclusions"] = tuple(
             domain for domain in DEFAULT_DOMESTIC_DOMAINS if domain not in known["domestic_domains"]
         )
-    known["domestic_defaults_version"] = DOMESTIC_DEFAULTS_VERSION
+    known["domestic_defaults_version"] = max(version, DOMESTIC_DEFAULTS_VERSION)
     bindings = dict(DEFAULT_ROUTE_BINDINGS)
     bindings.update(known.get("route_bindings") or {})
     for slot, target in tuple(bindings.items()):
-        if target == "GLOBAL":
+        if target == "GLOBAL" and slot in DEFAULT_ROUTE_BINDINGS:
             bindings[slot] = DEFAULT_ROUTE_BINDINGS.get(slot, target)
     known["route_bindings"] = bindings
-    policies = known.get("group_policies")
-    if not isinstance(policies, dict):
-        policies = {}
-    else:
-        policies = {
-            str(group): normalize_group_policy(policy, {**known, "group": group})
-            for group, policy in policies.items()
-            if isinstance(group, str) and group and isinstance(policy, dict)
-        }
+    policies = {}
+    for group, policy in known.get("group_policies", {}).items():
+        if not isinstance(group, str) or not group or not isinstance(policy, dict):
+            raise ValueError("策略组托管项需为具名 JSON 对象")
+        for key in ("monitor_enabled", "auto_switch_enabled"):
+            if key in policy and type(policy[key]) is not bool:
+                raise ValueError("监控和自动执行开关需为布尔值")
+        policies[group] = normalize_group_policy(policy, {
+            **known, "group": group,
+            "regions": known["regions"] if group == known.get("group") else (),
+        })
     legacy_group = str(known.get("group", "")).strip()
     if legacy_group and legacy_group not in policies:
         policies[legacy_group] = normalize_group_policy({}, {**known, "group": legacy_group})
+    if legacy_group in policies:
+        policy = policies[legacy_group]
+        known["regions"] = tuple(policy["regions"])
+        known["group_modes"] = {**known.get("group_modes", {}), legacy_group: policy["mode"]}
+        known["group_regions"] = {**known.get("group_regions", {}), legacy_group: list(policy["regions"])}
     known["group_policies"] = policies
+    known["route_cooldowns"] = normalize_cooldowns(known.get("route_cooldowns", {}))
     return validated(Settings(**known))
 
 
@@ -294,7 +449,7 @@ def normalize_group_policy(raw, inherited=None):
     """Normalize one independently managed group without sharing nested state."""
     inherited = inherited or {}
     raw = raw if isinstance(raw, dict) else {}
-    group = str(raw.get("group") or inherited.get("group") or "").strip()
+    group = str(inherited.get("group") or raw.get("group") or "").strip()
     old_modes = inherited.get("group_modes") or {}
     old_regions = inherited.get("group_regions") or {}
     regions = raw.get("regions", old_regions.get(group, inherited.get("regions", ())))
@@ -313,13 +468,16 @@ def normalize_group_policy(raw, inherited=None):
         interval = min(86400, max(1, int(interval)))
         threshold = min(120000, max(1, int(threshold)))
         speed_delta = min(5000, max(0, int(speed_delta)))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         interval, threshold, speed_delta = 300 if reliability else 60, 1500, 80
     protected = group in PROTECTED_DEFAULT_GROUPS or group == bindings.get("other")
     monitor_enabled = bool(raw.get("monitor_enabled", group != bindings.get("muse") and not protected))
-    auto_default = not protected and not reliability
+    # An empty, merely browsed selector is not an instruction to automate it.
+    # Keep the historical fallback only for an existing unbound custom policy.
+    auto_default = bool(raw) and not protected and not reliability and group not in bindings.values()
     route_slot = next((slot for slot in RELIABILITY_ROUTES if bindings.get(slot) == group), "")
     return {
+        **raw,
         "monitor_enabled": monitor_enabled,
         "auto_switch_enabled": monitor_enabled and bool(raw.get("auto_switch_enabled", auto_default)),
         "pinned_node": str(raw.get("pinned_node") or ""),
@@ -338,7 +496,21 @@ def group_policy(settings, group):
     return normalize_group_policy(raw, {
         **settings.__dict__,
         "group": group,
+        "regions": settings.regions if group == settings.group else (),
     })
+
+
+def core_mode(runtime):
+    return str(runtime.get("mode") or "").strip().lower()
+
+
+def route_cooldown_remaining(settings, slot, now=None):
+    value = settings.route_cooldowns.get(slot, 0)
+    if (isinstance(value, bool) or type(value) not in (int, float)
+            or not math.isfinite(value)):
+        return 0.0
+    now = time.time() if now is None else now
+    return max(0.0, value - now)
 
 
 def settings_for_group(settings, group):
@@ -492,6 +664,19 @@ def default_controller_candidates():
     return items
 
 
+def local_controller_port(api):
+    """Only local endpoints may receive automatically discovered credentials."""
+    try:
+        parsed = urlsplit(api)
+        if (parsed.scheme in ("http", "https") and parsed.hostname in {"127.0.0.1", "::1", "localhost"}
+                and parsed.username is None and parsed.password is None
+                and parsed.path in ("", "/") and not parsed.query and not parsed.fragment):
+            return parsed.port or 0
+    except (TypeError, ValueError):
+        pass
+    return 0
+
+
 def discover_controller(candidates=None):
     items = default_controller_candidates() if candidates is None else candidates
     found_label = ""
@@ -509,10 +694,10 @@ def discover_controller(candidates=None):
                 api, secret = parse_yaml_controller(text)
         except (OSError, ValueError, TypeError):
             continue
-        if api:
+        if local_controller_port(api):
             return api, secret, label
     if found_label:
-        raise ValueError(f"已检测到 {found_label}，但尚未开启外部控制器；请先在 FlClash 设置中开启外部控制器")
+        raise ValueError(f"已检测到 {found_label}，但没有可用的本机控制器。请在 FlClash 核对监听地址和端口")
     raise FileNotFoundError("未在本机检测到 FlClash 配置文件，请先启动一次 FlClash，或手动填写控制器地址")
 
 
@@ -543,6 +728,7 @@ class GroupCheckResult(NamedTuple):
     values: dict
     switch: SwitchInfo | None
     error: str
+    retry_after: int = 0
 
 
 class UpdateInfo(NamedTuple):
@@ -553,6 +739,8 @@ class UpdateInfo(NamedTuple):
     download_url: str
     html_url: str
     is_installer: bool
+    digest: str = ""
+    size: int = 0
 
 
 def parse_version(tag):
@@ -590,7 +778,8 @@ def local_proxy_urls(candidates=None):
                         ports.append(int(match.group(1)))
         except (OSError, ValueError, TypeError):
             continue
-    return tuple(f"http://127.0.0.1:{port}" for port in dict.fromkeys([*ports, 7890, 17890, 17891]))
+    return tuple(f"http://127.0.0.1:{port}" for port in dict.fromkeys(ports)
+                 if port not in {17890, 17891, 17892, 17893})
 
 
 def read_windows_proxy_state():
@@ -610,17 +799,25 @@ def read_windows_proxy_state():
         return {"enabled": None, "server": ""}
 
 
-def _github_get(url, *, headers=None, timeout=10, stream=False):
+def _github_get(url, *, headers=None, timeout=10, stream=False, allow_redirects=True):
     req_headers = {"User-Agent": f"FlClashMonitor/{APP_VERSION}", **(headers or {})}
     last_err = None
-    plans = [(True, None), *((False, proxy) for proxy in local_proxy_urls()), (False, None)]
-    for use_environment, proxy in plans:
+    # Honor the chosen HTTPS proxy. Falling through to a dedicated AI port or
+    # an unproxied request on failure would bypass the user's routing choice.
+    system = requests.utils.get_environ_proxies(url)
+    selected = requests.utils.select_proxy(url, system)
+    if selected:
+        plans = [selected]
+    else:
+        plans = list(local_proxy_urls()) or [None]
+    for proxy in plans:
         proxies = {"http": proxy, "https": proxy} if proxy else None
         with requests.Session() as session:
-            session.trust_env = use_environment
+            session.trust_env = False
             try:
                 return session.get(url, headers=req_headers, proxies=proxies,
-                                   timeout=timeout, stream=stream)
+                                   timeout=timeout, stream=stream,
+                                   allow_redirects=allow_redirects)
             except (requests.ConnectionError, requests.Timeout) as exc:
                 last_err = exc
     raise last_err
@@ -659,15 +856,16 @@ def _check_github_web_fallback(repo, current_version, timeout):
         notes="",
         asset_name=asset_name,
         download_url=download_url,
-        html_url=resp.url,
+        html_url=releases_page(repo),
         is_installer=is_installer,
     )
 
 
-def check_github_update(repo=DEFAULT_UPDATE_REPO, current_version=APP_VERSION, timeout=10):
+def check_github_update(repo=DEFAULT_UPDATE_REPO, current_version=APP_VERSION, timeout=10, *, prefer_installer=None):
     repo = (repo or "").strip()
     if not repo:
         raise ValueError("未配置 GitHub 仓库地址")
+    releases_page(repo)
     url = f"https://api.github.com/repos/{repo}/releases/latest"
     try:
         resp = _github_get(url, headers={"Accept": "application/vnd.github+json"}, timeout=timeout)
@@ -676,7 +874,7 @@ def check_github_update(repo=DEFAULT_UPDATE_REPO, current_version=APP_VERSION, t
             return _check_github_web_fallback(repo, current_version, timeout)
         except (requests.ConnectionError, requests.Timeout):
             raise ValueError(
-                "系统代理、本机 FlClash 代理和直连均无法访问 GitHub。"
+                "当前网络路径无法访问 GitHub。"
                 "请确认 FlClash 已联网，或使用新版安装包离线覆盖升级。"
             ) from None
     if resp.status_code == 404:
@@ -689,43 +887,70 @@ def check_github_update(repo=DEFAULT_UPDATE_REPO, current_version=APP_VERSION, t
     tag = str(data.get("tag_name") or "").strip()
     if not tag or not is_newer_version(tag, current_version):
         return None
-    assets = data.get("assets") or []
-    chosen = None
-    is_installer = False
-    for asset in assets:
+    candidates = {}
+    for asset in data.get("assets") or ():
+        if not isinstance(asset, dict):
+            continue
         name = str(asset.get("name") or "")
-        if name.lower().endswith(".exe") and "setup" in name.lower():
-            chosen, is_installer = asset, True
-            break
-    if chosen is None:
-        for asset in assets:
-            name = str(asset.get("name") or "")
-            if name.lower().endswith(".exe"):
-                chosen, is_installer = asset, False
-                break
+        try:
+            validate_release_asset(repo, tag, name, asset.get("browser_download_url"))
+            kind = release_kind(name, tag)
+        except ValueError:
+            continue
+        if kind not in candidates or (asset.get("digest") and not candidates[kind].get("digest")):
+            candidates[kind] = asset
+    if prefer_installer is None:
+        chosen = candidates.get("installer") or candidates.get("portable")
+    else:
+        chosen = candidates.get("installer" if prefer_installer else "portable")
+    is_installer = bool(chosen and chosen is candidates.get("installer"))
     return UpdateInfo(
         version=tag.lstrip("vV"),
         tag=tag,
         notes=str(data.get("body") or "").strip(),
         asset_name=str(chosen.get("name") or "") if chosen else "",
         download_url=str(chosen.get("browser_download_url") or "") if chosen else "",
-        html_url=str(data.get("html_url") or f"https://github.com/{repo}/releases"),
+        html_url=releases_page(repo),
         is_installer=is_installer,
+        digest=str(chosen.get("digest") or "") if chosen else "",
+        size=int(chosen.get("size") or 0) if chosen else 0,
     )
 
 
-def download_update(url, dest, progress=None, cancel=None, timeout=20):
+def download_update(url, dest, progress=None, cancel=None, timeout=20, expected_digest="",
+                    expected_size=0):
+    if not expected_digest:
+        raise ValueError("缺少 SHA256 校验值，已停止下载。")
+    normalize_digest(expected_digest)
+    if type(expected_size) is not int or not 0 <= expected_size <= MAX_UPDATE_BYTES:
+        raise ValueError("更新文件大小超出允许范围。")
+    current_url = validate_download_url(url)
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_suffix(dest.suffix + ".part")
-    try:
-        resp = _github_get(url, timeout=timeout, stream=True)
-    except (requests.ConnectionError, requests.Timeout):
-        raise ValueError("无法连接 GitHub 下载服务器，可使用新版安装包离线覆盖升级。") from None
+    resp = None
+    for _ in range(6):
+        try:
+            resp = _github_get(current_url, timeout=timeout, stream=True, allow_redirects=False)
+        except (requests.ConnectionError, requests.Timeout):
+            raise ValueError("无法连接 GitHub 下载服务器，可使用新版安装包离线覆盖升级。") from None
+        if resp.status_code in (301, 302, 303, 307, 308):
+            location = resp.headers.get("Location") or ""
+            resp.close()
+            resp = None
+            current_url = validate_download_url(urljoin(current_url, location))
+            continue
+        break
+    else:
+        raise ValueError("更新重定向次数过多，已停止下载。")
     try:
         if not 200 <= resp.status_code < 300:
             raise ValueError(f"下载失败：HTTP {resp.status_code}")
         total = int(resp.headers.get("Content-Length") or 0)
+        if total < 0 or total > MAX_UPDATE_BYTES:
+            raise ValueError("更新文件大小超出允许范围。")
+        if expected_size and total and expected_size != total:
+            raise ValueError("下载长度与发布资产不一致，已停止下载。")
         done = 0
         with part.open("wb") as fh:
             for chunk in resp.iter_content(chunk_size=65536):
@@ -733,10 +958,17 @@ def download_update(url, dest, progress=None, cancel=None, timeout=20):
                     raise InterruptedError("已取消下载")
                 if not chunk:
                     continue
-                fh.write(chunk)
                 done += len(chunk)
+                if done > (expected_size or MAX_UPDATE_BYTES):
+                    raise ValueError("更新文件大小超出允许范围，已停止下载。")
+                fh.write(chunk)
                 if progress:
                     progress(done, total)
+        if not done or (total and done != total):
+            raise ValueError("下载未完成，已停止安装。")
+        verify_file_digest(part, expected_digest)
+        if expected_size and done != expected_size:
+            raise ValueError("更新文件大小与发布资产不一致，已停止安装。")
         os.replace(part, dest)
         return dest
     except Exception:
@@ -746,7 +978,8 @@ def download_update(url, dest, progress=None, cancel=None, timeout=20):
             pass
         raise
     finally:
-        resp.close()
+        if resp is not None:
+            resp.close()
 
 
 # 匹配英文代码时允许紧邻数字、中文及分隔符。
@@ -797,6 +1030,36 @@ class ServiceProbe(NamedTuple):
     delay: int
     headers: dict
     body: dict
+    source: str = "service"
+
+
+def retry_after_seconds(headers):
+    values = {str(k).lower(): v for k, v in (headers or {}).items()}
+    for name in ("retry-after-ms", "retry-after"):
+        if name not in values:
+            continue
+        value = values[name]
+        try:
+            try:
+                seconds = float(value) / (1000 if name.endswith("-ms") else 1)
+            except ValueError:
+                if name.endswith("-ms"):
+                    continue
+                dt = parsedate_to_datetime(value)
+                seconds = (dt - datetime.now(dt.tzinfo)).total_seconds()
+            if math.isfinite(seconds):
+                return min(86400, max(1, math.ceil(seconds)))
+        except (TypeError, ValueError, OverflowError):
+            continue
+    return 0
+
+
+class ProbeUnavailable(ValueError):
+    """An inconclusive controller request must never trigger node failover."""
+    def __init__(self, message, retry_after=0):
+        super().__init__(message)
+        self.retry_after = retry_after
+        self.partial_results = {}
 
 
 class Controller:
@@ -818,17 +1081,32 @@ class Controller:
         return response
 
     def proxies(self):
-        return self.request("GET", "/proxies", timeout=5).json()["proxies"]
+        data = self.request("GET", "/proxies", timeout=5).json()["proxies"]
+        if not isinstance(data, dict) or any(
+            not isinstance(item, dict) or not isinstance(item.get("type"), str)
+            or "now" in item and not isinstance(item["now"], str)
+            or "all" in item and (not isinstance(item["all"], list)
+                                  or any(not isinstance(node, str) for node in item["all"]))
+            for item in data.values()
+        ):
+            raise ValueError("控制器返回的策略组格式无效")
+        return data
 
     def configs(self):
         data = self.request("GET", "/configs", timeout=5).json()
         if not isinstance(data, dict):
             raise ValueError("控制器返回的运行配置格式无效")
+        if "mode" in data:
+            data["mode"] = core_mode(data)
         return data
 
     def rules(self):
         rules = self.request("GET", "/rules", timeout=3).json()["rules"]
-        if not isinstance(rules, list):
+        if not isinstance(rules, list) or any(
+            not isinstance(rule, dict) or not isinstance(rule.get("type"), str)
+            or not isinstance(rule.get("payload", ""), str) or not isinstance(rule.get("proxy", ""), str)
+            or not isinstance(rule.get("extra") or {}, dict) for rule in rules
+        ):
             raise ValueError("控制器返回的分流规则格式无效")
         return rules
 
@@ -837,7 +1115,8 @@ class Controller:
         try:
             rules = self.rules()
             return next((rule.get("proxy", "") for rule in rules
-                         if rule.get("type", "").lower() == "match"), "")
+                         if rule.get("type", "").lower() == "match"
+                         and not (rule.get("extra") or {}).get("disabled")), "")
         except (requests.RequestException, AttributeError, KeyError, TypeError, ValueError):
             return ""
 
@@ -851,7 +1130,7 @@ class Controller:
         if mode not in CORE_MODES:
             raise ValueError("FlClash 出站模式仅支持 rule、global 或 direct")
         data = self.patch_configs({"mode": mode})
-        if data.get("mode") != mode:
+        if core_mode(data) != mode:
             raise ValueError("FlClash 出站模式回读与目标不符")
         return data
 
@@ -866,6 +1145,8 @@ class Controller:
 
     def delay(self, name, *, url=None, timeout_ms=None, expected=None):
         result = self.delay_result(name, url=url, timeout_ms=timeout_ms, expected=expected)
+        if result.status == "skipped":
+            raise ProbeUnavailable("控制器测速未完成，本轮不切换节点", 15)
         return result.delay if result.status == "success" else None
 
     def delay_result(self, name, *, url=None, timeout_ms=None, expected=None):
@@ -876,17 +1157,24 @@ class Controller:
         try:
             response = self.request("GET", "/proxies/" + quote(name, safe="") + "/delay",
                                     params=params,
-                                    timeout=(3, timeout / 1000 + 1))
+                                    timeout=(3, timeout / 1000 + 1), allow_error=True)
+            if response.status_code in (503, 504):
+                return ProbeResult("timeout" if response.status_code == 504 else "failed",
+                                   None, "node", params["url"])
+            if response.status_code in (401, 403, 429):
+                retry = (retry_after_seconds(response.headers) or 60) if response.status_code == 429 else 60
+                raise ProbeUnavailable(f"控制器测速返回 HTTP {response.status_code}，暂停测速，不切换节点", retry)
+            if response.status_code != 200:
+                return ProbeResult("skipped", None, "node", params["url"])
             value = response.json()["delay"]
             if type(value) is int and value > 0:
                 return ProbeResult("success", value, "node", params["url"])
-            return ProbeResult("failed", None, "node", params["url"])
-        except requests.Timeout:
-            return ProbeResult("timeout", None, "node", params["url"])
-        except requests.RequestException:
+            status = "failed" if type(value) is int and value == 0 else "skipped"
+            return ProbeResult(status, None, "node", params["url"])
+        except ProbeUnavailable:
+            raise
+        except (requests.RequestException, ValueError, KeyError, TypeError):
             return ProbeResult("skipped", None, "node", params["url"])
-        except (ValueError, KeyError, TypeError):
-            return ProbeResult("failed", None, "node", params["url"])
 
     def group_delay(self, group, *, url=None, timeout_ms=15000, expected=None):
         params = {"timeout": timeout_ms, "url": url or self.s.url}
@@ -894,8 +1182,13 @@ class Controller:
             params["expected"] = expected
         response = self.request(
             "GET", "/group/" + quote(group, safe="") + "/delay",
-            params=params, timeout=(3, timeout_ms / 1000 + 1),
+            params=params, timeout=(3, timeout_ms / 1000 + 1), allow_error=True,
         )
+        if response.status_code in (401, 403, 429):
+            raise ProbeUnavailable(f"控制器返回 HTTP {response.status_code}，已停止本轮批量测速。",
+                                   retry_after_seconds(response.headers) or 60)
+        if response.status_code != 200:
+            raise ValueError("控制器未返回有效的整组延迟")
         value = response.json()
         if not isinstance(value, dict):
             raise ValueError("invalid group delay response")
@@ -906,18 +1199,19 @@ class Controller:
                      json={"name": name}, timeout=5)
 
     def service_probe(self, endpoint, url, timeout_ms=4000, expected="200-499"):
-        started = time.monotonic()
+        # The controller returns {"delay": ...}, never the upstream HTTP response.
         response = self.request(
             "GET", "/proxies/" + quote(endpoint, safe="") + "/delay",
             params={"url": url, "timeout": timeout_ms, "expected": expected},
             timeout=(3, timeout_ms / 1000 + 1), allow_error=True,
         )
-        elapsed = max(1, round((time.monotonic() - started) * 1000))
         try:
             body = response.json()
         except ValueError:
             body = {}
-        return ServiceProbe(response.status_code, elapsed, dict(response.headers), body)
+        delay = body.get("delay") if isinstance(body, dict) else None
+        delay = delay if type(delay) is int and delay > 0 else 0
+        return ServiceProbe(response.status_code, delay, dict(response.headers), {}, "controller")
 
 
 class ProbeCoordinator:
@@ -929,13 +1223,14 @@ class ProbeCoordinator:
         self.cache = {}
         self.inflight = {}
 
-    def delay(self, api, name):
+    def delay(self, api, name, *, fresh=False):
         key = (api.s.api, api.s.secret, api.s.url, api.s.threshold, name)
         now = time.monotonic()
         with self.lock:
             cached = self.cache.get(key)
-            if cached and now - cached[0] <= self.ttl:
+            if not fresh and cached and now - cached[0] <= self.ttl:
                 return cached[1]
+            self.cache.pop(key, None)
             pending = self.inflight.get(key)
             if pending is not None:
                 owner = False
@@ -945,6 +1240,10 @@ class ProbeCoordinator:
         if not owner:
             event = pending["event"]
             event.wait()
+            if "error" in pending:
+                raise pending["error"]
+            if pending["value"] is None:
+                return api.delay(name)
             return pending["value"]
         try:
             value = api.delay(name)
@@ -952,6 +1251,9 @@ class ProbeCoordinator:
                 if value is not None:
                     self.cache[key] = (time.monotonic(), value)
             return value
+        except Exception as exc:
+            pending["error"] = exc
+            raise
         finally:
             with self.lock:
                 pending["value"] = locals().get("value")
@@ -963,7 +1265,8 @@ def members(proxies, group):
     return [n for n in proxies.get(group, {}).get("all", [])
             if n in proxies and "all" not in proxies[n]
             and proxies[n].get("type", "").lower() not in
-            {"direct", "reject", "rejectdrop", "pass", "compatible", "dns"}]
+            {"direct", "reject", "rejectdrop", "reject-drop", "pass", "compatible", "dns",
+             "rematch", "selector", "relay", *AUTO_GROUP_TYPES}]
 
 
 def effective_group_chain(proxies, group, max_depth=5):
@@ -981,6 +1284,14 @@ def effective_group_chain(proxies, group, max_depth=5):
 MODES = ("阈值切换", "稳住 IP", "速度优先")
 
 
+def initial_regions(proxies, group, mode):
+    available = sorted({region(node) for node in members(proxies, group)})
+    if mode == "稳住 IP":
+        current = region(proxies.get(group, {}).get("now", ""))
+        return (current,) if current in available and current != "其他" else ()
+    return tuple(available)
+
+
 def active_mode(settings):
     return settings.group_modes.get(settings.group, MODES[0])
 
@@ -994,12 +1305,21 @@ def candidate_regions(settings, current):
     return settings.regions
 
 
-def check(api, proxies, valid, progress, probe_all: bool = True, delay=None, *, allow_switch=True):
+def check(api, proxies, valid, progress, probe_all: bool = True, delay=None, *, allow_switch=True,
+          remeasure=None, before_switch=None, write_lock=None):
     s = api.s
     current = proxies[s.group]["now"]
     mode = active_mode(s)
     regions = candidate_regions(s, current)
     pool = [n for n in members(proxies, s.group) if region(n) in regions]
+    reliability = s.group in (s.route_bindings.get("claude"), s.route_bindings.get("muse"))
+    if not valid():
+        return CheckResult(current, {}, None)
+    if not current or current not in proxies:
+        raise ProbeUnavailable("当前节点尚未加载，请刷新策略组")
+    dedicated = any(s.route_bindings.get(key) == s.group for key in ("google", "codex", *RELIABILITY_ROUTES))
+    if dedicated and current not in members(proxies, s.group):
+        raise ProbeUnavailable("当前出口不是独立代理节点，已跳过探测。请先选择组内节点。")
     probe_delay = delay or api.delay
     values = {current: probe_delay(current)}
 
@@ -1012,14 +1332,27 @@ def check(api, proxies, valid, progress, probe_all: bool = True, delay=None, *, 
 
     if not healthy(current) and valid():
         progress("当前节点复测中")
-        values[current] = probe_delay(current)
+        values[current] = (remeasure or probe_delay)(current)
+        if healthy(current) and current in pool and not probe_all and mode != "速度优先":
+            return CheckResult(current, values, None)
+
+    if reliability and (s.paused or not allow_switch):
+        return CheckResult(current, values, None)
+
+    stop = threading.Event()
 
     def probe(node):
-        return probe_delay(node) if valid() else None
+        if stop.is_set() or not valid():
+            return None
+        try:
+            return probe_delay(node)
+        except ProbeUnavailable:
+            stop.set()
+            raise
 
     others = [n for n in pool if n != current]
     with ThreadPoolExecutor(max_workers=10) as executor:
-        values.update(zip(others, executor.map(probe, others)))
+        values.update(zip(others, executor.map(probe, others), strict=True))
     choices = sorted((n for n in pool if healthy(n)), key=lambda n: (values[n], n != current))
     if not choices or choices[0] == current or s.paused or not allow_switch or not valid():
         return CheckResult(current, values, None)
@@ -1036,28 +1369,36 @@ def check(api, proxies, valid, progress, probe_all: bool = True, delay=None, *, 
     else:
         return CheckResult(current, values, None)
 
-    live = api.proxies()
-    live_group = live.get(s.group, {})
-    actual = live_group.get("now", "")
-    if (live_group.get("type", "").lower() != "selector" or actual != current
-            or target not in members(live, s.group) or not valid()):
-        return CheckResult(actual, values, None)
-    progress("正在切换")
-    if not valid():
-        return CheckResult(current, values, None)
-    api.switch(target)
-    try:
-        actual = api.proxies()[s.group]["now"]
-    except (requests.RequestException, ValueError, KeyError, TypeError):
-        raise SwitchVerificationError("切换请求已提交，等待控制器回读", current, values) from None
-    if actual != target:
-        raise SwitchVerificationError("切换后策略组回读与目标不符", actual, values)
+    with write_lock or nullcontext():
+        if not valid():
+            return CheckResult(current, values, None)
+        if before_switch is not None:
+            before_switch(api)
+        if not valid():
+            return CheckResult(current, values, None)
+        live = api.proxies()
+        live_group = live.get(s.group, {})
+        actual = live_group.get("now", "")
+        if (live_group.get("type", "").lower() != "selector" or actual != current
+                or target not in members(live, s.group) or not valid()):
+            return CheckResult(actual, values, None)
+        if any(node_fingerprint(live.get(n, {})) != node_fingerprint(proxies.get(n, {}))
+               for n in (current, target)):
+            raise ProbeUnavailable("订阅节点发生变化，本轮结果已丢弃，未切换节点。")
+        progress("正在切换")
+        if not valid():
+            return CheckResult(current, values, None)
+        api.switch(target)
+    latest, confirmed = confirm_manual_selection(api, s.group, target, live)
+    if not confirmed:
+        actual = latest.get(s.group, {}).get("now", "")
+        raise SwitchVerificationError("切换请求已提交，暂未确认目标节点", actual or current, values)
     info = SwitchInfo(current, target, values[current], values[target], f"{mode} · {reason}")
     return CheckResult(target, values, info)
 
 
 def check_groups(settings, groups, proxies, valid, progress, probe_all=True,
-                 coordinator=None, max_workers=4, *, allow_switch=True):
+                 coordinator=None, max_workers=4, *, allow_switch=True, before_switch=None, write_lock=None):
     """Probe and switch independently managed groups without sharing failures."""
     coordinator = coordinator or ProbeCoordinator()
     unique = tuple(dict.fromkeys(group for group in groups if group in proxies))
@@ -1074,14 +1415,20 @@ def check_groups(settings, groups, proxies, valid, progress, probe_all=True,
                 api, proxies, valid,
                 lambda message, g=group: progress(f"{g} · {message}"),
                 probe_all=probe_all,
-                delay=lambda node, api=api: coordinator.delay(api, node),
-                allow_switch=allow_switch,
+                delay=lambda node, api=api: coordinator.delay(
+                    api, node, fresh=node == item.get("now") and api.s.interval <= coordinator.ttl),
+                remeasure=lambda node, api=api: coordinator.delay(api, node, fresh=True),
+                allow_switch=allow_switch, before_switch=before_switch, write_lock=write_lock,
             )
             return GroupCheckResult(group, result.current, result.values, result.switch, "")
         except SwitchVerificationError as exc:
             return GroupCheckResult(group, exc.current, exc.values, None, str(exc))
+        except ProbeUnavailable as exc:
+            return GroupCheckResult(group, proxies[group].get("now", ""), {}, None,
+                                    str(exc), exc.retry_after)
         except Exception as exc:
-            return GroupCheckResult(group, "", {}, None, str(exc))
+            error = str(exc).replace(settings.secret, "•••") if settings.secret else str(exc)
+            return GroupCheckResult(group, "", {}, None, error)
 
     if not unique:
         return {}
@@ -1123,9 +1470,9 @@ def confirm_manual_selection(api, group, target, previous, retry_wait=time.sleep
             latest = api.proxies()
         except (requests.RequestException, OSError, ValueError, KeyError, TypeError):
             continue
-        if latest.get(group, {}).get("now") == target:
+        if isinstance(latest, dict) and latest.get(group, {}).get("now") == target:
             return latest, True
-    return latest, False
+    return latest if isinstance(latest, dict) else previous, False
 
 
 def reconcile_group_measurements(proxies, previous, updates):
@@ -1151,7 +1498,10 @@ def probe_domains(api, domains, timeout_ms=4000):
         return {}
 
     def probe(domain):
-        delay = api.delay("DIRECT", url=f"https://{domain}/", timeout_ms=timeout_ms, expected="200-499")
+        try:
+            delay = api.delay("DIRECT", url=f"https://{domain}/", timeout_ms=timeout_ms, expected="200-499")
+        except (requests.RequestException, OSError, ValueError, TypeError):
+            return domain, False, "控制器暂时无法测速"
         return domain, delay is not None, f"{delay} ms" if delay is not None else "未获得预期响应"
 
     with ThreadPoolExecutor(max_workers=min(4, len(unique))) as executor:
@@ -1159,31 +1509,23 @@ def probe_domains(api, domains, timeout_ms=4000):
 
 
 def quality_grade(score):
-    if score >= 85:
-        return "A", "优秀"
-    if score >= 70:
-        return "B", "良好"
-    if score >= 55:
-        return "C", "一般"
-    return "D", "较差"
+    """Deprecated compatibility wrapper; use quality.grade_for_score."""
+    return grade_for_score(score)
 
 
 def quality_score(samples, threshold):
-    """Score recent probe rounds without treating a single RTT as node quality."""
-    values = list(samples)
-    count = len(values)
-    if count < 3:
-        return {"score": None, "grade": "—", "label": "样本不足", "count": count}
-    successful = [value for value in values if type(value) is int and value > 0]
-    success_ratio = len(successful) / count
-    if successful:
-        mean = sum(successful) / len(successful)
-        latency_ratio = max(0.0, min(1.0, 1 - mean / (max(1, threshold) * 2)))
-        stability_ratio = 0.5 if len(successful) < 5 else (
-            max(0.0, min(1.0, 1 - pstdev(successful) / mean)) if mean > 0 else 0.0
-        )
-    else:
-        latency_ratio = stability_ratio = 0.0
-    score = round(55 * success_ratio + 30 * latency_ratio + 15 * stability_ratio)
-    grade, label = quality_grade(score)
-    return {"score": score, "grade": grade, "label": label, "count": count}
+    """Deprecated adapter to the robust quality.py score.
+
+    Kept for one release so older imports do not break. The scoring basis is
+    now median/MAD with confidence gates, not the former mean/pstdev formula.
+    """
+    converted = []
+    for value in samples:
+        ok = type(value) is int and value > 0
+        converted.append({
+            "status": "success" if ok else "failed",
+            "delay": value if ok else None,
+            "time": 0,
+        })
+    result = robust_quality_score(converted, threshold)
+    return {key: result[key] for key in ("score", "grade", "label", "count")}

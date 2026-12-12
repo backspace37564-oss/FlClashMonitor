@@ -3,6 +3,7 @@
 from contextlib import closing, contextmanager
 from pathlib import Path
 import csv
+import hashlib
 import ctypes
 from ctypes import wintypes
 import json
@@ -18,19 +19,26 @@ import time
 import requests
 import yaml
 
-from monitor import Controller, Settings, members, parse_yaml_controller
+from monitor import Controller, Settings, local_controller_port, members, parse_yaml_controller
 
 
 SCRIPT_NAME = "FlClash双出站覆写脚本.js"
 LABEL = "FlClash 节点监控 · 六路分流"
 LEGACY_LABELS = ("FlClash 节点监控 · 双出站", "FlClash 节点监控 · 三路分流", "FlClash 节点监控 · 五路分流")
 MARKER = "// FlClashMonitor profile override "
+CONTENT_HASH = "// FlClashMonitor sha256 "
 ROUTES = (
     ("antigravity", "Antigravity 出站", 17890),
     ("codex", "Codex 出站", 17891),
     ("claude", "Claude 出站", 17892),
     ("muse", "Muse 出站", 17893),
 )
+LISTENER_SLOT = {
+    "antigravity": "google",
+    "codex": "codex",
+    "claude": "claude",
+    "muse": "muse",
+}
 CONTROLLER = "127.0.0.1:9090"
 SCHEMA_VERSIONS = (23, 26)
 
@@ -87,8 +95,16 @@ def read_preferences(root):
     prefs = json.loads((root / "shared_preferences.json").read_text(encoding="utf-8-sig"))
     config = json.loads(prefs["flutter.config"])
     patch = config["patchClashConfig"]
-    if not isinstance(patch, dict) or patch.get("external-controller", "") not in ("", CONTROLLER):
+    if not isinstance(patch, dict):
         raise SetupError("FlClash 的控制器设置格式与当前支持的版本不一致，请使用手动复制入口。")
+    address = patch.get("external-controller", "") or CONTROLLER
+    port = local_controller_port("http://" + str(address))
+    if not port or not re.fullmatch(r"(?:127\.0\.0\.1|localhost|\[::1\]):[0-9]+", str(address)):
+        raise SetupError("自动配置仅支持本机控制器，请核对 FlClash 的监听地址。")
+    if port in {route[2] for route in ROUTES}:
+        raise SetupError("控制器与专用监听端口冲突，请先调整控制器端口。")
+    if not isinstance(patch.get("secret", ""), str):
+        raise SetupError("控制器凭据格式异常，已停止自动配置。")
     return prefs, config, patch
 
 
@@ -121,19 +137,45 @@ def open_profile(db, config):
     return profile, row[1], row[2], schema
 
 
-def check_current_profile(root):
+def check_current_profile(root, *, restore=False, managed_only=False):
+    """Catch recoverable setup errors while FlClash is still running."""
     _, config, _ = read_preferences(root)
     db_path = root / "database.sqlite"
     with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as db:
-        open_profile(db, config)
+        state = open_profile(db, config)
+        inspect_profile(db, root, state, restore=restore, managed_only=managed_only)
+        return state
 
 
-def previous_override(db, root, profile, script_id):
+def inspect_profile(db, root, state, *, restore, managed_only=False):
+    """The same checks run before shutdown and again inside the write transaction."""
+    profile, mode, script_id, schema = state
+    effective = script_id if mode == "script" or schema == 26 else None
+    baseline, previous = previous_override(db, root, profile, effective, check_content=not restore)
+    if managed_only and baseline is None:
+        raise SetupError("当前订阅没有可确认的托管覆写，本次未修改。请核对订阅，首次配置请手动选择「应用六路分流」。")
+    if restore and baseline is None:
+        raise SetupError("当前订阅没有本程序创建的覆写。")
+    if baseline is not None:
+        original = baseline[1] if baseline[0] == "script" or schema == 26 else None
+        nested, previous = previous_override(db, root, profile, original)
+        if nested is not None:
+            raise SetupError("原始覆写包含重复托管记录，已停止修改。")
+        if not restore and db.execute("SELECT 1 FROM profiles WHERE script_id=? AND id<>?",
+                                      (script_id, profile)).fetchone():
+            raise SetupError("此覆写被多个订阅共用，已停止修改，避免影响其他订阅。")
+    raw_profile = root / "profiles" / f"{profile}.yaml"
+    if not restore and (not raw_profile.is_file() or not raw_profile.stat().st_size):
+        raise SetupError("当前订阅还没有配置内容，请先在 FlClash 更新订阅。")
+    return baseline, previous
+
+
+def previous_override(db, root, profile, script_id, *, check_content=False):
     if script_id is None:
         return None, ""
     row = db.execute("SELECT label FROM scripts WHERE id=?", (script_id,)).fetchone()
     if not row:
-        return None, ""
+        raise SetupError("原订阅关联的覆写脚本记录缺失，请检查 FlClash 覆写设置。")
     source = (root / "scripts" / f"{script_id}.js").read_text(encoding="utf-8-sig")
     header = source.split("\n", 1)[0]
     if row[0] in (LABEL, *LEGACY_LABELS) and header.startswith(MARKER):
@@ -142,23 +184,43 @@ def previous_override(db, root, profile, script_id):
                 saved[1] not in ("standard", "script") or
                 (saved[2] is not None and type(saved[2]) is not int)):
             raise SetupError("现有分流覆写属于另一个订阅或还原记录已损坏，请先在 FlClash 检查覆写设置。")
+        if saved[2] == script_id:
+            raise SetupError("覆写还原记录指向自身，已停止修改。")
+        if check_content:
+            check_managed_copy(source)
         return tuple(saved[1:]), ""
+    if header.startswith(MARKER) or row[0] in (LABEL, *LEGACY_LABELS):
+        raise SetupError("现有覆写的归属或还原记录不完整，已停止修改。")
     return None, source
 
 
 def merged_script(profile, mode, script_id, previous, script):
     header = MARKER + json.dumps([profile, mode, script_id]) + "\n"
-    if not previous:
-        return header + script
-    return (
-        header + "const monitorAddRoutes = (() => {\n" + script + "\nreturn main;\n})();\n"
+    body = script if not previous else (
+        "const monitorAddRoutes = (() => {\n" + script + "\nreturn main;\n})();\n"
         "const monitorPrevious = (() => {\n" + previous + "\nreturn main;\n})();\n"
         "function main(config) {\n"
-        "  const result = monitorPrevious(JSON.parse(JSON.stringify(config)));\n"
-        "  const apply = (output) => monitorAddRoutes(output == null ? config : output);\n"
+        "  const input = JSON.parse(JSON.stringify(config));\n"
+        "  const result = monitorPrevious(input);\n"
+        "  const apply = (output) => monitorAddRoutes(output == null ? input : output);\n"
         '  return result && typeof result.then === "function" ? result.then(apply) : apply(result);\n'
         "}\n"
     )
+    checksum = hashlib.sha256((header + body).encode("utf-8")).hexdigest()
+    return header + CONTENT_HASH + checksum + "\n" + body
+
+
+def managed_copy_unchanged(source):
+    header, _, payload = source.partition("\n")
+    checksum, _, body = payload.partition("\n")
+    expected = hashlib.sha256((header + "\n" + body).encode("utf-8")).hexdigest()
+    return header.startswith(MARKER) and checksum == CONTENT_HASH + expected
+
+
+def check_managed_copy(source):
+    # Old installations have a marker but no hash. Keep their migration path.
+    if source.partition("\n")[2].startswith(CONTENT_HASH) and not managed_copy_unchanged(source):
+        raise SetupError("监控器生成的脚本已在外部修改。请先备份改动并还原订阅，避免覆盖手动修改。")
 
 
 def inject_legacy_managed_rules(script, source):
@@ -166,41 +228,59 @@ def inject_legacy_managed_rules(script, source):
     if not source:
         return script, True
 
+    malformed = False
+
     def marker(name, default):
+        nonlocal malformed
         end_name = name.replace("_START", "") + "_END"
         match = re.search(rf"/\* {re.escape(name)} \*/(.*?)/\* {re.escape(end_name)} \*/",
                           source, flags=re.S)
         if not match:
+            malformed |= name in source or end_name in source
+            return default
+        if source.count(f"/* {name} */") != 1 or source.count(f"/* {end_name} */") != 1:
+            malformed = True
             return default
         try:
             return json.loads(match.group(1))
         except (TypeError, ValueError):
+            malformed = True
             return default
 
     if "MONITOR_DOMESTIC_START" not in source:
         return script, False
     domestic = marker("MONITOR_DOMESTIC_START", [])
     codex = marker("MONITOR_CODEX_START", [])
+    claude = marker("MONITOR_CLAUDE_START", [])
+    muse = marker("MONITOR_MUSE_START", [])
     google = marker("MONITOR_GOOGLE_TARGET", "Antigravity 出站")
     codex_target = marker("MONITOR_CODEX_TARGET", "Codex 出站")
-    domestic = [domain for domain in domestic if isinstance(domain, str)]
-    codex = [domain for domain in codex if isinstance(domain, str)]
+    claude_target = marker("MONITOR_CLAUDE_TARGET", "Claude 出站")
+    muse_target = marker("MONITOR_MUSE_TARGET", "Muse 出站")
+    if any(not isinstance(group, list) or not all(isinstance(v, str) for v in group)
+           for group in (domestic, codex, claude, muse)):
+        return script, False
+    if malformed or any(not isinstance(group, str) or not group or "," in group for group in
+                        (google, codex_target, claude_target, muse_target)):
+        return script, False
     rules = [
         *(f"DOMAIN-SUFFIX,{domain},DIRECT" for domain in domestic),
         f"GEOSITE,google,{google}",
         f"DOMAIN-KEYWORD,google,{google}",
         *(f"DOMAIN-SUFFIX,{domain},{codex_target}" for domain in codex),
+        *(f"DOMAIN-SUFFIX,{domain},{claude_target}" for domain in claude),
+        *(f"DOMAIN-SUFFIX,{domain},{muse_target}" for domain in muse),
         f"PROCESS-NAME,cc-switch.exe,{codex_target}",
         f"PROCESS-NAME,codex.exe,{codex_target}",
     ]
     encoded = json.dumps(rules, ensure_ascii=False)
-    updated = re.sub(
+    updated, count = re.subn(
         r"/\* MONITOR_LEGACY_RULES_START \*/.*?/\* MONITOR_LEGACY_RULES_END \*/",
         lambda _: "/* MONITOR_LEGACY_RULES_START */" + encoded + "/* MONITOR_LEGACY_RULES_END */",
         script,
         flags=re.S,
     )
-    return updated, True
+    return (updated, True) if count == 1 else (script, False)
 
 
 def port_listening(port):
@@ -282,35 +362,25 @@ def matching_flclash_pids(executable, pids_by_name=None, path_reader=_process_pa
 
 
 def stop_flclash(executable, cancel=None, progress=None):
-    """Close the verified FlClash process tree, escalating only if it stays running."""
+    """Only request a graceful close of the verified instance after confirmation."""
     pids = matching_flclash_pids(executable)
     if not pids:
         return False
+    if cancel is not None and cancel.is_set():
+        raise InterruptedError
     pid = pids[0]
     if progress:
-        progress("正在自动关闭 FlClash…")
+        progress("正在等待 FlClash 正常退出…")
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    subprocess.run(["taskkill", "/PID", str(pid), "/T"], capture_output=True,
+    subprocess.run(["taskkill", "/PID", str(pid)], capture_output=True,
                    text=True, encoding="mbcs", errors="replace", creationflags=flags)
-    deadline = time.monotonic() + 6
-    while _process_alive(pid) and time.monotonic() < deadline:
-        if cancel is not None and cancel.wait(0.2):
-            raise InterruptedError
-        if cancel is None:
-            time.sleep(0.2)
-    if _process_alive(pid):
-        if progress:
-            progress("FlClash 未正常退出，正在安全结束已确认的实例…")
-        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True,
-                       text=True, encoding="mbcs", errors="replace", creationflags=flags)
-        deadline = time.monotonic() + 5
-        while _process_alive(pid) and time.monotonic() < deadline:
-            if cancel is not None and cancel.wait(0.2):
-                raise InterruptedError
-            if cancel is None:
-                time.sleep(0.2)
-    if _process_alive(pid):
-        raise SetupError("无法结束 FlClash 实例，请确认程序权限后再试。")
+    # Once close has been requested, finish observing it even if the user
+    # cancels. The caller must know whether it needs to bring FlClash back.
+    deadline = time.monotonic() + 8
+    while _process_alive(pid):
+        if time.monotonic() >= deadline:
+            raise SetupError("FlClash 尚未正常退出，已停止应用，未强制结束进程。请退出托盘中的 FlClash 后重试。")
+        time.sleep(0.2)
     return True
 
 
@@ -321,7 +391,7 @@ def start_flclash(executable):
     subprocess.Popen([str(executable)], cwd=executable.parent, close_fds=True)
 
 
-def change_override(root, script, *, restore=False):
+def change_override(root, script, *, restore=False, expected_profile=None, managed_only=False):
     """Update only the current profile. Caller must hold FlClash's lock."""
     prefs, config, patch = read_preferences(root)
     prefs_path = root / "shared_preferences.json"
@@ -332,21 +402,29 @@ def change_override(root, script, *, restore=False):
     old_prefs = None
     with closing(sqlite3.connect(db_path.as_uri() + "?mode=rw", uri=True)) as db, db:
         db.execute("BEGIN IMMEDIATE")
-        profile, mode, script_id, schema = open_profile(db, config)
-        effective_script_id = script_id if mode == "script" or schema == 26 else None
-        baseline, previous = previous_override(db, root, profile, effective_script_id)
+        state = open_profile(db, config)
+        if expected_profile is not None and expected_profile != state:
+            raise SetupError("订阅或覆写关联已变化，本次未写入。请核对后重新操作。")
+        profile, mode, script_id, _ = state
+        baseline, previous = inspect_profile(db, root, state, restore=restore, managed_only=managed_only)
         if restore:
-            if baseline is None:
-                raise SetupError("当前订阅没有本程序创建的覆写。")
             db.execute("UPDATE profiles SET extend_type=?, script_id=? WHERE id=?", (*baseline, profile))
-            db.execute("DELETE FROM scripts WHERE id=? AND NOT EXISTS "
-                       "(SELECT 1 FROM profiles WHERE script_id=?)", (script_id, script_id))
+            removed = db.execute("DELETE FROM scripts WHERE id=? AND NOT EXISTS "
+                                 "(SELECT 1 FROM profiles WHERE script_id=?)", (script_id, script_id))
+            db.commit()
+            if removed.rowcount == 1:
+                managed = root / "scripts" / f"{script_id}.js"
+                try:
+                    if not managed.is_symlink() and managed_copy_unchanged(managed.read_text("utf-8-sig")):
+                        managed.unlink(missing_ok=True)
+                except (OSError, UnicodeError):
+                    # The DB is committed. Preserve an ambiguous leftover rather
+                    # than trying to roll back the restored user association.
+                    pass
             return
 
-        raw_profile = root / "profiles" / f"{profile}.yaml"
-        if not raw_profile.is_file() or not raw_profile.stat().st_size:
-            raise SetupError("当前订阅还没有配置内容，请先在 FlClash 更新订阅。")
-        for port in [*(route[2] for route in ROUTES), 9090]:
+        controller_port = local_controller_port("http://" + (patch.get("external-controller") or CONTROLLER))
+        for port in [*(route[2] for route in ROUTES), controller_port]:
             if port_listening(port):
                 raise SetupError(f"本机端口 {port} 已被占用。请确认 FlClash 已退出并释放端口，然后重试。")
 
@@ -365,6 +443,7 @@ def change_override(root, script, *, restore=False):
             if not managed_file.is_file():
                 raise SetupError("当前订阅的分流覆写文件缺失，请先使用手动复制入口恢复。")
             old_managed_text = managed_file.read_text(encoding="utf-8-sig")
+            check_managed_copy(old_managed_text)
 
         history_verified = baseline is None
         if old_managed_text is not None:
@@ -374,7 +453,7 @@ def change_override(root, script, *, restore=False):
         merged = (
             merged_script(profile, mode, script_id, previous, script)
             if baseline is None
-            else merged_script(profile, baseline[0], baseline[1], "", script)
+            else merged_script(profile, baseline[0], baseline[1], previous, script)
         )
         write_atomic(managed_file, merged)
         try:
@@ -387,8 +466,10 @@ def change_override(root, script, *, restore=False):
                            (LABEL, int(time.time()), new_id))
             if not patch.get("external-controller") or not patch.get("secret"):
                 old_prefs = prefs_path.read_text(encoding="utf-8-sig")
-                patch["external-controller"] = CONTROLLER
-                patch["secret"] = secrets.token_hex(16)
+                if not patch.get("external-controller"):
+                    patch["external-controller"] = CONTROLLER
+                if not patch.get("secret"):
+                    patch["secret"] = secrets.token_hex(16)
                 write_atomic(prefs_path, encode_preferences(prefs, config))
             db.commit()
         except Exception:
@@ -402,15 +483,32 @@ def change_override(root, script, *, restore=False):
         return history_verified
 
 
-def verify_live(root, bindings=None):
-    """Read the local controller and verify both published listener mappings."""
+def listener_matches(listeners, name, port, group):
+    """Reject duplicate names, port collisions and contradictory routing directives."""
+    if not isinstance(listeners, list):
+        return False
+    possible = [item for item in listeners if isinstance(item, dict)
+                and (item.get("name") == name or str(item.get("port")) == str(port))]
+    if len(possible) != 1:
+        return False
+    item = possible[0]
+    if ((item.get("name"), item.get("port"), item.get("type"), item.get("listen"))
+            != (name, port, "http", "127.0.0.1") or item.get("allow-lan", False) is not False):
+        return False
+    if name == "codex":
+        return not item.get("proxy") and item.get("rule") == "codex-routing"
+    return item.get("proxy") == group and not item.get("rule")
+
+
+def verify_live(root, bindings=None, *, settings=None):
+    """Read the local controller and verify all four published listener mappings."""
     bindings = bindings or {}
     cfg_path = root / "config.yaml"
     if not cfg_path.is_file():
         raise SetupError("正在等待 FlClash 加载当前订阅。")
     raw = cfg_path.read_text(encoding="utf-8-sig")
     api, secret = parse_yaml_controller(raw)
-    if api != "http://" + CONTROLLER:
+    if not local_controller_port(api):
         raise SetupError("正在等待 FlClash 的本地控制器启动。")
     try:
         config = yaml.safe_load(raw)
@@ -419,19 +517,28 @@ def verify_live(root, bindings=None):
     if not isinstance(config, dict):
         raise SetupError("FlClash 尚未生成运行配置。")
     listeners = config.get("listeners") or []
+    if settings is not None or "sub-rules" in config:
+        routes = config.get("sub-rules")
+        codex_rules = routes.get("codex-routing") if isinstance(routes, dict) else None
+        codex = bindings.get("codex", "Codex 出站")
+        if not isinstance(codex_rules, list) or not codex_rules or codex_rules[-1] != f"MATCH,{codex}":
+            raise SetupError("Codex 专用端口的子规则缺失或兜底组与设置不符。")
+        if settings is not None:
+            expected = [
+                *(f"DOMAIN-SUFFIX,{domain},DIRECT" for domain in settings.domestic_domains),
+                *(f"DOMAIN-SUFFIX,{domain},{codex}" for domain in settings.codex_domains),
+                f"GEOSITE,google,{bindings.get('google', 'Antigravity 出站')}",
+                f"MATCH,{codex}",
+            ]
+            if codex_rules != expected:
+                raise SetupError("Codex 专用端口的国产直连或国际分流顺序与设置不符。")
     data = Controller(Settings(api=api, secret=secret)).proxies()
     for name, group, port in ROUTES:
-        binding_key = "google" if name == "antigravity" else "codex"
-        group = bindings.get(binding_key, group)
-        def listener_ok(item):
-            if (item.get("name"), item.get("port"), item.get("type"), item.get("listen")) != (
-                    name, port, "http", "127.0.0.1"):
-                return False
-            if name == "codex":
-                return not item.get("proxy") and item.get("rule") == "codex-routing"
-            return item.get("proxy") == group
-
-        if not any(listener_ok(item) for item in listeners if isinstance(item, dict)):
+        slot = LISTENER_SLOT[name]
+        group = bindings.get(slot, group)
+        if not isinstance(group, str) or not group.strip():
+            raise SetupError(f"{slot} 路由绑定为空，无法核验监听器。")
+        if not listener_matches(listeners, name, port, group):
             raise SetupError(f"FlClash 未加载 {group} 的监听器。请检查订阅覆写和端口冲突。")
         if data.get(group, {}).get("type", "").lower() != "selector" or not members(data, group):
             raise SetupError(f"{group} 尚无可切换节点，请确认订阅或节点提供器已加载。")
@@ -441,12 +548,12 @@ def verify_live(root, bindings=None):
     return api, secret, data
 
 
-def wait_verify(root, cancel, progress, bindings=None):
+def wait_verify(root, cancel, progress, bindings=None, *, settings=None):
     deadline = time.monotonic() + 40
     last_reason = ""
     while not cancel.is_set():
         try:
-            return verify_live(root, bindings)
+            return verify_live(root, bindings, settings=settings)
         except SetupError as exc:
             reason = str(exc)
         except (OSError, requests.RequestException, ValueError, KeyError, TypeError):
