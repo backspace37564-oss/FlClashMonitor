@@ -1,5 +1,5 @@
 import ctypes
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from ctypes import wintypes
 import json
 import os
@@ -24,30 +24,36 @@ from tkinter import ttk, messagebox, filedialog
 
 import pystray
 from PIL import ImageTk
-from config_store import decode_config, install_backup, restore_candidate, write_config_json
-from diagnostics import (
-    LEVELS, Finding, diagnostic_repair_plan, error_report, match_target,
-    diagnostic_export_payload, redact_text, require_current_evidence, route_rule_findings, run_diagnostics,
+from config_store import (
+    decode_config, export_settings, install_backup, restore_candidate, write_config_json, write_user_export,
 )
+from diagnostics import (
+    LEVELS, Finding, diagnostic_repair_plan, error_report, first_pool_readings, match_target,
+    diagnostic_export_payload, diagnostic_share_summary, redact_text, require_current_evidence,
+    route_rule_findings, run_diagnostics,
+)
+from file_ops import replace_staged, retry_if_busy
 from flclash_setup import (
-    SCRIPT_NAME, SetupError, change_override, check_current_profile, find_executable, find_root,
-    offline_lock, start_flclash, stop_flclash, wait_verify,
+    SCRIPT_NAME, SetupError, capture_selections, change_override, check_current_profile, find_executable, find_root,
+    offline_lock, require_other_group, selection_feedback, start_flclash, stop_flclash, wait_verify,
 )
 from monitor import (
     APP_VERSION, AUTO_GROUP_TYPES, CORE_MODE_LABELS, CORE_MODES, MODES, ROUTE_ORDER, ROUTE_SPECS,
     RELIABILITY_ROUTES, COOLDOWN_KIND_LABELS,
     DEFAULT_DOMESTIC_DOMAINS, DOMESTIC_PROVIDERS, ProbeCoordinator, ProbeUnavailable, Settings,
     DOMESTIC_DEFAULTS_VERSION, DOMESTIC_HEALTH_DOMAINS,
-    SwitchInfo, active_mode, candidate_regions, check_github_update, check_groups,
+    SwitchInfo, active_mode, candidate_pool, check_github_update, check_groups, checked_group_results,
+    direct_member, pool_state,
     Controller, core_mode, detect_system_theme, discover_controller, download_update, effective_group_chain, group_policy,
     confirm_manual_selection, initial_regions, members, normalize_group_policy, probe_domains,
     normalize_cooldowns, reconcile_group_measurements, reconcile_group_snapshot,
-    read_windows_proxy_state, region, resolved_theme, route_cooldown_remaining, validated,
+    read_windows_proxy_state, region, resolved_theme, route_cooldown_remaining, route_group_options, validated,
     domestic_probe_targets, route_domain_conflicts, validate_route_domains,
     quality_grade,
 )
 from quality import (
     ProbeResult, QualitySnapshotChanged, QualityStore, node_fingerprint, probe_shard, subscription_signature,
+    layout_signature, quality_score, subscription_layout,
 )
 from ui_kit import (
     CardFrame, FONT, FONT_BOLD, FONT_FAMILY, FONT_HERO, FONT_METRIC, FONT_SM, FONT_TITLE,
@@ -77,16 +83,45 @@ def migrate_legacy_file(source, destination):
     if source.resolve() == destination.resolve():
         return
     destination.parent.mkdir(parents=True, exist_ok=True)
-    tmp = destination.with_suffix(".migration.tmp")
-    shutil.copyfile(source, tmp)
-    os.replace(tmp, destination)
+    with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=".migration-", delete=False) as out:
+        tmp = Path(out.name)
+    try:
+        shutil.copyfile(source, tmp)
+        # Never replace a profile created by another startup after the first check.
+        replace_staged(tmp, destination, expected=None)
+    except FileExistsError:
+        if not destination.is_file():
+            raise
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def migrate_user_files():
     if CONFIG != DEFAULT_CONFIG:
-        return
-    for name in ("config.json", "quality_history.json"):
-        migrate_legacy_file(ROOT / name, CONFIG_DIR / name)
+        return ""
+    migrate_legacy_file(ROOT / "config.json", CONFIG)
+    try:
+        migrate_legacy_file(ROOT / "quality_history.json", CONFIG_DIR / "quality_history.json")
+    except OSError:
+        return "旧版质量历史暂时无法迁移，原文件已保留。监控配置不受影响。"
+    return ""
+
+
+def read_startup_settings():
+    """A migration failure may not turn a returning user into a fresh install."""
+    try:
+        warning = migrate_user_files()
+    except OSError:
+        return Settings(), True, "旧设置迁移失败，已停止自动保存。请检查文件权限或在设置中从原文件恢复。"
+    try:
+        options = decode_config(retry_if_busy(CONFIG.read_bytes))
+    except FileNotFoundError:
+        options = Settings()
+    except OSError:
+        return Settings(), True, "配置暂时无法读取，已停止自动保存。请检查占用或权限后点「重新读取配置」。"
+    except (ValueError, TypeError):
+        return Settings(), True, "配置格式异常，原文件已保留。请重新读取配置，或到「连接与设置」底部从文件恢复配置。"
+    return options, False, warning if isinstance(warning, str) else ""
 
 
 def override_script_text(settings=None):
@@ -205,6 +240,19 @@ def enable_dpi():
         pass
 
 
+TRAY_ERRORS = (OSError, RuntimeError, TypeError, ValueError, ctypes.ArgumentError)
+PREFERENCE_REFRESH_ERRORS = (OSError, RuntimeError, TypeError, ValueError, tk.TclError)
+
+
+def tray_text(value, capacity):
+    """Windows NOTIFYICONDATA counts UTF-16 code units including the terminator."""
+    text = str(value).replace("\0", " ")
+    encoded = text.encode("utf-16-le", errors="replace")
+    if len(encoded) < 2 * capacity:
+        return encoded.decode("utf-16-le")
+    return encoded[:2 * (capacity - 2)].decode("utf-16-le", errors="ignore") + "…"
+
+
 @lru_cache(maxsize=16)
 def icon_image(color):
     return render_app_icon(color, size=64)
@@ -227,18 +275,6 @@ def latency_color(values, name, threshold):
     return "#deab22" if delay > threshold * 0.7 else "#219b67"
 
 
-def route_group_options(proxies, slot):
-    """Return bindable groups for one route, excluding the global-mode selector."""
-    selectable = ("selector", *AUTO_GROUP_TYPES) if slot == "other" else ("selector",)
-    options = [
-        name for name, item in proxies.items()
-        if str(item.get("type", "")).lower() in selectable and name != "GLOBAL"
-    ]
-    if slot == "other":
-        options.append("DIRECT")
-    return tuple(dict.fromkeys(options))
-
-
 def route_policy_support(proxies, slot, group):
     kind = str(proxies.get(group, {}).get("type", "")).lower()
     selector = kind == "selector" and group != "GLOBAL"
@@ -248,33 +284,31 @@ def route_policy_support(proxies, slot, group):
 
 class App:
     def __init__(self, root):
-        migrate_user_files()
         self.root = root
-        self.s = Settings()
-        self.config_read_failed = False
-        warning = ""
-        if CONFIG.exists():
-            try:
-                self.s = decode_config(CONFIG.read_bytes())
-            except (ValueError, TypeError, OSError):
-                self.config_read_failed = True
-                warning = "配置读取失败，原文件已保留。请到「连接与设置」底部从文件恢复配置。"
+        self.s, self.config_read_failed, warning = read_startup_settings()
+        self._cooldown_dirty = self._pause_dirty = False
+        self._waiting_first_bind = False
         self.effective_theme = resolved_theme(self.s)
         self.data = {}
         self.values = {}
         self.current = ""
+        self.form_revision = 0
         self.generation = 0
         self.cancel = threading.Event()
         self.logs = deque(maxlen=200)
         self.route_results = {}
+        self.initial_pools = {}
         self.probe_coordinator = ProbeCoordinator()
         self.route_next_due = {}
+        self.group_retry_until = {}
+        self.domestic_retry_until = 0
         self.domestic_health = {}
         self.quality_store = QualityStore(CONFIG.with_name("quality_history.json")).load()
         if self.quality_store.load_warning:
             warning = f"{warning}\n{self.quality_store.load_warning}" if warning else self.quality_store.load_warning
         self.quality_history = self.quality_store.data
         self.quality_signature = ""
+        self._quality_layout = None
         self.quality_save_job = None
         self._quality_cache = None
         self._quality_retry = None
@@ -386,14 +420,14 @@ class App:
                 item("一键自查", action("diagnostics")),
                 item("仅测速", action("check")),
                 item(lambda _: "恢复自动切换" if self.s.paused else "暂停自动切换", action("pause")),
-                item("检查更新", action("update")),
+                item(lambda _: self.update_label, action("update")),
                 item("退出", action("exit")),
             ),
         )
-        self.tray.run_detached()
-        if CONFIG.exists() and self.s.group and not warning:
+        self._start_tray()
+        if self._tray_started and CONFIG.exists() and self.s.group and not warning:
             root.withdraw()
-        elif not warning:
+        elif self._tray_started and not warning:
             self.next_run = float("inf")
             self.status.set("首次使用：点击「一键连接」自动连接已启动的 FlClash。")
         if not self.config_read_failed and not rolled_back and self.s.auto_check_update and self.s.update_repo:
@@ -524,7 +558,8 @@ class App:
         self.hero_delay_lbl.pack()
 
         self.quick_button = PillButton(
-            hero_right, text="一键自查" if CONFIG.exists() else "一键连接", command=self.quick_action,
+            hero_right, text="重新读取配置" if self.config_read_failed else ("一键自查" if CONFIG.exists() else "一键连接"),
+            command=self.quick_action,
             variant="primary", padx=14, pady=7,
         )
         self.quick_button.pack(side="left", padx=(0, 8))
@@ -918,6 +953,7 @@ class App:
             self.node_host,
             on_switch=self.manual_node,
             on_copy=self.copy_node_name,
+            on_stale=self._node_list_changed,
         )
         self._themed_widgets.append(self.card_grid)
 
@@ -941,13 +977,15 @@ class App:
         self.table.configure(yscrollcommand=t_scroll.set)
         t_scroll.pack(side="right", fill="y")
         self.table.pack(fill="both", expand=True)
+        self._table_press = (None, None)
+        self.table.bind("<Button-1>", self._remember_table_press)
         self.table.bind("<Double-1>", self.manual)
         self.table.bind("<Return>", lambda _: self.manual_node(self.table.focus()))
         self.table.bind("<Button-3>", self._table_context_menu)
         self.table_menu = tk.Menu(self.root, tearoff=0)
         self._table_menu_node = None
-        self.table_menu.add_command(label="立即切换到此节点", command=lambda: self._table_menu_node and self.manual_node(self._table_menu_node))
-        self.table_menu.add_command(label="复制节点名称", command=lambda: self._table_menu_node and self.copy_node_name(self._table_menu_node))
+        self.table_menu.add_command(label="立即切换到此节点", command=lambda: self._table_action(self.manual_node))
+        self.table_menu.add_command(label="复制节点名称", command=lambda: self._table_action(self.copy_node_name))
 
         self._apply_view_mode_visibility()
 
@@ -1428,8 +1466,9 @@ class App:
         upd_btns = tk.Frame(c4.body, bd=0)
         upd_btns.pack(fill="x", pady=(8, 0))
         self._card_frames.append(upd_btns)
+        self.update_label = "检查更新"
         self.update_btn = PillButton(
-            upd_btns, text="检查更新", command=lambda: self.check_updates(manual=True),
+            upd_btns, text=self.update_label, command=lambda: self.check_updates(manual=True),
             variant="primary", padx=14, pady=6,
         )
         self.update_btn.pack(side="left", padx=(0, 8))
@@ -1448,9 +1487,9 @@ class App:
         backup_row = tk.Frame(backups.body, bd=0)
         backup_row.pack(fill="x", pady=(8, 0))
         self._card_frames.append(backup_row)
-        backup_btn = PillButton(backup_row, text="备份配置到文件", command=self.backup_config,
+        self.backup_btn = PillButton(backup_row, text="备份配置到文件", command=self.backup_config,
                                 variant="tonal", padx=12, pady=5)
-        backup_btn.pack(side="left", padx=(0, 8))
+        self.backup_btn.pack(side="left", padx=(0, 8))
         restore_btn = PillButton(backup_row, text="从文件恢复配置", command=self.restore_config,
                                  variant="tonal", padx=12, pady=5)
         restore_btn.pack(side="left")
@@ -1458,7 +1497,7 @@ class App:
                                            command=lambda: self.restore_config(automatic=True),
                                            variant="primary", padx=12, pady=5)
         self.auto_restore_btn.pack(side="left", padx=(8, 0))
-        self._themed_widgets.extend((backup_btn, restore_btn, self.auto_restore_btn))
+        self._themed_widgets.extend((self.backup_btn, restore_btn, self.auto_restore_btn))
         self._sync_backup_action()
 
     def _build_diagnostic_page(self, page):
@@ -1695,6 +1734,7 @@ class App:
         self.quick_button.configure(text="修复并复查…", state="disabled")
         self._set_diagnostic_selection_enabled(False)
         self.show_diagnostics(None)
+        initial_pools = dict(getattr(self, "initial_pools", {}))
         settings = self.s
         generation, revision = self.generation, self.runtime_revision
 
@@ -1705,20 +1745,40 @@ class App:
                 require_current_evidence(api, settings, expected)
                 api.set_mode("rule")
                 stage = "复查"
-                report = run_diagnostics(settings)
+                report = run_diagnostics(settings, initial_pools=initial_pools)
             except Exception as exc:
                 detail = str(exc)
                 if settings.secret:
                     detail = detail.replace(settings.secret, "•••")
                 report = error_report(f"{stage}失败：{detail}", "settings")
-            self.events.put(("diagnostics_done", generation, revision, report))
+            self.events.put(("diagnostics_done", generation, revision, report, settings))
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def retry_config_read(self):
+        """Recover the current file after a transient read failure, without restoring a backup."""
+        if not self.config_read_failed or self._restore_blocked():
+            self.display("请等待当前操作完成再重新读取配置。", "#deab22")
+            return
+        revision = self.form_revision
+        if (self.dirty or self._timing_edited() or self._has_domain_draft()) and not messagebox.askyesno(
+                "重新读取配置", "读取成功后将用原配置替换尚未保存的输入，是否继续？",
+                parent=self.root, default="no"):
+            return
+        if not self.config_read_failed or self._restore_blocked() or self.form_revision != revision:
+            self.display("确认期间设置或任务已变化，请再次核对。", "#deab22")
+            return
+        settings, failed, warning = read_startup_settings()
+        if failed or not CONFIG.is_file():
+            self.select_page(2)
+            self.display(warning or "未找到原配置，已保持停写。请核对原文件或从备份恢复。", "#deab22")
+            return
+        if self._activate_preferences(settings, reread=True):
+            self.display("已重新读取当前配置。" + warning, "#deab22" if warning else "#219b67")
+
     def quick_action(self):
         if self.config_read_failed:
-            self.select_page(2)
-            self.display("配置暂不可用，请在页面底部选择「从文件恢复配置」。", "#deab22")
+            self.retry_config_read()
             return
         if not CONFIG.exists():
             self.bind_flclash(diagnose=True)
@@ -1735,9 +1795,12 @@ class App:
         if self.diagnostic_repairing and not after_repair:
             self.display("正在修复并复查，请稍候。", "gray")
             return
-        self.root.deiconify()
-        self.root.lift()
-        self.select_page(3)
+        # Open only on the user's initial request. A queued completion must
+        # not bring a window back after the user has minimized it.
+        if not self.diagnostic_waiting and not after_repair:
+            self.root.deiconify()
+            self.root.lift()
+            self.select_page(3)
         if self.diagnostic_busy:
             return
         if self.override_cancel is not None or self.runtime_busy:
@@ -1745,23 +1808,30 @@ class App:
             self.quick_button.configure(text="一键自查", state="normal")
             self.show_diagnostics(error_report("FlClash 正在应用设置，完成后请重新自查。"))
             return
+        if self.busy and self.last_launch_kind == "quality" and not self.pending:
+            # The scan is read-only and may be waiting on a large subscription.
+            self.invalidate()
+            self.busy = False
+            self.active_worker_generation = None
         self.diagnostic_waiting = self.busy
         self._diagnostic_revision = self.evidence_revision
         self.quick_button.configure(text="自查中…", state="disabled")
         self.show_diagnostics(None)
         if self.diagnostic_waiting:
+            self.diagnostic_title.set("等待当前操作完成，随后自动自查…")
             return
         self.diagnostic_busy = True
         self._set_diagnostic_selection_enabled(False)
+        initial_pools = dict(getattr(self, "initial_pools", {}))
         settings = self.s
         generation, revision = self.generation, self.runtime_revision
 
         def worker():
             try:
-                report = run_diagnostics(settings)
+                report = run_diagnostics(settings, initial_pools=initial_pools)
             except Exception:
                 report = error_report("无法完成自查。请检查控制器是否仍然在线，再试一次。")
-            self.events.put(("diagnostics_done", generation, revision, report))
+            self.events.put(("diagnostics_done", generation, revision, report, settings))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1770,11 +1840,11 @@ class App:
             plan = diagnostic_repair_plan(report)
             if plan and plan.kind == "override":
                 unchanged = Finding("覆写后规则仍未变化", "warning",
-                                    "请核对原订阅或自定义脚本中优先匹配的规则，已暂停重复修复。",
+                                    "请确认当前订阅已加载最新覆写，并核对原订阅或自定义脚本的规则顺序。已暂停重复修复。",
                                     "settings", "route.repair_unchanged")
                 report = replace(report, findings=(unchanged, *report.findings))
-        self.diagnostic_report = report
-        if report:
+        previous = getattr(self, "diagnostic_report", None)
+        if report and report is not previous:
             cooldowns = dict(self.s.route_cooldowns)
             changed = False
             for item in report.findings:
@@ -1787,11 +1857,20 @@ class App:
                         changed = True
             cooldowns = normalize_cooldowns(cooldowns)
             if changed:
-                if self.save(route_cooldowns=cooldowns):
-                    self.update_route_cards()
+                if not self.save(route_cooldowns=cooldowns):
+                    # Rate limits still apply while storage is unavailable.
+                    self.s = replace(self.s, route_cooldowns=cooldowns)
+                    self._cooldown_dirty = True
+                    item = Finding("冷却时间未能写入配置", "warning",
+                                   "本次运行仍会暂停相关探测。请检查配置文件权限并重新保存。",
+                                   "settings", "storage.cooldown")
+                    report = replace(report, findings=(item, *report.findings))
+                self.update_route_cards()
+        self.diagnostic_report = report
         self.diagnostic_title.set(report.headline if report else "正在读取并检测…")
-        self.diagnostic_copy_btn.configure(state="normal" if report else "disabled")
-        self.diagnostic_export_btn.configure(state="normal" if report else "disabled")
+        share = "normal" if self._shareable_diagnostics() else "disabled"
+        self.diagnostic_copy_btn.configure(state=share)
+        self.diagnostic_export_btn.configure(state=share)
         self.diagnostic_next_btn.pack_forget()
         self.diagnostic_repair_btn.pack_forget()
         action_labels = {"bind": "重新连接", "settings": "打开设置",
@@ -1812,14 +1891,26 @@ class App:
         self.diagnostic_text.configure(state="disabled")
         self.diagnostic_text.yview_moveto(0)
 
-    def copy_diagnostics(self):
-        if self.diagnostic_report:
+    def _copy_text(self, text):
+        try:
             self.root.clipboard_clear()
-            self.root.clipboard_append(redact_text(self.diagnostic_report.summary(), self.s.secret))
-            self.display("自查摘要已复制", "#219b67")
+            self.root.clipboard_append(text)
+        except tk.TclError:
+            self.display("剪贴板暂时不可用，请稍后重试。", "#deab22")
+            return False
+        return True
+
+    def _shareable_diagnostics(self):
+        report = self.diagnostic_report
+        return report and not any(item.code == "route.result_stale" for item in report.findings)
+
+    def copy_diagnostics(self):
+        if self._shareable_diagnostics() and self._copy_text(diagnostic_share_summary(self.diagnostic_report, self.s)):
+            self.display("已复制脱敏摘要，分享前请核对内容。", "#219b67")
 
     def export_diagnostics(self):
-        if not self.diagnostic_report:
+        report = self.diagnostic_report
+        if not self._shareable_diagnostics():
             return
         path = filedialog.asksaveasfilename(
             parent=self.root, title="导出诊断报告", defaultextension=".json",
@@ -1828,11 +1919,14 @@ class App:
         )
         if not path:
             return
+        if self.diagnostic_report is not report:
+            self.display("自查结果已变化，未写入文件。请重新自查后导出。", "#deab22")
+            return
         try:
-            payload = diagnostic_export_payload(self.diagnostic_report, self.s)
-            Path(path).write_text(json.dumps(payload, ensure_ascii=False, indent=2),
-                                  encoding="utf-8")
-            self.display(f"诊断报告已导出：{path}", "#219b67")
+            payload = diagnostic_export_payload(report, self.s)
+            write_user_export(path, CONFIG, json.dumps(payload, ensure_ascii=False, indent=2,
+                                                        allow_nan=False).encode("utf-8"))
+            self.display(f"脱敏报告已导出，分享前请核对内容。{path}", "#219b67")
         except (OSError, ValueError) as exc:
             self.display(f"诊断报告导出失败：{exc}", "#db4444")
 
@@ -1938,7 +2032,15 @@ class App:
         self._themed_widgets.append(sw)
         return sw
 
+    def _conceal_secret(self):
+        if hasattr(self, "reveal") and self.reveal.get():
+            self.reveal.set(False)
+            self.secret_entry.configure(show="●")
+            self.reveal_btn.set_text("显示")
+
     def select_page(self, idx):
+        if idx != 2:
+            self._conceal_secret()
         self.active_page = idx
         for i, page in enumerate(self.pages):
             if i == idx:
@@ -2100,14 +2202,14 @@ class App:
         self.hero_delay_lbl.configure(fg=ink)
         self.status_label.configure(fg=ink)
 
-    def _refresh_mode_desc(self):
+    def _refresh_mode_desc(self, selection=None):
         desc = {
-            "阈值切换": "连续两次超时或超阈值才换节点",
+            "阈值切换": "池内连续两次超时或超阈值才换节点",
             "稳住 IP": "在所选地区优先保持当前节点",
-            "速度优先": f"延迟至少降低 {group_policy(self.s, self.s.group)['speed_delta']} ms 才换节点",
+            "速度优先": f"池内延迟至少降低 {group_policy(self.s, self.s.group)['speed_delta']} ms 才换节点",
         }
         policy = group_policy(self.s, self.s.group)
-        if not policy["monitor_enabled"] or self.s.group not in self.s.route_bindings.values():
+        if not policy["monitor_enabled"] or self.s.group not in self.s.known_bindings.values():
             state = "监控关闭"
         elif policy["pinned_node"]:
             state = "已锁定节点"
@@ -2120,6 +2222,19 @@ class App:
         hint = desc.get(policy["mode"], "")
         if state != "自动执行":
             hint = f"自动执行时，{hint}"
+        if getattr(self, "data", None) and not self.connection_stale:
+            pool = selection or candidate_pool(self.data, self.s.group, policy)
+            if pool.state == "outside":
+                if state != "自动执行":
+                    hint = "出口在池外，双击候选节点可手动切换"
+                elif self.runtime.get("mode") != "rule" or self.route_for_group(self.s.group) in self.route_conflicts:
+                    hint = "出口在池外，请先核对规则模式和分流绑定"
+                else:
+                    hint = "出口在池外，巡检后只改选合格的候选节点"
+            elif pool.state == "empty" and pool.members:
+                hint = "请先点选候选地区，未选择时不会自动切换"
+            elif pool.state == "unavailable":
+                hint = "所选地区暂无节点，请刷新订阅或更改地区"
         self.mode_desc_var.set(f"{state} · {hint}")
 
     def _apply_view_mode_visibility(self):
@@ -2153,7 +2268,10 @@ class App:
             self.display(f"无法打开发布页：{exc}", "#db4444")
 
     def backup_config(self):
-        if not self.commit_form():
+        if getattr(self, "config_read_failed", False):
+            self.retry_config_read()
+            return
+        if not self.save_group_timing(quiet=True) or not self.commit_form():
             return
         path = filedialog.asksaveasfilename(
             parent=self.root, title="备份配置", defaultextension=".json",
@@ -2163,21 +2281,27 @@ class App:
         if not path:
             return
         try:
-            write_config_json(Path(path), self.s)
+            export_settings(path, CONFIG, self.s)
             self.display(f"配置已备份：{path}（含控制器 Secret，请妥善保管）", "#219b67")
         except (OSError, ValueError) as exc:
             self.display(f"配置备份失败：{exc}", "#db4444")
 
     def _sync_backup_action(self):
+        if hasattr(self, "backup_btn"):
+            self.backup_btn.set_text("重新读取配置" if self.config_read_failed else "备份配置到文件")
         if hasattr(self, "auto_restore_btn"):
             available = CONFIG.with_suffix(".backup.json").is_file()
             self.auto_restore_btn.configure(state="normal" if available else "disabled")
 
-    def restore_config(self, *, automatic=False):
-        if any(getattr(self, name, False) for name in (
+    def _restore_blocked(self):
+        return any(getattr(self, name, False) for name in (
             "override_cancel", "runtime_busy", "diagnostic_busy", "diagnostic_repairing",
-            "egress_busy", "updating",
-        )):
+            "egress_busy", "updating", "closing",
+        )) or (getattr(self, "busy", False)
+               and (self.last_launch_kind == "manual" or self._binding_in_progress()))
+
+    def restore_config(self, *, automatic=False):
+        if self._restore_blocked():
             self.display("另一项操作尚未结束，请完成后再恢复配置。", "#deab22")
             return
         path = CONFIG.with_suffix(".backup.json") if automatic else filedialog.askopenfilename(
@@ -2185,30 +2309,49 @@ class App:
         )
         if not path:
             return
+        original = self.s
         try:
-            candidate = restore_candidate(self.s, Path(path).read_bytes())
+            candidate = restore_candidate(original, retry_if_busy(Path(path).read_bytes))
         except (OSError, ValueError, TypeError) as exc:
             self.display(f"无法读取备份：{exc}。当前配置未修改。", "#db4444")
             return
         old_data, new_data = asdict(self.s), asdict(candidate)
         changed = [key for key in new_data if new_data[key] != old_data.get(key)]
+        connection = "地址将变更" if candidate.api != original.api else "地址不变"
+        if candidate.secret == original.secret:
+            credentials = "密钥不变"
+        else:
+            credentials = "将恢复备份中的密钥" if candidate.secret else "密钥将清空"
         if not messagebox.askyesno(
             "恢复配置",
             f"将从 {Path(path).name} 恢复 {len(changed)} 项设置。未保存的输入将被替换。\n"
+            f"控制器{connection}，{credentials}。若备份未包含控制器地址，将保留现有密钥。\n"
             "恢复前会单独备份当前文件，包括损坏的原文件。保留扩展设置与已删除的推荐域名记录。\n"
             "只恢复监控器设置，不重启 FlClash，也不应用覆写。继续？",
             parent=self.root,
         ):
+            return
+        if self.s != original or self._restore_blocked():
+            self.display("确认期间设置或任务已变化，未恢复配置。请重新核对后再试。", "#deab22")
             return
         try:
             archive = install_backup(CONFIG, self.s, candidate)
         except (OSError, ValueError, TypeError) as exc:
             self.display(f"配置恢复失败：{exc}。当前配置未修改。", "#db4444")
             return
-        self.s = candidate
+        if self._activate_preferences(candidate):
+            self.display(f"配置已恢复，正在重新读取运行状态。恢复前备份在 {archive.name}", "#219b67")
+
+    def _activate_preferences(self, settings, *, reread=False):
+        self.s = settings
+        self._cooldown_dirty = self._pause_dirty = False
         self.config_read_failed = False
-        self._reload_preferences()
-        self.display(f"配置已恢复，正在重新读取运行状态。恢复前备份在 {archive.name}", "#219b67")
+        try:
+            self._reload_preferences()
+        except PREFERENCE_REFRESH_ERRORS as exc:
+            self._report_preference_refresh_error(exc, reread=reread)
+            return False
+        return True
 
     def _reload_preferences(self):
         """Redraw the committed snapshot without scheduling a write of stale form values."""
@@ -2223,9 +2366,7 @@ class App:
         self.dirty = False
         self._loading_form = self._loading_domains = True
         try:
-            self.reveal.set(False)
-            self.secret_entry.configure(show="●")
-            self.reveal_btn.set_text("显示")
+            self._conceal_secret()
             for name, var in self.fields.items():
                 var.set(getattr(self.s, name))
             for slot in ("domestic", "codex", "claude", "muse"):
@@ -2242,6 +2383,7 @@ class App:
         finally:
             self._loading_form = self._loading_domains = False
         self._reset_connection()
+        self._set_update_notice()
         self.update_pause_label()
         self._refresh_group_timing()
         self._refresh_mode_desc()
@@ -2250,12 +2392,15 @@ class App:
         self._apply_view_mode_visibility()
         self._apply_animation_preferences()
         self.apply_theme(resolved_theme(self.s))
-        self.tray.update_menu()
+        self._refresh_tray_menu()
         self.quick_button.configure(text="一键自查", state="normal")
+        self._sync_backup_action()
         self.refresh_runtime()
         self.launch("refresh")
 
     def _reset_connection(self):
+        self._waiting_first_bind = False
+        self.initial_pools = {}
         self.data, self.values, self.current = {}, {}, ""
         self.group["values"] = ()
         self.live_other_target, self.live_rules = "", None
@@ -2266,10 +2411,13 @@ class App:
         self.connection_stale = True
         self.route_results.clear()
         self.route_next_due.clear()
+        self.group_retry_until.clear()
+        self.domestic_retry_until = 0
         self.domestic_health.clear()
         self.domestic_next_due = 0
         self.probe_coordinator = ProbeCoordinator()
         self.quality_signature = ""
+        self._quality_layout = None
         self._quality_blocked_until = 0
         self._quality_retry = None
         self._quality_cache = None
@@ -2287,22 +2435,47 @@ class App:
         self.refresh_route_settings()
         self.render()
 
+    def _has_domain_draft(self):
+        return any(parse_domain_text(getattr(self, key + "_var").get()) != getattr(self.s, key)
+                   for key in ("domestic_domains", "codex_domains", "claude_domains", "muse_domains")
+                   if hasattr(self, key + "_var"))
+
     def exit_app(self):
         if self.override_cancel is not None:
             self.override_cancel.set()
             self.display("正在结束六路分流设置，请稍候再退出。", "gray")
             return
-        if self.dirty and not self.config_read_failed and not self.commit_form():
-            if not messagebox.askyesno("退出", "设置未能保存，仍要退出吗？", parent=self.root):
-                return False
+        if self.config_read_failed:
+            unsaved = self.dirty or self._timing_edited()
+        else:
+            unsaved = not self._commit_before_leaving()
+        if unsaved and not messagebox.askyesno(
+                "退出", "设置未能保存。退出后将丢失未保存的更改，仍要退出吗？",
+                parent=self.root, default="no"):
+            return False
+        if self._has_domain_draft() and not messagebox.askyesno(
+                "退出", "分流域名有未保存的修改。放弃这些输入并退出吗？", parent=self.root, default="no"):
+            self.select_page(2)
+            self.display("已保留分流域名输入，确认后可点击「保存分流域名」。", "#deab22")
+            return False
         self.closing = True
         self.invalidate()
         if self.quality_save_job is not None:
             self.root.after_cancel(self.quality_save_job)
         self.save_quality_history()
-        self.tray.stop()
+        try:
+            self.tray.stop()
+        except TRAY_ERRORS:
+            pass  # Explorer may already have gone away during shutdown.
         self._release_variable_traces()
         self.root.destroy()
+
+    def _set_update_notice(self, tag=""):
+        label = f"检查更新 · {tag} 可用" if tag else "检查更新"
+        if label != self.update_label:
+            self.update_label = label
+            self.update_btn.set_text(label)
+            self._refresh_tray_menu()
 
     def check_updates(self, manual=True):
         if self.updating or self.override_cancel is not None:
@@ -2342,6 +2515,7 @@ class App:
         except ValueError as exc:
             self.display(f"已停止自动更新：{exc}", "#db4444")
             return
+        repo = self.s.update_repo.strip()
         self.updating = True
         self.update_btn.configure(state="disabled")
         self.update_bar.configure(value=0)
@@ -2363,9 +2537,9 @@ class App:
 
                 download_update(info.download_url, dest, progress=on_progress,
                                 expected_digest=info.digest, expected_size=info.size)
-                self.events.put(("update_downloaded", info, str(dest), ""))
+                self.events.put(("update_downloaded", info, str(dest), "", repo))
             except Exception as exc:
-                self.events.put(("update_downloaded", info, "", str(exc)))
+                self.events.put(("update_downloaded", info, "", redact_text(exc) or "下载未完成", repo))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -2373,7 +2547,10 @@ class App:
         installer_path = Path(path_str)
         restart_env = {**os.environ, "PYINSTALLER_RESET_ENVIRONMENT": "1"}
         try:
-            if self.dirty and not self.commit_form():
+            if not self._commit_before_leaving():
+                return
+            if self._has_domain_draft():
+                self.display("分流域名有未保存的修改。请保存或还原输入后再安装更新。", "#deab22")
                 return
             if self.override_cancel is not None:
                 self.display("正在应用分流，暂不安装更新。", "#deab22")
@@ -2426,6 +2603,11 @@ class App:
         if self.override_cancel is not None or self.egress_busy or self.diagnostic_busy or self.runtime_busy:
             self.display("请等待当前网络操作结束，再连接 FlClash。", "#deab22")
             return
+        if not self.save_group_timing(quiet=True):
+            return
+        if self._binding_in_progress():
+            self.display("正在连接 FlClash，请稍候。", "gray")
+            return
         self.display("正在自动连接 FlClash…", "gray")
         self.quick_button.configure(text="连接中…", state="disabled")
         self.launch("auto_bind", diagnose)
@@ -2441,6 +2623,13 @@ class App:
                 continue
             if group in policies:
                 normalized = group_policy(settings, group)
+                if normalized.get("awaiting_initial_regions") and members(self.data, group):
+                    # Only a first bind made before providers were ready can be
+                    # completed here. Never infer a pool for automated policies.
+                    normalized.pop("awaiting_initial_regions")
+                    if (not normalized["regions"] and not normalized["auto_switch_enabled"]
+                            and not normalized["pinned_node"]):
+                        normalized["regions"] = list(initial_regions(self.data, group, normalized["mode"]))
             else:
                 stable = slot in ("google", *RELIABILITY_ROUTES)
                 mode = modes.get(group, "稳住 IP" if stable else MODES[0])
@@ -2455,6 +2644,8 @@ class App:
                     "probe_url": ROUTE_SPECS[slot]["probe_url"],
                     "regions": chosen,
                 }, {**settings.__dict__, "group": group})
+                if group not in areas and not chosen and not members(self.data, group):
+                    normalized["awaiting_initial_regions"] = True
             policies[group] = normalized
             modes[group] = normalized["mode"]
             areas[group] = list(normalized["regions"])
@@ -2519,9 +2710,25 @@ class App:
             options = (*options, current)
         combo["values"] = options
 
+    def _route_confirmation_state(self, group):
+        item = self.data.get(group, {})
+        return (asdict(self.s), getattr(self, "quality_signature", ""), item.get("type"), item.get("now"),
+                getattr(self, "connection_stale", False), getattr(self, "form_revision", 0))
+
+    def _same_route_confirmation(self, group, previous):
+        if self._route_confirmation_state(group) == previous:
+            return True
+        self.refresh_route_settings()
+        self.display("确认期间策略组、订阅或设置已变化。本次未应用，请重新确认。", "#deab22")
+        return False
+
     def bind_route_group(self, slot):
-        group = self.route_group_combos[slot].get().strip()
+        group = self.route_group_combos[slot].get()
         if not group:
+            return
+        if group != group.strip() or "," in group:
+            self.display("分流规则不支持首尾空格或逗号，请选择名称有效的策略组。", "#deab22")
+            self.refresh_route_settings()
             return
         if group not in route_group_options(self.data, slot):
             self.display(f"「{group}」当前无法绑定，请刷新节点后重试。", "#db4444")
@@ -2551,12 +2758,15 @@ class App:
         selector = route_policy_support(self.data, slot, group)[1]
         changes = self._policy_defaults(candidate, (group,)) if selector else {}
         if selector and group_policy(candidate, group)["auto_switch_enabled"]:
+            previous = self._route_confirmation_state(group)
             if not messagebox.askyesno(
                 "确认沿用自动切换",
                 f"「{group}」曾启用自动切换。绑定到 {ROUTE_SPECS[slot]['title']} 后，"
                 "故障时可能自动更换出口。确认沿用该组设置并绑定？", parent=self.root,
             ):
                 self.refresh_route_settings()
+                return
+            if not self._same_route_confirmation(group, previous):
                 return
         if self.save(route_bindings=bindings, **changes):
             self.route_next_due[group] = 0
@@ -2576,6 +2786,7 @@ class App:
             return
         if (key == "auto_switch_enabled" and slot in RELIABILITY_ROUTES
                 and self.route_auto_vars[slot].get()):
+            previous = self._route_confirmation_state(group)
             if not messagebox.askyesno(
                 "确认自动切换",
                 f"{ROUTE_SPECS[slot]['title']} 开启自动切换后，节点故障时可能改变出口 IP。\n\n"
@@ -2583,6 +2794,8 @@ class App:
                 parent=self.root,
             ):
                 self.refresh_route_settings()
+                return
+            if not self._same_route_confirmation(group, previous):
                 return
         policies = dict(self.s.group_policies)
         policy = group_policy(self.s, group)
@@ -2592,15 +2805,12 @@ class App:
                 policy["auto_switch_enabled"] = False
                 self.route_auto_vars[slot].set(False)
         elif key == "auto_switch_enabled":
+            policy.pop("awaiting_initial_regions", None)
             policy[key] = bool(self.route_auto_vars[slot].get())
             if policy[key]:
                 policy["monitor_enabled"] = True
                 if not policy["regions"] and group not in self.s.group_regions:
-                    areas = sorted({region(node) for node in members(self.data, group)})
-                    if policy["mode"] == "稳住 IP":
-                        current = region(self.data.get(group, {}).get("now", ""))
-                        areas = [current] if current in areas and current != "其他" else []
-                    policy["regions"] = areas
+                    policy["regions"] = list(initial_regions(self.data, group, policy["mode"]))
         if not selector:
             policy["auto_switch_enabled"] = False
         policies[group] = policy
@@ -2761,18 +2971,21 @@ class App:
                 names.append(group)
         return tuple(dict.fromkeys(names))
 
+    def _next_group_due(self, group):
+        return max(self.route_next_due.get(group, 0), getattr(self, "group_retry_until", {}).get(group, 0))
+
     def due_groups(self):
         now = time.monotonic()
         return tuple(
             group for group in self.managed_group_names(self.data)
-            if self.route_next_due.get(group, 0) <= now
+            if self._next_group_due(group) <= now
         )
 
     def earliest_due(self):
         groups = self.managed_group_names(self.data)
         if not groups:
             return float("inf")
-        return min(self.route_next_due.get(group, 0) for group in groups)
+        return min(self._next_group_due(group) for group in groups)
 
     def route_for_group(self, group):
         return next((slot for slot in ROUTE_ORDER
@@ -2809,22 +3022,28 @@ class App:
             self.display(f"质量历史暂未保存：{exc}", "#deab22")
 
     def prune_quality_history(self, data):
-        valid = set()
+        valid, pending = set(), set()
         for slot in ROUTE_ORDER:
             group = self.s.route_bindings.get(slot, "")
             if not group or group == "DIRECT":
                 continue
+            # A reload may briefly expose only DIRECT or empty selectors.
+            # Keep their histories dormant until their real members arrive.
+            nodes = members(data, group)
+            if not nodes or any(name not in data for name in data[group].get("all", ())):
+                pending.add(slot)
+                continue
             url = group_policy(self.s, group)["probe_url"]
-            for node in members(data, group):
+            for node in nodes:
                 provider = data.get(node, {}).get("provider-name", "")
                 valid.add(QualityStore.key(slot, provider, node, url))
-        self.quality_store.prune(valid)
+        self.quality_store.prune(valid, pending_routes=pending)
         self._quality_cache = None
 
     def quality_for(self, group, node, *, route=None, policy=None):
         route = route or self.route_for_group(group)
         policy = policy or group_policy(self.s, group)
-        return self.quality_store.score(
+        return self.quality_store.display_score(
             route, self.data.get(node, {}).get("provider-name", ""), node, policy["probe_url"],
             policy["threshold"], self.quality_signature,
             node_fingerprint(self.data.get(node, {})), now=time.time(),
@@ -2846,14 +3065,17 @@ class App:
         if cache and cache[0] == self.quality_signature and cache[1] > time.monotonic():
             return cache[2]
         scored, total = [], 0
+        now = time.time()
         for slot, group, nodes in self._quality_groups():
-            policy = group_policy(self.s, group)
             total += len(nodes)
+            if not self.quality_store.data:
+                continue
+            policy = group_policy(self.s, group)
             for node in nodes:
                 meta = self.data.get(node, {})
-                result = self.quality_store.score(
+                result = self.quality_store.display_score(
                     slot, meta.get("provider-name", ""), node, policy["probe_url"],
-                    policy["threshold"], self.quality_signature, node_fingerprint(meta), now=time.time())
+                    policy["threshold"], self.quality_signature, node_fingerprint(meta), now=now)
                 if result["score"] is not None and not result.get("stale"):
                     scored.append(result["score"])
         average = round(sum(scored) / len(scored)) if scored else None
@@ -2865,7 +3087,7 @@ class App:
 
     def launch_quality_evaluation(self):
         if getattr(self, "config_read_failed", False):
-            self.display("请先从备份恢复配置，再进行质量评估。", "#db4444")
+            self.display("请先点「重新读取配置」，再进行质量评估。", "#db4444")
             return
         remaining = getattr(self, "_quality_blocked_until", 0) - time.monotonic()
         if remaining > 0:
@@ -2886,7 +3108,18 @@ class App:
         s, data, generation, token = self.s, self.data, self.generation, self.cancel
         signature = subscription_signature(data, s.route_bindings)
         shards = {}
-        for slot, group, _ in self._quality_groups():
+        scan_groups = list(self._quality_groups())
+        # A full quality scan can share nodes across routes. Defer the batch
+        # while any included route is in backoff, leaving other monitoring free.
+        retries = getattr(self, "group_retry_until", {})
+        retry_at = max((retries.get(group, 0) for _, group, _ in scan_groups), default=0)
+        now = time.monotonic()
+        if retry_at > now:
+            self.quality_pending = True
+            self.quality_next_due = retry_at
+            self.display(f"部分策略组正在等待重试，{math.ceil(retry_at - now)} 秒后继续质量评估。", "#deab22")
+            return
+        for slot, group, _ in scan_groups:
             policy = group_policy(s, group)
             shards.setdefault(policy["probe_url"], []).append((slot, group))
         if not shards:
@@ -3033,12 +3266,6 @@ class App:
                     selected=slot == "domestic" and self.s.probe_panel_expanded,
                 )
                 continue
-            if slot == "muse" and not group_policy(self.s, target)["monitor_enabled"]:
-                card.set_state(
-                    status="未启用 · 去设置", status_color="gray", node=target, delay="—",
-                    badges=("按需启用", "不做全节点扫描"), selected=False,
-                )
-                continue
             if target not in self.data:
                 card.set_state(
                     status="未加载", status_color="#db4444", node=target,
@@ -3056,6 +3283,13 @@ class App:
             delay_key = target if group_type in AUTO_GROUP_TYPES else self.data[target].get("now")
             delay_value = values.get(delay_key)
             delay = "超时" if delay_key in values and delay_value is None else metric(delay_value)
+            if slot != "other" and (
+                    group_type != "selector" or resolve_terminal(target, self.data) != (delay_key, "node")
+                    or not direct_member(self.data, target, delay_key)):
+                card.set_state(status="请选代理节点" if group_type == "selector" else "请绑定选择组",
+                               status_color="#db4444", node=display_node or target,
+                               delay="—", badges=("探测已暂停",), selected=self.s.group == target)
+                continue
             if group_type in AUTO_GROUP_TYPES:
                 labels = {
                     "urltest": ("自动测速", "FlClash 自动测速"),
@@ -3069,12 +3303,6 @@ class App:
                     badges=(badge, "锁定不适用" if policy["pinned_node"] else "监控中" if monitored else "监控关闭"),
                     selected=self.s.group == target,
                 )
-                continue
-            if slot in RELIABILITY_ROUTES and (
-                    resolve_terminal(target, self.data)[1] != "node" or
-                    self.data[target].get("now") not in members(self.data, target)):
-                card.set_state(status="请选代理节点", status_color="#db4444", node=display_node or target,
-                               delay="—", badges=("探测已暂停",), selected=self.s.group == target)
                 continue
             if policy["pinned_node"]:
                 if effective != policy["pinned_node"]:
@@ -3092,16 +3320,24 @@ class App:
                 else:
                     badges.append("自动切换" if policy["auto_switch_enabled"] else "仅监控")
             else:
-                badges.append("手动选择")
+                badges.append("监控关闭")
             if result and result.error:
                 status, color = "巡检异常", "#db4444"
                 badges.append("查看日志")
             elif getattr(self, "route_evidence", {}).get(slot) and self.route_evidence[slot].level != "ok":
                 status, color = "规则待核验", "#deab22"
-                badges = ["仅监控" if monitored else "手动选择", "请自查"]
+                badges = ["仅监控" if monitored else "监控关闭", "请自查"]
             elif not mode or (mode == "rule" and getattr(self, "live_rules", None) is None):
                 status, color = "路由待确认", "#deab22"
-                badges = ["仅监控" if monitored else "手动选择"]
+                badges = ["仅监控" if monitored else "监控关闭"]
+            if group_type == "selector":
+                state = pool_state(self.data, target, policy)
+                if state == "outside":
+                    badges.append("出口在池外")
+                elif state == "unavailable":
+                    badges.append("地区无节点")
+                elif state == "empty" and policy["auto_switch_enabled"]:
+                    badges.append("未选地区")
             if policy["pinned_node"]:
                 badges.append("已锁定")
                 if effective != policy["pinned_node"]:
@@ -3161,7 +3397,7 @@ class App:
         if (self.runtime_loading or not self.s.api or self.runtime_busy or self.config_read_failed
                 or self.override_cancel is not None):
             if manual:
-                self.display("暂时无法刷新，请先恢复配置或等待当前任务结束。", "#deab22")
+                self.display("暂时无法刷新，请重新读取配置或等待当前任务结束。", "#deab22")
             return
         self.runtime_loading = True
         self.runtime_next_due = time.monotonic() + 30
@@ -3226,9 +3462,15 @@ class App:
             label = f"切换到{CORE_MODE_LABELS[target]}模式"
             caution = {"direct": "独立分流会暂停，应用请求可能直接使用本机网络。",
                        "global": "独立分流会暂停，所有流量受全局出口影响。"}.get(target, "")
+        connection = (self.s.api, self.s.secret, self.runtime_revision, self.runtime.get("mode"), self._current_tun())
         self.runtime_busy = True
         if caution and not messagebox.askyesno(label, f"{caution}确认{label}？", parent=self.root):
             self.runtime_busy = False
+            return
+        if (connection != (self.s.api, self.s.secret, self.runtime_revision,
+                           self.runtime.get("mode"), self._current_tun()) or self.closing):
+            self.runtime_busy = False
+            self.display("确认期间连接或运行状态发生变化，请刷新后重试。", "#deab22")
             return
         self.invalidate()
         self.runtime_revision += 1
@@ -3254,10 +3496,10 @@ class App:
             self.override_cancel.set()
             return
         if self.config_read_failed:
-            self.display("监控设置读取失败，请先恢复配置。", "#db4444")
+            self.display("监控设置读取失败，请先点「重新读取配置」。", "#db4444")
             return
         if (self.updating or self.runtime_busy or self.egress_busy or self.diagnostic_busy
-                or (self.busy and self.last_launch_kind in ("manual", "auto_bind"))):
+                or self._binding_in_progress() or (self.busy and self.last_launch_kind == "manual")):
             self.display("正在处理其他操作，请稍后再配置六路分流。", "gray")
             return
         expected = repair_evidence
@@ -3274,14 +3516,29 @@ class App:
             return
         try:
             candidate = validated(replace(self.s, **changes))
+            if (not restore and self.data and not self.connection_stale
+                    and (candidate.api, candidate.secret) == (self.s.api, self.s.secret)):
+                require_other_group(candidate, self.data)
             script = "" if restore else override_script_text(validate_route_domains(candidate))
         except (ValueError, TypeError, OSError) as exc:
             self.display(f"未应用分流，FlClash 保持运行。{exc}", "#db4444")
             return
+        original = self.s
         action = "还原订阅覆写" if restore else "应用六路分流"
+        note = ("仅还原本程序保存后未被更改的启动选点，后续手动选择会保留。" if restore else
+                "会把四个专用组当前可确认的池内节点记入本订阅，供 FlClash 重启时恢复。不会替你另选节点。")
         if not confirmed and not messagebox.askyesno(
-            action, "此操作会保存当前设置并自动重启 FlClash，网络可能暂时中断。继续？", parent=self.root
+            action, f"{note}\n\n此操作会保存设置并重启 FlClash，网络可能暂时中断。继续？", parent=self.root
         ):
+            return
+        # Tk continues to dispatch timers and controller replies inside a native dialog.
+        current = {k: var.get().strip() for k, var in self.fields.items()}
+        if not restore:
+            current.update(self._route_domain_updates())
+        if (current != changes or self.s != original or self.closing or self._binding_in_progress()
+                or self.runtime_busy or self.egress_busy or self.updating or self.diagnostic_busy
+                or self.override_cancel is not None or (self.busy and self.last_launch_kind == "manual")):
+            self.display("确认期间设置或任务发生变化，未修改分流。请重新核对。", "#deab22")
             return
         if not self.save(**changes):
             return
@@ -3317,6 +3574,17 @@ class App:
                         raise SetupError("无法再次确认自查时的规则和节点，未执行修复。请重新自查。") from exc
                 if cancel.is_set():
                     raise InterruptedError
+                selections, selection_note = None, ""
+                if not restore:
+                    # An older worker may be completing an already-authorized
+                    # write. Capture only after it releases the selection lock.
+                    with self.switch_lock:
+                        if cancel.is_set():
+                            raise InterruptedError
+                        selections, selection_note = capture_selections(
+                            root, settings, profile, controller=Controller)
+                if cancel.is_set():
+                    raise InterruptedError
                 exe = find_executable()
                 if exe:
                     stopped = stop_flclash(exe, cancel, progress)
@@ -3325,14 +3593,18 @@ class App:
                 with offline_lock(root):
                     if cancel.is_set():
                         raise InterruptedError
-                    history_verified = change_override(root, script, restore=restore, expected_profile=profile,
-                                                       managed_only=bool(expected))
+                    history_verified = change_override(
+                        root, script, restore=restore, expected_profile=profile,
+                        managed_only=bool(expected), selections=selections,
+                    )
                     written = True
                 if restore:
                     if exe:
                         start_flclash(exe)
                         started = True
                     message = "已还原当前订阅覆写，并重新启动 FlClash。" if exe else "已还原当前订阅覆写，请手动启动 FlClash。"
+                    if history_verified is False:
+                        message += "启动选点备份无法核验，已保留当前订阅选点。"
                     outcome = ("override_done", None, message, True)
                     return
                 if exe:
@@ -3348,7 +3620,13 @@ class App:
                 progress("正在确认 FlClash 规则模式…")
                 controller = Controller(replace(settings, api=verified[0], secret=verified[1]))
                 verify_applied_routes(controller, settings)
-                outcome = ("override_done", verified, "", history_verified)
+                if cancel.is_set():
+                    raise InterruptedError
+                latest = controller.proxies()
+                require_other_group(settings, latest)
+                summary = selection_feedback(settings, selections, latest)
+                note = "\n".join(part for part in (selection_note, summary) if part)
+                outcome = ("override_done", (*verified[:2], latest), note, history_verified)
             except InterruptedError:
                 message = ("已停止等待，覆写已写入。请重新核验或还原。" if written
                            else "已取消应用，本次未写入覆写。")
@@ -3377,16 +3655,13 @@ class App:
         except (OSError, ValueError):
             messagebox.showerror("脚本读取失败", "请检查分流模板与设置后重试。", parent=self.root)
             return
-        self.root.clipboard_clear()
-        self.root.clipboard_append(text)
-        self.root.update_idletasks()
+        if not self._copy_text(text):
+            return
         self.display("已复制脚本。请在 FlClash 新建脚本，并在当前订阅的覆写设置中选中它。", "#219b67")
 
     def copy_node_name(self, name):
-        self.root.clipboard_clear()
-        self.root.clipboard_append(name)
-        self.root.update_idletasks()
-        self.display(f"已复制节点名称：{name}", "#219b67")
+        if self._copy_text(name):
+            self.display(f"已复制节点名称：{name}", "#219b67")
 
     def toggle_startup(self):
         desired = self.startup.get()
@@ -3446,13 +3721,15 @@ class App:
                 def field(value):
                     return re.sub(r"[\r\n\t]+", " ", redact_text(value, self.s.secret))
 
-                Path(path).write_text("\n".join("\t".join(map(field, row)) for row in rows), encoding="utf-8-sig")
+                content = "\n".join("\t".join(map(field, row)) for row in rows)
+                write_user_export(path, CONFIG, content.encode("utf-8-sig"))
                 self.display(f"已导出 {len(rows) - 1} 条日志。网址和凭据已遮盖，仍包含节点及组名。", "#219b67")
-            except OSError as exc:
-                messagebox.showerror("导出失败", str(exc), parent=self.root)
+            except (OSError, ValueError) as exc:
+                self.display(f"日志导出失败：{exc}", "#db4444")
 
     def update_pause_label(self):
-        self.pause_button.configure(text="恢复自动切换" if self.s.paused else "暂停自动切换")
+        label = "恢复自动切换" if self.s.paused else "暂停自动切换"
+        self.pause_button.configure(text="临时暂停 · 恢复" if getattr(self, "_pause_dirty", False) else label)
         self.pause_button.set_variant("danger" if self.s.paused else "tonal")
 
     def toggle_pause(self):
@@ -3462,6 +3739,19 @@ class App:
         if not self.save(paused=paused):
             if paused:
                 self.invalidate()
+                if not self.config_read_failed:
+                    # The user's stop request takes effect even on read-only media.
+                    self.s = replace(self.s, paused=True)
+                    self._pause_dirty = True
+                    if self.diagnostic_report:
+                        self.show_diagnostics(None)
+                        self.diagnostic_title.set("已临时暂停自动切换，请重新自查。")
+                    self.update_pause_label()
+                    self._refresh_mode_desc()
+                    self._refresh_tray_menu()
+                    self._show_timing_state()
+                    self.update_route_cards()
+                    self.display("本次运行已暂停自动切换，写入失败。请检查文件权限，保存成功前重启可能恢复自动切换。", "#db4444")
             return
         self.update_route_cards()
         self._show_timing_state()
@@ -3471,6 +3761,7 @@ class App:
         if getattr(self, "_loading_form", False):
             return
         self.dirty = True
+        self.form_revision += 1
         if self.form_timer:
             self.root.after_cancel(self.form_timer)
         self.form_timer = self.root.after(650, self.commit_form)
@@ -3494,9 +3785,38 @@ class App:
         self.generation += 1
         self.next_run = 0
 
+    def _start_tray(self):
+        self._tray_warning = False
+        try:
+            self.tray.run_detached()
+            self._tray_started = True
+        except TRAY_ERRORS:
+            self._tray_started = False
+            self.status.set("系统托盘暂时不可用，监控器将保留主窗口。")
+            self.record("系统托盘", self.status.get())
+        return self._tray_started
+
+    def _tray_unavailable(self):
+        # A failure in Explorer must not turn a confirmed write into an error.
+        if not getattr(self, "_tray_warning", False):
+            self._tray_warning = True
+            self.record("系统托盘", "托盘更新暂时不可用，请以监控面板为准。")
+
+    def _refresh_tray_menu(self):
+        try:
+            self.tray.update_menu()
+        except TRAY_ERRORS:
+            self._tray_unavailable()
+
+    def _notify_tray(self, message, title):
+        try:
+            self.tray.notify(tray_text(message, 256), tray_text(title, 64))
+        except TRAY_ERRORS:
+            self._tray_unavailable()
+
     def save(self, *, confirmed_pin=None, **updates):
         if self.config_read_failed:
-            self.display("配置读取失败，已停止自动保存以保护原文件。请先修复或恢复配置。", "#db4444")
+            self.display("已停止自动保存以保护原文件。请点「重新读取配置」，或从备份恢复。", "#db4444")
             return False
         try:
             old = self.s
@@ -3504,84 +3824,154 @@ class App:
             if self.override_cancel is not None and any(getattr(s, key) != getattr(old, key) for key in
                     ("api", "secret", "route_bindings", "domestic_domains", "codex_domains", "claude_domains", "muse_domains")):
                 raise ValueError("分流正在应用，请等待完成后再修改控制器、域名或绑定")
+            if self.override_cancel is not None and any(
+                group_policy(s, group) != group_policy(old, group)
+                for group in old.known_bindings.values()
+            ):
+                raise ValueError("正在应用分流，请完成后再更改选点策略")
             if any(k in updates for k in ("domestic_domains", "codex_domains", "claude_domains", "muse_domains")):
                 validate_route_domains(s)
-            if s != old or not CONFIG.exists():
-                write_config_json(CONFIG, s)
-                self.s = s
-                self._sync_backup_action()
-                self._quality_cache = None
-                affected = (
-                    "group", "regions", "api", "url", "secret", "threshold",
-                    "group_modes", "paused", "route_bindings", "group_policies",
-                    "domestic_domains", "codex_domains", "claude_domains", "muse_domains",
-                    "domestic_probe_domains", "domestic_timeout_ms",
-                )
-                # Browsing a different card must not cancel other routes' probes
-                # or detach a pending manual result from its original group.
-                focus_only = (s.group != old.group and updates.keys() <= {
-                    "group", "regions", "group_regions", "group_modes", "group_policies",
-                } and all(
-                    group_policy(old, g) == group_policy(s, g)
-                    for g in old.route_bindings.values()
-                    if g in old.group_policies or g != s.group
-                ))
-                # A confirmed manual switch only moves an existing pin. The
-                # automation guard was active both before and after the write.
-                repinned = False
-                if confirmed_pin and updates.keys() == {"group_policies"}:
-                    prior = group_policy(old, confirmed_pin)
-                    pin = group_policy(s, confirmed_pin)["pinned_node"]
-                    repinned = bool(prior["pinned_node"] and pin and s.group_policies == {
-                        **old.group_policies, confirmed_pin: {**prior, "pinned_node": pin},
-                    })
-                if not focus_only and not repinned and any(getattr(old, k) != getattr(s, k) for k in affected):
-                    self.invalidate()
-                elif s.interval != old.interval:
-                    self.next_run = time.monotonic() + s.interval
-                if (old.api, old.secret) != (s.api, s.secret):
-                    self._last_override_evidence = ""
-                    self._reset_connection()
-                elif (old.route_bindings != s.route_bindings or old.codex_domains != s.codex_domains
-                      or old.claude_domains != s.claude_domains or old.muse_domains != s.muse_domains
-                      or old.domestic_domains != s.domestic_domains):
-                    self._last_override_evidence = ""
-                    self._invalidate_evidence("分流设置已变化，请重新自查。")
-                    self.update_live_route_conflicts()
-                    self.quality_signature = subscription_signature(self.data, s.route_bindings)
-                if (old.domestic_domains != s.domestic_domains or
-                        old.domestic_probe_domains != s.domestic_probe_domains or
-                        old.domestic_timeout_ms != s.domestic_timeout_ms):
-                    self.domestic_health.clear()
-                    self.domestic_next_due = 0
-                    if self.diagnostic_report:
-                        self.show_diagnostics(None)
-                        self.diagnostic_title.set("测速范围或超时已变化，请重新自查。")
-                for group in tuple(self.route_results):
-                    if group_policy(old, group)["probe_url"] != group_policy(s, group)["probe_url"]:
-                        self.route_results.pop(group)
-                        self.route_next_due[group] = 0
-                if not self.diagnostic_busy and not self.diagnostic_waiting:
-                    self.quick_button.set_text("一键自查")
-                self._refresh_mode_desc()
-                self.update_pause_label()
-                self.tray.update_menu()
-            return True
+            if (s == old and not getattr(self, "_cooldown_dirty", False)
+                    and not getattr(self, "_pause_dirty", False) and CONFIG.exists()):
+                return True
+            write_config_json(CONFIG, s)
+        except PermissionError:
+            self.display("设置未保存。请检查文件是否被占用或缺少写入权限，解除后重试。", "#db4444")
+            return False
         except (TypeError, OSError, ValueError) as exc:
             self.display(f"设置未保存：{exc}；输入已保留。", "#db4444")
             return False
 
+        # The commit is final. A failed Tk update cannot undo it or make
+        # callers revert the control to an older, potentially unsafe state.
+        self._cooldown_dirty = self._pause_dirty = False
+        self.s = s
+        self._quality_cache = None
+        try:
+            self._apply_saved_settings(old, updates, confirmed_pin)
+        except PREFERENCE_REFRESH_ERRORS as exc:
+            self._report_preference_refresh_error(exc)
+        return True
+
+    def _report_preference_refresh_error(self, exc, *, reread=False):
+        self.runtime_next_due = self.next_node_sync = 0
+        state = "配置已重新读取" if reread else "设置已保存"
+        message = f"{state}，部分界面未刷新（{type(exc).__name__}）。请刷新节点核对。"
+        for action in (self.update_pause_label, self._refresh_tray_menu):
+            with suppress(*PREFERENCE_REFRESH_ERRORS):
+                action()
+        with suppress(*PREFERENCE_REFRESH_ERRORS):
+            self.record("监控器", message)
+        with suppress(*PREFERENCE_REFRESH_ERRORS):
+            self.display(message, "#deab22")
+
+    def _apply_saved_settings(self, old, updates, confirmed_pin):
+        s = self.s
+        affected = (
+            "group", "regions", "api", "url", "secret", "threshold",
+            "group_modes", "paused", "route_bindings", "group_policies",
+            "domestic_domains", "codex_domains", "claude_domains", "muse_domains",
+            "domestic_probe_domains", "domestic_timeout_ms",
+        )
+        # Browsing a different card must not cancel other routes' probes
+        # or detach a pending manual result from its original group.
+        focus_only = (s.group != old.group and updates.keys() <= {
+            "group", "regions", "group_regions", "group_modes", "group_policies",
+        } and all(
+            group_policy(old, g) == group_policy(s, g)
+            for g in old.known_bindings.values()
+            if g in old.group_policies or g != s.group
+        ))
+        # A confirmed manual switch only moves an existing pin. The
+        # automation guard was active both before and after the write.
+        repinned = False
+        if confirmed_pin and updates.keys() == {"group_policies"}:
+            prior = group_policy(old, confirmed_pin)
+            pin = group_policy(s, confirmed_pin)["pinned_node"]
+            repinned = bool(prior["pinned_node"] and pin and s.group_policies == {
+                **old.group_policies, confirmed_pin: {**prior, "pinned_node": pin},
+            })
+        if not focus_only and not repinned and any(getattr(old, k) != getattr(s, k) for k in affected):
+            self.invalidate()
+        elif s.interval != old.interval:
+            self.next_run = time.monotonic() + s.interval
+        if (old.api, old.secret) != (s.api, s.secret):
+            self._last_override_evidence = ""
+            self._reset_connection()
+        elif (old.route_bindings != s.route_bindings or old.codex_domains != s.codex_domains
+              or old.claude_domains != s.claude_domains or old.muse_domains != s.muse_domains
+              or old.domestic_domains != s.domestic_domains):
+            self._last_override_evidence = ""
+            self._invalidate_evidence("分流设置已变化，请重新自查。")
+            self.update_live_route_conflicts()
+            self._quality_layout = subscription_layout(self.data, s.route_bindings)
+            self.quality_signature = layout_signature(self._quality_layout)
+        if (old.domestic_domains != s.domestic_domains or
+                old.domestic_probe_domains != s.domestic_probe_domains or
+                old.domestic_timeout_ms != s.domestic_timeout_ms):
+            self.domestic_health.clear()
+            self.domestic_next_due = 0
+            if self.diagnostic_report:
+                self.show_diagnostics(None)
+                self.diagnostic_title.set("测速范围或超时已变化，请重新自查。")
+        if self.diagnostic_report and (old.paused != s.paused or any(
+                group_policy(old, g) != group_policy(s, g) for g in s.known_bindings.values())):
+            self.show_diagnostics(None)
+            self.diagnostic_title.set("选点或监控设置已变化，请重新自查。")
+        checked_groups = set(self.route_results)
+        if s.group:
+            checked_groups.add(s.group)
+        for group in checked_groups:
+            previous, current = group_policy(old, group), group_policy(s, group)
+            if (previous["probe_url"] != current["probe_url"]
+                    or (previous["monitor_enabled"] and not current["monitor_enabled"])):
+                self.route_results.pop(group, None)
+                self.route_next_due[group] = 0
+                if group == s.group:
+                    self.sync_focused_node()
+        if not self.diagnostic_busy and not self.diagnostic_waiting:
+            self.quick_button.set_text("一键自查")
+        if s.update_repo != old.update_repo:
+            self._set_update_notice()
+        self.update_pause_label()
+        self._refresh_tray_menu()
+        self._sync_backup_action()
+        self._refresh_mode_desc()
+
+    def _commit_before_leaving(self, *, ensure_file=False):
+        # Tray, keyboard and upgrade actions can run before Tk delivers FocusOut.
+        if not self.save_group_timing(quiet=True):
+            return False
+        if self.dirty or (ensure_file and not CONFIG.exists()):
+            return self.commit_form()
+        if getattr(self, "_pause_dirty", False) or getattr(self, "_cooldown_dirty", False):
+            return self.save()
+        return True
+
     def hide(self):
-        if (self.dirty or not CONFIG.exists()) and not self.commit_form():
-            discard = messagebox.askyesno(
-                "设置未保存",
-                "是否放弃未保存修改并最小化到托盘？选择“否”返回修改。", parent=self.root,
-            )
+        self._conceal_secret()
+        if not getattr(self, "_tray_started", True):
+            if messagebox.askyesno("系统托盘不可用", "无法最小化到托盘，是否退出监控器？",
+                                   parent=self.root, default="no"):
+                self.exit_app()
+            return
+        if not self._commit_before_leaving(ensure_file=True):
+            message = "是否放弃未保存修改并最小化到托盘？选择“否”返回修改。"
+            if self._pause_dirty or self._cooldown_dirty:
+                decision = ("是否放弃尚未保存的表单输入并最小化到托盘？"
+                            if self.dirty or self._timing_edited() else "是否仍最小化到托盘？")
+                message = "尚未写入的暂停或冷却状态仍然生效，下次保存时会重试。\n" + decision
+            discard = messagebox.askyesno("设置未保存", message, parent=self.root, default="no")
             if not discard:
-                self.select_page(2)
+                self.select_page(0 if self._timing_edited() else 2)
                 return
-            for key, var in self.fields.items():
-                var.set(getattr(self.s, key))
+            self._loading_form = True
+            try:
+                for key, var in self.fields.items():
+                    var.set(getattr(self.s, key))
+                self._refresh_group_timing()
+            finally:
+                self._loading_form = False
             if self.form_timer:
                 self.root.after_cancel(self.form_timer)
                 self.form_timer = None
@@ -3607,9 +3997,15 @@ class App:
             self._loading_group_timing = False
         self._show_timing_state()
 
+    def _timing_edited(self):
+        policy = group_policy(self.s, self.s.group)
+        return bool(self.s.group) and any(
+            v.get().strip() != str(policy[k]) for k, v in self.group_timing_vars.items()
+        )
+
     def _show_timing_state(self):
         policy = group_policy(self.s, self.s.group)
-        if any(v.get().strip() != str(policy[k]) for k, v in self.group_timing_vars.items()):
+        if self._timing_edited():
             self._group_timing_changed()
             return
         state = "监控开启" if policy["monitor_enabled"] else "监控关闭"
@@ -3624,7 +4020,7 @@ class App:
         )
 
     def save_group_timing(self, quiet=False):
-        if not self.group_timing_vars or self._loading_group_timing:
+        if not getattr(self, "group_timing_vars", None) or self._loading_group_timing:
             return True
         group = self.s.group
         if not group:
@@ -3632,8 +4028,7 @@ class App:
                 self.display("请先选中一个已加载的策略组。", "#deab22")
             return quiet
         policy = group_policy(self.s, group)
-        current = {key: str(policy[key]) for key in self.group_timing_vars}
-        if all(var.get().strip() == current[key] for key, var in self.group_timing_vars.items()):
+        if not self._timing_edited():
             if not quiet:
                 self._refresh_group_timing()
             return True
@@ -3669,7 +4064,8 @@ class App:
             f"防抖 {values['speed_delta']} ms；{state}，{switching}。"
         )
         self.group_timing_state.set(message)
-        self.display(message, "#219b67")
+        if not quiet:
+            self.display(message, "#219b67")
         return True
 
     def focus_route(self, slot):
@@ -3680,10 +4076,6 @@ class App:
         target = self.s.route_bindings.get(slot, ROUTE_SPECS[slot]["default_group"])
         if slot == "other":
             target = self.active_other_target() or target
-        if slot == "muse" and not group_policy(self.s, target)["monitor_enabled"]:
-            self.select_page(2)
-            self.display("Muse 监控当前关闭，可在「流量去向」中启用。", "#deab22")
-            return
         if target == "DIRECT":
             self.select_page(0)
             self.display(f"{ROUTE_SPECS[slot]['title']}当前走 DIRECT 直连。", "#219b67")
@@ -3701,7 +4093,7 @@ class App:
         self.activate_group(target)
 
     def activate_group(self, target):
-        if target != self.s.group and not self.save_group_timing(quiet=True):
+        if not self.save_group_timing(quiet=True):
             self.group.set(self.s.group)
             return
         if not route_policy_support(self.data, "google", target)[1]:
@@ -3718,7 +4110,7 @@ class App:
         policies = dict(self.s.group_policies)
         policy["regions"] = list(regions)
         modes = dict(self.s.group_modes)
-        if target in policies or target in self.s.route_bindings.values():
+        if target in policies or target in self.s.known_bindings.values():
             policies[target] = policy
             modes[target] = policy["mode"]
         if self.save(
@@ -3751,12 +4143,20 @@ class App:
             return
         policy = group_policy(self.s, self.s.group)
         chosen = tuple(policy["regions"])
+        restored = False
         if new_mode == "稳住 IP":
+            if policy["mode"] != new_mode and len(chosen) > 1:
+                policy["previous_multi_regions"] = list(chosen)
             current_region = region(self.current) if self.current else "其他"
-            if current_region != "其他" and (not chosen or current_region in chosen):
+            if current_region != "其他" and current_region in chosen:
                 chosen = (current_region,)
             else:
                 chosen = chosen[:1]
+        elif policy["mode"] == "稳住 IP":
+            previous = policy.pop("previous_multi_regions", ())
+            if len(chosen) == 1 and chosen[0] in previous and len(previous) > 1:
+                chosen = tuple(dict.fromkeys(previous))
+                restored = True
         policy["mode"] = new_mode
         policy["regions"] = list(chosen)
         updates = {
@@ -3770,6 +4170,8 @@ class App:
             self.mode_seg.set(new_mode)
             self._refresh_mode_desc()
             self.render()
+            if restored:
+                self.display(f"已恢复「{self.s.group}」之前选择的 {len(chosen)} 个候选地区。", "#219b67")
         else:
             self.mode_seg.set(active_mode(self.s))
 
@@ -3778,6 +4180,7 @@ class App:
             return
         regions = tuple(self.region_keys) if value else ()
         policy = group_policy(self.s, self.s.group)
+        policy.pop("awaiting_initial_regions", None)
         policy["regions"] = list(regions)
         if self.save(
             regions=regions,
@@ -3787,8 +4190,11 @@ class App:
             self.render()
 
     def on_chip_click(self, key):
+        policy = group_policy(self.s, self.s.group)
+        policy.pop("awaiting_initial_regions", None)
         if active_mode(self.s) == "稳住 IP":
-            policy = group_policy(self.s, self.s.group)
+            if policy["regions"] != [key]:
+                policy.pop("previous_multi_regions", None)
             policy["regions"] = [key]
             if self.save(
                 regions=(key,),
@@ -3803,7 +4209,6 @@ class App:
         else:
             selected.add(key)
         regions = tuple(sorted(selected))
-        policy = group_policy(self.s, self.s.group)
         policy["regions"] = list(regions)
         if self.save(
             regions=regions,
@@ -3813,12 +4218,13 @@ class App:
             self.render()
 
     def render(self):
-        nodes = members(self.data, self.s.group)
         policy = group_policy(self.s, self.s.group)
+        selection = candidate_pool(self.data, self.s.group, policy)
+        nodes = selection.members
         route = self.route_for_group(self.s.group)
         threshold = policy["threshold"]
         keys = sorted({region(n) for n in nodes})
-        is_stable = active_mode(self.s) == "稳住 IP"
+        is_stable = policy["mode"] == "稳住 IP"
         if keys != self.region_keys:
             for widget in self.chip_grid.winfo_children():
                 widget.destroy()
@@ -3830,7 +4236,7 @@ class App:
                 chip.apply_theme(self.palette)
                 chip.set_animation_enabled(getattr(self, "animations_enabled", False))
                 self.region_chips[key] = chip
-        regions = candidate_regions(self.s, self.current)
+        regions = selection.regions
         for button in self.bulk_buttons:
             if is_stable and button.winfo_manager():
                 button.pack_forget()
@@ -3840,16 +4246,19 @@ class App:
             chip.set_selected(key in regions)
         self.wrap_regions()
 
-        pool = [n for n in nodes if region(n) in regions]
-        pool_set = set(pool)
+        # The header and route card show the actual controller exit. Never
+        # manufacture an eligible row or a selection outside this pool.
+        pool = selection.nodes
         query = self.search.get().casefold()
-        shown = [n for n in pool if query in (n + " " + region(n)).casefold()]
+        shown = ([n for n in pool if query in (n + " " + region(n)).casefold()]
+                 if query else list(pool))
         if self.s.hide_timeout:
             shown = [n for n in shown if not (n in self.values and self.values[n] is None)]
-        if self.current and self.current not in shown:
-            shown.append(self.current)
 
-        scores = {n: self.quality_for(self.s.group, n, route=route, policy=policy) for n in shown}
+        if self.quality_store.data:
+            scores = {n: self.quality_for(self.s.group, n, route=route, policy=policy) for n in shown}
+        else:
+            scores = dict.fromkeys(shown, quality_score((), threshold))
         if self.sort_key == "quality":
             rated = [n for n in shown if scores[n]["score"] is not None and not scores[n].get("stale")]
             ordered = sorted(rated, key=lambda n: scores[n]["score"], reverse=self.descending)
@@ -3863,15 +4272,29 @@ class App:
             key_fn = region if self.sort_key == "region" else str.casefold
             shown.sort(key=key_fn, reverse=self.descending)
 
-        self.stats.set(f"组内 {len(nodes)} · 候选 {len(pool)} · 显示 {len(shown)}")
+        counts = f"组内 {len(nodes)} · 候选 {len(pool)} · 显示 {len(shown)}"
+        if not self.connection_stale and self.s.group in self.data:
+            state = selection.state
+            if state == "outside":
+                counts = f"出口在池外 · 候选 {len(pool)} · 显示 {len(shown)}"
+            elif state == "empty":
+                counts = "未选地区 · 点选下方地区添加候选" if nodes else "等待节点加载"
+            elif state == "unavailable":
+                counts = "已选地区暂无节点 · 已保留选择"
+            elif state == "indirect":
+                counts = f"当前非组内节点 · 候选 {len(pool)}"
+            elif pool and not shown:
+                counts = f"候选 {len(pool)} · 当前筛选无结果"
+        self.stats.set(counts)
+        self._refresh_mode_desc(selection)
 
         card_items = []
         for n in shown:
             delay = self.values.get(n)
-            label = metric(delay) if delay else ("超时" if n in self.values else "待测")
+            label = metric(delay) if delay is not None else ("超时" if n in self.values else "待测")
             color_key = latency_color(self.values, n, threshold)
             is_active = n == self.current
-            state = ("当前" if n in pool_set else "当前 · 池外") if is_active else ""
+            state = "当前" if is_active else ""
             if is_active and self.connection_stale:
                 state = "上次节点"
                 is_active = False
@@ -3889,7 +4312,7 @@ class App:
             card_items.append((n, region(n), label, color_key, state, is_active,
                                quality_text, quality_label))
 
-        context = (self.s.group, self.quality_signature)
+        context = (self.s.group, self.quality_signature, regions)
         if context != getattr(self, "_node_context", None):
             self._node_context = context
             self._table_menu_node = None
@@ -3905,6 +4328,8 @@ class App:
         old_rows = self._table_rows
         new_rows = {item[0]: item[1:] for item in items}
         removed = old_rows.keys() - new_rows.keys()
+        if self._table_menu_node not in new_rows:
+            self._table_menu_node = None
         if removed:
             self.table.delete(*removed)
         for name, row in new_rows.items():
@@ -3962,28 +4387,59 @@ class App:
         if self.commit_form():
             self.launch("refresh")
 
+    def _node_list_changed(self):
+        self.display("节点列表已变化，请重新选择。", "#deab22")
+
+    def _remember_table_press(self, event):
+        self._table_press = (self._node_context, self.table.identify_row(event.y))
+
     def manual(self, event):
         node = self.table.identify_row(event.y)
         if node:
+            if self._table_press != (self._node_context, node):
+                self._node_list_changed()
+                return
             self.manual_node(node)
 
+    def _table_action(self, callback):
+        node, self._table_menu_node = self._table_menu_node, None
+        if node and node in self._table_rows:
+            callback(node)
+        else:
+            self._node_list_changed()
+
+    def _binding_in_progress(self):
+        return self.busy and (self.last_launch_kind == "auto_bind"
+                              or bool(self.pending and self.pending[0] == "auto_bind"))
+
     def manual_node(self, node):
+        if self._binding_in_progress():
+            self.display("正在连接 FlClash，完成后请在新列表选择节点。", "gray")
+            return
         if self.override_cancel is not None or self.runtime_busy:
             self.display("FlClash 正在应用设置，完成后即可切换节点。", "gray")
             return
-        if not node or node not in members(self.data, self.s.group):
+        pool = candidate_pool(self.data, self.s.group, group_policy(self.s, self.s.group))
+        if not node or node not in pool.members:
             self.display("节点不在当前组可切换列表内，请刷新后重选。", "#deab22")
             return
-        if self.config_read_failed or self.egress_busy or self.diagnostic_repairing or self.diagnostic_busy:
-            self.display("请先恢复监控配置。" if self.config_read_failed else "正在核对出口，完成后即可手动切换。", "#deab22")
+        if node not in pool.nodes and (pool.regions or self.s.group in self.s.group_regions):
+            self.display("候选地区已变化，请在当前列表中重新选择。", "#deab22")
             return
-        self.display(f"正在切换「{self.s.group}」到 {node}…", "gray")
+        if self.config_read_failed or self.egress_busy or self.diagnostic_repairing or self.diagnostic_busy:
+            self.display("请先点「重新读取配置」。" if self.config_read_failed else "正在核对出口，完成后即可手动切换。", "#deab22")
+            return
+        notice = ""
         if self.busy and self.last_launch_kind in ("multi", "measure", "quality", "sync", "refresh", "manual"):
             # Obsolete reads can finish in the background. A stale done event must
             # not release the new worker. Writes still share the same lock.
+            if self.pending:
+                notice = "已取消排队测速，" if self.pending[0] == "measure" else "已取消排队刷新，"
             self.invalidate()
             self.busy = False
+            self.active_worker_generation = None
             self.pending = None
+        self.display(f"{notice}正在切换「{self.s.group}」到 {node}…", "gray")
         self.launch("manual", node)
 
     def _table_context_menu(self, event):
@@ -3999,7 +4455,7 @@ class App:
 
     def launch_multi(self, probe_all=True, groups=None, *, allow_switch=True):
         if self.config_read_failed:
-            self.display("配置读取失败，请先从备份恢复。", "#db4444")
+            self.display("配置暂时不可用，请先点「重新读取配置」。", "#db4444")
             return
         if self.override_cancel is not None:
             return
@@ -4011,15 +4467,35 @@ class App:
             if not allow_switch and (not self.pending or self.pending[0] == "measure"):
                 self.pending = ("measure", None, self.generation)
                 self.display("已排队，当前操作完成后仅测速。", "gray")
+            elif not allow_switch:
+                reason = "连接" if self.pending[0] == "auto_bind" else "刷新"
+                self.display(f"已有排队{reason}任务，请完成后再点「仅测速」。", "#deab22")
             return
         requested_groups = None if groups is None else tuple(groups)
-        domestic_due = not allow_switch or time.monotonic() >= self.domestic_next_due
+        now = time.monotonic()
+        blocked = {group for group, deadline in self.group_retry_until.items() if deadline > now}
+        domestic_wait = max(0, math.ceil(self.domestic_retry_until - now)) if self.s.domestic_probe_domains else 0
+        domestic_due = not domestic_wait and (not allow_switch or now >= self.domestic_next_due)
         self.busy = True
         self.active_worker_generation = self.generation
         self.last_launch_kind = "multi" if allow_switch else "measure"
         s, generation = self.s, self.generation
         token = self.cancel
         coordinator = self.probe_coordinator if allow_switch else ProbeCoordinator()
+
+        def probe_domestic(api):
+            targets = domestic_probe_targets(s)
+            if not targets:
+                return
+            try:
+                health = probe_domains(api, targets, timeout_ms=s.domestic_timeout_ms, valid=valid)
+            except ProbeUnavailable as exc:
+                self.events.put(("domestic_error", generation, max(1, exc.retry_after or 60)))
+            except (OSError, ValueError, TypeError, RuntimeError):
+                self.events.put(("domestic_error", generation, 60))
+            else:
+                if valid():
+                    self.events.put(("domestic_result", generation, health))
 
         def valid():
             return not token.is_set()
@@ -4029,15 +4505,23 @@ class App:
                 self.events.put((kind, generation, *args))
             try:
                 api = Controller(s)
+                # A domestic-only tick has no group result. Do not replace the
+                # monitored routes' summary or fetch an unnecessary proxy list.
+                if allow_switch and requested_groups == ():
+                    if valid() and domestic_due:
+                        probe_domestic(api)
+                    return
                 data = api.proxies()
                 available = self.managed_group_names(data, s, include_unmonitored=not allow_switch)
-                focused_slot = next((k for k, g in s.route_bindings.items() if g == s.group), "")
+                focused_slot = next((k for k, g in s.known_bindings.items() if g == s.group), "")
                 if (not allow_switch and route_policy_support(data, "google", s.group)[1]
                         and not route_cooldown_remaining(s, focused_slot)):
                     available = tuple(dict.fromkeys((*available, s.group)))
                 selected = available if requested_groups is None else tuple(
                     group for group in requested_groups if group in available
                 )
+                skipped = sum(group in blocked for group in selected)
+                selected = tuple(group for group in selected if group not in blocked)
                 results = check_groups(
                     s, selected, data, valid,
                     lambda message: emit("progress", message),
@@ -4048,16 +4532,17 @@ class App:
                 )
                 if not valid():
                     return
-                data, snapshot_error = reconcile_group_snapshot(data, results, api.proxies)
+                measured = data
+                data, snapshot_error = reconcile_group_snapshot(measured, results, api.proxies)
+                results = checked_group_results(measured, data, results)
                 for group, result in results.items():
                     if result.error:
                         emit("audit", group, result.error, None)
                     elif result.switch:
                         emit("audit", group, result.switch.reason, result.switch)
-                emit("multi_result", data, results, snapshot_error, allow_switch)
-                if valid() and domestic_due and s.domestic_probe_domains:
-                    health_domains = domestic_probe_targets(s)
-                    emit("domestic_result", probe_domains(api, health_domains, timeout_ms=s.domestic_timeout_ms))
+                emit("multi_result", data, results, snapshot_error, allow_switch, skipped, domestic_wait)
+                if valid() and domestic_due:
+                    probe_domestic(api)
             except Exception as exc:
                 error = str(exc)
                 if s.secret:
@@ -4073,13 +4558,16 @@ class App:
         if self.override_cancel is not None:
             return
         if self.busy:
-            if mode in ("refresh", "sync") and self.pending and self.pending[0] == "manual":
+            if mode in ("refresh", "sync") and (self.pending or self.last_launch_kind == "auto_bind"):
                 return
+            if self.pending and self.pending[0] == "measure" and mode == "auto_bind":
+                self.display("已取消排队测速，将优先连接 FlClash。", "gray")
             self.pending = (mode, node, self.generation)
             return
         self.busy = True
         self.active_worker_generation = self.generation
         self.last_launch_kind = mode
+        form_revision = getattr(self, "form_revision", 0)
         previous_delays = self.values.copy() if mode == "manual" else {}
         clicked = getattr(self, "data", {}).get(node) if mode == "manual" else None
         s, generation = self.s, self.generation
@@ -4099,7 +4587,7 @@ class App:
                     except Exception:
                         emit("auto_bind_failed")
                     else:
-                        emit("auto_bound", address, secret, source, data, node)
+                        emit("auto_bound", address, secret, source, data, node, form_revision)
                     return
                 api = Controller(s)
                 data = api.proxies()
@@ -4112,6 +4600,9 @@ class App:
                 switch = None
                 if group.get("type", "").lower() != "selector":
                     note = f"策略组「{s.group}」不可用" if s.group else "请选择监控策略组"
+                    if mode == "manual":
+                        emit("result", data, None, note, False, s.group)
+                        return
                 elif mode == "refresh":
                     note = "连接成功，节点已刷新"
                 elif mode == "manual":
@@ -4136,8 +4627,10 @@ class App:
                                 api.switch(node)
                             except Exception:
                                 emit("audit", s.group, "未确认手动切换请求", None)
+                            data, confirmed = confirm_manual_selection(api, s.group, node, data, valid=valid)
+                    if not valid():
+                        return
                     if current != node:
-                        data, confirmed = confirm_manual_selection(api, s.group, node, data)
                         if confirmed:
                             switch = SwitchInfo(current, node, previous_delays.get(current),
                                                 previous_delays.get(node), "手动切换")
@@ -4151,7 +4644,7 @@ class App:
                     emit("audit", s.group, switch.reason, switch)
                 elif s.group and not group:
                     emit("audit", s.group, note, None)
-                emit("result", data, switch, note, True, s.group)
+                emit("result", data, switch, note, True, s.group, node if mode == "manual" else None)
             except Exception as exc:
                 error = str(exc)
                 if s.secret:
@@ -4163,11 +4656,19 @@ class App:
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def display(self, text, color):
+    def display(self, text, color, *, tray_suffix=""):
         self.status.set(text)
         self._apply_status_colors(color)
-        self.tray.title = text[:120]
-        self.tray.icon = icon_image(color)
+        if not getattr(self, "_tray_started", True):
+            return
+        try:
+            self.tray.title = tray_text(text + tray_suffix, 128)
+            image = icon_image(color)
+            if self.tray.icon is not image:
+                self.tray.icon = image
+            self._tray_warning = False
+        except TRAY_ERRORS:
+            self._tray_unavailable()
 
     def sync_focused_node(self):
         result = self.route_results.get(self.s.group)
@@ -4184,7 +4685,27 @@ class App:
             for name, item in data.items()
         ))
         self.data = data
-        signature = subscription_signature(data, self.s.route_bindings)
+        if changed:
+            waiting = tuple(g for g in self.s.known_bindings.values()
+                            if self.s.group_policies.get(g, {}).get("awaiting_initial_regions")
+                            and data.get(g, {}).get("type", "").lower() == "selector")
+            if waiting and not getattr(self, "config_read_failed", False):
+                self.ensure_route_policies(waiting)
+            if not old:
+                self.initial_pools = first_pool_readings(self.s, data, "本次连接后")
+            elif any((slot, group) not in self.initial_pools and
+                     data.get(group, {}).get("type", "").lower() == "selector"
+                     for slot, group in self.s.known_bindings.items()):
+                for key, value in first_pool_readings(self.s, data, "本次连接后").items():
+                    self.initial_pools.setdefault(key, value)
+        # Keep current-exit changes live without serializing and hashing an
+        # unchanged subscription on every five-second controller refresh.
+        layout = subscription_layout(data, self.s.route_bindings)
+        if self.quality_signature and layout == getattr(self, "_quality_layout", None):
+            signature = self.quality_signature
+        else:
+            signature = layout_signature(layout)
+            self._quality_layout = layout
         if signature != self.quality_signature:
             changed = True
             if self.quality_signature:
@@ -4216,7 +4737,7 @@ class App:
     def accept(self, event):
         kind, generation, *args = event
         if kind == "done":
-            if getattr(self, "active_worker_generation", None) not in (None, generation):
+            if getattr(self, "active_worker_generation", None) != generation:
                 return
             self.active_worker_generation = None
             self.busy = False
@@ -4235,6 +4756,11 @@ class App:
                         self.launch(mode, node)
                 elif mode == "auto_bind":
                     self.quick_button.configure(text="一键自查" if CONFIG.exists() else "一键连接", state="normal")
+                    self.display("设置已变化，已取消排队连接，请重新连接。", "#deab22")
+                elif mode == "measure":
+                    self.display("设置已变化，已取消排队测速，请重新点击「仅测速」。", "#deab22")
+                elif mode == "refresh":
+                    self.display("设置已变化，已取消排队刷新，请重新点击刷新。", "#deab22")
             if not self.busy and self.diagnostic_waiting and self.override_cancel is None:
                 self.start_diagnostics(after_repair=self.diagnostic_repairing)
             return
@@ -4260,11 +4786,22 @@ class App:
         elif kind == "progress":
             self.rail_state_var.set(args[0])
             self.display(args[0], "#db4444")
+        elif kind == "domestic_error":
+            self.domestic_health.clear()
+            retry = args[0] if args else 60
+            self.domestic_retry_until = self.domestic_next_due = time.monotonic() + retry
+            self.update_route_cards()
+            self.display(f"国产模型测速未完成，{retry} 秒后重试。其他策略组继续监控。", "#deab22")
         elif kind == "domestic_result":
             self.domestic_health = dict(args[0])
+            self.domestic_retry_until = 0
             self.domestic_next_due = time.monotonic() + 300
             self.update_route_cards()
         elif kind == "node_snapshot":
+            if (getattr(self, "_waiting_first_bind", False) and not self.s.group
+                    and route_group_options(args[0], "google")):
+                self.accept(("bind_result", self.generation, args[0]))
+                return
             if self.apply_node_snapshot(args[0], quiet=True):
                 self.rail_state_var.set("策略组已同步")
                 self.summary.set(f"{self.s.group or '未选择策略组'} · 当前出口已同步")
@@ -4273,11 +4810,15 @@ class App:
             data, results = args[:2]
             snapshot_error = args[2] if len(args) > 2 else ""
             scheduled = args[3] if len(args) > 3 else True
+            skipped = args[4] if len(args) > 4 else 0
             for group, result in results.items():
                 self.record_quality_values(group, result.values)
             self.apply_node_snapshot(data, results)
             now = time.monotonic()
+            self.group_retry_until = {g: t for g, t in self.group_retry_until.items() if t > now}
             for group, result in results.items():
+                if result.retry_after:
+                    self.group_retry_until[group] = max(self.group_retry_until.get(group, 0), now + result.retry_after)
                 if scheduled or result.retry_after:
                     policy = group_policy(self.s, group)
                     delay = policy["interval"] if not result.error else max(15, policy["interval"])
@@ -4293,11 +4834,16 @@ class App:
             self.rail_state_var.set("同步降级" if snapshot_error else ("部分异常" if failures else state))
             self.summary.set(
                 f"{len(results)} 路独立巡检 · {len(switches)} 次切换 · "
-                f"{len(failures)} 个异常" if results else "暂无托管策略组"
+                f"{len(failures)} 个异常" if results else (
+                    f"{skipped} 组等待重试" if skipped else "本轮没有可测速的策略组")
             )
             color = "#db4444" if failures else ("#deab22" if snapshot_error else "#219b67")
             summary = (f"巡检完成 · {len(results)} 组 · {len(switches)} 次切换"
                        if scheduled else f"仅测速完成 · {len(results)} 组")
+            if skipped:
+                summary += f" · 已跳过 {skipped} 个等待重试的组"
+            if not scheduled and len(args) > 5 and args[5]:
+                summary += f" · 国产测速 {args[5]} 秒后重试"
             if not scheduled and any(self.s.route_bindings.get(slot) in results for slot in RELIABILITY_ROUTES):
                 summary += " · Claude/Muse 仅测当前节点"
             self.display(
@@ -4308,7 +4854,7 @@ class App:
             )
             if switches and self.s.notify:
                 first = switches[0]
-                self.tray.notify(
+                self._notify_tray(
                     f"{first.old} → {first.new}",
                     "FlClash 已完成独立策略组自动切换",
                 )
@@ -4318,11 +4864,20 @@ class App:
             self.show_diagnostics(error_report(
                 "未能自动连接。请确认 FlClash 已启动，或在设置中手动测试控制器。", "settings"))
         elif kind == "auto_bound":
-            address, secret, source, data, diagnose = args
+            address, secret, source, data, diagnose, *revision = args
             self.quick_button.configure(text="一键自查" if CONFIG.exists() else "一键连接", state="normal")
-            if self.save(api=address, secret=secret):
-                self.fields["api"].set(address)
-                self.fields["secret"].set(secret)
+            if revision and revision[0] != self.form_revision:
+                self.display("连接期间已修改输入，已保留新内容。请重新连接。", "#deab22")
+                return
+            fields = {k: v.get().strip() for k, v in self.fields.items() if k not in ("api", "secret")}
+            if self.save(api=address, secret=secret, **fields):
+                self._loading_form = True
+                try:
+                    self._conceal_secret()
+                    self.fields["api"].set(address)
+                    self.fields["secret"].set(secret)
+                finally:
+                    self._loading_form = False
                 if self.form_timer:
                     self.root.after_cancel(self.form_timer)
                     self.form_timer = None
@@ -4334,13 +4889,19 @@ class App:
         elif kind == "bind_result":
             data = args[0]
             setup_dual = len(args) > 1 and args[1]
+            if setup_dual and self.data:
+                # Even if the address and subscription names are unchanged,
+                # cached measurements and route evidence predate this reload.
+                self._reset_connection()
             self.apply_node_snapshot(data)
             selectors = route_group_options(data, "google")
             self.group["values"] = selectors
+            self._waiting_first_bind = not selectors and not self.s.group
             source = self.bind_source or "本地 FlClash"
             if not self.ensure_route_policies(selectors):
                 self.refresh_route_settings()
                 return
+            self.initial_pools = first_pool_readings(self.s, data, "覆写后" if setup_dual else "连接后")
             self.refresh_route_settings()
             self.route_next_due = {
                 group: 0 for group in self.managed_group_names(data)
@@ -4350,15 +4911,15 @@ class App:
                 self.current = ""
                 self.values.clear()
                 self.render()
-                self.display(f"已从 {source} 连接控制器，但未找到可用策略组，请先在 FlClash 加载订阅", "gray")
+                self.display(f"已从 {source} 连接控制器，正在等待策略组。若一直为空，请核对 FlClash 订阅。", "gray")
                 return
             chosen = self.s.group
             dual_groups = tuple(
                 self.s.route_bindings.get(slot, ROUTE_SPECS[slot]["default_group"])
                 for slot in ("google", "codex", "claude", "muse")
             )
-            if setup_dual and chosen not in dual_groups:
-                chosen = dual_groups[0]
+            if setup_dual and chosen not in selectors:
+                chosen = next((group for group in dual_groups if group in selectors), "")
             if chosen not in selectors:
                 for preferred in ("Antigravity 出站", "Codex 出站", "Claude 出站", "Muse 出站"):
                     if preferred in selectors:
@@ -4366,6 +4927,10 @@ class App:
                         break
                 else:
                     chosen = selectors[0]
+            # A late connection result must never replace an edited interval.
+            if not self.save_group_timing(quiet=True):
+                self.group.set(self.s.group)
+                return
             saved_regions = dict(self.s.group_regions)
             policy = group_policy(self.s, chosen)
             regions = (
@@ -4411,12 +4976,15 @@ class App:
             self.apply_node_snapshot(data)
             selected = data.get(origin, {}).get("now", "")
             pin_failed = False
-            if confirmed and switch and self.last_launch_kind == "manual":
+            requested = context[1] if len(context) > 1 else (switch.new if switch else None)
+            if confirmed and selected and requested == selected and self.last_launch_kind == "manual":
                 policy = group_policy(self.s, origin)
-                if policy["pinned_node"] and selected:
+                if policy["pinned_node"] and policy["pinned_node"] != selected:
                     policy["pinned_node"] = selected
                     pin_failed = not self.save(confirmed_pin=origin,
                                                group_policies={**self.s.group_policies, origin: policy})
+                    if not switch and not pin_failed:
+                        note = f"「{origin}」已使用并锁定 {selected}"
                     self.update_route_cards()
                     if self.active_page == 2:
                         self.refresh_route_settings()
@@ -4425,21 +4993,24 @@ class App:
             delay = self.hero_delay_var.get()
             state = "待回读" if not confirmed else ("已暂停切换" if self.s.paused else "已同步")
             self.rail_state_var.set(state)
-            areas = "、".join(candidate_regions(self.s, self.current)) or "未选择"
+            selection = candidate_pool(self.data, self.s.group, group_policy(self.s, self.s.group))
+            areas = "、".join(selection.regions) or "未选择"
             self.summary.set(f"{self.s.group or '未选择策略组'} · {active_mode(self.s)} · {state} · 候选：{areas}")
             color = "#deab22" if not confirmed else latency_color(
                 self.values, self.current, group_policy(self.s, self.s.group)["threshold"])
             if switch:
                 suffix = f" · {delay}" if origin == self.s.group else ""
                 note = f"已切换「{origin}」到 {selected}{suffix}"
-                if pin_failed:
-                    note += "。锁定记录保存失败，请核对设置。"
-                    color = "#deab22"
-            self.display(note or f"{self.s.group or '未选择策略组'} · {self.current or '未知节点'} · {delay} | {active_mode(self.s)} · {state}", color)
-            if not note:
-                self.tray.title = f"{self.tray.title} | 候选：{areas}"[:120]
+            if pin_failed:
+                note += "。锁定记录保存失败，请核对设置。"
+                color = "#deab22"
+            if note:
+                self.display(note, color)
+            else:
+                status = f"{self.s.group or '未选择策略组'} · {self.current or '未知节点'} · {delay} | {active_mode(self.s)} · {state}"
+                self.display(status, color, tray_suffix=f" | 候选：{areas}")
             if switch and self.s.notify:
-                self.tray.notify(selected, f"FlClash 已切换「{origin}」")
+                self._notify_tray(selected, f"FlClash 已切换「{origin}」")
         elif kind == "quality_changed":
             self.apply_node_snapshot(args[0])
             self._quality_retry = None
@@ -4513,7 +5084,7 @@ class App:
 
     def _handle_event(self, event):
         if event[0] == "diagnostics_done":
-            _, generation, revision, report = event
+            _, generation, revision, report, *origin = event
             self.diagnostic_busy = False
             retry_repair = self.diagnostic_repairing and (
                 generation != self.generation or revision != self.runtime_revision
@@ -4521,13 +5092,24 @@ class App:
             self.diagnostic_repairing = False
             self._set_diagnostic_selection_enabled(True)
             self.runtime_next_due = 0
-            if retry_repair:
-                self.start_diagnostics()
-                return
             self.quick_button.configure(text="一键自查" if CONFIG.exists() else "一键连接", state="normal")
             if (generation != self.generation or revision != self.runtime_revision or
                     getattr(self, "_diagnostic_revision", self.evidence_revision) != self.evidence_revision):
-                report = error_report("检测期间配置或节点发生变化，请重新自查。")
+                # A form edit invalidates the route assessment, but does not
+                # cancel a backoff already issued on the same connection.
+                previous = origin[0] if origin else None
+                same_controller = previous and (previous.api, previous.secret) == (self.s.api, self.s.secret)
+                limits = tuple(item for item in report.findings if same_controller
+                               and item.action in RELIABILITY_ROUTES and item.retry_after > 0
+                               and item.code != "service.cooldown"
+                               and previous.route_bindings.get(item.action) == self.s.route_bindings.get(item.action))
+                stale = Finding("自查结果待更新", "warning", "检测期间配置或节点发生变化，请重新自查。",
+                                code="route.result_stale")
+                report = replace(report, findings=(stale, *limits), evidence="", private_names=())
+            if retry_repair:
+                self.show_diagnostics(report)
+                self.start_diagnostics(after_repair=True)
+                return
             if report.evidence:
                 if self.leak_fingerprint and report.evidence != self.leak_fingerprint:
                     self._invalidate_evidence("自查已读取新的节点或规则。")
@@ -4586,9 +5168,7 @@ class App:
                 try:
                     self.fields["api"].set(api)
                     self.fields["secret"].set(secret)
-                    self.reveal.set(False)
-                    self.secret_entry.configure(show="●")
-                    self.reveal_btn.set_text("显示")
+                    self._conceal_secret()
                 finally:
                     self._loading_form = False
                 self.accept(("bind_result", self.generation, data, True))
@@ -4604,7 +5184,7 @@ class App:
                     f"Claude：127.0.0.1:17892 → {bindings.get('claude')}\n"
                     f"Muse：127.0.0.1:17893 → {bindings.get('muse')}\n"
                     "国产模型：DIRECT\n"
-                    f"其他流量：{bindings.get('other')}",
+                    f"其他流量：{bindings.get('other')}" + (f"\n\n{event[2]}" if event[2] else ""),
                     parent=self.root,
                 )
         elif event[0] == "runtime_loaded":
@@ -4639,6 +5219,7 @@ class App:
                     self.refresh_route_settings()
                 if manual:
                     self.display("FlClash 运行状态已刷新", "#219b67")
+            self._refresh_mode_desc()
         elif event[0] == "runtime_changed":
             _, generation, revision, data, message, err = event
             self.runtime_busy = False
@@ -4679,11 +5260,17 @@ class App:
                     self.display(f"检查更新失败：{err}", "gray")
                     messagebox.showwarning("检查更新失败", err, parent=self.root)
             elif info is None:
+                self._set_update_notice()
                 if manual:
                     self.display(f"当前已是最新版本 v{APP_VERSION}", "#219b67")
                     messagebox.showinfo("检查更新", f"当前已是最新版本 v{APP_VERSION}。", parent=self.root)
             else:
-                notes = (info.notes[:400] + "…") if len(info.notes) > 400 else (info.notes or "暂无更新说明")
+                self._set_update_notice(info.tag)
+                if not manual:
+                    return
+                notes = info.notes or "暂无更新说明"
+                if len(notes) > 400:
+                    notes = notes[:400] + "…"
                 self.root.deiconify()
                 self.root.lift()
                 if not (info.download_url and info.digest):
@@ -4700,6 +5287,9 @@ class App:
                     parent=self.root,
                 )
                 if ok:
+                    if origin and origin[0] != self.s.update_repo.strip():
+                        self.display("仓库已变化，请重新检查更新。", "#deab22")
+                        return
                     self.start_upgrade(info)
         elif event[0] == "update_progress":
             _, tag, done, total = event
@@ -4712,10 +5302,13 @@ class App:
             else:
                 self.status.set(f"正在下载更新 {tag}：{done / (1024 * 1024):.1f} MB")
         elif event[0] == "update_downloaded":
-            _, info, path_str, err = event
+            _, info, path_str, err, *origin = event
             self.updating = False
             self.update_btn.configure(state="normal")
             self.update_bar.pack_forget()
+            if origin and origin[0] != self.s.update_repo.strip():
+                self.display("下载期间仓库已变化，未安装更新。请重新检查更新。", "#deab22")
+                return
             if err:
                 self.display(f"下载更新失败：{err}", "#db4444")
                 if messagebox.askyesno("下载失败", f"{err}\n\n是否改为在浏览器打开 GitHub Releases 页面手动下载？", parent=self.root):
@@ -4756,7 +5349,7 @@ class App:
                 and not self.diagnostic_busy and now >= self.monitor_retry_at):
             due = self.due_groups()
             domestic_due = (
-                now >= self.domestic_next_due and bool(domestic_probe_targets(self.s))
+                now >= max(self.domestic_next_due, self.domestic_retry_until) and bool(domestic_probe_targets(self.s))
             )
             if due or domestic_due:
                 self.launch_multi(probe_all=False, groups=due)
@@ -4778,7 +5371,7 @@ class App:
         policy = group_policy(self.s, group)
         remaining = math.ceil(route_cooldown_remaining(self.s, slot))
         if self.config_read_failed:
-            label = "配置待恢复"
+            label = "配置待读取"
         elif self.override_cancel is not None:
             label = "六路分流设置中"
         elif self.runtime_busy:
@@ -4796,12 +5389,14 @@ class App:
             label = "连接待恢复"
         elif self.runtime.get("mode") in ("global", "direct"):
             label = "独立分流暂停"
-        elif not policy["monitor_enabled"] or group not in self.s.route_bindings.values():
+        elif not policy["monitor_enabled"] or group not in self.s.known_bindings.values():
             label = f"{group} · 监控关闭"
         elif remaining:
             label = f"{group} · 暂停探测 {remaining} 秒"
         elif slot in self.route_conflicts:
             label = f"{group} · 绑定待应用"
+        elif self.group_retry_until.get(group, 0) > now:
+            label = f"{group} · {math.ceil(self._next_group_due(group) - now)} 秒后重试"
         elif group not in self.data:
             label = f"{group} · 等待加载"
         else:
@@ -4856,5 +5451,56 @@ def run_single():
         kernel.CloseHandle(handle)
 
 
-if __name__ == "__main__":
+def offline_check():
+    """Exercise the packaged runtime before any single-instance or user-state access."""
+    stage = 10
+    try:
+        interp = tk.Tcl()  # no Tk windows, titlebar or desktop access
+        if not interp.call("package", "present", "Tcl"):
+            return stage
+        stage = 11
+        if render_app_icon(size=32).size != (32, 32):
+            return stage
+        stage = 12
+        raw = {"group": "offline", "regions": ["日本"], "secret": "offline-fixture-key"}
+        cfg = decode_config(json.dumps(raw).encode())
+        policy = group_policy(cfg, cfg.group)
+        if policy["auto_switch_enabled"] or len(cfg.known_bindings) != len(ROUTE_ORDER):
+            return stage
+        stage = 13
+        script = override_script_text(cfg)
+        if "function main(config)" not in script or any(
+                name not in script for name in cfg.known_bindings.values() if name != "DIRECT"):
+            return stage
+        stage = 14
+        nodes = {"offline": {"type": "Selector", "now": "日本A", "all": ["日本A", "美国B"]},
+                 "日本A": {"type": "Vless"}, "美国B": {"type": "Vless"}}
+        pool = candidate_pool(nodes, cfg.group, policy)
+        if pool.state != "inside" or pool.nodes != ("日本A",):
+            return stage
+        stage = 15
+        score = quality_score([{"status": "success", "delay": 40, "time": 1}] * 3, 1000, now=2)
+        if score["score"] is None or not subscription_signature(nodes, cfg.known_bindings):
+            return stage
+        stage = 16
+        payload = diagnostic_export_payload(error_report(cfg.secret), cfg)
+        if cfg.secret in json.dumps(payload, ensure_ascii=False) or payload["app_version"] != APP_VERSION:
+            return stage
+        stage = 17
+        if release_kind(f"FlClashMonitor-Portable-v{APP_VERSION}.exe", APP_VERSION) != "portable":
+            return stage
+    except Exception:
+        # A windowed build has no stdout. Return the failed stage without a popup.
+        return stage
+    return 0
+
+
+def entry_point(argv):
+    if "--offline-check" in argv:
+        return offline_check() if argv == ["--offline-check"] else 2
     run_single()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(entry_point(sys.argv[1:]))

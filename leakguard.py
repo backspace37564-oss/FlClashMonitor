@@ -7,7 +7,7 @@ leave unverifiable surfaces explicitly marked.
 
 from typing import NamedTuple
 
-from monitor import AUTO_GROUP_TYPES, RELIABILITY_ROUTES, ROUTE_ORDER, core_mode
+from monitor import AUTO_GROUP_TYPES, RELIABILITY_ROUTES, ROUTE_ORDER, core_mode, members
 import hashlib
 import json
 
@@ -50,6 +50,36 @@ def resolve_terminal(name, proxies, max_depth=8):
     return current, "depth_limit"
 
 
+def _dns_capture(tun):
+    raw = tun.get("dns-hijack")
+    if isinstance(raw, str):
+        raw = [raw]
+    valid = isinstance(raw, (list, tuple)) and all(isinstance(x, str) for x in raw)
+    listed = {x.strip().lower() for x in raw} if valid else set()
+    wildcards = {"any:53", "0.0.0.0:53", "[::]:53"}
+    udp = wildcards | {f"udp://{address}" for address in wildcards}
+    tcp = {f"tcp://{address}" for address in wildcards}
+    for protocol, entries in (("UDP", udp), ("TCP", tcp)):
+        if not listed.isdisjoint(entries):
+            continue
+        code = f"leak.dns_hijack_{protocol.lower()}"
+        title = f"DNS 接管 {protocol}"
+        # The bundled sing_tun in FlClash 0.9.3–0.9.5 strips the scheme and
+        # uses one destination matcher for both streams and packets. Keep
+        # differing syntax visible for other cores without declaring a leak.
+        if listed.intersection(udp | tcp):
+            yield LeakItem(code, "info", title,
+                           f"已配置 53 端口通配规则，未单列 {protocol} 53。"
+                           "FlClash 0.9.3–0.9.5 自带核心共用地址匹配，单凭此项无法判定接管失败。",
+                           action="")
+        else:
+            reason = ("dns-hijack 列表未包含通配规则" if valid else
+                      "控制器未返回可识别的 dns-hijack 列表")
+            yield LeakItem(code, "warning", title,
+                           f"{reason}，无法确认全部 {protocol} 53 端口查询都由 TUN 接管。"
+                           "可在 FlClash 核对 DNS 设置，此项仅检查配置。")
+
+
 def audit_capture(runtime):
     tun = runtime.get("tun") if isinstance(runtime.get("tun"), dict) else {}
     tun_enabled = tun.get("enable") is True
@@ -58,22 +88,20 @@ def audit_capture(runtime):
         items.append(LeakItem("leak.capture_unverified", "warning", "接管状态待确认",
                               "未读到 TUN 状态，无法判断系统流量是否经过代理。"))
     if tun_enabled:
+        # Mihomo can omit strict-route when false. An absent field is not
+        # proof of the actual OS routing behaviour or a successful bypass.
         if tun.get("strict-route") is not True:
-            items.append(LeakItem(
-                "leak.tun_strict_route", "warning", "TUN 严格路由",
-                "TUN 已启用，但未确认 strict-route 已开启。请在 FlClash 中核对绕行风险。",
-            ))
-        hijack = {str(x).strip().lower() for x in (tun.get("dns-hijack") or [])}
-        if not hijack.intersection(("any:53", "udp://any:53")):
-            items.append(LeakItem(
-                "leak.dns_hijack_udp", "warning", "DNS 劫持 UDP",
-                "TUN 已启用但 dns-hijack 缺少 any:53；明文 DNS 可能未被接管。",
-            ))
-        if "tcp://any:53" not in hijack:
-            items.append(LeakItem(
-                "leak.dns_hijack_tcp", "warning", "DNS 劫持 TCP",
-                "TUN 已启用但 dns-hijack 缺少 tcp://any:53；TCP/53 回退可能未被接管。",
-            ))
+            if tun.get("auto-route") is False:
+                level = "info"
+                detail = "auto-route 已关闭，strict-route 依赖自动路由。请按实际网络核对手动路由。"
+            else:
+                level = "warning"
+                detail = ("strict-route 已关闭。" if tun.get("strict-route") is False
+                          else "控制器未返回有效的 strict-route 状态，无法确认是否开启。")
+                detail += "如需严格路由，请在 FlClash 核对 TUN 自动路由和严格路由。"
+            items.append(LeakItem("leak.tun_strict_route", level, "TUN 严格路由", detail))
+
+        items.extend(_dns_capture(tun))
     if runtime.get("ipv6") is True:
         items.append(LeakItem(
             "leak.ipv6_core", "warning", "核心 IPv6",
@@ -219,13 +247,16 @@ def fingerprint_config(runtime, rules, bindings=None, proxies=None):
             return group_type, kind, tuple(sorted(group_item.get("all") or ()))
         item = proxies.get(node) or {}
         # Endpoint metadata is hashed locally, never placed in the user report.
-        return node, kind, tuple(item.get(k) for k in ("type", "provider-name", "server", "port"))
+        # A changed membership invalidates candidate counts even when the selected
+        # endpoint did not move. Ignore provider reordering and latency samples.
+        candidates = tuple(sorted(members(proxies, group))) if group_type == "selector" else ()
+        return node, kind, tuple(item.get(k) for k in ("type", "provider-name", "server", "port")), candidates
 
     payload = {
         "mode": core_mode(runtime),
         "ipv6": runtime.get("ipv6"),
         "find-process-mode": runtime.get("find-process-mode"),
-        "tun": {key: tun.get(key) for key in ("enable", "strict-route", "dns-hijack")},
+        "tun": {key: tun.get(key) for key in ("enable", "auto-route", "strict-route", "dns-hijack")},
         "dns": {key: dns.get(key) for key in ("enable", "enhanced-mode", "ipv6")},
         "routes": [(slot, bindings.get(slot), route_identity(bindings.get(slot), slot))
                    for slot in ROUTE_ORDER],

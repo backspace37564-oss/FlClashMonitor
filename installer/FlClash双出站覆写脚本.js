@@ -143,9 +143,15 @@ function main(config) {
     (rule) => !loopback.includes(rule) && !managedRules.includes(rule) &&
       !previousManagedRules.includes(rule)
   );
-  const fallback = existingRules.findIndex((rule) => /^MATCH,/i.test(String(rule)));
-  if (fallback >= 0) existingRules[fallback] = `MATCH,${otherTarget}`;
-  else existingRules.push(`MATCH,${otherTarget}`);
+  // A refreshed subscription can drop or rename its fallback group. Keep its
+  // own fallback in that case. Never insert a dangling MATCH or assume DIRECT.
+  const canBindOther = otherTarget === "DIRECT" || groups.some((group) =>
+    group.name === otherTarget && ["select", "url-test", "fallback", "load-balance"].includes(group.type));
+  if (canBindOther) {
+    const fallback = existingRules.findIndex((rule) => /^MATCH,/i.test(String(rule)));
+    if (fallback >= 0) existingRules[fallback] = `MATCH,${otherTarget}`;
+    else existingRules.push(`MATCH,${otherTarget}`);
+  }
   config.rules = [
     ...loopback,
     ...managedRules,

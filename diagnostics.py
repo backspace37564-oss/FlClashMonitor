@@ -1,8 +1,10 @@
 """Read-only troubleshooting for the controller, routes and service endpoints."""
 
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
+from ipaddress import ip_address
+import math
 import os
 from pathlib import Path
 import re
@@ -12,8 +14,10 @@ from requests import RequestException
 
 from flclash_setup import ROUTES, port_listening
 from monitor import (
-    APP_VERSION, AUTO_GROUP_TYPES, CORE_MODE_LABELS, RELIABILITY_ROUTES, ROUTE_ORDER, ROUTE_SPECS,
-    Controller, core_mode, domestic_probe_targets, group_policy, members, read_windows_proxy_state, route_domain_conflicts,
+    APP_VERSION, AUTO_GROUP_TYPES, COOLDOWN_KIND_LABELS, CORE_MODE_LABELS, RELIABILITY_ROUTES, ROUTE_ORDER, ROUTE_SPECS,
+    DEFAULT_DOMESTIC_DOMAINS, DEFAULT_CODEX_DOMAINS, DEFAULT_CLAUDE_DOMAINS, DEFAULT_MUSE_DOMAINS,
+    Controller, candidate_pool, core_mode, direct_member, domestic_probe_targets, group_policy, members,
+    read_windows_proxy_state, route_domain_conflicts,
     retry_after_seconds, route_cooldown_remaining,
 )
 from leakguard import (audit_capture, audit_match, audit_mode, audit_reliability,
@@ -40,6 +44,7 @@ class DiagnosticReport:
     time: datetime
     findings: tuple
     evidence: str = ""
+    private_names: tuple = field(default=(), compare=False, repr=False)
 
     @property
     def headline(self):
@@ -86,7 +91,7 @@ def diagnostic_repair_plan(report):
     if override:
         return RepairPlan(
             "override", "应用六路分流并复查",
-            "将再次核对当前规则和托管脚本，仅重新应用本程序已有的覆写。"
+            "将核对当前规则和托管脚本，重新应用本程序已有的覆写，并记住四个专用组已确认的池内节点。"
             "确认后需要重启 FlClash，网络会短暂中断。",
         )
     wrong_mode = any(item.code in {"runtime.mode_global", "runtime.mode_direct"}
@@ -108,9 +113,36 @@ def _leak_findings(items):
             for item in items]
 
 
+def _mask_address(match):
+    try:
+        ip_address(match.group())
+    except ValueError:
+        return match.group()  # Includes timestamps such as 12:34:56.
+    return "[IP]"
+
+
+def _mask_secret(text, secret):
+    if not secret:
+        return text
+    if len(secret) <= 5:
+        # A short numeric password must not corrupt HTTP status codes or delays.
+        def replacement(match):
+            if secret.isdecimal():
+                before = text[max(0, match.start() - 9):match.start()]
+                after = text[match.end():match.end() + 6]
+                if (before.endswith("HTTP ") or re.match(r"\s+(?:ms\b|秒|个|项)", after)
+                        or re.match(r"/\d+", after) or re.search(r"\d+/$", before)):
+                    return secret
+            return "•••"
+        return re.sub(r"(?<![A-Za-z0-9_.-])" + re.escape(secret) + r"(?![A-Za-z0-9_.-])",
+                      replacement, text)
+    return text.replace(secret, "•••")
+
+
 def redact_text(value, secret=""):
     """Shared by diagnostic export, clipboard summaries and event logs."""
     text = str(value or "")
+    text = re.sub(r"(?i)\b(?:set-)?cookie\s*:\s*[^\r\n]*", "Cookie: [凭据]", text)
     text = re.sub(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s，。；、]+", "[URL]", text)
     text = re.sub(r"(?i)\b(?:bearer|basic)\s+[^\s,;，；]+", "[凭据]", text)
     text = re.sub(
@@ -118,18 +150,93 @@ def redact_text(value, secret=""):
              \s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;，；]+)""",
         r"\1[凭据]", text)
     text = re.sub(r"\b(?:sk-[a-zA-Z0-9_-]{12,}|gh[pousr]_[a-zA-Z0-9]{12,}|github_pat_[\w-]{12,})", "[凭据]", text)
-    return text.replace(secret, "•••") if secret else text
+    text = re.sub(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])", _mask_address, text)
+    text = re.sub(r"(?i)(?<![a-f0-9:])(?:[a-f0-9]{0,4}:){2,8}[a-f0-9]{0,4}(?![a-f0-9:])",
+                  _mask_address, text)
+    text = re.sub(r"(?i)[\w.+-]+@(?:[a-z0-9-]+\.)+[a-z]{2,}", "[邮箱]", text)
+    return _mask_secret(text, secret)
+
+
+def _diagnostic_aliases(settings, data=None, rules=None):
+    public = {spec["default_group"] for spec in ROUTE_SPECS.values()}
+    public.update(("GLOBAL", "DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE"))
+    names = {}
+
+    def add(name, kind):
+        if isinstance(name, str) and name and name not in public and name not in names:
+            names[name] = f"[{kind}{len(names) + 1}]"
+
+    for slot in ROUTE_ORDER:
+        add(settings.route_bindings.get(slot), "组")
+    if data is not None:
+        target = match_target(rules or [])
+        add(target, "组")
+        # Quoted names are normally masked as one label. If the name itself
+        # contains a delimiter, mask the entire token before parsing quotes.
+        for rule in rules or ():
+            proxy = rule.get("proxy") or ""
+            if isinstance(proxy, str) and any(c in proxy for c in "「」\r\n"):
+                add(proxy, "组")
+        for group in (*settings.known_bindings.values(), "GLOBAL", target):
+            if group in data:
+                node, _ = resolve_terminal(group, data)
+                add(node, "节点")
+                add(data[group].get("now"), "节点")
+    defaults = {*DEFAULT_DOMESTIC_DOMAINS, *DEFAULT_CODEX_DOMAINS,
+                *DEFAULT_CLAUDE_DOMAINS, *DEFAULT_MUSE_DOMAINS}
+    for domain in (*settings.domestic_domains, *settings.codex_domains, *settings.claude_domains,
+                   *settings.muse_domains, *settings.applied_domestic_domains):
+        if domain not in defaults:
+            add(domain, "域名")
+    return names
+
+
+def _shared_report(report, settings):
+    names = {**_diagnostic_aliases(settings), **dict(report.private_names)}
+    quoted = {spec["default_group"] for spec in ROUTE_SPECS.values()}
+    quoted.update(("GLOBAL", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE"))
+    labels = sorted(names, key=len, reverse=True)
+
+    def clean(value):
+        text = str(value)
+        # Replace full labels before hiding individual addresses and credentials.
+        for name in labels:
+            if name not in text:
+                continue
+            text = re.sub(r"(?<![a-zA-Z0-9_])" + re.escape(name) + r"(?![a-zA-Z0-9_])",
+                          names[name], text)
+        # A live rule can point to a group missing from the local settings.
+        text = re.sub(r"「([^「」\r\n]+)」", lambda m: m[0] if m[1] in quoted or m[1] in names.values()
+                      else "「[其他目标]」", text)
+        return redact_text(text, settings.secret)
+
+    def shared_detail(item):
+        if item.code == "runtime.controller_nonloopback":
+            return "external-controller 未限定为本机回环，请确认 Secret 与防火墙。"
+        return clean(item.detail)
+
+    findings = tuple(replace(item, title=clean(item.title), detail=shared_detail(item))
+                     for item in report.findings)
+    return DiagnosticReport(report.time, findings)
+
+
+def diagnostic_share_summary(report, settings):
+    return _shared_report(report, settings).summary()
 
 
 def diagnostic_export_payload(report, settings, *, app_version=APP_VERSION):
     """Allowlisted, redacted diagnostic export; never dumps full config."""
-    def clean(text):
-        return redact_text(text, settings.secret)
+    aliases = _diagnostic_aliases(settings)
+    report = _shared_report(report, settings)
+
+    def binding(slot):
+        group = settings.route_bindings.get(slot, "")
+        return redact_text(aliases.get(group, group), settings.secret)
 
     findings = [{
-        "title": clean(item.title),
+        "title": item.title,
         "level": item.level,
-        "detail": clean(item.detail),
+        "detail": item.detail,
         "action": item.action,
         "code": item.code,
         "retry_after": item.retry_after,
@@ -140,9 +247,8 @@ def diagnostic_export_payload(report, settings, *, app_version=APP_VERSION):
         "schema": 1,
         "app_version": app_version,
         "generated_at": report.time.isoformat(timespec="seconds"),
-        "headline": clean(report.headline),
-        "route_bindings": {slot: clean(settings.route_bindings.get(slot, ""))
-                           for slot in ROUTE_ORDER},
+        "headline": report.headline,
+        "route_bindings": {slot: binding(slot) for slot in ROUTE_ORDER},
         "domestic_domain_count": len(settings.domestic_domains),
         "findings": findings,
     }
@@ -311,8 +417,48 @@ def require_current_evidence(api, settings, expected):
         raise ValueError("自查后运行模式、规则或节点已变化。请重新自查，未执行修复。")
 
 
+POOL_LABELS = {
+    "inside": "出口在池内", "outside": "出口在池外", "empty": "未选地区",
+    "unavailable": "所选地区暂无节点", "pending": "等待节点加载", "indirect": "当前非组内代理节点",
+}
+
+
+def first_pool_readings(settings, proxies, source):
+    """A per-session, non-identifying observation, not a saved node choice."""
+    observations = {}
+    for slot in ROUTE_ORDER:
+        group = settings.route_bindings.get(slot)
+        if str(proxies.get(group, {}).get("type", "")).lower() != "selector":
+            continue
+        pool = candidate_pool(proxies, group, group_policy(settings, group))
+        if pool.current and pool.members:
+            observations[(slot, group)] = f"{source}首次读取时{POOL_LABELS[pool.state]}（候选 {len(pool.nodes)} 个）"
+    return observations
+
+
+def _pool_status(settings, data, slot, group, policy, initial, rules_ok):
+    pool = candidate_pool(data, group, policy)
+    state = pool.state
+    detail = f"{policy['mode']} · 已选 {len(pool.regions)} 个地区 · 候选 {len(pool.nodes)} 个 · {POOL_LABELS[state]}。"
+    if initial:
+        detail += initial + "。"
+    warning = state in ("outside", "unavailable") or (state == "empty" and policy["auto_switch_enabled"])
+    if state == "outside":
+        if policy["pinned_node"] or settings.paused or not policy["auto_switch_enabled"]:
+            detail += "本组不会自动换点，可在监控面板双击池内节点。"
+        elif not rules_ok or route_cooldown_remaining(settings, slot):
+            detail += "等待规则核验或冷却结束后再巡检。"
+        else:
+            detail += "巡检时只会改选符合条件的池内节点。"
+    elif state == "unavailable":
+        detail += "已保留地区选择，请刷新订阅或重新选择地区。"
+    elif warning:
+        detail += "请先在监控面板点选候选地区。"
+    return warning, "pool." + state, detail
+
+
 def run_diagnostics(settings, *, controller=Controller, windows_proxy=read_windows_proxy_state,
-                    port_open=port_listening, log_path=None, now=None):
+                    port_open=port_listening, log_path=None, now=None, initial_pools=None):
     now = now or datetime.now()
     api = controller(settings)
     try:
@@ -320,7 +466,8 @@ def run_diagnostics(settings, *, controller=Controller, windows_proxy=read_windo
         if not isinstance(data, dict):
             raise ValueError("invalid proxy snapshot")
     except READ_ERRORS as exc:
-        auth = re.fullmatch(r"控制器返回 HTTP (401|403)", str(exc))
+        auth = (getattr(getattr(exc, "response", None), "status_code", None) in (401, 403)
+                or re.search(r"控制器返回\s*HTTP\s*(401|403)(?!\d)", str(exc)))
         detail = "控制器拒绝认证。请重新绑定 FlClash，或检查手动填写的 Secret。" if auth else (
             "无法读取代理列表。请确认 FlClash 已启动，再一键连接。")
         return DiagnosticReport(now, (Finding("控制器连接", "error", detail, "bind"),))
@@ -377,12 +524,14 @@ def run_diagnostics(settings, *, controller=Controller, windows_proxy=read_windo
     bindings = settings.route_bindings
     conflicts = route_domain_conflicts(settings)
     rules = None
+    route_checks = {}
     if mode != "rule" and conflicts:
         findings.append(Finding("分流域名", "error", next(iter(conflicts.values())), "settings", "route.conflict"))
     if mode == "rule":
         try:
             rules = api.rules()
-            findings.extend(route_rule_findings(settings, rules).values())
+            route_checks = route_rule_findings(settings, rules)
+            findings.extend(route_checks.values())
             findings.extend(_leak_findings(audit_match(rules, data)))
         except READ_ERRORS:
             findings.append(Finding("分流规则", "warning", "规则读取失败，无法确认六路去向。", "settings", "route.read_error"))
@@ -417,9 +566,9 @@ def run_diagnostics(settings, *, controller=Controller, windows_proxy=read_windo
         else:
             targets_seen.add(target)
             endpoint, terminal_kind = resolve_terminal(target, data)
-            if slot != "other" and (terminal_kind != "node" or
-                                    (slot in RELIABILITY_ROUTES and endpoint != item.get("now"))):
-                findings.append(Finding(title, "error", f"「{target}」没有可确认的独立代理节点，已跳过外部探测。",
+            if slot != "other" and (terminal_kind != "node" or endpoint != item.get("now")
+                                    or not direct_member(data, target, endpoint)):
+                findings.append(Finding(title, "error", f"「{target}」当前未选中组内独立代理节点，已跳过探测。请双击池内节点。",
                                         slot, "route.unsafe_terminal"))
                 continue
             if slot == "other" and terminal_kind != "node":
@@ -428,15 +577,25 @@ def run_diagnostics(settings, *, controller=Controller, windows_proxy=read_windo
             state = "监控" if policy["monitor_enabled"] else "监控关闭"
             pinned = policy["pinned_node"]
             automatic = policy["auto_switch_enabled"] and not settings.paused and not pinned
-            state += " · " + ("自动切换" if automatic else "自动切换关闭")
+            state += " · " + ("自动切换开启" if automatic else "自动切换关闭")
+            if settings.paused:
+                state += " · 全局已暂停"
             if mode != "rule":
                 state += " · 分流未确认，仅检测指定节点"
             if pinned:
                 state += " · 已锁定" if pinned == endpoint else " · 锁定节点与当前出口不同"
             can_switch = kind == "selector" and members(data, target)
             warning = (pinned and pinned != endpoint) or (policy["auto_switch_enabled"] and not can_switch)
+            pool_detail, code = "", ""
+            if kind == "selector":
+                issue, code, pool_detail = _pool_status(
+                    settings, data, slot, target, policy, (initial_pools or {}).get((slot, target)),
+                    slot in route_checks and route_checks[slot].level == "ok",
+                )
+                warning = warning or issue
             findings.append(Finding(title, "warning" if warning else "ok",
-                                    f"「{target}」 / {endpoint} · {state}。", slot if warning else ""))
+                                    f"「{target}」 / {endpoint} · {state}。{pool_detail}",
+                                    slot if warning else "", code))
         if slot == "google":
             probe_tasks.extend((
                 ("Google 通用连通", slot, endpoint, "https://www.gstatic.com/generate_204", "204"),
@@ -469,9 +628,11 @@ def run_diagnostics(settings, *, controller=Controller, windows_proxy=read_windo
         if slot in RELIABILITY_ROUTES:
             remaining = route_cooldown_remaining(settings, slot, now=datetime.now().timestamp())
             if remaining > 0:
-                remaining = max(1, round(remaining))
-                return Finding(title, "info", f"探测暂停中，剩余约 {remaining} 秒，不切节点。", slot,
-                               "service.cooldown", cooldown_kind=settings.route_cooldowns.get(slot + ":kind", ""))
+                remaining = max(1, math.ceil(remaining))
+                kind = settings.route_cooldowns.get(slot + ":kind", "")
+                reason = COOLDOWN_KIND_LABELS.get(kind, "冷却")
+                return Finding(title, "info", f"{reason}，探测已暂停，剩余约 {remaining} 秒，不切节点。", slot,
+                               "service.cooldown", retry_after=remaining, cooldown_kind=kind)
             probe = api.service_probe(endpoint, url, timeout_ms=4000, expected=expected)
             if probe.source == "controller":
                 if probe.status == 200 and probe.delay > 0:
@@ -522,9 +683,30 @@ def run_diagnostics(settings, *, controller=Controller, windows_proxy=read_windo
             return Finding(title, "warning", "本项测速未完成，请检查控制器和节点后重试。",
                            slot, "probe.unavailable")
 
+    def run_batch(batch):
+        results = []
+        blocked = False
+        for task in batch:
+            if blocked:
+                results.append(Finding(task[0], "info", "同一线路已暂停探测，本项已跳过。",
+                                       code="service.skipped"))
+                continue
+            result = run_probe(task)
+            results.append(result)
+            blocked = (result.code == "controller.permission" or
+                       (result.retry_after > 0 and result.code != "service.cooldown"))
+        return results
+
     if probe_tasks:
-        with ThreadPoolExecutor(max_workers=min(8, len(probe_tasks))) as executor:
-            findings.extend(executor.map(run_probe, probe_tasks))
+        # Parallel across routes. A new backoff on the first service endpoint
+        # must stop the next request for the same route in this very report.
+        batches = {}
+        for index, task in enumerate(probe_tasks):
+            key = task[1] if task[1] in RELIABILITY_ROUTES else index
+            batches.setdefault(key, []).append(task)
+        with ThreadPoolExecutor(max_workers=min(8, len(batches))) as executor:
+            for results in executor.map(run_batch, batches.values()):
+                findings.extend(results)
     if log_path is None and os.environ.get("APPDATA"):
         log_path = Path(os.environ["APPDATA"]) / "Antigravity" / "logs" / "language_server.log"
     issue = recent_antigravity_issue(log_path, now) if log_path else ""
@@ -540,8 +722,9 @@ def run_diagnostics(settings, *, controller=Controller, windows_proxy=read_windo
                                        "检查期间节点、规则或连接发生变化，结果已丢弃。请重新自查。",
                                        "", "route.result_stale"))
             evidence = ""
+    names = _diagnostic_aliases(settings, data, rules)
     if settings.secret:
-        findings = [Finding(item.title.replace(settings.secret, "•••"), item.level,
-                            item.detail.replace(settings.secret, "•••"), item.action, item.code,
-                            item.retry_after, item.cooldown_kind) for item in findings]
-    return DiagnosticReport(now, tuple(findings), evidence)
+        findings = [replace(item, title=_mask_secret(item.title, settings.secret),
+                            detail=_mask_secret(item.detail, settings.secret)) for item in findings]
+        names = {_mask_secret(name, settings.secret): alias for name, alias in names.items()}
+    return DiagnosticReport(now, tuple(findings), evidence, tuple(names.items()))

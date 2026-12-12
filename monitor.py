@@ -16,12 +16,13 @@ import unicodedata
 from urllib.parse import quote, urljoin, urlsplit
 
 import requests
+from file_ops import replace_staged
 from quality import ProbeResult, grade_for_score, node_fingerprint, quality_score as robust_quality_score
 from update_guard import (MAX_UPDATE_BYTES, normalize_digest, release_kind, releases_page,
                           validate_download_url, validate_release_asset, verify_file_digest)
 
 
-APP_VERSION = "3.2.0"
+APP_VERSION = "3.2.2"
 DEFAULT_UPDATE_REPO = "backspace37564-oss/FlClashMonitor"
 CORE_MODES = ("rule", "global", "direct")
 CORE_MODE_LABELS = {"rule": "规则", "global": "全局", "direct": "直连"}
@@ -70,6 +71,11 @@ DEFAULT_ROUTE_BINDINGS = {
     slot: details["default_group"] for slot, details in ROUTE_SPECS.items()
 }
 AUTO_GROUP_TYPES = ("urltest", "fallback", "loadbalance")
+UNSAFE_SNAPSHOT_TEXT = re.compile(r"[\x00-\x1f\ud800-\udfff]")
+NON_NODE_TYPES = frozenset({
+    "direct", "reject", "rejectdrop", "reject-drop", "pass", "compatible",
+    "dns", "rematch", "selector", "relay", *AUTO_GROUP_TYPES,
+})
 DEFAULT_DOMESTIC_DOMAINS = (
     "deepseek.com",
     "kimi.com",
@@ -179,6 +185,12 @@ class Settings:
     route_cooldowns: dict = field(default_factory=dict)
     extra: dict = field(default_factory=dict)
 
+    @property
+    def known_bindings(self):
+        # Preserve extension slots on disk, but never use their opaque values
+        # as live group names, including after a downgrade.
+        return {slot: self.route_bindings[slot] for slot in ROUTE_ORDER if slot in self.route_bindings}
+
 
 def route_domain_conflicts(settings):
     """A suffix in two independently routed groups cannot satisfy both policies."""
@@ -218,10 +230,44 @@ def domestic_probe_targets(settings):
     return tuple(d for d in settings.domestic_probe_domains if d in enabled)
 
 
+def _valid_regions(values):
+    return isinstance(values, (list, tuple)) and all(
+        isinstance(name, str) and name.strip() and not any(c in name for c in "\0\r\n")
+        for name in values)
+
+
+def _validate_policy_fields(group, policy):
+    if (not isinstance(group, str) or not group.strip()
+            or any(c in group for c in "\0\r\n") or not isinstance(policy, dict)):
+        raise ValueError("策略组托管项需为具名 JSON 对象")
+    for key in ("monitor_enabled", "auto_switch_enabled", "awaiting_initial_regions"):
+        if key in policy and type(policy[key]) is not bool:
+            raise ValueError("监控和自动执行开关需为布尔值")
+    for key, low, high, label in (("interval", 1, 86400, "巡检间隔"),
+                                  ("threshold", 1, 120000, "超时阈值"),
+                                  ("speed_delta", 0, 5000, "防抖差值")):
+        if key not in policy:
+            continue
+        value = policy[key]
+        if isinstance(value, str) and value.strip().isdecimal():
+            value = int(value.strip())
+        if type(value) is not int or not low <= value <= high:
+            raise ValueError(f"「{group}」的{label}应为 {low}–{high} 的整数")
+    regions = policy.get("regions", ())
+    if not _valid_regions(regions) or not _valid_regions(policy.get("previous_multi_regions", ())):
+        raise ValueError(f"「{group}」的候选地区需为非空文本组成的列表")
+    if not isinstance(policy.get("pinned_node", ""), str):
+        raise ValueError(f"「{group}」的锁定节点需为文本")
+    if not isinstance(policy.get("probe_url", ""), str):
+        raise ValueError("策略组测速地址格式错误")
+
+
 def validated(s):
     for name in ("group", "secret"):
         if not isinstance(getattr(s, name), str):
             raise ValueError("策略组和控制器凭据需为字符串")
+    if s.group and (not s.group.strip() or any(c in s.group for c in "\0\r\n")):
+        raise ValueError("策略组名称不能为空白或包含控制字符")
     for name in ("notify", "paused", "auto_check_update"):
         if type(getattr(s, name)) is not bool:
             raise ValueError(f"{name} 需为布尔值")
@@ -229,9 +275,8 @@ def validated(s):
         raise ValueError("国产接口超时可选 4、8、15 或 30 秒")
     if not isinstance(s.group_modes, dict) or not isinstance(s.group_regions, dict):
         raise ValueError("策略组模式和地区配置需为 JSON 对象")
-    if (not isinstance(s.regions, tuple) or any(not isinstance(r, str) for r in s.regions)
-            or any(not isinstance(v, (list, tuple)) or any(not isinstance(r, str) for r in v)
-                   for v in s.group_regions.values())):
+    if (not isinstance(s.regions, tuple) or not _valid_regions(s.regions)
+            or not all(_valid_regions(v) for v in s.group_regions.values())):
         raise ValueError("候选地区需为文本列表")
     for url in (s.api, s.url):
         if not isinstance(url, str):
@@ -240,7 +285,8 @@ def validated(s):
         if (parsed.scheme not in ("http", "https") or not parsed.hostname
                 or parsed.username is not None or parsed.password is not None):
             raise ValueError("请输入完整的 HTTP 或 HTTPS 地址")
-        _ = parsed.port  # 校验显式端口
+        if parsed.port == 0:
+            raise ValueError("控制器和测速地址端口必须为 1–65535")
     for value, low, high, label in [(s.interval, 1, 86400, "巡检间隔（秒）"),
                                      (s.threshold, 1, 120000, "超时阈值（毫秒）"),
                                      (s.speed_delta, 0, 5000, "防抖差值（毫秒）")]:
@@ -303,20 +349,15 @@ def validated(s):
     if not isinstance(s.group_policies, dict):
         raise ValueError("策略组托管配置需为 JSON 对象")
     for group, policy in s.group_policies.items():
-        if not isinstance(group, str) or not group or not isinstance(policy, dict):
-            raise ValueError("策略组托管项需为具名 JSON 对象")
-        for key in ("monitor_enabled", "auto_switch_enabled"):
-            if key in policy and type(policy[key]) is not bool:
-                raise ValueError("监控和自动执行开关需为布尔值")
+        _validate_policy_fields(group, policy)
         if "probe_url" in policy:
             url = policy["probe_url"]
-            if not isinstance(url, str):
-                raise ValueError("策略组测速地址格式错误")
             parsed = urlsplit(url)
             if (parsed.scheme not in ("http", "https") or not parsed.hostname
                     or parsed.username is not None or parsed.password is not None):
                 raise ValueError("请使用不含账号与密码的 HTTP 或 HTTPS 策略组测速地址")
-            _ = parsed.port
+            if parsed.port == 0:
+                raise ValueError("策略组测速地址端口必须为 1–65535")
     if not isinstance(s.extra, dict):
         raise ValueError("扩展配置需为 JSON 对象")
     if not isinstance(s.route_cooldowns, dict):
@@ -364,7 +405,9 @@ def load_settings(raw):
     names = {f.name for f in fields(Settings)}
     known = {name: raw[name] for name in names if name in raw}
     unknown = {key: value for key, value in raw.items() if key not in names}
-    legacy_extra = raw.get("extra") if isinstance(raw.get("extra"), dict) else {}
+    legacy_extra = raw.get("extra", {})
+    if not isinstance(legacy_extra, dict):
+        raise ValueError("扩展配置需为 JSON 对象")
     known["extra"] = {**legacy_extra, **unknown}
     # Only recover presentation preferences. Never activate an embedded API,
     # update repository, or automatic switching policy from extension data.
@@ -374,8 +417,9 @@ def load_settings(raw):
     for key in ("route_bindings", "group_policies", "group_modes", "group_regions"):
         if key in known and not isinstance(known[key], dict):
             raise ValueError(f"{key} 需为 JSON 对象")
-    if not isinstance(known.get("regions", ()), (list, tuple)):
-        raise ValueError("候选地区需为列表")
+    if (not _valid_regions(known.get("regions", ()))
+            or not all(_valid_regions(v) for v in known.get("group_regions", {}).values())):
+        raise ValueError("候选地区需为非空文本组成的列表")
     known["regions"] = tuple(known.get("regions", ()))
     if type(known.get("probe_panel_expanded", False)) is not bool:
         known["probe_panel_expanded"] = False
@@ -423,16 +467,17 @@ def load_settings(raw):
     known["route_bindings"] = bindings
     policies = {}
     for group, policy in known.get("group_policies", {}).items():
-        if not isinstance(group, str) or not group or not isinstance(policy, dict):
-            raise ValueError("策略组托管项需为具名 JSON 对象")
-        for key in ("monitor_enabled", "auto_switch_enabled"):
-            if key in policy and type(policy[key]) is not bool:
-                raise ValueError("监控和自动执行开关需为布尔值")
+        _validate_policy_fields(group, policy)
+        # A legacy file without an explicit switch flag cannot grant a new write.
+        policy = {"auto_switch_enabled": False, **policy}
         policies[group] = normalize_group_policy(policy, {
             **known, "group": group,
             "regions": known["regions"] if group == known.get("group") else (),
         })
-    legacy_group = str(known.get("group", "")).strip()
+    # Selector identity is exact. Never migrate " A " into a different "A" policy.
+    legacy_group = known.get("group", "")
+    if not isinstance(legacy_group, str):
+        raise ValueError("策略组名称需为字符串")
     if legacy_group and legacy_group not in policies:
         policies[legacy_group] = normalize_group_policy({}, {**known, "group": legacy_group})
     if legacy_group in policies:
@@ -449,7 +494,7 @@ def normalize_group_policy(raw, inherited=None):
     """Normalize one independently managed group without sharing nested state."""
     inherited = inherited or {}
     raw = raw if isinstance(raw, dict) else {}
-    group = str(inherited.get("group") or raw.get("group") or "").strip()
+    group = str(inherited.get("group") or raw.get("group") or "")
     old_modes = inherited.get("group_modes") or {}
     old_regions = inherited.get("group_regions") or {}
     regions = raw.get("regions", old_regions.get(group, inherited.get("regions", ())))
@@ -473,8 +518,10 @@ def normalize_group_policy(raw, inherited=None):
     protected = group in PROTECTED_DEFAULT_GROUPS or group == bindings.get("other")
     monitor_enabled = bool(raw.get("monitor_enabled", group != bindings.get("muse") and not protected))
     # An empty, merely browsed selector is not an instruction to automate it.
-    # Keep the historical fallback only for an existing unbound custom policy.
-    auto_default = bool(raw) and not protected and not reliability and group not in bindings.values()
+    # Old in-memory callers can supply an unbound selection mode without flags.
+    # Persisted policies always carry an explicit flag after load_settings.
+    auto_default = ("mode" in raw and "monitor_enabled" not in raw and not protected
+                    and not reliability and group not in bindings.values())
     route_slot = next((slot for slot in RELIABILITY_ROUTES if bindings.get(slot) == group), "")
     return {
         **raw,
@@ -489,6 +536,18 @@ def normalize_group_policy(raw, inherited=None):
         "probe_url": str(raw.get("probe_url") or (ROUTE_SPECS.get(route_slot, {}).get("probe_url")
                          if route_slot else inherited.get("url") or "http://www.gstatic.com/generate_204")),
     }
+
+
+def route_group_options(proxies, slot):
+    """Return bindable groups for one route, excluding the global-mode selector."""
+    selectable = ("selector", *AUTO_GROUP_TYPES) if slot == "other" else ("selector",)
+    options = [
+        name for name, item in proxies.items()
+        if str(item.get("type", "")).lower() in selectable and name != "GLOBAL"
+    ]
+    if slot == "other":
+        options.append("DIRECT")
+    return tuple(dict.fromkeys(options))
 
 
 def group_policy(settings, group):
@@ -969,7 +1028,7 @@ def download_update(url, dest, progress=None, cancel=None, timeout=20, expected_
         verify_file_digest(part, expected_digest)
         if expected_size and done != expected_size:
             raise ValueError("更新文件大小与发布资产不一致，已停止安装。")
-        os.replace(part, dest)
+        replace_staged(part, dest)
         return dest
     except Exception:
         try:
@@ -1081,13 +1140,19 @@ class Controller:
         return response
 
     def proxies(self):
-        data = self.request("GET", "/proxies", timeout=5).json()["proxies"]
+        payload = self.request("GET", "/proxies", timeout=5).json()
+        data = payload.get("proxies") if isinstance(payload, dict) else None
+
+        def valid_name(value):
+            return isinstance(value, str) and bool(value.strip()) and not UNSAFE_SNAPSHOT_TEXT.search(value)
+
         if not isinstance(data, dict) or any(
-            not isinstance(item, dict) or not isinstance(item.get("type"), str)
-            or "now" in item and not isinstance(item["now"], str)
+            not valid_name(name) or not isinstance(item, dict) or not valid_name(item.get("type"))
+            or item.get("provider-name") not in (None, "") and not valid_name(item["provider-name"])
+            or "now" in item and item["now"] != "" and not valid_name(item["now"])
             or "all" in item and (not isinstance(item["all"], list)
-                                  or any(not isinstance(node, str) for node in item["all"]))
-            for item in data.values()
+                                  or any(not valid_name(node) for node in item["all"]))
+            for name, item in data.items()
         ):
             raise ValueError("控制器返回的策略组格式无效")
         return data
@@ -1101,7 +1166,8 @@ class Controller:
         return data
 
     def rules(self):
-        rules = self.request("GET", "/rules", timeout=3).json()["rules"]
+        payload = self.request("GET", "/rules", timeout=3).json()
+        rules = payload.get("rules") if isinstance(payload, dict) else None
         if not isinstance(rules, list) or any(
             not isinstance(rule, dict) or not isinstance(rule.get("type"), str)
             or not isinstance(rule.get("payload", ""), str) or not isinstance(rule.get("proxy", ""), str)
@@ -1223,8 +1289,8 @@ class ProbeCoordinator:
         self.cache = {}
         self.inflight = {}
 
-    def delay(self, api, name, *, fresh=False):
-        key = (api.s.api, api.s.secret, api.s.url, api.s.threshold, name)
+    def delay(self, api, name, *, fresh=False, identity=None):
+        key = (api.s.api, api.s.secret, api.s.url, api.s.threshold, name, identity)
         now = time.monotonic()
         with self.lock:
             cached = self.cache.get(key)
@@ -1242,8 +1308,8 @@ class ProbeCoordinator:
             event.wait()
             if "error" in pending:
                 raise pending["error"]
-            if pending["value"] is None:
-                return api.delay(name)
+            # Share a simultaneous timeout, but never cache it for a later
+            # independent attempt. check() owns the explicit confirmation probe.
             return pending["value"]
         try:
             value = api.delay(name)
@@ -1261,12 +1327,20 @@ class ProbeCoordinator:
             pending["event"].set()
 
 
+def _proxy_node(proxies, name):
+    item = proxies.get(name)
+    return (item is not None and "all" not in item
+            and item.get("type", "").lower() not in NON_NODE_TYPES)
+
+
+def direct_member(proxies, group, name):
+    return _proxy_node(proxies, name) and name in proxies.get(group, {}).get("all", ())
+
+
 def members(proxies, group):
-    return [n for n in proxies.get(group, {}).get("all", [])
-            if n in proxies and "all" not in proxies[n]
-            and proxies[n].get("type", "").lower() not in
-            {"direct", "reject", "rejectdrop", "reject-drop", "pass", "compatible", "dns",
-             "rematch", "selector", "relay", *AUTO_GROUP_TYPES}]
+    # Multiple providers may repeat a name. Each node has one row, probe and vote.
+    return [n for n in dict.fromkeys(proxies.get(group, {}).get("all", ()))
+            if _proxy_node(proxies, n)]
 
 
 def effective_group_chain(proxies, group, max_depth=5):
@@ -1285,40 +1359,77 @@ MODES = ("阈值切换", "稳住 IP", "速度优先")
 
 
 def initial_regions(proxies, group, mode):
-    available = sorted({region(node) for node in members(proxies, group)})
+    nodes = members(proxies, group)
     if mode == "稳住 IP":
-        current = region(proxies.get(group, {}).get("now", ""))
-        return (current,) if current in available and current != "其他" else ()
-    return tuple(available)
+        current = proxies.get(group, {}).get("now", "")
+        area = region(current) if current in nodes else "其他"
+        return (area,) if area != "其他" else ()
+    return tuple(sorted({region(node) for node in nodes}))
 
 
 def active_mode(settings):
-    return settings.group_modes.get(settings.group, MODES[0])
+    return group_policy(settings, settings.group)["mode"]
 
 
-def candidate_regions(settings, current):
-    if active_mode(settings) == "稳住 IP":
-        if settings.regions:
-            return (settings.regions[0],)
-        country = region(current)
-        return (country,) if country != "其他" else ()
-    return settings.regions
+class CandidatePool(NamedTuple):
+    """One selector snapshot shared by the list, failover, override and diagnostics."""
+    current: str
+    members: tuple
+    regions: tuple
+    nodes: tuple
+
+    @property
+    def state(self):
+        if not self.current:
+            return "pending"
+        if not self.regions:
+            return "empty"
+        if not self.nodes:
+            return "unavailable"
+        if self.current not in self.members:
+            return "indirect"
+        return "inside" if self.current in self.nodes else "outside"
+
+
+def _pool_areas(policy):
+    areas = tuple(policy["regions"])
+    return areas[:1] if policy["mode"] == "稳住 IP" else areas
+
+
+def pool_state(proxies, group, policy):
+    """For a status badge, a matching direct exit proves membership on its own."""
+    current = proxies.get(group, {}).get("now")
+    if current and region(current) in _pool_areas(policy) and direct_member(proxies, group, current):
+        return "inside"
+    return candidate_pool(proxies, group, policy).state
+
+
+def candidate_pool(proxies, group, policy):
+    # Only first-time binding may infer a region. An explicitly cleared pool
+    # must not inherit whichever proxy the client selected while restarting.
+    areas = _pool_areas(policy)
+    selected = set(areas)
+    available = tuple(members(proxies, group))
+    return CandidatePool(
+        proxies.get(group, {}).get("now") or "", available, areas,
+        tuple(name for name in available if region(name) in selected),
+    )
 
 
 def check(api, proxies, valid, progress, probe_all: bool = True, delay=None, *, allow_switch=True,
           remeasure=None, before_switch=None, write_lock=None):
     s = api.s
-    current = proxies[s.group]["now"]
-    mode = active_mode(s)
-    regions = candidate_regions(s, current)
-    pool = [n for n in members(proxies, s.group) if region(n) in regions]
+    policy = group_policy(s, s.group)
+    selection = candidate_pool(proxies, s.group, policy)
+    current, pool = selection.current, selection.nodes
+    mode = policy["mode"]
     reliability = s.group in (s.route_bindings.get("claude"), s.route_bindings.get("muse"))
     if not valid():
         return CheckResult(current, {}, None)
     if not current or current not in proxies:
         raise ProbeUnavailable("当前节点尚未加载，请刷新策略组")
     dedicated = any(s.route_bindings.get(key) == s.group for key in ("google", "codex", *RELIABILITY_ROUTES))
-    if dedicated and current not in members(proxies, s.group):
+    if dedicated and current not in selection.members:
         raise ProbeUnavailable("当前出口不是独立代理节点，已跳过探测。请先选择组内节点。")
     probe_delay = delay or api.delay
     values = {current: probe_delay(current)}
@@ -1357,15 +1468,17 @@ def check(api, proxies, valid, progress, probe_all: bool = True, delay=None, *, 
     if not choices or choices[0] == current or s.paused or not allow_switch or not valid():
         return CheckResult(current, values, None)
     target = choices[0]
-    if not healthy(current):
+    if current not in pool:
+        # Hysteresis compares two allowed nodes. A fast fallback after a
+        # subscription reload is never an alternative to the selected pool.
+        reason = "当前节点不在候选地区内"
+    elif not healthy(current):
         reason = "当前节点连续两次超时或超过阈值" if mode == "阈值切换" else "当前节点连续两次测速失败"
     elif mode == "速度优先":
         improvement = values[current] - values[target]
         if improvement <= 0 or improvement < s.speed_delta:
             return CheckResult(current, values, None)
         reason = f"延迟降低 {improvement} ms（差值阈值 {s.speed_delta} ms）"
-    elif mode in ("阈值切换", "稳住 IP") and current not in pool:
-        reason = "当前节点不在候选地区内"
     else:
         return CheckResult(current, values, None)
 
@@ -1379,8 +1492,12 @@ def check(api, proxies, valid, progress, probe_all: bool = True, delay=None, *, 
         live = api.proxies()
         live_group = live.get(s.group, {})
         actual = live_group.get("now", "")
+        live_policy = group_policy(api.s, s.group)
+        live_pool = candidate_pool(live, s.group, live_policy)
         if (live_group.get("type", "").lower() != "selector" or actual != current
-                or target not in members(live, s.group) or not valid()):
+                or api.s.group != s.group or api.s.paused or live_policy != policy
+                or target not in live_pool.nodes or (dedicated and current not in live_pool.members)
+                or not valid()):
             return CheckResult(actual, values, None)
         if any(node_fingerprint(live.get(n, {})) != node_fingerprint(proxies.get(n, {}))
                for n in (current, target)):
@@ -1389,7 +1506,9 @@ def check(api, proxies, valid, progress, probe_all: bool = True, delay=None, *, 
         if not valid():
             return CheckResult(current, values, None)
         api.switch(target)
-    latest, confirmed = confirm_manual_selection(api, s.group, target, live)
+        latest, confirmed = confirm_manual_selection(api, s.group, target, live, valid=valid)
+    if not valid():
+        return CheckResult(latest.get(s.group, {}).get("now", ""), values, None)
     if not confirmed:
         actual = latest.get(s.group, {}).get("now", "")
         raise SwitchVerificationError("切换请求已提交，暂未确认目标节点", actual or current, values)
@@ -1403,21 +1522,27 @@ def check_groups(settings, groups, proxies, valid, progress, probe_all=True,
     coordinator = coordinator or ProbeCoordinator()
     unique = tuple(dict.fromkeys(group for group in groups if group in proxies))
 
+    def measure(api, node, *, fresh=False):
+        item = proxies.get(node, {})
+        identity = json.dumps(node_fingerprint(item), ensure_ascii=False, sort_keys=True)
+        return coordinator.delay(api, node, fresh=fresh, identity=identity)
+
     def work(group):
         try:
             api = Controller(settings_for_group(settings, group))
             item = proxies[group]
             if item.get("type", "").lower() != "selector":
                 current = item.get("now") or ""
-                values = {group: coordinator.delay(api, group)} if valid() else {}
+                # An automatic group's underlying terminal can change between ticks.
+                values = {group: measure(api, group, fresh=True)} if valid() else {}
                 return GroupCheckResult(group, current, values, None, "")
             result = check(
                 api, proxies, valid,
                 lambda message, g=group: progress(f"{g} · {message}"),
                 probe_all=probe_all,
-                delay=lambda node, api=api: coordinator.delay(
+                delay=lambda node: measure(
                     api, node, fresh=node == item.get("now") and api.s.interval <= coordinator.ttl),
-                remeasure=lambda node, api=api: coordinator.delay(api, node, fresh=True),
+                remeasure=lambda node: measure(api, node, fresh=True),
                 allow_switch=allow_switch, before_switch=before_switch, write_lock=write_lock,
             )
             return GroupCheckResult(group, result.current, result.values, result.switch, "")
@@ -1460,19 +1585,46 @@ def reconcile_group_snapshot(proxies, results, reread):
     return latest, ""
 
 
-def confirm_manual_selection(api, group, target, previous, retry_wait=time.sleep):
-    """Read back the selection after one write. Never repeat the write."""
+def confirm_manual_selection(api, group, target, previous, retry_wait=time.sleep, *, valid=None):
+    """Read back the same selector member after one write. Never repeat the write."""
     latest = previous
+    identity = node_fingerprint(previous.get(target, {}))
     for attempt in range(3):
+        if valid is not None and not valid():
+            break
         if attempt:
             retry_wait(0.15)
+            if valid is not None and not valid():
+                break
         try:
-            latest = api.proxies()
+            snapshot = api.proxies()
         except (requests.RequestException, OSError, ValueError, KeyError, TypeError):
             continue
-        if isinstance(latest, dict) and latest.get(group, {}).get("now") == target:
+        if not isinstance(snapshot, dict):
+            continue
+        latest = snapshot
+        item = latest.get(group, {})
+        if (item.get("type", "").lower() == "selector" and item.get("now") == target
+                and target in members(latest, group) and node_fingerprint(latest[target]) == identity):
             return latest, True
-    return latest if isinstance(latest, dict) else previous, False
+    return latest, False
+
+
+def checked_group_results(before, after, results):
+    """Keep other routes usable if a subscription changes during one probe."""
+    checked = {}
+    for group, result in results.items():
+        initial, latest = before.get(group, {}), after.get(group, {})
+        changed = (initial.get("type") != latest.get("type")
+                   or initial.get("all") != latest.get("all")
+                   or any(node_fingerprint(before.get(node, {})) != node_fingerprint(after.get(node, {}))
+                          for node in result.values))
+        superseded = result.switch and latest.get("now") != result.switch.new
+        if changed or superseded:
+            result = result._replace(current=latest.get("now", ""), values={}, switch=None,
+                                     error=result.error or "测速期间分组或节点发生变化，旧结果已丢弃，请稍后重测。")
+        checked[group] = result
+    return checked
 
 
 def reconcile_group_measurements(proxies, previous, updates):
@@ -1491,21 +1643,34 @@ def reconcile_group_measurements(proxies, previous, updates):
     return resolved
 
 
-def probe_domains(api, domains, timeout_ms=4000):
+def probe_domains(api, domains, timeout_ms=4000, *, valid=None):
     """Test provider roots using the controller's actual DIRECT outbound."""
     unique = tuple(dict.fromkeys(str(domain).strip() for domain in domains if str(domain).strip()))
     if not unique:
         return {}
 
+    stop = threading.Event()
+
     def probe(domain):
+        if stop.is_set() or (valid and not valid()):
+            return None
         try:
             delay = api.delay("DIRECT", url=f"https://{domain}/", timeout_ms=timeout_ms, expected="200-499")
+        except ProbeUnavailable as exc:
+            stop.set()
+            return exc
         except (requests.RequestException, OSError, ValueError, TypeError):
             return domain, False, "控制器暂时无法测速"
         return domain, delay is not None, f"{delay} ms" if delay is not None else "未获得预期响应"
 
     with ThreadPoolExecutor(max_workers=min(4, len(unique))) as executor:
-        return {domain: {"ok": ok, "detail": detail} for domain, ok, detail in executor.map(probe, unique)}
+        replies = list(executor.map(probe, unique))
+    if valid and not valid():
+        return {}
+    errors = [item for item in replies if isinstance(item, ProbeUnavailable)]
+    if errors:
+        raise max(errors, key=lambda item: item.retry_after)
+    return {name: {"ok": ok, "detail": detail} for name, ok, detail in filter(None, replies)}
 
 
 def quality_grade(score):

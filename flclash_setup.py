@@ -1,6 +1,7 @@
 """Install a reversible profile override using FlClash's local data format."""
 
 from contextlib import closing, contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 import csv
 import hashlib
@@ -13,13 +14,16 @@ import secrets
 import socket
 import sqlite3
 import subprocess
-import tempfile
 import time
 
 import requests
 import yaml
 
-from monitor import Controller, Settings, local_controller_port, members, parse_yaml_controller
+from file_ops import atomic_write, retry_if_busy
+from monitor import (
+    PROTECTED_DEFAULT_GROUPS, ROUTE_SPECS, Controller, Settings, candidate_pool, group_policy,
+    local_controller_port, members, parse_yaml_controller, route_group_options,
+)
 
 
 SCRIPT_NAME = "FlClash双出站覆写脚本.js"
@@ -27,6 +31,7 @@ LABEL = "FlClash 节点监控 · 六路分流"
 LEGACY_LABELS = ("FlClash 节点监控 · 双出站", "FlClash 节点监控 · 三路分流", "FlClash 节点监控 · 五路分流")
 MARKER = "// FlClashMonitor profile override "
 CONTENT_HASH = "// FlClashMonitor sha256 "
+SELECTION_HASH = "// FlClashMonitor selection backup "
 ROUTES = (
     ("antigravity", "Antigravity 出站", 17890),
     ("codex", "Codex 出站", 17891),
@@ -92,7 +97,7 @@ def find_executable():
 
 
 def read_preferences(root):
-    prefs = json.loads((root / "shared_preferences.json").read_text(encoding="utf-8-sig"))
+    prefs = json.loads(retry_if_busy((root / "shared_preferences.json").read_bytes).decode("utf-8-sig"))
     config = json.loads(prefs["flutter.config"])
     patch = config["patchClashConfig"]
     if not isinstance(patch, dict):
@@ -109,13 +114,7 @@ def read_preferences(root):
 
 
 def write_atomic(path, value):
-    fd, tmp = tempfile.mkstemp(dir=path.parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as out:
-            out.write(value)
-        os.replace(tmp, path)
-    finally:
-        Path(tmp).unlink(missing_ok=True)
+    atomic_write(path, value if isinstance(value, bytes) else value.encode("utf-8"))
 
 
 def encode_preferences(prefs, config):
@@ -143,8 +142,131 @@ def check_current_profile(root, *, restore=False, managed_only=False):
     db_path = root / "database.sqlite"
     with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as db:
         state = open_profile(db, config)
-        inspect_profile(db, root, state, restore=restore, managed_only=managed_only)
+        baseline, _ = inspect_profile(db, root, state, restore=restore, managed_only=managed_only)
+        if baseline is not None and not restore:
+            profile, _, script_id, _ = state
+            source = (root / "scripts" / f"{script_id}.js").read_text(encoding="utf-8-sig")
+            records, _ = _previous_selections(root, profile, script_id, source)
+            if records and _read_selections(db, profile) is None:
+                raise SetupError("订阅选点格式无法识别，已停止应用。仍可还原订阅覆写。")
         return state
+
+
+@dataclass(frozen=True)
+class SelectionSnapshot:
+    profile: tuple
+    stamp: tuple
+    choices: dict
+    previous: dict
+
+
+def _profile_stamp(root, profile):
+    stat = (root / "profiles" / f"{profile}.yaml").stat()
+    return stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+
+def _unique_keys(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate keys")
+    return result
+
+
+def _read_selections(db, profile):
+    """FlClash v0.9.3–0.9.5 uses a JSON string map, never coerce unknown formats."""
+    if not any(row[1] == "selected_map" for row in db.execute("PRAGMA table_info(profiles)")):
+        return None
+    row = db.execute("SELECT selected_map FROM profiles WHERE id=?", (profile,)).fetchone()
+    if not row or not isinstance(row[0], str):
+        return None
+    try:
+        data = json.loads(row[0], object_pairs_hook=_unique_keys)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(data, dict) or any(not isinstance(value, str) for value in data.values()):
+        return None
+    return data
+
+
+def _selection_groups(settings):
+    bindings = settings.known_bindings
+    for slot in LISTENER_SLOT.values():
+        group = bindings.get(slot)
+        if (group and group not in ("DIRECT", "GLOBAL", *PROTECTED_DEFAULT_GROUPS)
+                and list(bindings.values()).count(group) == 1):
+            yield slot, group
+
+
+def require_other_group(settings, live):
+    if settings.known_bindings["other"] not in route_group_options(live, "other"):
+        raise SetupError("当前订阅未找到可用的「其他流量」策略组。请刷新节点，在「连接与设置」重新选择已有组或 DIRECT。")
+
+
+def capture_selections(root, settings, expected_profile, *, controller=Controller):
+    """Capture only the existing dedicated exits. Never choose or probe a new one."""
+    policies = {group: group_policy(settings, group) for _, group in _selection_groups(settings)}
+    if not any(policy["regions"] for policy in policies.values()):
+        return None, ""
+    _, config, patch = read_preferences(root)
+    if (not patch.get("external-controller") or not patch.get("secret")
+            or patch["secret"] != settings.secret or
+            local_controller_port("http://" + patch["external-controller"]) != local_controller_port(settings.api)):
+        return None, "未确认本订阅控制器，未同步启动选点。"
+    with closing(sqlite3.connect((root / "database.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
+        if open_profile(db, config) != expected_profile:
+            raise SetupError("订阅已变化，本次未写入。请重新确认后再应用。")
+        stamp = _profile_stamp(root, expected_profile[0])
+        before = _read_selections(db, expected_profile[0])
+    if before is None:
+        return None, "无法识别订阅选点记录，已保持原样。"
+    try:
+        live = controller(settings).proxies()
+    except (OSError, ValueError, KeyError, TypeError, requests.RequestException):
+        return None, "未读到覆写前的实际出口，未同步启动选点。"
+    require_other_group(settings, live)
+    choices = {}
+    for group, policy in policies.items():
+        if str(live.get(group, {}).get("type", "")).lower() != "selector":
+            continue
+        pool = candidate_pool(live, group, policy)
+        if (pool.state == "inside" and live[pool.current].get("type")
+                and policy["pinned_node"] in ("", pool.current)):
+            choices[group] = pool.current
+    if not choices:
+        return None, "没有可确认的池内原节点，未改写启动选点。"
+    return SelectionSnapshot(expected_profile, stamp, choices,
+                             {group: before.get(group) for group in choices}), ""
+
+
+def selection_feedback(settings, snapshot, live):
+    """Report only what was observed after reload, without exposing node names."""
+    confirmed, outside, unavailable, changed, unknown = [], [], [], [], []
+    for slot, group in _selection_groups(settings):
+        name = ROUTE_SPECS[slot]["title"]
+        pool = candidate_pool(live, group, group_policy(settings, group))
+        target = snapshot.choices.get(group) if snapshot else None
+        if pool.state == "outside":
+            outside.append(name)
+        elif pool.state in ("unavailable", "indirect", "pending"):
+            unavailable.append(name)
+        elif target and pool.current == target:
+            confirmed.append(name)
+        elif target:
+            changed.append(name)
+        elif pool.state == "inside":
+            unknown.append(name)
+    messages = []
+    if confirmed:
+        messages.append("已确认保留原节点 · " + "、".join(confirmed))
+    if changed:
+        messages.append("原节点未恢复，请核对 · " + "、".join(changed))
+    if unknown:
+        messages.append("未记录原节点，当前在池内 · " + "、".join(unknown))
+    if outside:
+        messages.append("出口仍在池外 · " + "、".join(outside) + "。可在对应组双击候选节点。")
+    if unavailable:
+        messages.append("候选地区或节点待核对 · " + "、".join(unavailable))
+    return "\n".join(messages)
 
 
 def inspect_profile(db, root, state, *, restore, managed_only=False):
@@ -194,7 +316,124 @@ def previous_override(db, root, profile, script_id, *, check_content=False):
     return None, source
 
 
-def merged_script(profile, mode, script_id, previous, script):
+def _digest(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _selection_backup(root, profile, script_id, digest):
+    return root / f"flclashmonitor-selection-{profile}-{script_id}-{digest}.json"
+
+
+def _previous_selections(root, profile, script_id, source):
+    # Read only a local, content-addressed backup referenced by our intact script.
+    if not source or not managed_copy_unchanged(source):
+        return {}, None
+    parts = source.split("\n", 3)
+    line = parts[2] if len(parts) > 2 else ""
+    if not line.startswith(SELECTION_HASH):
+        return {}, None
+    digest = line[len(SELECTION_HASH):]
+    if not re.fullmatch("[0-9a-f]{64}", digest):
+        raise SetupError("启动选点备份标记无效，已停止修改。")
+    path = _selection_backup(root, profile, script_id, digest)
+    try:
+        if path.is_symlink():
+            raise ValueError
+        text = path.read_text(encoding="utf-8")
+        records = json.loads(text, object_pairs_hook=_unique_keys)
+        if (_digest(text) != digest or not isinstance(records, dict) or any(
+                not isinstance(pair, list) or len(pair) != 2 or
+                (pair[0] is not None and not isinstance(pair[0], str)) or
+                not isinstance(pair[1], str) or not re.fullmatch("[0-9a-f]{64}", pair[1])
+                for pair in records.values())):
+            raise ValueError
+    except (OSError, ValueError, RecursionError) as exc:
+        raise SetupError("启动选点备份缺失或损坏，未覆盖订阅选点。可先还原订阅覆写。") from exc
+    return records, path
+
+
+def _selection_targets(source):
+    """Only allow exact bindings from our four dedicated selector slots."""
+    # Ignore comments in the independently authored script appended by
+    # merged_script. Our binding constants precede the first main function.
+    source = source.partition("\nfunction main(config) {")[0]
+    targets = set()
+    for slot in LISTENER_SLOT.values():
+        key = f"MONITOR_{slot.upper()}_TARGET"
+        matches = re.findall(rf"/\* {key} \*/(.*?)/\* {key}_END \*/", source)
+        if len(matches) != 1:
+            continue
+        try:
+            group = json.loads(matches[0])
+        except ValueError:
+            continue
+        if isinstance(group, str) and group and group not in ("DIRECT", "GLOBAL", *PROTECTED_DEFAULT_GROUPS):
+            targets.add(group)
+    return targets
+
+
+def _sync_selections(db, root, state, previous, script, snapshot):
+    """Compare before writing or undoing. Caller owns the offline transaction."""
+    profile, _, script_id, _ = state
+    records, old_path = _previous_selections(root, profile, script_id, previous)
+    if not records and not snapshot:
+        return {}, old_path
+    before = _read_selections(db, profile)
+    if before is None:
+        raise SetupError("订阅选点格式已变化，未改动启动选点。")
+    if snapshot and (state != snapshot.profile or snapshot.stamp != _profile_stamp(root, profile)
+                     or any(before.get(group) not in (value, snapshot.choices.get(group))
+                            for group, value in snapshot.previous.items())):
+        raise SetupError("保存期间订阅或已选节点发生变化，未写入。请核对后重试。")
+    targets = _selection_targets(script)
+    original_targets = _selection_targets(previous or "")
+    after, kept = dict(before), {}
+    for group, (original, assigned) in records.items():
+        if group not in original_targets or group not in before or _digest(before[group]) != assigned:
+            continue  # Later user changes always win.
+        if group in targets:
+            kept[group] = [original, assigned]
+        elif original is None:
+            after.pop(group)
+        else:
+            after[group] = original
+    if snapshot:
+        for group, node in snapshot.choices.items():
+            if group not in targets or group not in snapshot.previous or node == before.get(group):
+                continue
+            original = kept[group][0] if group in kept else before.get(group)
+            if original == node:
+                kept.pop(group, None)
+            else:
+                kept[group] = [original, _digest(node)]
+            after[group] = node
+    if before != after:
+        db.execute("UPDATE profiles SET selected_map=? WHERE id=?",
+                   (json.dumps(after, ensure_ascii=True, separators=(",", ":")), profile))
+    return kept, old_path
+
+
+def _remove_written_script(path, expected):
+    def remove():
+        try:
+            if path.is_symlink() or path.read_bytes() != expected:
+                raise OSError("脚本已更改，已保留文件")
+            path.unlink(missing_ok=True)
+        except FileNotFoundError:
+            return
+
+    retry_if_busy(remove)
+
+
+def _discard_backup(path):
+    if path is not None:
+        try:
+            retry_if_busy(lambda: path.unlink(missing_ok=True))
+        except OSError:
+            pass  # A leftover backup must not roll back a committed profile.
+
+
+def merged_script(profile, mode, script_id, previous, script, *, selection_hash=""):
     header = MARKER + json.dumps([profile, mode, script_id]) + "\n"
     body = script if not previous else (
         "const monitorAddRoutes = (() => {\n" + script + "\nreturn main;\n})();\n"
@@ -206,6 +445,8 @@ def merged_script(profile, mode, script_id, previous, script):
         '  return result && typeof result.then === "function" ? result.then(apply) : apply(result);\n'
         "}\n"
     )
+    if selection_hash:
+        body = SELECTION_HASH + selection_hash + "\n" + body
     checksum = hashlib.sha256((header + body).encode("utf-8")).hexdigest()
     return header + CONTENT_HASH + checksum + "\n" + body
 
@@ -391,13 +632,14 @@ def start_flclash(executable):
     subprocess.Popen([str(executable)], cwd=executable.parent, close_fds=True)
 
 
-def change_override(root, script, *, restore=False, expected_profile=None, managed_only=False):
+def change_override(root, script, *, restore=False, expected_profile=None, managed_only=False,
+                    selections=None):
     """Update only the current profile. Caller must hold FlClash's lock."""
     prefs, config, patch = read_preferences(root)
     prefs_path = root / "shared_preferences.json"
     db_path = root / "database.sqlite"
     managed_file = None
-    old_managed_text = None
+    old_managed_text = old_managed_bytes = None
     created_file = False
     old_prefs = None
     with closing(sqlite3.connect(db_path.as_uri() + "?mode=rw", uri=True)) as db, db:
@@ -408,20 +650,30 @@ def change_override(root, script, *, restore=False, expected_profile=None, manag
         profile, mode, script_id, _ = state
         baseline, previous = inspect_profile(db, root, state, restore=restore, managed_only=managed_only)
         if restore:
+            managed = root / "scripts" / f"{script_id}.js"
+            current = managed.read_text(encoding="utf-8-sig")
+            # A lost optional selection backup must never prevent detaching
+            # our override. Leave unverifiable selections and files untouched.
+            selections_restored = True
+            try:
+                _, old_backup = _sync_selections(db, root, state, current, "", None)
+            except SetupError:
+                old_backup, selections_restored = None, False
             db.execute("UPDATE profiles SET extend_type=?, script_id=? WHERE id=?", (*baseline, profile))
             removed = db.execute("DELETE FROM scripts WHERE id=? AND NOT EXISTS "
                                  "(SELECT 1 FROM profiles WHERE script_id=?)", (script_id, script_id))
             db.commit()
+            _discard_backup(old_backup)
             if removed.rowcount == 1:
-                managed = root / "scripts" / f"{script_id}.js"
                 try:
-                    if not managed.is_symlink() and managed_copy_unchanged(managed.read_text("utf-8-sig")):
-                        managed.unlink(missing_ok=True)
+                    raw = retry_if_busy(managed.read_bytes)
+                    if not managed.is_symlink() and managed_copy_unchanged(raw.decode("utf-8-sig")):
+                        _remove_written_script(managed, raw)
                 except (OSError, UnicodeError):
                     # The DB is committed. Preserve an ambiguous leftover rather
                     # than trying to roll back the restored user association.
                     pass
-            return
+            return selections_restored
 
         controller_port = local_controller_port("http://" + (patch.get("external-controller") or CONTROLLER))
         for port in [*(route[2] for route in ROUTES), controller_port]:
@@ -442,21 +694,38 @@ def change_override(root, script, *, restore=False, expected_profile=None, manag
             managed_file = scripts / f"{script_id}.js"
             if not managed_file.is_file():
                 raise SetupError("当前订阅的分流覆写文件缺失，请先使用手动复制入口恢复。")
-            old_managed_text = managed_file.read_text(encoding="utf-8-sig")
+            old_managed_bytes = retry_if_busy(managed_file.read_bytes)
+            old_managed_text = old_managed_bytes.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
             check_managed_copy(old_managed_text)
 
         history_verified = baseline is None
         if old_managed_text is not None:
             script, history_verified = inject_legacy_managed_rules(script, old_managed_text)
 
-        # Reapplying updates the managed script while preserving the original baseline.
-        merged = (
-            merged_script(profile, mode, script_id, previous, script)
-            if baseline is None
-            else merged_script(profile, baseline[0], baseline[1], previous, script)
-        )
-        write_atomic(managed_file, merged)
+        records, old_backup = _sync_selections(db, root, state, old_managed_text, script, selections)
+        # Keep the original node names out of the JS. Stage an immutable backup
+        # before replacing the script and keep the old one until commit.
+        selection_hash, backup_path = "", None
+        if records:
+            backup = json.dumps(records, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+            selection_hash = _digest(backup)
+            backup_path = _selection_backup(root, profile, new_id, selection_hash)
+        original_mode, original_id = baseline if baseline is not None else (mode, script_id)
+        merged = merged_script(profile, original_mode, original_id, previous, script,
+                               selection_hash=selection_hash)
+        staged = script_written = prefs_written = False
         try:
+            if backup_path is not None and backup_path != old_backup:
+                # A crash before commit may have staged these identical bytes.
+                # Never replace or clean up an unrelated pre-existing file.
+                if backup_path.is_symlink() or (backup_path.exists() and (
+                        not backup_path.is_file() or retry_if_busy(backup_path.read_bytes) != backup.encode("utf-8"))):
+                    raise SetupError("启动选点备份文件内容不符，未覆盖已有文件。")
+                if not backup_path.exists():
+                    write_atomic(backup_path, backup)
+                    staged = True
+            write_atomic(managed_file, merged)
+            script_written = True
             if created_file:
                 db.execute('INSERT INTO scripts (id,label,last_update_time) VALUES (?,?,?)',
                            (new_id, LABEL, int(time.time())))
@@ -465,21 +734,40 @@ def change_override(root, script, *, restore=False, expected_profile=None, manag
                 db.execute("UPDATE scripts SET label=?, last_update_time=? WHERE id=?",
                            (LABEL, int(time.time()), new_id))
             if not patch.get("external-controller") or not patch.get("secret"):
-                old_prefs = prefs_path.read_text(encoding="utf-8-sig")
+                old_prefs = retry_if_busy(prefs_path.read_bytes)
                 if not patch.get("external-controller"):
                     patch["external-controller"] = CONTROLLER
                 if not patch.get("secret"):
                     patch["secret"] = secrets.token_hex(16)
                 write_atomic(prefs_path, encode_preferences(prefs, config))
+                prefs_written = True
             db.commit()
-        except Exception:
-            if old_prefs is not None:
-                write_atomic(prefs_path, old_prefs)
-            if created_file:
-                managed_file.unlink(missing_ok=True)
-            elif old_managed_text is not None:
-                write_atomic(managed_file, old_managed_text)
+        except Exception as exc:
+            # Each file is replaced atomically. Only undo completed writes.
+            # A locked preference file must not prevent a separate script rollback.
+            incomplete = []
+            if prefs_written:
+                try:
+                    write_atomic(prefs_path, old_prefs)
+                except OSError:
+                    incomplete.append("FlClash 偏好设置")
+            if script_written:
+                try:
+                    if created_file:
+                        _remove_written_script(managed_file, merged.encode("utf-8"))
+                    else:
+                        write_atomic(managed_file, old_managed_bytes)
+                except OSError:
+                    incomplete.append("覆写脚本")
+            if incomplete:
+                # A staged backup may still be referenced by the surviving script.
+                raise SetupError("分流写入失败，未能完整还原" + "、".join(incomplete)
+                                 + "。请保留现有备份，检查文件权限和当前订阅后再操作。") from exc
+            if staged:
+                _discard_backup(backup_path)
             raise
+        if old_backup != backup_path:
+            _discard_backup(old_backup)
         return history_verified
 
 

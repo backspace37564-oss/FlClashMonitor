@@ -1,6 +1,13 @@
 ﻿param(
     [string]$Version = ""
 )
+function Test-InnoResourceLock {
+    param([string]$CompilerOutput)
+    # Windows PowerShell may wrap native stderr inside the API name or error code.
+    $CompactText = $CompilerOutput -replace '\s+', ''
+    return $CompactText -match 'EndUpdateResourcefailed[^()]{0,200}\(110\)'
+}
+
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 Push-Location $Root
@@ -53,14 +60,14 @@ try {
         $OldErrorAction = $ErrorActionPreference
         try {
             $ErrorActionPreference = "Continue"
-            & $Iscc "/DMyAppVersion=$Version" "/O$SetupStage" (Join-Path $PSScriptRoot "FlClashMonitor.iss") *> $CompileLog
+            & $Iscc "/DMyAppVersion=$Version" "/DMyAppSourceDir=$StageDist" "/O$SetupStage" (Join-Path $PSScriptRoot "FlClashMonitor.iss") *> $CompileLog
             $CompileStatus = $LASTEXITCODE
         } finally {
             $ErrorActionPreference = $OldErrorAction
         }
         Get-Content -LiteralPath $CompileLog -Tail 6
         if ($CompileStatus -eq 0 -and (Test-Path -LiteralPath (Join-Path $SetupStage $SetupName))) { break }
-        if ($Attempt -ge 3 -or -not (Select-String -LiteralPath $CompileLog -Pattern "EndUpdateResource.*\(110\)" -Quiet)) {
+        if ($Attempt -ge 3 -or -not (Test-InnoResourceLock -CompilerOutput (Get-Content -LiteralPath $CompileLog -Raw))) {
             throw "Inno Setup failed. See $CompileLog"
         }
         Write-Host "安装资源被暂时占用，正在更换独立编译目录重试。"

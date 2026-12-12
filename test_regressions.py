@@ -6,6 +6,7 @@ from copy import deepcopy
 from datetime import datetime
 import gc
 import json
+import os
 import queue
 import shutil
 import subprocess
@@ -17,6 +18,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
+import weakref
 from unittest.mock import Mock, patch
 
 import diagnostics
@@ -105,6 +107,79 @@ class MonitorFlowTest(unittest.TestCase):
                       before_switch=lambda _: cancelled.set())
         api.switch.assert_not_called()
 
+    def test_outside_return_rechecks_fresh_policy_and_membership_under_lock(self):
+        group = "Codex 出站"
+        live = example_data()
+        live["香港 F"] = {"type": "Vless"}
+        live[group] = selector("香港 F", "日本 1")
+        policy = {"regions": ["日本"], "auto_switch_enabled": True, "mode": "速度优先"}
+        for drift in ("cleared", "pinned", "paused", "manual", "member", "replaced", "stopped"):
+            with self.subTest(drift=drift):
+                config = Settings(group=group, group_policies={group: dict(policy)})
+                api = Mock(s=monitor.settings_for_group(config, group))
+                api.delay.side_effect = lambda node: 1 if node == "香港 F" else 200
+                lock = threading.Lock()
+                valid = threading.Event()
+                valid.set()
+
+                def reread(change=drift, core=api, mutex=lock, token=valid):
+                    self.assertTrue(mutex.locked())
+                    actual = deepcopy(live)
+                    if change == "cleared":
+                        core.s.group_policies[group]["regions"] = []
+                    elif change == "pinned":
+                        core.s.group_policies[group]["pinned_node"] = "香港 F"
+                    elif change == "paused":
+                        core.s = replace(core.s, paused=True)
+                    elif change == "manual":
+                        actual[group]["now"] = "日本 1"
+                    elif change == "member":
+                        actual[group]["all"] = ["香港 F"]
+                    elif change == "replaced":
+                        actual["日本 1"]["provider-name"] = "replacement"
+                    else:
+                        token.clear()
+                    return actual
+
+                api.proxies.side_effect = reread
+                if drift == "replaced":
+                    with self.assertRaises(monitor.ProbeUnavailable):
+                        monitor.check(api, live, valid.is_set, lambda _: None, write_lock=lock)
+                else:
+                    result = monitor.check(api, live, valid.is_set, lambda _: None, write_lock=lock)
+                    self.assertIsNone(result.switch)
+                api.switch.assert_not_called()
+
+    def test_outside_return_readback_confirms_identity_inside_lock_and_no_second_write(self):
+        group = "Codex 出站"
+        data = example_data()
+        data["香港 F"] = {"type": "Vless"}
+        data[group] = selector("香港 F", "日本 1")
+        settings = Settings(group=group, regions=("日本",), group_modes={group: "速度优先"})
+        api = Mock(s=settings)
+        api.delay.side_effect = lambda node: 1 if node == "香港 F" else 200
+        lock, live = threading.Lock(), deepcopy(data)
+
+        def snapshot():
+            self.assertTrue(lock.locked())
+            return deepcopy(live)
+
+        def write(node):
+            self.assertTrue(lock.locked())
+            live[group]["now"] = node
+
+        api.proxies.side_effect = snapshot
+        api.switch.side_effect = write
+        result = monitor.check(api, data, lambda: True, lambda _: None, write_lock=lock)
+        self.assertEqual(result.current, "日本 1")
+        api.switch.assert_called_once_with("日本 1")
+        self.assertFalse(lock.locked())
+        live["日本 1"]["provider-name"] = "changed"
+        api.proxies.side_effect = lambda: deepcopy(live)
+        _, confirmed = monitor.confirm_manual_selection(api, group, "日本 1", data, Mock())
+        self.assertFalse(confirmed)
+        api.switch.assert_called_once()
+
     def test_unknown_or_direct_reliability_route_makes_zero_requests(self):
         data = example_data()
         for node in ("DIRECT", "absent", "Codex 出站"):
@@ -133,6 +208,100 @@ class MonitorFlowTest(unittest.TestCase):
         app.accept(("audit", 11, "stale", "error", None))
         self.assertTrue(app.busy)
         app.record.assert_not_called()
+
+    def test_probe_cache_identity_follows_changed_provider_not_only_node_label(self):
+        data = example_data()
+        s = Settings(group="Codex 出站")
+        coordinator = monitor.ProbeCoordinator(ttl=15)
+        with patch.object(Controller, "delay", side_effect=[32, 260, 92]) as probe:
+            for index, value in enumerate((32, 32, 260, 92)):
+                if index == 2:
+                    data["日本 1"]["server"] = "replacement.invalid"
+                if index == 3:
+                    data["日本 1"]["provider-name"] = "another"
+                result = check_groups(s, (s.group,), deepcopy(data), lambda: True, lambda _: None,
+                                      coordinator=coordinator, probe_all=False)[s.group]
+                self.assertEqual(result.values.get("日本 1"), value)
+            self.assertEqual(probe.call_count, 3)
+
+    def test_same_inflight_timeout_is_shared_but_new_call_retries(self):
+        api = Mock(s=Settings())
+        coordinator = monitor.ProbeCoordinator()
+        started, proceed, joined = threading.Event(), threading.Event(), threading.Event()
+
+        def delay(_name):
+            started.set()
+            proceed.wait(2)
+            return None
+
+        api.delay.side_effect = delay
+        with monitor.ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(coordinator.delay, api, "x")
+            self.assertTrue(started.wait(2))
+            with coordinator.lock:
+                event = next(iter(coordinator.inflight.values()))["event"]
+                original_wait = event.wait
+            with patch.object(event, "wait", side_effect=lambda: (joined.set(), original_wait(2))[-1]):
+                second = pool.submit(coordinator.delay, api, "x")
+                self.assertTrue(joined.wait(2))
+                proceed.set()
+                self.assertIsNone(first.result(timeout=2))
+                self.assertIsNone(second.result(timeout=2))
+        api.delay.assert_called_once_with("x")
+        api.delay.side_effect = None
+        api.delay.return_value = 75
+        self.assertEqual(coordinator.delay(api, "x"), 75)
+
+    def test_controller_rejects_bad_snapshot_names_and_envelopes_cleanly(self):
+        api = Controller(Settings())
+        for raw in (None, {}, [], {"proxies": {"": {"type": "Direct"}}},
+                    {"proxies": {"A": {"type": "Vless", "provider-name": []}}},
+                    {"proxies": {"bad\x00name": {"type": "Vless"}}},
+                    {"proxies": {"bad\nname": {"type": "Vless"}}},
+                    {"proxies": {"bad\udf04": {"type": "Vless"}}},
+                    {"proxies": {"A": {"type": "Vless", "provider-name": "a\x1fb"}}},
+                    {"proxies": {"G": {"type": "Selector", "all": ["A"], "now": "a\rB"}}},
+                    {"proxies": {"G": {"type": "Selector", "all": [""]}}}):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                api.request = Mock(return_value=Mock(json=Mock(return_value=raw)))
+                api.proxies()
+        for raw in (None, [], {}, {"rules": [None]}):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                api.request = Mock(return_value=Mock(json=Mock(return_value=raw)))
+                api.rules()
+
+    def test_rate_limited_domestic_batch_stops_queued_requests(self):
+        api = Mock()
+        api.delay.side_effect = monitor.ProbeUnavailable("测试限流", 310)
+        with self.assertRaises(monitor.ProbeUnavailable) as caught:
+            monitor.probe_domains(api, tuple(f"{i}.example" for i in range(40)))
+        self.assertEqual(caught.exception.retry_after, 310)
+        self.assertLessEqual(api.delay.call_count, 4)
+
+    def test_cancel_unstarted_domestic_requests_and_do_not_write_partial_result(self):
+        cancel = threading.Event()
+        api = Mock()
+
+        def delay(*args, **kwargs):
+            cancel.set()
+            return 58
+
+        api.delay.side_effect = delay
+        result = monitor.probe_domains(api, tuple(f"{i}.example" for i in range(40)),
+                                       valid=lambda: not cancel.is_set())
+        self.assertEqual(result, {})
+        self.assertLessEqual(api.delay.call_count, 4)
+
+    def test_replaced_group_rejects_measurements_even_with_a_previous_switch_error(self):
+        before = example_data()
+        after = deepcopy(before)
+        after["日本 1"]["port"] = 10001
+        g = "Codex 出站"
+        result = monitor.GroupCheckResult(g, "日本 1", {"日本 1": 9}, None, "读回失败", 7)
+        updated = monitor.checked_group_results(before, after, {g: result})[g]
+        self.assertFalse(updated.values)
+        self.assertEqual(updated.retry_after, 7)
+        self.assertIn("读回失败", updated.error)
 
     def test_same_node_is_measured_twice_for_short_intervals(self):
         data = example_data()
@@ -195,6 +364,43 @@ class MonitorFlowTest(unittest.TestCase):
 
 
 class EvidenceTest(unittest.TestCase):
+    def test_self_check_preserves_first_observation_without_reusing_first_node(self):
+        settings = load_settings({"group": "Codex 出站", "domestic_rules_verified": True,
+                                  "domestic_probe_domains": [], "group_policies": {
+                                      "Codex 出站": {"mode": "速度优先", "regions": ["日本"]}}})
+        data = example_data()
+        data["香港 ORIGINAL"] = {"type": "Vless"}
+        data[settings.group] = selector("香港 ORIGINAL", "日本 1")
+        observations = diagnostics.first_pool_readings(settings, data, "覆写后")
+        self.assertNotIn("ORIGINAL", str(observations))
+        api = Mock()
+        api.proxies.return_value = data
+        api.configs.return_value = {"mode": "rule", "tun": {"enable": False}}
+        api.rules.return_value = standard_rules(settings)
+        api.delay.return_value = 34
+        api.service_probe.return_value = monitor.ServiceProbe(200, 30, {}, {})
+
+        def report():
+            result = diagnostics.run_diagnostics(
+                settings, initial_pools=observations, controller=lambda _: api, port_open=lambda _: True,
+                windows_proxy=lambda: {"enabled": True}, log_path=Path("missing-test.log"))
+            self.assertIsNone(diagnostics.diagnostic_repair_plan(result))
+            return diagnostics.diagnostic_export_payload(result, settings)
+
+        initial = report()
+        current = next(x for x in initial["findings"] if x["code"] == "pool.outside")
+        self.assertEqual(current["action"], "codex")
+        self.assertIn("双击", current["detail"])
+        self.assertIn("速度优先", current["detail"])
+        data[settings.group]["now"] = "日本 1"
+        after = report()
+        self.assertNotIn("ORIGINAL", json.dumps(after, ensure_ascii=False))
+        detail = next(x["detail"] for x in after["findings"] if x["code"] == "pool.inside")
+        self.assertIn("覆写后首次读取时出口在池外", detail)
+        self.assertIn("候选 1 个 · 出口在池内", detail)
+        api.switch.assert_not_called()
+        api.set_mode.assert_not_called()
+
     def test_controller_status_is_never_reported_as_a_model_response(self):
         s = Settings(domestic_domains=(), domestic_rules_verified=True)
         api = Controller(s)
@@ -208,8 +414,16 @@ class EvidenceTest(unittest.TestCase):
                                               json=lambda: {"delay": 112}))
             report = diagnostics.run_diagnostics(s, controller=lambda _: api, windows_proxy=lambda: {},
                                                  port_open=lambda _: True, log_path=Path("no-such-log"))
-            finding = next(f for f in report.findings if f.title == "Anthropic API")
+            finding = next(f for f in report.findings if f.title == "Claude 订阅入口")
+            api_finding = next(f for f in report.findings if f.title == "Anthropic API")
             self.assertEqual(finding.code, code)
+            blocked = status in (401, 429)
+            self.assertEqual(api_finding.code, "service.skipped" if blocked else code)
+            self.assertEqual(api.request.call_count, 2 if blocked else 3)  # including Muse
+            if blocked:
+                self.assertIn("已跳过", api_finding.detail)
+                self.assertFalse(api_finding.retry_after)
+                self.assertFalse(any("api.anthropic.com" in str(c) for c in api.request.call_args_list))
             if status == 200:
                 self.assertNotIn("HTTP 200", finding.detail)
                 self.assertIn("112 ms", finding.detail)
@@ -422,6 +636,462 @@ class EvidenceTest(unittest.TestCase):
 
 
 class StorageQualityTest(unittest.TestCase):
+    def test_partial_restore_keeps_newer_controls_groups_cooldowns_and_local_extensions(self):
+        expires = time.time() + 900
+        current = load_settings({
+            "group": "原组", "regions": ["日本"], "theme_mode": "light", "paused": True,
+            "probe_panel_expanded": True, "probe_panel_schema": 7, "domestic_timeout_ms": 15000,
+            "route_bindings": {"claude": "私人组"}, "route_cooldowns": {
+                "claude": expires, "claude:kind": "rate_limit"},
+            "group_policies": {"私人组": {"interval": 527, "future_local": 4}},
+            "future": {"format": 2}, "secret": "fixture",
+        })
+        backup = {"group": "新组", "route_bindings": {"codex": "代理C"},
+                  "future": {"format": 1}, "foreign": 4}
+        candidate = config_store.restore_candidate(current, json.dumps(backup).encode())
+        self.assertEqual(candidate.group, "新组")
+        self.assertEqual(candidate.regions, ())
+        self.assertEqual(candidate.route_bindings["codex"], "代理C")
+        self.assertEqual(candidate.route_bindings["claude"], "私人组")
+        self.assertTrue(candidate.paused)
+        self.assertTrue(candidate.probe_panel_expanded)
+        self.assertEqual(candidate.probe_panel_schema, 7)
+        self.assertEqual(candidate.domestic_timeout_ms, 15000)
+        self.assertEqual(candidate.theme_mode, "light")
+        self.assertEqual(candidate.route_cooldowns, current.route_cooldowns)
+        self.assertEqual(candidate.secret, current.secret)
+        self.assertEqual(candidate.extra, {"future": {"format": 2}, "foreign": 4})
+        self.assertEqual(group_policy(candidate, "私人组"), group_policy(current, "私人组"))
+        self.assertEqual(current.group, "原组")
+
+    def test_restore_merge_avoids_secret_transfer_or_cross_group_policy_transfer(self):
+        current = load_settings({"secret": "fixture", "group": "A", "regions": ["日本"],
+                                 "group_policies": {"A": {"interval": 100, "auto_switch_enabled": True,
+                                                          "custom": ["keep"]}}})
+        backup = {"api": "http://127.0.0.1:10000", "group": "B", "group_policies": {
+            "A": {"monitor_enabled": True, "interval": 10}, "B": {"interval": 108}}}
+        restored = config_store.restore_candidate(current, json.dumps(backup).encode())
+        self.assertEqual(restored.secret, "")
+        self.assertEqual(restored.regions, ())
+        self.assertEqual(group_policy(restored, "A")["custom"], ["keep"])
+        self.assertFalse(group_policy(restored, "A")["auto_switch_enabled"])
+        self.assertEqual(group_policy(restored, "A")["interval"], 10)
+
+    def test_partial_restore_preserves_cooldown_and_explicit_legacy_regions(self):
+        expires = time.time() + 300
+        current = load_settings({"group": "X", "regions": ["美国"],
+                                 "route_cooldowns": {"claude": expires, "claude:kind": "rate_limit"}})
+        source = {"group": "X", "regions": ["日本"], "route_cooldowns": {}}
+        candidate = config_store.restore_candidate(current, json.dumps(source).encode())
+        self.assertEqual(candidate.regions, ("日本",))
+        self.assertEqual(candidate.route_cooldowns, current.route_cooldowns)
+
+    def test_monitor_without_switch_permission_does_not_grant_it(self):
+        for policy in ({"monitor_enabled": True}, {"future": 1}, {"interval": 30}):
+            options = load_settings({"group_policies": {"自定义": policy}})
+            self.assertFalse(group_policy(options, "自定义")["auto_switch_enabled"])
+        self.assertFalse(monitor.normalize_group_policy({"monitor_enabled": True},
+                                                        {"group": "X"})["auto_switch_enabled"])
+
+    def test_malformed_nested_policies_block_overwrite_instead_of_resetting_neighbors(self):
+        for invalid in ({"regions": "US"}, {"regions": [1]}, {"regions": [" "]},
+                        {"interval": "later"}, {"interval": True}, {"interval": 0},
+                        {"speed_delta": -1}, {"threshold": 0.5}, {"pinned_node": ["wrong"]},
+                        {"probe_url": 35}):
+            with self.subTest(fields=list(invalid)), self.assertRaises(ValueError):
+                load_settings({"group_policies": {"A": {"threshold": 1850, **invalid}}})
+        migrated = load_settings({"group_policies": {"A": {"interval": "102", "threshold": 1850}}})
+        self.assertEqual(group_policy(migrated, "A")["interval"], 102)
+        self.assertEqual(group_policy(migrated, "A")["threshold"], 1850)
+
+    def test_duplicate_keys_or_invalid_settings_never_replace_existing_bytes(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            for data in (b'{"group":"A","group":"B"}', b'{"future":NaN}', b'{"extra":"oops"}',
+                         b'{"future":1e900}', b'{"group":"\\ud800"}', b'{"api":"http://127.0.0.1:0"}'):
+                with self.subTest(data=data):
+                    path.write_bytes(data)
+                    with self.assertRaises(ValueError):
+                        config_store.write_config_json(path, Settings())
+                    self.assertEqual(path.read_bytes(), data)
+
+    def test_quality_time_window_drops_ancient_and_clock_jump_samples(self):
+        now = 1_000_000
+        old = {"time": now - 72 * 3600, "status": "success", "delay": 61}
+        future = {**old, "time": now + 86400}
+        fresh = {**old, "time": now, "delay": 2350}
+        result = quality_score([old] * 12 + [future] * 6 + [fresh], 500, now=now)
+        self.assertEqual(result["count"], 1)
+        self.assertIsNone(result["score"])
+        self.assertFalse(result["recommend"])
+        self.assertFalse(result["stale"])
+        self.assertTrue(quality_score([old] * 6, 500, now=now)["stale"])
+
+    def test_stale_only_grade_is_never_recommended_or_rated(self):
+        samples = [{"time": 1000, "status": "success", "delay": 60}] * 5
+        expired = quality_score(samples, 1000, now=8201)
+        self.assertEqual(expired["grade"], "—")
+        self.assertEqual(expired["label"], "数据过期")
+        self.assertIsNone(expired["score"])
+        self.assertFalse(expired["recommend"])
+
+    def test_quality_bom_is_not_corruption(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "quality_history.json"
+            sample = {"time": time.time(), "status": "success", "delay": 50, "source": "full"}
+            path.write_text(json.dumps({"k": [sample]}), encoding="utf-8-sig")
+            history = QualityStore(path).load()
+            self.assertIn("k", history.data)
+            self.assertTrue(path.exists())
+            self.assertFalse(list(path.parent.glob("*.corrupt-*")))
+
+    def test_startup_migration_failure_opens_protected_recovery_instead_of_losing_settings(self):
+        with TemporaryDirectory() as directory:
+            dest = Path(directory) / "new" / "config.json"
+            with patch("main.CONFIG", dest), patch("main.migrate_user_files", side_effect=PermissionError("busy")):
+                _settings, failed, warning = main.read_startup_settings()
+            self.assertTrue(failed)
+            self.assertIn("迁移", warning)
+            self.assertIn("恢复", warning)
+            self.assertFalse(dest.exists())
+
+    def test_startup_quality_migration_does_not_block_a_readable_configuration(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            dest = root / "new" / "config.json"
+            config_store.write_config_json(dest, Settings(group="G", paused=True))
+            quality_path = root / "quality_history.json"
+            quality_path.write_bytes(b"{}")
+            with patch("main.ROOT", root), patch("main.DEFAULT_CONFIG", dest), \
+                    patch("main.CONFIG_DIR", dest.parent), patch("main.CONFIG", dest), \
+                    patch("main.shutil.copyfile", side_effect=OSError("locked")):
+                options, failed, warning = main.read_startup_settings()
+            self.assertFalse(failed)
+            self.assertTrue(options.paused)
+            self.assertEqual(options.group, "G")
+            self.assertIn("质量", warning)
+            self.assertEqual(quality_path.read_bytes(), b"{}")
+
+    def test_startup_copy_preserves_newer_file_appearing_during_migration(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            old, dest = root / "old.json", root / "next" / "config.json"
+            old.write_bytes(b'{"group":"old"}')
+            copier = shutil.copyfile
+
+            def racing_copy(src, temp):
+                copier(src, temp)
+                dest.write_bytes(b'{"group":"new"}')
+
+            with patch("main.shutil.copyfile", side_effect=racing_copy):
+                main.migrate_legacy_file(old, dest)
+            self.assertEqual(dest.read_bytes(), b'{"group":"new"}')
+            self.assertEqual(old.read_bytes(), b'{"group":"old"}')
+            self.assertEqual(list(dest.parent.iterdir()), [dest])
+
+    def test_selector_identity_roundtrip_and_invalid_group_fails_closed(self):
+        for group in ("  ", "\x00", "\nA", "x\ry"):
+            with self.subTest(group=group), self.assertRaises(ValueError):
+                load_settings({"group": group})
+            with self.subTest(policy=group), self.assertRaises(ValueError):
+                load_settings({"group_policies": {group: {}}})
+        cfg = load_settings({"group": " A ", "regions": ["日本"],
+                             "group_modes": {" A ": "速度优先"}})
+        self.assertEqual(set(cfg.group_policies), {" A "})
+        self.assertEqual(group_policy(cfg, " A ")["mode"], "速度优先")
+        self.assertEqual(cfg, config_store.restore_candidate(cfg, config_store._encode(cfg)))
+        self.assertEqual(load_settings({"group": ""}).group, "")
+
+    def test_repeated_members_are_stable_and_unique_across_group_and_pool(self):
+        data = {"组": selector("日本B", "日本A", "日本B", "DIRECT", "其他", "日本A"),
+                "日本A": {"type": "Vless"}, "日本B": {"type": "Vmess"},
+                "DIRECT": {"type": "Direct"}, "其他": selector("日本A")}
+        self.assertEqual(monitor.members(data, "组"), ["日本B", "日本A"])
+        pool = monitor.candidate_pool(data, "组", {"mode": "稳住 IP", "regions": ["日本"]})
+        self.assertEqual(pool.members, ("日本B", "日本A"))
+        self.assertEqual(pool.nodes, pool.members)
+        self.assertEqual(pool.state, "inside")
+
+    def test_fast_card_state_agrees_with_full_pool_even_when_group_is_indirect(self):
+        data = {"组": selector("日本A", "美国B", "DIRECT", "转接", "未加载"),
+                "日本A": {"type": "Vless"}, "日本C": {"type": "Vmess"},
+                "美国B": {"type": "Trojan"}, "DIRECT": {"type": "Direct"},
+                "转接": selector("日本A")}
+        for current in (*data["组"]["all"], "日本C", ""):
+            data["组"]["now"] = current
+            for mode in monitor.MODES:
+                for regions in ((), ("日本",), ("新加坡",), ("美国", "日本")):
+                    policy = {"mode": mode, "regions": regions}
+                    pool = monitor.candidate_pool(data, "组", policy)
+                    self.assertEqual(monitor.pool_state(data, "组", policy), pool.state,
+                                     (current, mode, regions))
+                    self.assertEqual(monitor.direct_member(data, "组", current), current in pool.members)
+
+    def test_quality_display_cache_observes_age_new_samples_and_changed_identity(self):
+        store = QualityStore("never-written.json")
+        fingerprint = {"type": "Vless", "server": "example.invalid"}
+        key = ("codex", "p", "日本A", "https://example.invalid/probe")
+        def score(now, *, threshold=1000, sig="s", fp=fingerprint):
+            return store.display_score(*key, threshold, sig, fp, now)
+        ok = quality.ProbeResult("success", 270, "full", key[-1])
+        with patch("quality.time.time", return_value=100):
+            for _ in range(3):
+                store.record(*key, ok, "s", fingerprint)
+        with patch("quality.quality_score", wraps=quality.quality_score) as calculate:
+            first = score(7299)
+            self.assertEqual(score(7300), first)
+            self.assertEqual(calculate.call_count, 1)
+        self.assertTrue(score(7301)["stale"])
+        self.assertIsNone(score(7300, sig="s2")["score"])
+        self.assertIsNone(score(7300, fp={**fingerprint, "type": "vmess"})["score"])
+        self.assertNotEqual(score(7300, threshold=100)["score"], first["score"])
+        self.assertEqual(score(7300), first)
+        with patch("quality.time.time", return_value=7300):
+            store.record(*key, ok, "s", fingerprint)
+        self.assertEqual(score(7301)["count"], 4)
+        self.assertEqual(score(86500)["count"], 4)
+        self.assertEqual(score(86501)["count"], 1)
+        store.prune(set())
+        self.assertEqual(score(86502)["count"], 0)
+
+    def test_packaged_offline_check_must_not_wake_normal_app_or_touch_settings(self):
+        with ExitStack() as stack:
+            guarded = [stack.enter_context(patch(name, side_effect=AssertionError("unexpected I/O")))
+                       for name in ("main.migrate_user_files", "main.read_startup_settings",
+                                    "main.write_config_json", "main.run_single", "main.pystray.Icon",
+                                    "main.Controller", "main.messagebox.showerror",
+                                    "socket.create_connection", "socket.getaddrinfo")]
+            self.assertEqual(main.entry_point(["--offline-check"]), 0)
+            self.assertEqual(main.entry_point(["--offline-check", "extra"]), 2)
+            with patch("main.override_script_text", side_effect=OSError("missing template")):
+                self.assertEqual(main.entry_point(["--offline-check"]), 13)
+            with patch("main.tk.Tcl", side_effect=tk.TclError("missing Tcl data")):
+                self.assertEqual(main.entry_point(["--offline-check"]), 10)
+            for call in guarded:
+                call.assert_not_called()
+        with patch("main.run_single") as run:
+            self.assertEqual(main.entry_point([]), 0)
+            run.assert_called_once_with()
+
+    def test_legacy_backup_maps_override_only_the_explicit_groups_and_modern_values_win(self):
+        current = load_settings({"group": "A", "regions": ["日本"], "group_policies": {
+            g: {"regions": ["日本"], "mode": "稳住 IP", "auto_switch_enabled": True,
+                "threshold": 743, "future": 8}
+            for g in ("A", "B", "C")}})
+        raw = {"group": "A", "regions": ["英国"], "group_regions": {"A": ["美国"], "B": []},
+               "group_modes": {"A": "速度优先", "B": "阈值切换"},
+               "group_policies": {"A": {"mode": "稳住 IP", "interval": 41}}}
+        restored = config_store.restore_candidate(current, json.dumps(raw).encode())
+        self.assertEqual(restored.regions, ("美国",))
+        self.assertEqual(group_policy(restored, "A")["mode"], "稳住 IP")
+        self.assertEqual(group_policy(restored, "A")["interval"], 41)
+        self.assertEqual(group_policy(restored, "A")["threshold"], 743)
+        self.assertEqual(group_policy(restored, "A")["future"], 8)
+        self.assertFalse(group_policy(restored, "A")["auto_switch_enabled"])
+        self.assertEqual(group_policy(restored, "B")["regions"], [])
+        self.assertEqual(group_policy(restored, "B")["mode"], "阈值切换")
+        self.assertFalse(group_policy(restored, "B")["auto_switch_enabled"])
+        self.assertEqual(group_policy(restored, "C"), group_policy(current, "C"))
+        self.assertEqual(group_policy(current, "B")["regions"], ["日本"])
+        self.assertEqual(config_store.decode_config(config_store._encode(restored)), restored)
+
+    def test_legacy_backup_on_changed_controller_never_inherits_an_existing_write_permission(self):
+        current = load_settings({"group": "A", "secret": "private", "group_policies": {
+            g: {"monitor_enabled": True, "auto_switch_enabled": True} for g in ("A", "B")}})
+        backup = {"api": "http://127.0.0.1:17001", "group_policies": {
+            "B": {"monitor_enabled": True, "auto_switch_enabled": True}}}
+        restored = config_store.restore_candidate(current, json.dumps(backup).encode())
+        self.assertEqual(restored.secret, "")
+        self.assertFalse(group_policy(restored, "A")["auto_switch_enabled"])
+        self.assertTrue(group_policy(restored, "B")["auto_switch_enabled"])
+        self.assertTrue(group_policy(current, "A")["auto_switch_enabled"])
+
+    def test_invalid_legacy_region_types_must_not_be_coerced_to_string_or_empty(self):
+        for values in ([None], [True], [" "], [{"region": "美国"}], [["日本"]], ["a\0b"]):
+            for raw in ({"regions": values}, {"group_regions": {"A": values}}):
+                with self.subTest(values=values), self.assertRaises(ValueError):
+                    load_settings({"group": "A", **raw})
+
+    def test_extension_named_extra_survives_plain_and_colliding_backups(self):
+        for extra in ({"extra": {"foo": 1}, "api": "ignored", "bar": 2},
+                      {"extra": [1, 2]}, {"extra": "opaque", "paused": True}):
+            original = load_settings({"extra": extra})
+            clone = config_store.decode_config(config_store._encode(original))
+            self.assertEqual(clone, original)
+            self.assertEqual(clone.extra, extra)
+            self.assertEqual(clone.api, Settings().api)
+            self.assertFalse(clone.paused)
+
+    def test_selection_feedback_only_claims_eligible_unique_and_observed_groups(self):
+        s = Settings()
+        settings = replace(s, group_policies={g: {"regions": ["日本"]} for g in s.known_bindings.values()})
+        data = example_data()
+        snap = SimpleNamespace(choices={s.route_bindings["google"]: "日本 0"})
+        feedback = flclash_setup.selection_feedback(settings, snap, data)
+        self.assertIn("已确认保留", feedback)
+        self.assertIn("未记录原节点", feedback)
+        self.assertIn(monitor.ROUTE_SPECS["codex"]["title"], feedback)
+        self.assertNotIn("日本", feedback)
+        duplicate = replace(settings, route_bindings={**settings.route_bindings, "codex": s.route_bindings["google"],
+                            "claude": "DIRECT", "muse": s.route_bindings["other"]})
+        self.assertEqual(flclash_setup.selection_feedback(duplicate, snap, data), "")
+
+    @staticmethod
+    def _windows_lock(code):
+        error = PermissionError("file in use")
+        error.winerror = code
+        return error
+
+    def test_windows_brief_locks_retry_both_settings_and_last_good_backup(self):
+        with TemporaryDirectory() as name:
+            path = Path(name) / "config.json"
+            backup = path.with_suffix(".backup.json")
+            previous = b'{"group":"before"}'
+            path.write_bytes(previous)
+            backup.write_bytes(b"{}")
+            replace_file = os.replace
+            calls = {path: [], backup: []}
+
+            def locked(src, dst):
+                attempts = calls[Path(dst)]
+                attempts.append(Path(src))
+                if len(attempts) <= 3:
+                    raise self._windows_lock((5, 32, 33)[len(attempts)-1])
+                return replace_file(src, dst)
+
+            with patch("os.replace", side_effect=locked), patch("time.sleep") as wait:
+                config_store.write_config_json(path, Settings(group="after"))
+            self.assertEqual(config_store.decode_config(path.read_bytes()).group, "after")
+            self.assertEqual(backup.read_bytes(), previous)
+            self.assertTrue(all(len(paths) == 4 and len(set(paths)) == 1 for paths in calls.values()))
+            self.assertEqual(wait.call_count, 6)
+            self.assertFalse(list(path.parent.glob("*.tmp")))
+
+    def test_windows_brief_lock_cannot_overwrite_external_edit_during_retry(self):
+        with TemporaryDirectory() as name:
+            path = Path(name) / "config.json"
+            path.write_bytes(b'{"group":"old"}')
+            newer = b'{"group":"external edit"}'
+            original = os.replace
+            count = []
+
+            def interrupt(src, dst):
+                if Path(dst) == path:
+                    count.append(True)
+                    if len(count) == 1:
+                        raise self._windows_lock(5)
+                return original(src, dst)
+
+            with patch("os.replace", side_effect=interrupt), \
+                    patch("time.sleep", side_effect=lambda _: path.write_bytes(newer)), \
+                    self.assertRaisesRegex(OSError, "变化|更改|修改"):
+                config_store.write_config_json(path, Settings(group="requested"))
+            self.assertEqual(path.read_bytes(), newer)
+            self.assertEqual(len(count), 1)
+            self.assertFalse(list(path.parent.glob("*.tmp")))
+
+    def test_windows_brief_lock_never_overwrites_a_change_during_backup(self):
+        with TemporaryDirectory() as name:
+            path = Path(name) / "config.json"
+            old = b'{"group":"AAA"}'
+            new = b'{"group":"BBB"}'
+            path.write_bytes(old)
+            original = config_store.atomic_write
+
+            def edited(target, data, **kwargs):
+                original(target, data, **kwargs)
+                if target != path:
+                    path.write_bytes(new)
+
+            with patch("config_store.atomic_write", side_effect=edited), self.assertRaises(OSError):
+                config_store.write_config_json(path, Settings(group="new"))
+            self.assertEqual(path.read_bytes(), new)
+            self.assertEqual(path.with_suffix(".backup.json").read_bytes(), old)
+            self.assertFalse(list(path.parent.glob("*.tmp")))
+
+    def test_windows_brief_lock_has_a_deadline_and_other_errors_fail_immediately(self):
+        with TemporaryDirectory() as name:
+            path = Path(name) / "saved.json"
+            path.write_bytes(b"current")
+            for code in (5, 32, 33, 19, 112):
+                with self.subTest(code=code), patch("time.sleep") as wait, \
+                        patch("os.replace", side_effect=self._windows_lock(code)) as swap, \
+                        self.assertRaises(PermissionError):
+                    config_store.atomic_write(path, b"new")
+                if code in (5, 32, 33):
+                    self.assertGreater(swap.call_count, 1)
+                    self.assertLessEqual(sum(call.args[0] for call in wait.call_args_list), 0.15)
+                else:
+                    wait.assert_not_called()
+                    swap.assert_called_once()
+                self.assertEqual(path.read_bytes(), b"current")
+                self.assertFalse(list(path.parent.glob("*.tmp")))
+
+    def test_windows_brief_lock_startup_read_recovers_or_stays_protected(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "config.json"
+            raw = b'{"group":"saved"}'
+            path.write_bytes(raw)
+            with patch("main.migrate_user_files", return_value=""), patch("main.CONFIG", path), \
+                    patch("time.sleep"), patch.object(Path, "read_bytes", side_effect=[self._windows_lock(32), raw]):
+                saved, failed, warning = main.read_startup_settings()
+                self.assertEqual(saved.group, "saved")
+                self.assertFalse(failed or warning)
+            with patch("main.migrate_user_files", return_value=""), patch("main.CONFIG", path), \
+                    patch("time.sleep"), patch.object(Path, "read_bytes", side_effect=self._windows_lock(5)):
+                self.assertTrue(main.read_startup_settings()[1])
+                with self.assertRaisesRegex(OSError, "占用|权限"):
+                    config_store.write_config_json(path, Settings(group="not applied"))
+            self.assertEqual(path.read_bytes(), raw)
+
+    def test_windows_brief_lock_protects_first_install_and_recovery_archive(self):
+        with TemporaryDirectory() as folder:
+            target = Path(folder) / "config.json"
+            original = config_store.atomic_write
+            newer = b'{"group":"appeared"}'
+
+            def appeared(path, data, **kwargs):
+                path.write_bytes(newer)
+                return original(path, data, **kwargs)
+
+            with patch("config_store.atomic_write", side_effect=appeared), self.assertRaises(FileExistsError):
+                config_store.write_config_json(target, Settings())
+            self.assertEqual(target.read_bytes(), newer)
+            with patch("config_store.atomic_write", side_effect=appeared), self.assertRaises(FileExistsError):
+                config_store.install_backup(target, Settings(), Settings(group="candidate"))
+            files = list(target.parent.glob("config.pre-restore-*"))
+            self.assertEqual(len(files), 1)
+            self.assertEqual(files[0].read_bytes(), newer)
+            self.assertEqual(target.read_bytes(), newer)
+            self.assertFalse(list(target.parent.glob("*.tmp")))
+
+    def test_windows_brief_lock_quality_and_override_files_publish_once(self):
+        with TemporaryDirectory() as folder:
+            target = Path(folder) / "quality_history.json"
+            record = {"time": time.time(), "status": "success", "delay": 70, "source": "full"}
+            target.write_text(json.dumps({"k": [record]}), encoding="utf-8")
+            js = Path(folder) / "managed.js"
+            js.write_bytes(b"previous")
+            original = os.replace
+            failed = set()
+
+            def lock_once(src, path):
+                if path not in failed:
+                    failed.add(path)
+                    raise self._windows_lock(32)
+                return original(src, path)
+
+            history = QualityStore(target).load()
+            history.dirty = True
+            with patch("os.replace", side_effect=lock_once), patch("time.sleep"):
+                history.save()
+                flclash_setup.write_atomic(js, "新脚本")
+            self.assertEqual(failed, {target, js})
+            self.assertFalse(history.dirty)
+            self.assertEqual(QualityStore(target).load().data["k"][0]["delay"], 70)
+            self.assertEqual(js.read_text("utf-8"), "新脚本")
+            self.assertFalse(list(target.parent.glob("*.tmp")))
+
     def test_recover_from_bad_file_keeps_original_bytes_and_last_good_backup(self):
         with TemporaryDirectory() as name:
             path = Path(name) / "config.json"
@@ -754,6 +1424,14 @@ class PanelIntegrationTest(unittest.TestCase):
         app.closing = app.config_read_failed = app.connection_stale = app.updating = False
         app.override_cancel = app.pending = app.diagnostic_report = None
         app._last_override_evidence = ""
+        app._waiting_first_bind = False
+        app._cooldown_dirty = app._pause_dirty = False
+        app.status.set("")
+        app.summary.set("")
+        app.rail_state_var.set("")
+        app.group.set(app.s.group)
+        app.mode_seg.set(monitor.active_mode(app.s))
+        app.sort_key, app.descending = "delay", False
         app.cancel = threading.Event()
         app._loading_form = True
         for name, variable in app.fields.items():
@@ -766,6 +1444,7 @@ class PanelIntegrationTest(unittest.TestCase):
         app.runtime_next_due = app.monitor_retry_at = 0
         app._diagnostic_revision = app.evidence_revision
         app.tray.reset_mock()
+        app._tray_started, app._tray_warning = True, False
         app.active_worker_generation = None
         app.last_launch_kind = ""
         app.quality_pending = False
@@ -773,18 +1452,26 @@ class PanelIntegrationTest(unittest.TestCase):
         app._quality_blocked_until = 0
         app._quality_cache = None
         app.quality_signature = ""
+        app._quality_layout = None
+        app.quality_last_full_scan = None
+        app.quality_progress = {"completed": 0, "total": 0, "current": ""}
         app.quality_store = QualityStore(self.directory / "quality_history.json")
         app.quality_history = app.quality_store.data
         app.quality_next_due = time.monotonic() + 120
-        app.domestic_next_due = 0
+        app.domestic_next_due = app.domestic_retry_until = 0
         app.logs.clear()
         app.events = queue.Queue()
         app.root.update_idletasks()
-        main.messagebox.reset_mock(return_value=True, side_effect=True)
+        # A patched child of a shared Mock can keep old calls and side effects
+        # after restoration. Each case owns its answers, including cancellation.
+        dialogs = patch.object(main, "messagebox", Mock())
+        dialogs.start()
+        self.addCleanup(dialogs.stop)
         main.Controller.reset_mock(return_value=True, side_effect=True)
         app.launch.reset_mock()
         app.refresh_runtime.reset_mock()
         app.route_next_due.clear()
+        app.group_retry_until.clear()
         app.route_results.clear()
         app.domestic_health.clear()
         app.data = {}
@@ -809,6 +1496,1517 @@ class PanelIntegrationTest(unittest.TestCase):
             count += 1
             self.assertLess(count, 100)
         return count
+
+    def test_reselect_timing_is_never_silently_discarded(self):
+        app = self.app
+        interval = app.group_timing_vars["interval"]
+        interval.set("0")
+        app.activate_group(app.s.group)
+        self.assertEqual(interval.get(), "0")
+        self.assertIn("巡检间隔", app.group_timing_state.get())
+        interval.set("93")
+        app.activate_group(app.s.group)
+        self.assertEqual(group_policy(app.s, app.s.group)["interval"], 93)
+        self.assertEqual(interval.get(), "93")
+
+    def test_timing_commit_on_backup_and_tray_close(self):
+        app = self.app
+        path = self.directory / "test-export.json"
+        app.group_timing_vars["interval"].set("98")
+        with patch("main.filedialog.asksaveasfilename", return_value=str(path)):
+            app.backup_config()
+        restored = load_settings(json.loads(path.read_text("utf-8")))
+        self.assertEqual(group_policy(restored, app.s.group)["interval"], 98)
+        app.group_timing_vars["interval"].set("99")
+        with patch.object(app.root, "withdraw") as hide:
+            app.hide()
+            hide.assert_called_once()
+        cfg = load_settings(json.loads(self.file.read_text("utf-8")))
+        self.assertEqual(group_policy(cfg, app.s.group)["interval"], 99)
+
+    def test_invalid_timing_cancels_exit_and_discard_reverts_tray_form(self):
+        app = self.app
+        interval = app.group_timing_vars["interval"]
+        original = interval.get()
+        interval.set("not-a-number")
+        main.messagebox.askyesno.return_value = False
+        with patch.object(app.root, "destroy") as destroy, patch.object(app, "_release_variable_traces"), \
+                patch.object(app, "save_quality_history"), patch.object(app.root, "withdraw") as hide:
+            app.exit_app()
+            destroy.assert_not_called()
+            app.hide()
+            hide.assert_not_called()
+            self.assertEqual(interval.get(), "not-a-number")
+            main.messagebox.askyesno.return_value = True
+            app.hide()
+            hide.assert_called_once()
+        self.assertEqual(interval.get(), original)
+        self.assertFalse(app.dirty)
+
+    def test_timing_retry_on_reconnect_does_not_discard_input(self):
+        app = self.app
+        interval = app.group_timing_vars["interval"]
+        interval.set("bad")
+        app.accept(("bind_result", app.generation, example_data()))
+        self.assertEqual(interval.get(), "bad")
+        self.assertEqual(app.s.group, "Codex 出站")
+
+    def test_committed_settings_survive_tray_refresh_error(self):
+        app = self.app
+        with patch.object(app.tray, "update_menu", side_effect=OSError("tray not ready")):
+            app.switch_view_mode("table")
+            self.assertEqual(app.s.view_mode, "table")
+            cfg = json.loads(self.file.read_text("utf-8"))
+            self.assertEqual(cfg["view_mode"], "table")
+            self.assertNotIn("设置未保存", app.status.get())
+            self.assertTrue(any("系统托盘" in str(row) for row in app.logs))
+            self.assertTrue(app.save(view_mode="cards"))
+
+    def test_domestic_only_background_keeps_managed_route_summary(self):
+        app = self.app
+        app.summary.set("3 路独立巡检")
+        app.rail_state_var.set("多组监控中")
+        main.Controller.return_value.proxies.return_value = example_data()
+        with patch("main.probe_domains", return_value={"example.test": {"ok": True}}) as probe, \
+                patch("main.threading.Thread", immediate_thread):
+            app.launch_multi(probe_all=False, groups=())
+            self.drain_events()
+        probe.assert_called_once()
+        self.assertNotIn("暂无托管", app.summary.get())
+        self.assertIn("example.test", app.domestic_health)
+        self.assertFalse(app.busy)
+        main.Controller.return_value.proxies.assert_not_called()
+
+    def test_stale_measure_queue_has_explicit_feedback(self):
+        app = self.app
+        previous = app.generation
+        app.busy = True
+        app.active_worker_generation = previous
+        app.last_launch_kind = "multi"
+        app.launch_multi(allow_switch=False)
+        self.assertIn("排队", app.status.get())
+        app.invalidate()
+        app.accept(("done", previous))
+        self.assertIsNone(app.pending)
+        self.assertIn("测速", app.status.get())
+        self.assertIn("取消", app.status.get())
+
+    def test_rebinding_never_queues_a_write_for_another_group(self):
+        app = self.app
+        app.busy = True
+        app.last_launch_kind = "auto_bind"
+        app.active_worker_generation = app.generation
+        app.manual_node(app.current)
+        app.launch.assert_not_called()
+        self.assertIsNone(app.pending)
+        self.assertIn("连接", app.status.get())
+        self.assertNotIn("正在切换", app.status.get())
+
+    def test_queued_auto_bind_survives_refresh_and_explicitly_blocks_other_writes(self):
+        app = self.app
+        app.busy = True
+        app.last_launch_kind = "multi"
+        app.active_worker_generation = app.generation
+        App.launch(app, "auto_bind", True)
+        App.launch(app, "refresh")
+        self.assertEqual(app.pending, ("auto_bind", True, app.generation))
+        app.manual_node(app.current)
+        self.assertEqual(app.pending, ("auto_bind", True, app.generation))
+        self.assertIn("连接", app.status.get())
+
+    @staticmethod
+    def _card_rows(count):
+        return [(f"演示线路 {i}", "日本", "88 ms", "green", "", False, "A92", "优秀") for i in range(count)]
+
+    def test_grid_scale_uses_logical_width_and_bounds_the_drawn_band(self):
+        grid = self.app.card_grid
+        grid.set_items(self._card_rows(3000), context="large")
+        with patch.object(grid.canvas, "winfo_width", return_value=1600), \
+                patch.object(grid.canvas, "winfo_height", return_value=600), \
+                patch.object(grid, "_scale", 2.0):
+            grid._apply_resize()
+            self.root.update_idletasks()
+            self.assertEqual(grid._cols, 2)
+            self.assertLess(len(grid.canvas.find_all()), 140)
+            self.assertEqual(grid._index_at(SimpleNamespace(x=15, y=15)), 0)
+            self.assertIsNone(grid._index_at(SimpleNamespace(x=800, y=15)))
+
+    def test_grid_scrolling_paints_requested_band_even_during_pending_resize(self):
+        grid = self.app.card_grid
+        grid.set_items(self._card_rows(600), context="many")
+        with patch.object(grid.canvas, "winfo_width", return_value=990), \
+                patch.object(grid.canvas, "winfo_height", return_value=315), \
+                patch.object(grid.canvas, "canvasy", side_effect=lambda y: y):
+            grid._apply_resize()
+            self.root.update_idletasks()
+            stride = grid._drawn_geometry[6]
+            with patch.object(grid, "_resize_job", "pending"), \
+                    patch.object(grid.canvas, "canvasy", side_effect=lambda y: y + 80 * stride):
+                point = SimpleNamespace(x=15, y=15)
+                self.assertIsNone(grid._index_at(point), "unpainted rows must not be clickable")
+                grid._scroll("moveto", 0.4)
+                self.root.update_idletasks()
+                self.assertEqual(grid._index_at(point), 240)
+                texts = [grid.canvas.itemcget(obj, "text") for obj in grid.canvas.find_all()
+                         if grid.canvas.type(obj) == "text"]
+                self.assertIn("演示线路 240", texts)
+                self.assertNotIn("演示线路 0", texts)
+
+    def test_grid_rejects_double_click_if_sort_changes_between_clicks(self):
+        grid = self.app.card_grid
+        rows = self._card_rows(3)
+        point = SimpleNamespace(x=15, y=15)
+        with patch.object(grid, "_on_switch") as switch:
+            grid.set_items(rows, context="sort")
+            self.root.update_idletasks()
+            grid._on_press(point)
+            grid.set_items(rows[::-1], context="sort")
+            self.root.update_idletasks()
+            grid._on_double(point)
+            switch.assert_not_called()
+            self.assertIn("重新选择", self.app.status.get())
+            grid._on_press(point)
+            grid._on_double(point)
+            switch.assert_called_once_with(rows[-1][0])
+
+    def test_table_rejects_double_click_if_row_changes_between_clicks(self):
+        app = self.app
+        point = SimpleNamespace(y=50)
+        with patch.object(app.table, "identify_row", side_effect=["A", "B", "C", "C"]), \
+                patch.object(app, "manual_node") as switch:
+            app._remember_table_press(point)
+            app.manual(point)
+            switch.assert_not_called()
+            app._remember_table_press(point)
+            app.manual(point)
+            switch.assert_called_once_with("C")
+
+    def test_card_menu_loses_action_on_filtered_or_replaced_rows_with_feedback(self):
+        grid = self.app.card_grid
+        rows = self._card_rows(2)
+        grid.set_items(rows, context="same")
+        grid._menu_node = rows[1][0]
+        with patch.object(grid, "_on_switch") as switch:
+            grid.set_items(rows[:1], context="same")
+            grid._menu_switch()
+            switch.assert_not_called()
+            self.assertIn("重新选择", self.app.status.get())
+        grid._menu_node = rows[0][0]
+        grid.set_items(rows, context="changed")
+        with patch.object(grid, "_on_copy") as copy:
+            grid._menu_copy()
+            copy.assert_not_called()
+            self.assertIn("重新选择", self.app.status.get())
+
+    def test_hidden_table_menu_cannot_switch_a_filtered_row(self):
+        app = self.app
+        rows = self._card_rows(3)
+        app.update_node_table(rows)
+        app._table_menu_node = rows[-1][0]
+        app.update_node_table(rows[:1])
+        self.assertIsNone(app._table_menu_node)
+        with patch.object(app, "manual_node") as switch:
+            app.table_menu.invoke(0)
+            switch.assert_not_called()
+        self.assertIn("重新选择", app.status.get())
+
+    def test_feedback_export_and_copy_keep_counts_but_remove_private_route_names(self):
+        app = self.app
+        settings = replace(app.s, secret="1", domestic_probe_domains=(),
+                           route_bindings={**app.s.route_bindings, "claude": "客户甲专线"})
+        app.s = settings
+        api = Mock()
+        live = example_data()
+        live.pop("Claude 出站")
+        live["客户甲专线"] = selector("我的线路 · 真名 123")
+        live["我的线路 · 真名 123"] = {"type": "Vless", "udp": False}
+        api.proxies.return_value = live
+        api.configs.return_value = {"mode": "rule", "external-controller": "203.0.113.55:9090"}
+        api.rules.return_value = standard_rules(settings)
+        api.delay.return_value = 112
+        api.service_probe.return_value = monitor.ServiceProbe(401, 0, {}, {})
+        report = diagnostics.run_diagnostics(settings, controller=lambda _: api, windows_proxy=lambda: {},
+                                             port_open=lambda _: True, log_path=Path("mock-missing.log"))
+        self.assertIn("我的线路", report.summary())
+        app.show_diagnostics(report)
+        with patch.object(app.root, "clipboard_clear"), patch.object(app.root, "clipboard_append") as copied:
+            app.copy_diagnostics()
+        payload = diagnostics.diagnostic_export_payload(report, settings)
+        for text in (copied.call_args.args[0], json.dumps(payload, ensure_ascii=False)):
+            self.assertNotIn("客户甲", text)
+            self.assertNotIn("我的线路", text)
+            self.assertNotIn("真名", text)
+            self.assertNotIn("203.0.113", text)
+            self.assertIn("401", text)
+            self.assertIn("112 ms", text)
+            self.assertIn("候选", text)
+        self.assertIn("service.permission", {entry["code"] for entry in payload["findings"]})
+        self.assertEqual(payload["route_bindings"]["domestic"], "DIRECT")
+        self.assertNotEqual(payload["route_bindings"]["claude"], settings.route_bindings["claude"])
+
+    def test_diagnostic_alias_masks_credentials_ipv6_and_cookie_fields(self):
+        text = diagnostics.redact_text(
+            "HTTP 401 2026-12-13 01:23:45 192.0.2.44 [2001:db8::a]:7890 "
+            "user@customer.example\nCookie: session=one; second=two\nsecret=1\nToken: top-key", "1")
+        self.assertIn("HTTP 401", text)
+        self.assertIn("01:23:45", text)
+        for forbidden in ("192.0.2", "db8", "user@", "session=one", "second=two", "secret=1", "top-key"):
+            self.assertNotIn(forbidden, text)
+
+    def test_cooldown_lifecycle_survives_disk_failure_and_is_not_extended_by_redisplay(self):
+        app = self.app
+        report = diagnostics.DiagnosticReport(datetime.now(), (
+            diagnostics.Finding("Claude", "warning", "请等候", "claude", "service.rate_limit",
+                                retry_after=118, cooldown_kind="rate_limit"),))
+        original = self.file.read_bytes()
+        with patch("main.write_config_json", side_effect=OSError("disk full")):
+            app.show_diagnostics(report)
+        self.assertGreater(monitor.route_cooldown_remaining(app.s, "claude"), 110)
+        self.assertNotIn("Claude 出站", app.managed_group_names(app.data))
+        self.assertEqual(self.file.read_bytes(), original)
+        self.assertIn("本次运行", app.diagnostic_text.get("1.0", "end"))
+        deadline = app.s.route_cooldowns["claude"]
+        app.show_diagnostics(app.diagnostic_report)
+        self.assertEqual(app.s.route_cooldowns["claude"], deadline)
+        self.assertTrue(app.save(paused=True))
+        self.assertEqual(config_store.decode_config(self.file.read_bytes()).route_cooldowns["claude"], deadline)
+
+    def test_cooldown_recheck_explains_reason_without_extending_or_probing(self):
+        app = self.app
+        s = replace(app.s, route_cooldowns={"claude": time.time() + 555, "claude:kind": "spend_cap"},
+                    domestic_probe_domains=())
+        api = Mock()
+        api.proxies.return_value = example_data()
+        api.configs.return_value = {"mode": "rule"}
+        api.rules.return_value = standard_rules(s)
+        api.delay.return_value = 11
+        api.service_probe.return_value = monitor.ServiceProbe(200, 51, {}, {})
+        report = diagnostics.run_diagnostics(s, controller=lambda _: api, windows_proxy=lambda: {},
+                                             port_open=lambda _: True, log_path=Path("mock-missing.log"))
+        paused = [f for f in report.findings if f.code == "service.cooldown" and f.action == "claude"]
+        self.assertEqual(len(paused), 2)
+        for item in paused:
+            self.assertIn("支出上限", item.detail)
+            self.assertGreater(item.retry_after, 500)
+            self.assertEqual(item.cooldown_kind, "spend_cap")
+        self.assertFalse(any(call.args[0] == "日本 2" for call in api.service_probe.call_args_list))
+
+    def test_export_refuses_active_files_backup_and_quality_store(self):
+        app = self.app
+        app.show_diagnostics(diagnostics.error_report("check"))
+        for path in (self.file, self.file.with_suffix(".backup.json"),
+                     self.file.with_name("quality_history.json")):
+            for method in (app.export_diagnostics, app.export_log, app.backup_config):
+                with self.subTest(path=path.name, method=method.__name__):
+                    if path == self.file:
+                        # Keep the form and on-disk settings identical.
+                        config_store.write_config_json(self.file, app.s)
+                    elif not path.exists():
+                        path.write_bytes(b'{"existing":true}')
+                    original = path.read_bytes()
+                    with patch("main.filedialog.asksaveasfilename", return_value=str(path)):
+                        method()
+                    self.assertEqual(path.read_bytes(), original)
+                    self.assertIn("其他文件", app.status.get())
+
+    def test_export_dialog_invalidation_preserves_existing_file(self):
+        app = self.app
+        app.show_diagnostics(diagnostics.error_report("old"))
+        path = self.directory / "old-export.json"
+        path.write_bytes(b"existing")
+
+        def choose(**kwargs):
+            app._invalidate_evidence("changed during file picker")
+            return str(path)
+
+        with patch("main.filedialog.asksaveasfilename", side_effect=choose):
+            app.export_diagnostics()
+        self.assertEqual(path.read_bytes(), b"existing")
+        self.assertIn("重新自查", app.status.get())
+
+    def test_export_interruption_preserves_existing_file(self):
+        app = self.app
+        app.show_diagnostics(diagnostics.error_report("test"))
+        path = self.directory / "interrupted.json"
+        path.write_bytes(b"existing")
+        with patch("main.filedialog.asksaveasfilename", return_value=str(path)), \
+                patch("os.replace", side_effect=PermissionError("test")):
+            app.export_diagnostics()
+        self.assertEqual(path.read_bytes(), b"existing")
+        self.assertIn("失败", app.status.get())
+        self.assertFalse(list(path.parent.glob(f".{path.name}.*.tmp")))
+
+    def test_diagnostics_clipboard_busy_has_visible_retry_guidance(self):
+        app = self.app
+        app.show_diagnostics(diagnostics.error_report("test"))
+        with patch.object(app.root, "clipboard_clear", side_effect=tk.TclError("busy")):
+            app.copy_diagnostics()
+        self.assertIn("剪贴板", app.status.get())
+        self.assertIn("重试", app.status.get())
+
+    def test_group_retry_survives_subscription_refresh_and_manual_timing_save(self):
+        app = self.app
+        group = app.s.group
+        result = monitor.GroupCheckResult(group, app.current, {}, None, "控制器限流", 245)
+        before = time.monotonic()
+        app.accept(("multi_result", app.generation, example_data(), {group: result}))
+        app.apply_node_snapshot({**example_data(), "新增": {"type": "Vless"}})
+        self.assertNotIn(group, app.due_groups())
+        app.group_timing_vars["interval"].set("1")
+        self.assertTrue(app.save_group_timing())
+        with patch("main.time.monotonic", return_value=before + 10):
+            self.assertNotIn(group, app.due_groups())
+            app._refresh_countdown(before + 10)
+            self.assertIn("重试", app.countdown.get())
+        with patch("main.time.monotonic", return_value=before + 300):
+            self.assertIn(group, app.due_groups())
+
+    def test_probe_retry_skips_early_f5_for_limited_group_only(self):
+        app = self.app
+        g = app.s.group
+        result = monitor.GroupCheckResult(g, app.current, {}, None, "控制器限流", 220)
+        app.accept(("multi_result", app.generation, example_data(), {g: result}))
+        main.Controller.return_value.proxies.return_value = example_data()
+        with patch("main.check_groups", return_value={}) as probe, \
+                patch("main.probe_domains", return_value={}), patch("main.threading.Thread", immediate_thread):
+            app.launch_multi(allow_switch=False)
+            self.drain_events()
+        selected = probe.call_args.args[1]
+        self.assertNotIn(g, selected)
+        self.assertIn("Antigravity 出站", selected)
+        self.assertIn("重试", app.status.get())
+
+    def test_multi_snapshot_never_applies_latency_of_replaced_endpoint(self):
+        app = self.app
+        g, other = app.s.group, app.s.route_bindings["google"]
+        before = example_data()
+        after = deepcopy(before)
+        after["日本 1"]["server"] = "remote-replacement.invalid"
+        results = {g: monitor.GroupCheckResult(g, app.current, {app.current: 11}, None, ""),
+                   other: monitor.GroupCheckResult(other, "日本 0", {"日本 0": 77}, None, "")}
+        main.Controller.return_value.proxies.side_effect = [before, after]
+        app.domestic_next_due = time.monotonic() + 100
+        with patch("main.check_groups", return_value=results), patch("main.threading.Thread", immediate_thread):
+            app.launch_multi(groups=(g, other))
+            self.drain_events()
+        self.assertNotIn("日本 1", app.values)
+        self.assertEqual(app.hero_delay_var.get(), "—")
+        self.assertEqual(app.route_results[other].values["日本 0"], 77)
+        self.assertEqual(app.data["日本 1"]["server"], "remote-replacement.invalid")
+        self.assertTrue(any("变化" in row[-1] for row, _ in app.logs))
+
+    def test_domestic_worker_failure_does_not_disconnect_the_controller(self):
+        app = self.app
+        app.summary.set("已连接")
+        with patch("main.probe_domains", side_effect=OSError("failure")), \
+                patch("main.threading.Thread", immediate_thread):
+            app.launch_multi(probe_all=False, groups=())
+            self.drain_events()
+        self.assertFalse(app.connection_stale)
+        self.assertEqual(app.summary.get(), "已连接")
+        self.assertGreater(app.domestic_next_due, time.monotonic() + 55)
+        self.assertIn("重试", app.status.get())
+        self.assertFalse(app.busy)
+
+    def test_runtime_confirmation_does_not_apply_to_a_different_connection(self):
+        app = self.app
+        app.apply_runtime({"mode": "rule", "tun": {"enable": False}}, {})
+
+        def changed(*args, **kwargs):
+            app.s = replace(app.s, api="http://127.0.0.1:12000")
+            return True
+
+        main.messagebox.askyesno.side_effect = changed
+        with patch("main.threading.Thread", immediate_thread):
+            app.set_core_mode("global")
+        main.Controller.assert_not_called()
+        self.assertFalse(app.runtime_busy)
+        self.assertIn("变化", app.status.get())
+
+    def test_restore_confirmation_cannot_discard_a_newer_committed_change(self):
+        app = self.app
+        source = self.directory / "stale-settings.json"
+        source.write_bytes(b'{"group":"New"}')
+
+        def changed(*args, **kwargs):
+            self.assertTrue(app.save(paused=True))
+            return True
+
+        main.messagebox.askyesno.side_effect = changed
+        with patch("main.filedialog.askopenfilename", return_value=str(source)), \
+                patch("main.install_backup", return_value=self.file) as install:
+            app.restore_config()
+        install.assert_not_called()
+        self.assertTrue(app.s.paused)
+        self.assertIn("变化", app.status.get())
+
+    def test_override_confirmation_does_not_accept_stale_domain_inputs_or_binding(self):
+        app = self.app
+
+        def changed(*args, **kwargs):
+            app.codex_domains_var.set("other.test")
+            return True
+
+        main.messagebox.askyesno.side_effect = changed
+        with patch("main.threading.Thread") as thread, patch("main.stop_flclash") as stop:
+            app.configure_override()
+            thread.assert_not_called()
+            stop.assert_not_called()
+        self.assertIsNone(app.override_cancel)
+        self.assertIn("变化", app.status.get())
+
+    def test_switching_pages_hiding_and_rebinding_remask_secret(self):
+        app = self.app
+        for operation in ("page", "hide", "bind"):
+            app.select_page(2)
+            app.reveal.set(True)
+            app.secret_entry.configure(show="")
+            app.reveal_btn.set_text("隐藏")
+            if operation == "page":
+                app.select_page(0)
+            elif operation == "hide":
+                with patch.object(app.root, "withdraw"):
+                    app.hide()
+            else:
+                app.accept(("auto_bound", app.generation, app.s.api, "new-fixture", "demo", example_data(), False))
+            self.assertFalse(app.reveal.get(), operation)
+            self.assertTrue(app.secret_entry.cget("show"), operation)
+
+    def test_bind_reply_preserves_unsaved_nonconnection_preferences(self):
+        app = self.app
+        app.fields["url"].set("https://mock.invalid/new")
+        app.fields["update_repo"].set("fixture/test")
+        app.accept(("auto_bound", app.generation, app.s.api, "new-fixture", "demo", example_data(), False))
+        self.assertEqual(app.s.url, "https://mock.invalid/new")
+        self.assertEqual(app.s.update_repo, "fixture/test")
+        self.assertFalse(app.dirty)
+        self.assertIsNone(app.form_timer)
+
+    def test_late_autobind_preserves_new_address_edited_while_searching(self):
+        app = self.app
+        before = app.s
+        main.Controller.return_value.proxies.return_value = example_data()
+        with patch("main.discover_controller", return_value=("http://127.0.0.1:9020", "demo", "fixture")), \
+                patch("main.threading.Thread", immediate_thread):
+            App.launch(app, "auto_bind", False)
+            app.fields["api"].set("http://127.0.0.1:9021")
+            self.drain_events()
+        self.assertEqual(app.fields["api"].get(), "http://127.0.0.1:9021")
+        self.assertEqual(app.s, before)
+        self.assertTrue(app.dirty)
+        self.assertIn("修改", app.status.get())
+        self.assertTrue(app.commit_form())
+
+    def test_pending_domain_draft_does_not_silently_disappear_on_exit(self):
+        app = self.app
+        app.codex_domains_var.set("draft.invalid")
+        main.messagebox.askyesno.return_value = False
+        with patch.object(app.root, "destroy") as destroy, patch.object(app, "_release_variable_traces"), \
+                patch.object(app, "save_quality_history"):
+            app.exit_app()
+            destroy.assert_not_called()
+        self.assertEqual(app.codex_domains_var.get(), "draft.invalid")
+        self.assertNotIn("draft.invalid", app.s.codex_domains)
+        self.assertFalse(app.closing)
+        self.assertIn("域名", main.messagebox.askyesno.call_args.args[1])
+
+    def test_manual_noop_resyncs_pin_after_external_change_without_a_second_put(self):
+        app = self.app
+        group = app.s.group
+        app.ensure_route_policies(tuple(app.data))
+        app.save(group_policies={**app.s.group_policies, group: {
+            **group_policy(app.s, group), "pinned_node": "日本 1", "regions": ["日本"]}})
+        data = example_data()
+        data[group] = selector("日本 3", "日本 1")
+        app.apply_node_snapshot(data)
+        api = main.Controller.return_value
+        api.proxies.return_value = data
+        with patch("main.threading.Thread", immediate_thread):
+            App.launch(app, "manual", "日本 3")
+            self.drain_events()
+        api.switch.assert_not_called()
+        self.assertEqual(group_policy(app.s, group)["pinned_node"], "日本 3")
+        self.assertIn("锁定", app.status.get())
+        self.assertIn("日本 3", app.status.get())
+
+    def test_manual_disappeared_selector_never_presents_success(self):
+        app = self.app
+        api = main.Controller.return_value
+        api.proxies.return_value = {k: v for k, v in example_data().items() if k != app.s.group}
+        with patch("main.threading.Thread", immediate_thread):
+            App.launch(app, "manual", "日本 1")
+            self.drain_events()
+        api.switch.assert_not_called()
+        self.assertNotEqual(app.rail_state_var.get(), "已同步")
+        self.assertIn("不可用", app.status.get())
+        self.assertLess(app.next_node_sync, time.monotonic() + 2)
+
+    def test_rate_limited_domestic_result_respects_controller_backoff_even_after_f5(self):
+        app = self.app
+        main.Controller.return_value.proxies.return_value = example_data()
+        with patch("main.check_groups", return_value={}), patch("main.threading.Thread", immediate_thread), \
+                patch("main.probe_domains", side_effect=monitor.ProbeUnavailable("限流", 307)) as probe:
+            app.launch_multi(probe_all=False, groups=())
+            self.drain_events()
+            self.assertGreater(app.domestic_next_due, time.monotonic() + 302)
+            self.assertIn("307", app.status.get())
+            app.launch_multi(allow_switch=False)
+            self.drain_events()
+        probe.assert_called_once()
+        self.assertFalse(app.connection_stale)
+
+    def test_quality_waits_for_limited_groups_without_blocking_other_monitoring(self):
+        app = self.app
+        app.group_retry_until[app.s.group] = time.monotonic() + 150
+        with patch("main.threading.Thread", immediate_thread), patch("main.probe_shard") as probe:
+            app.launch_quality_evaluation()
+        probe.assert_not_called()
+        self.assertTrue(app.quality_pending)
+        self.assertGreater(app.quality_next_due, time.monotonic() + 145)
+        self.assertFalse(app.busy)
+        self.assertIn("Antigravity 出站", app.due_groups())
+        self.assertIn("重试", app.status.get())
+
+    def test_control_release_outside_cancels_and_keyboard_actions_are_available(self):
+        clicked = Mock()
+        value = tk.BooleanVar(master=self.root)
+        button = ui_kit.PillButton(self.root, text="操作", command=clicked)
+        chip = ui_kit.FilterChip(self.root, "测试", command=clicked)
+        toggle = ui_kit.ToggleSwitch(self.root, value, command=clicked)
+        for widget in (button, chip, toggle):
+            self.addCleanup(widget.destroy)
+        outside = SimpleNamespace(x_root=-100, y_root=-100, num=1)
+        button._on_press()
+        button._on_leave()
+        button._on_click(outside)
+        chip._on_click(outside)
+        toggle._toggle(outside)
+        clicked.assert_not_called()
+        self.assertFalse(value.get())
+        for widget in (button, chip, toggle, self.app.nav_items[0]):
+            self.assertTrue(widget.bind("<space>"))
+            self.assertTrue(widget.bind("<Return>"))
+        button._on_click()
+        chip._on_click()
+        toggle._toggle()
+        self.assertEqual(clicked.call_count, 3)
+        self.assertTrue(value.get())
+
+    def test_rejected_toggle_does_not_animate_to_an_uncommitted_state(self):
+        value = tk.BooleanVar(master=self.root)
+        toggle = ui_kit.ToggleSwitch(self.root, value, command=lambda: value.set(False))
+        self.addCleanup(toggle.destroy)
+        toggle.set_animation_enabled(True)
+        with patch.object(toggle, "winfo_viewable", return_value=True), patch.object(toggle, "after") as schedule:
+            toggle._toggle()
+            self.assertFalse(value.get())
+            self.assertFalse(toggle._animating)
+            schedule.assert_not_called()
+
+    def test_switch_animation_stops_on_external_refresh_or_disable(self):
+        value = tk.BooleanVar(master=self.root)
+        toggle = ui_kit.ToggleSwitch(self.root, value)
+        self.addCleanup(toggle.destroy)
+        toggle.set_animation_enabled(True)
+        with patch.object(toggle, "winfo_viewable", return_value=True):
+            toggle._toggle()
+            self.assertTrue(toggle._animating)
+            value.set(False)
+            self.assertFalse(toggle._animating)
+            self.assertIsNone(toggle._animation_job)
+            toggle._toggle()
+            toggle.set_enabled(False)
+            self.assertFalse(toggle._animating)
+            self.assertIsNone(toggle._animation_job)
+
+    def test_diagnostic_preempts_bulk_read_only_quality_scan_and_ignores_stale_reply(self):
+        app = self.app
+        app.busy, app.last_launch_kind = True, "quality"
+        token = app.cancel
+        old = app.active_worker_generation = app.generation
+        result = diagnostics.error_report("已完成本轮检查")
+        with patch.object(app.root, "deiconify"), patch.object(app.root, "lift"), \
+                patch("main.threading.Thread", immediate_thread), \
+                patch("main.run_diagnostics", return_value=result) as run:
+            app.start_diagnostics()
+            app.start_diagnostics()
+            self.drain_events()
+            run.assert_called_once()
+        self.assertTrue(token.is_set())
+        self.assertTrue(app.quality_pending)
+        self.assertFalse(app.diagnostic_busy or app.diagnostic_waiting)
+        self.assertIs(app.diagnostic_report, result)
+        app.accept(("quality_changed", old, {}))
+        app.accept(("done", old))
+        self.assertTrue(app.data)
+        self.assertIs(app.diagnostic_report, result)
+
+    def test_diagnostic_queued_behind_a_write_does_not_force_window_back_open(self):
+        app = self.app
+        app.busy, app.last_launch_kind = True, "manual"
+        old = app.active_worker_generation = app.generation
+        with patch.object(app.root, "deiconify") as show, patch.object(app.root, "lift") as lift, \
+                patch("main.threading.Thread", immediate_thread), \
+                patch("main.run_diagnostics", return_value=diagnostics.error_report("done")) as run:
+            app.start_diagnostics()
+            self.assertTrue(app.diagnostic_waiting)
+            self.assertIn("等待", app.diagnostic_title.get())
+            app.accept(("done", old))
+            self.drain_events()
+            run.assert_called_once()
+            show.assert_called_once()
+            lift.assert_called_once()
+        self.assertFalse(app.diagnostic_waiting or app.diagnostic_busy)
+
+    def test_automatic_update_notice_is_quiet_and_manual_check_is_explicit(self):
+        app = self.app
+        version = "v4.7.5"
+        info = monitor.UpdateInfo("4.7.5", version, "sample", "FlClashMonitor-Portable-v4.7.5.exe",
+                                  "", "", "")
+        with patch.object(app.root, "deiconify") as show, patch.object(app.root, "lift"), \
+                patch.object(app, "start_upgrade") as start, patch("main.threading.Thread", immediate_thread), \
+                patch("main.check_github_update", return_value=info):
+            app.check_updates(manual=False)
+            self.drain_events()
+            self.assertFalse(app.updating)
+            start.assert_not_called()
+            show.assert_not_called()
+            main.messagebox.askyesno.assert_not_called()
+            self.assertIn(version, app.update_btn.label.cget("text"))
+            main.messagebox.askyesno.return_value = False
+            app.check_updates(manual=True)
+            self.drain_events()
+            start.assert_not_called()
+            main.messagebox.askyesno.assert_called_once()
+            self.assertFalse(app.update_btn._disabled)
+            app._handle_event(("update_checked", True, None, "", app.s.update_repo))
+            self.assertNotIn(version, app.update_btn.label.cget("text"))
+
+    def test_manual_update_pipeline_does_not_install_after_repository_change(self):
+        app = self.app
+        path = self.directory / "FlClashMonitor-Portable-v4.5.6.exe"
+        path.write_bytes(b"offline-test")
+        info = monitor.UpdateInfo("4.5.6", "v4.5.6", "", path.name,
+            f"https://github.com/{app.s.update_repo}/releases/download/v4.5.6/{path.name}",
+            "", True, update_guard.sha256_file(path))
+
+        def fake_download(url, dest, progress, **opts):
+            progress(6, 12)
+            progress(12, 12)
+            return path
+
+        with patch("main.threading.Thread", immediate_thread), \
+                patch("main.download_update", side_effect=fake_download) as download, \
+                patch("main.download_dest", return_value=path), patch.object(app, "apply_upgrade") as apply:
+            app.start_upgrade(info)
+            self.assertTrue(app.updating)
+            app.s = replace(app.s, update_repo="different/fixture")
+            self.drain_events()
+            download.assert_called_once()
+            apply.assert_not_called()
+        self.assertFalse(app.updating)
+        self.assertFalse(app.update_btn._disabled)
+        self.assertFalse(app.update_bar.winfo_manager())
+        self.assertIn("仓库", app.status.get())
+
+    def test_unknown_binding_extensions_are_preserved_and_not_treated_as_selectors(self):
+        app = self.app
+        raw = {"group": app.s.group, "route_bindings": {"next-service": {"future": [1, 2]}}}
+        app.s = load_settings(raw)
+        app.apply_node_snapshot({**example_data(), "X": {"type": "Vless"}})
+        self.assertTrue(app.ensure_route_policies(tuple(app.data)))
+        app.activate_group("Claude 出站")
+        self.assertEqual(app.s.group, "Claude 出站")
+        self.assertTrue(app.save(paused=True))
+        loaded = config_store.decode_config(self.file.read_bytes())
+        self.assertEqual(loaded.route_bindings["next-service"], {"future": [1, 2]})
+        self.assertNotIn("next-service", app.managed_group_names(app.data))
+        api = Mock()
+        api.proxies.return_value = example_data()
+        api.configs.return_value = {"mode": "rule"}
+        api.rules.return_value = standard_rules(app.s)
+        api.service_probe.return_value = monitor.ServiceProbe(200, 10, {}, {})
+        api.delay.return_value = 32
+        report = diagnostics.run_diagnostics(app.s, controller=lambda _: api,
+            windows_proxy=lambda: {}, port_open=lambda _: True, log_path=Path("mock-missing.log"))
+        self.assertNotIn("next-service", diagnostics.diagnostic_export_payload(report, app.s)["route_bindings"])
+
+    def test_idle_signature_reuse_never_hides_a_subscription_or_live_exit_change(self):
+        app = self.app
+        data = example_data()
+        group = app.s.group
+        data["日本 新"] = {"type": "Vmess", "port": 443}
+        data[group]["all"].append("日本 新")
+        app.apply_node_snapshot(deepcopy(data))
+        previous = app.quality_signature
+        with patch("quality.hashlib.sha256", wraps=quality.hashlib.sha256) as digest:
+            self.assertFalse(app.apply_node_snapshot(deepcopy(data), quiet=True))
+            digest.assert_not_called()
+        data[group]["now"] = "日本 新"
+        self.assertTrue(app.apply_node_snapshot(deepcopy(data), quiet=True))
+        self.assertEqual(app.current, "日本 新")
+        self.assertEqual(app.quality_signature, previous)
+        for field, value in (("port", 890), ("type", "Vless"), ("provider-name", "replaced"),
+                             ("server", "another.invalid"), ("testUrl", "https://example.invalid/")):
+            data["日本 新"][field] = value
+            self.assertTrue(app.apply_node_snapshot(deepcopy(data), quiet=True))
+            self.assertNotEqual(app.quality_signature, previous)
+            self.assertEqual(app.quality_signature, quality.subscription_signature(data, app.s.route_bindings))
+            previous = app.quality_signature
+        data[group]["all"].reverse()
+        self.assertTrue(app.apply_node_snapshot(data, quiet=True))
+        self.assertNotEqual(app.quality_signature, previous)
+
+    def test_dedicated_nested_or_foreign_exit_is_not_reported_as_monitoring(self):
+        app = self.app
+        s = replace(app.s, domestic_probe_domains=())
+        app.s = s
+        data = example_data()
+        app.runtime = {"mode": "rule"}
+        app.live_rules = standard_rules(s)
+        group = s.route_bindings["codex"]
+        foreign = "日本 0"
+        data["嵌套"] = selector(foreign)
+        data[group]["all"].append("嵌套")
+        for selected in ("嵌套", foreign):
+            data[group]["now"] = selected
+            app.apply_node_snapshot(deepcopy(data))
+            self.assertEqual(app.route_cards["codex"]._status, "请选代理节点")
+            api = Mock()
+            api.proxies.return_value = data
+            api.configs.return_value = app.runtime
+            api.rules.return_value = app.live_rules
+            api.delay.return_value = 112
+            api.service_probe.return_value = monitor.ServiceProbe(401, 0, {}, {})
+            report = diagnostics.run_diagnostics(s, controller=lambda _, api=api: api, windows_proxy=lambda: {},
+                                                 port_open=lambda _: True, log_path=Path("missing.log"))
+            self.assertTrue(any(f.code == "route.unsafe_terminal" and f.action == "codex"
+                                for f in report.findings))
+            self.assertFalse(any(c.kwargs.get("url") == monitor.ROUTE_SPECS["codex"]["probe_url"]
+                                 for c in api.delay.call_args_list))
+        data[group]["now"] = "日本 1"
+        app.apply_node_snapshot(deepcopy(data))
+        self.assertNotEqual(app.route_cards["codex"]._status, "请选代理节点")
+
+    def test_shared_report_retains_metric_counts_not_private_host_or_nested_target(self):
+        s = replace(self.app.s, secret="1", domestic_probe_domains=(),
+                    group_policies={self.app.s.group: {"regions": ["日本"]}})
+        api = Mock()
+        api.proxies.return_value = example_data()
+        api.configs.return_value = {"mode": "rule", "external-controller": "workstation.intra:9090"}
+        api.rules.return_value = [{"type": "Domain", "payload": "api.openai.com",
+                                   "proxy": "测试用户「甲」私有池"}, *standard_rules(s)]
+        api.delay.return_value = 1
+        api.service_probe.return_value = monitor.ServiceProbe(401, 0, {}, {})
+        report = diagnostics.run_diagnostics(s, controller=lambda _: api, windows_proxy=lambda: {},
+                                             port_open=lambda _: True, log_path=Path("missing.log"))
+        self.assertIn("workstation.intra", report.summary())
+        self.assertIn("测试用户", report.summary())
+        for text in (diagnostics.diagnostic_share_summary(report, s),
+                     json.dumps(diagnostics.diagnostic_export_payload(report, s), ensure_ascii=False)):
+            self.assertNotIn("workstation", text)
+            self.assertNotIn("测试用户", text)
+            self.assertNotIn("私有池", text)
+            self.assertIn("候选 1 个", text)
+            self.assertIn("1 ms", text)
+        self.assertNotIn("=1", diagnostics.redact_text("secret=1", s.secret))
+
+    def test_switching_modes_restores_multi_regions_across_group_and_config_reload(self):
+        app = self.app
+        app.data["美国 A"] = {"type": "Vless"}
+        app.data["香港 A"] = {"type": "Vless"}
+        group = app.s.group
+        app.data[group]["all"].extend(["美国 A", "香港 A"])
+        app.ensure_route_policies(tuple(app.data))
+        app.select_mode("速度优先")
+        app.render()
+        app.select_all(True)
+        chosen = app.s.regions
+        self.assertEqual(set(chosen), {"美国", "香港", "日本"})
+        app.select_mode("稳住 IP")
+        self.assertEqual(app.s.regions, ("日本",))
+        app.activate_group(app.s.route_bindings["google"])
+        app.s = config_store.decode_config(self.file.read_bytes())
+        app.activate_group(group)
+        self.assertEqual(app.s.regions, ("日本",))
+        app.select_mode("阈值切换")
+        self.assertEqual(app.s.regions, chosen)
+        self.assertEqual(config_store.decode_config(self.file.read_bytes()).regions, chosen)
+        # A deliberate new single-area choice supersedes the old preset.
+        app.select_mode("稳住 IP")
+        app.on_chip_click("美国")
+        app.select_mode("速度优先")
+        self.assertEqual(app.s.regions, ("美国",))
+        self.assertFalse(group_policy(app.s, group)["auto_switch_enabled"])
+
+    def test_previous_worker_done_cannot_steal_idle_state_or_start_waiting_diagnostics(self):
+        app = self.app
+        app.invalidate()
+        app.busy = False
+        app.active_worker_generation = None
+        app.next_node_sync = 1357
+        app.diagnostic_waiting = True
+        with patch.object(app, "start_diagnostics") as start:
+            app.accept(("done", app.generation - 1))
+            start.assert_not_called()
+        self.assertEqual(app.next_node_sync, 1357)
+
+    def test_explicit_probe_conflict_and_manual_preemption_have_feedback(self):
+        app = self.app
+        app.busy, app.last_launch_kind = True, "multi"
+        app.active_worker_generation = app.generation
+        app.pending = ("refresh", None, app.generation)
+        app.status.set("")
+        app.launch_multi(allow_switch=False)
+        self.assertIn("刷新", app.status.get())
+        self.assertEqual(app.pending[0], "refresh")
+        app.pending = ("measure", None, app.generation)
+        app.manual_node(app.current)
+        self.assertIsNone(app.pending)
+        self.assertIn("取消排队测速", app.status.get())
+        self.assertIn("切换", app.status.get())
+        app.launch.assert_called_once_with("manual", app.current)
+
+    def test_restore_prompt_explains_why_unpaired_controller_secret_will_not_be_imported(self):
+        app = self.app
+        app.s = replace(app.s, secret="active-key")
+        backup = self.directory / "legacy-key.json"
+        backup.write_text('{"secret":"backup-key","interval":60}')
+        with patch("main.filedialog.askopenfilename", return_value=str(backup)):
+            main.messagebox.askyesno.return_value = False
+            app.restore_config()
+        prompt = main.messagebox.askyesno.call_args.args[1]
+        self.assertIn("未包含控制器地址", prompt)
+        self.assertIn("保留现有密钥", prompt)
+        self.assertNotIn("active-key", prompt)
+        self.assertNotIn("backup-key", prompt)
+        self.assertEqual(app.s.secret, "active-key")
+
+    def test_failed_pause_stops_automatic_writes_for_session_and_retries_storage(self):
+        app = self.app
+        app.ensure_route_policies(tuple(app.data))
+        self.assertFalse(app.s.paused)
+        before = self.file.read_bytes()
+        token = app.cancel
+        with patch("main.write_config_json", side_effect=OSError("read only")):
+            app.toggle_pause()
+            self.assertTrue(app.s.paused)
+            self.assertTrue(token.is_set())
+            self.assertIn("本次运行", app.status.get())
+            self.assertIn("暂停", app.status.get())
+            self.assertEqual(self.file.read_bytes(), before)
+            self.assertFalse(app._commit_before_leaving())
+        self.assertTrue(app._commit_before_leaving())
+        self.assertTrue(config_store.decode_config(self.file.read_bytes()).paused)
+        self.assertFalse(app._pause_dirty)
+        with patch("main.write_config_json", side_effect=OSError("read only")):
+            app.toggle_pause()
+        self.assertTrue(app.s.paused)
+
+    def test_unreadable_configuration_exit_does_not_discard_input_without_warning(self):
+        app = self.app
+        app.config_read_failed = True
+        app.fields["api"].set("http://127.0.0.1:13795")
+        self.assertTrue(app.dirty)
+        main.messagebox.askyesno.return_value = False
+        with patch.object(app.root, "destroy") as destroy, patch.object(app, "_release_variable_traces"), \
+                patch.object(app, "save_quality_history"), patch("main.write_config_json") as write:
+            self.assertFalse(app.exit_app())
+            destroy.assert_not_called()
+            write.assert_not_called()
+            self.assertIn("未能保存", main.messagebox.askyesno.call_args.args[1])
+            self.assertEqual(main.messagebox.askyesno.call_args.kwargs["default"], "no")
+        if app.form_timer is not None:
+            app.root.after_cancel(app.form_timer)
+            app.form_timer = None
+
+    def test_same_route_honors_cooldown_before_second_diagnostic_probe(self):
+        app = self.app
+        s = replace(app.s, domestic_probe_domains=())
+        api = Mock()
+        api.proxies.return_value = example_data()
+        api.configs.return_value = {"mode": "rule"}
+        api.rules.return_value = standard_rules(s)
+        api.delay.return_value = 7
+        claude = s.route_bindings["claude"]
+        muse = s.route_bindings["muse"]
+        node = api.proxies.return_value[claude]["now"]
+        muse_node = api.proxies.return_value[muse]["now"]
+        def service_probe(endpoint, *args, **kwargs):
+            if endpoint == node:
+                return monitor.ServiceProbe(429, 0, {"Retry-After": "50"}, {}, "controller")
+            return monitor.ServiceProbe(200, 10, {}, {}, "controller")
+        api.service_probe.side_effect = service_probe
+        report = diagnostics.run_diagnostics(s, controller=lambda _: api, windows_proxy=lambda: {},
+                                             port_open=lambda _: True, log_path=Path("missing.log"))
+        calls = [c.args[0] for c in api.service_probe.call_args_list]
+        self.assertEqual(calls.count(node), 1)
+        self.assertEqual(calls.count(muse_node), 1)
+        self.assertEqual([f.retry_after for f in report.findings if f.action == "claude" and f.retry_after], [50])
+        self.assertIn("已跳过", report.summary())
+        self.assertTrue(any(f.code == "service.skipped" for f in report.findings))
+
+    def test_diagnostics_recognizes_wrapped_controller_permission_without_echoing_error(self):
+        api = Mock()
+        api.proxies.side_effect = ValueError("控制器返回 HTTP 403: denied custom.example")
+        report = diagnostics.run_diagnostics(self.app.s, controller=lambda _: api)
+        self.assertIn("拒绝认证", report.summary())
+        self.assertNotIn("custom", report.summary())
+        self.assertEqual(report.action, "bind")
+
+    def test_tray_limits_are_utf16_safe_and_status_remains_complete(self):
+        app = self.app
+        name = "长线路 🚀🇯🇵" * 48
+        def check(value, capacity):
+            self.assertLess(len(value.encode("utf-16-le")) // 2, capacity)
+            self.assertNotIn("\ufffd", value)
+            self.assertTrue(value.endswith("…"))
+        app.display(name, "gray")
+        self.assertEqual(app.status.get(), name)
+        check(app.tray.title, 128)
+        app._notify_tray(name, name)
+        body, title = app.tray.notify.call_args.args
+        check(body, 256)
+        check(title, 64)
+        self.assertEqual(main.tray_text("日本 A", 128), "日本 A")
+
+    def test_tray_failure_cannot_abort_successful_switch_or_exit(self):
+        app = self.app
+        class BrokenTray:
+            title = ""
+            icon = None
+            def __setattr__(self, name, value):
+                raise OSError("tray offline")
+            def notify(self, *args):
+                raise OSError("tray offline")
+            def stop(self):
+                raise OSError("tray offline")
+            def update_menu(self):
+                raise OSError("tray offline")
+        data = example_data()
+        data[app.s.group] = selector("日本 2", "日本 1")
+        info = monitor.SwitchInfo("日本 1", "日本 2", 100, 40, "手动切换")
+        with patch.object(app, "tray", BrokenTray()), patch.object(app.root, "destroy") as destroy, \
+                patch.object(app, "_release_variable_traces"), patch.object(app, "save_quality_history"), \
+                patch.object(app, "_has_domain_draft", return_value=False):
+            app.accept(("result", app.generation, data, info, "", True))
+            self.assertEqual(app.current, "日本 2")
+            self.assertIn("已切换", app.status.get())
+            self.assertEqual(app.route_cards["codex"]._node, "日本 2")
+            self.assertTrue(any("系统托盘" in str(row) for row in app.logs))
+            app.exit_app()
+            destroy.assert_called_once()
+
+    def test_tray_start_failure_keeps_monitor_accessible_when_user_declines_exit(self):
+        app = self.app
+        with patch.object(app.tray, "run_detached", side_effect=OSError("no tray")), \
+                patch.object(app.root, "withdraw") as withdraw, patch.object(app, "exit_app") as leave:
+            self.assertFalse(app._start_tray())
+            try:
+                main.messagebox.askyesno.return_value = False
+                app.hide()
+                withdraw.assert_not_called()
+                leave.assert_not_called()
+                main.messagebox.askyesno.return_value = True
+                app.hide()
+                leave.assert_called_once()
+            finally:
+                app._tray_started = True
+
+    def test_loading_subscription_keeps_quality_until_real_members_are_known(self):
+        app = self.app
+        live = example_data()
+        focused = app.s.group
+        node = live[focused]["now"]
+        with patch.object(app, "schedule_quality_save"):
+            for _ in range(3):
+                app.record_quality_values(focused, {node: 75}, source="full")
+        before = app.quality_for(focused, node)
+        self.assertIsNotNone(before["score"])
+        app.apply_node_snapshot({"DIRECT": {"type": "Direct"}}, quiet=True)
+        self.assertTrue(app.quality_store.data)
+        partial = deepcopy(live)
+        partial[focused] = {"type": "Selector", "all": [], "now": ""}
+        app.apply_node_snapshot(partial, quiet=True)
+        self.assertTrue(app.quality_store.data)
+        self.assertIsNone(app.quality_for(focused, node)["score"])
+        app.apply_node_snapshot(live, quiet=True)
+        self.assertEqual(app.quality_for(focused, node), before)
+        replaced = deepcopy(live)
+        replaced[focused] = selector("日本 0")
+        app.apply_node_snapshot(replaced, quiet=True)
+        self.assertFalse(app.quality_store.data)
+
+    def test_delayed_first_subscription_populates_once_never_overrides_cleared_regions(self):
+        app = self.app
+        app.s = Settings()
+        live = example_data()
+        loading = deepcopy(live)
+        for name in app.s.known_bindings.values():
+            if name != "DIRECT":
+                loading[name] = {"type": "Selector", "all": [], "now": ""}
+        app.accept(("bind_result", app.generation, loading))
+        self.assertFalse(app.s.regions)
+        codex = app.s.route_bindings["codex"]
+        app.activate_group(codex)
+        app.select_all(False)
+        app.s = config_store.decode_config(self.file.read_bytes())
+        app.apply_node_snapshot(live, quiet=True)
+        for slot in ("google", "claude", "muse", "other"):
+            policy = group_policy(app.s, app.s.route_bindings[slot])
+            self.assertEqual(policy["regions"], ["日本"], slot)
+            self.assertFalse(policy["auto_switch_enabled"])
+        self.assertEqual(group_policy(app.s, codex)["regions"], [])
+        self.assertEqual(app.s.regions, ())
+        app.apply_node_snapshot(loading, quiet=True)
+        app.apply_node_snapshot(live, quiet=True)
+        self.assertEqual(group_policy(app.s, codex)["regions"], [])
+        self.assertEqual(config_store.decode_config(self.file.read_bytes()).regions, ())
+        self.assertFalse(main.Controller.called)
+
+    def test_first_bind_without_selectors_recovers_from_next_read_only_snapshot(self):
+        app = self.app
+        app.s = Settings()
+        app.accept(("bind_result", app.generation, {"DIRECT": {"type": "Direct"}}))
+        self.assertEqual(app.s.group, "")
+        app.accept(("node_snapshot", app.generation, example_data()))
+        self.assertEqual(app.s.group, app.s.route_bindings["google"])
+        self.assertEqual(app.s.regions, ("日本",))
+        self.assertEqual(app.current, "日本 0")
+        self.assertFalse(any(p["auto_switch_enabled"] for p in app.s.group_policies.values()))
+        self.assertFalse(main.Controller.called)
+
+    def test_binding_never_strips_whitespace_into_a_different_selector(self):
+        app = self.app
+        for name in ("同名", " 同名 "):
+            app.data[name] = selector("日本 2")
+        original = app.s.route_bindings.copy()
+        app.route_group_combos["codex"].set(" 同名 ")
+        app.bind_route_group("codex")
+        self.assertEqual(app.s.route_bindings, original)
+        self.assertEqual(app.route_group_combos["codex"].get(), original["codex"])
+        self.assertIn("空格", app.status.get())
+
+    def test_route_reassignment_does_not_reuse_confirmation_after_subscription_changes(self):
+        app = self.app
+        data = example_data()
+        data["新绑定"] = selector("日本 2")
+        app.apply_node_snapshot(data)
+        app.s = replace(app.s, group_policies={"新绑定": {
+            "monitor_enabled": True, "auto_switch_enabled": True, "regions": ["日本"]}})
+        original = app.s.route_bindings.copy()
+        app.route_group_combos["codex"].set("新绑定")
+        def replace_subscription(*args, **kwargs):
+            changed = deepcopy(data)
+            changed["日本 2"]["server"] = "replaced.invalid"
+            app.apply_node_snapshot(changed, quiet=True)
+            return True
+        main.messagebox.askyesno.side_effect = replace_subscription
+        app.bind_route_group("codex")
+        main.messagebox.askyesno.assert_called_once()
+        self.assertEqual(app.s.route_bindings, original)
+        self.assertIn("重新确认", app.status.get())
+
+    def test_auto_switch_confirmation_is_bound_to_the_selected_route_and_policy(self):
+        app = self.app
+        app.ensure_route_policies(tuple(app.data))
+        original_group = app.s.route_bindings["claude"]
+        app.route_auto_vars["claude"].set(True)
+        def change_route(*args, **kwargs):
+            app.s = replace(app.s, route_bindings={**app.s.route_bindings, "claude": "候选组"})
+            return True
+        main.messagebox.askyesno.side_effect = change_route
+        app.update_route_policy("claude", "auto_switch_enabled")
+        self.assertFalse(group_policy(app.s, original_group)["auto_switch_enabled"])
+        self.assertFalse(group_policy(app.s, "候选组")["auto_switch_enabled"])
+        self.assertIn("重新确认", app.status.get())
+
+    def test_expired_diagnosis_keeps_real_backoff_but_not_stale_repair_or_shared_results(self):
+        app = self.app
+        old = app.s
+        report = diagnostics.DiagnosticReport(datetime.now(), (
+            diagnostics.Finding("规则", "error", "旧规则提示", "settings", "route.mismatch"),
+            diagnostics.Finding("Claude", "warning", "收到控制器限流", "claude",
+                                "controller.rate_limit", 90, "rate_limit")), evidence="old-fingerprint")
+        app.diagnostic_busy = True
+        app._handle_event(("diagnostics_done", app.generation - 1, app.runtime_revision, report, old))
+        self.assertGreater(monitor.route_cooldown_remaining(app.s, "claude"), 80)
+        self.assertFalse(app.diagnostic_report.evidence)
+        self.assertNotIn("旧规则提示", app.diagnostic_report.summary())
+        self.assertIn("重新自查", app.diagnostic_report.summary())
+        self.assertIsNone(diagnostics.diagnostic_repair_plan(app.diagnostic_report))
+        with patch.object(app, "_copy_text") as copy, patch("main.filedialog.asksaveasfilename") as ask:
+            app.copy_diagnostics()
+            app.export_diagnostics()
+            copy.assert_not_called()
+            ask.assert_not_called()
+        app.s = replace(old, api="http://127.0.0.1:8899")
+        app._handle_event(("diagnostics_done", app.generation - 1, app.runtime_revision, report, old))
+        self.assertNotIn("claude", app.s.route_cooldowns)
+
+    def test_report_can_be_shared_only_while_current_and_file_is_valid_json(self):
+        app = self.app
+        path = self.directory / "export-test.json"
+        stale = diagnostics.DiagnosticReport(datetime.now(), (
+            diagnostics.Finding("本轮自查待更新", "warning", "订阅变化", "", "route.result_stale"),))
+        with patch("main.filedialog.asksaveasfilename", return_value=path) as ask:
+            app.show_diagnostics(stale)
+            app.export_diagnostics()
+            ask.assert_not_called()
+            app.show_diagnostics(diagnostics.error_report("控制器暂时无法读取", "bind"))
+            app.export_diagnostics()
+        saved = json.loads(path.read_bytes())
+        self.assertEqual(saved["format"], "flclashmonitor-diagnostics")
+        self.assertEqual(saved["findings"][0]["action"], "bind")
+        self.assertIn("脱敏报告已导出", app.status.get())
+
+    def test_update_download_error_and_consent_race_release_controls_without_launch(self):
+        app = self.app
+        info = monitor.UpdateInfo("4.0.0", "v4.0.0", "n" * 550, "FlClashMonitor-Portable-v4.0.0.exe",
+            f"https://github.com/{app.s.update_repo}/releases/download/v4.0.0/FlClashMonitor-Portable-v4.0.0.exe",
+            "", False, "1" * 64)
+        def consent(*args, **kwargs):
+            app.s = replace(app.s, update_repo="replacement/repo")
+            return True
+        origin = app.s.update_repo
+        with patch.object(app.root, "deiconify"), patch.object(app.root, "lift"), \
+                patch.object(main, "messagebox", Mock(askyesno=Mock(side_effect=consent))), \
+                patch.object(app, "start_upgrade") as start:
+            app._handle_event(("update_checked", True, info, "", origin))
+            start.assert_not_called()
+            self.assertIn("仓库已变化", app.status.get())
+        app.s = replace(app.s, update_repo=origin)
+        with patch("main.threading.Thread", immediate_thread), \
+                patch("main.download_update", side_effect=OSError("https://example.invalid/test?token=test")), \
+                patch("main.subprocess.Popen") as spawn, patch.object(app, "open_releases") as launch, \
+                patch.dict("os.environ", {"LOCALAPPDATA": str(self.directory)}):
+            main.messagebox.askyesno.return_value = False
+            app.start_upgrade(info)
+            self.drain_events()
+            self.assertIn("下载更新失败", app.status.get())
+            self.assertNotIn("example.invalid", app.status.get())
+            self.assertFalse(app.updating)
+            self.assertFalse(app.update_bar.winfo_manager())
+            self.assertFalse(app.update_btn._disabled)
+            spawn.assert_not_called()
+            launch.assert_not_called()
+
+    def test_windows_brief_lock_keeps_checkbox_and_view_in_sync_with_disk(self):
+        app = self.app
+        current = app.s
+        real_replace = os.replace
+        failed = []
+        successful = []
+
+        def transient(src, dst):
+            if Path(dst) == self.file:
+                if len(failed) == len(successful):
+                    failed.append(src)
+                    error = PermissionError("busy")
+                    error.winerror = 5
+                    raise error
+                successful.append(src)
+            return real_replace(src, dst)
+
+        app.s = replace(current, domestic_domains=("deepseek.com", "a.test", "b.test"),
+                        domestic_probe_domains=("a.test",))
+        app._refresh_domestic_probe_vars()
+        with patch("os.replace", side_effect=transient), patch("time.sleep"):
+            app.toggle_domestic_provider("custom")
+            self.assertEqual(app.s.domestic_probe_domains, ("a.test", "b.test"))
+            app.toggle_domestic_provider("custom")
+            self.assertEqual(app.s.domestic_probe_domains, ())
+            app.switch_view_mode("table")
+            self.assertTrue(app.save(view_mode="cards"))
+        self.assertEqual(len(successful), 4)
+        self.assertEqual(failed, successful)
+        saved = config_store.decode_config(self.file.read_bytes())
+        self.assertEqual((saved.domestic_probe_domains, saved.view_mode), ((), "cards"))
+        self.assertEqual(saved.domestic_domains, app.s.domestic_domains)
+
+    def test_windows_brief_lock_gives_clear_message_for_persistent_denial(self):
+        app = self.app
+        old = app.s
+        raw = self.file.read_bytes()
+        error = PermissionError("busy")
+        error.winerror = 5
+        with patch("os.replace", side_effect=error), patch("time.sleep"):
+            self.assertFalse(app.save(view_mode="table"))
+        self.assertEqual(app.s, old)
+        self.assertEqual(self.file.read_bytes(), raw)
+        self.assertIn("未保存", app.status.get())
+        self.assertIn("占用", app.status.get())
+
+    def test_missing_other_binding_blocks_apply_before_stopping_or_confirmation(self):
+        app = self.app
+        initial = self.file.read_bytes()
+        data = example_data()
+        data.pop(app.s.route_bindings["other"])
+        app.apply_node_snapshot(data)
+        main.messagebox.askyesno.return_value = False
+        with patch("main.find_root") as root, patch("main.stop_flclash") as stop:
+            app.configure_override()
+            self.assertIn("其他流量", app.status.get())
+            self.assertIn("连接与设置", app.status.get())
+            main.messagebox.askyesno.assert_not_called()
+            self.assertIsNone(app.override_cancel)
+            root.assert_not_called()
+            stop.assert_not_called()
+        self.assertEqual(self.file.read_bytes(), initial)
+
+    def test_missing_other_binding_does_not_block_direct_or_an_explicit_restore(self):
+        app = self.app
+        data = example_data()
+        data.pop(app.s.route_bindings["other"])
+        app.apply_node_snapshot(data)
+        main.messagebox.askyesno.return_value = False
+        with patch("main.stop_flclash") as stop:
+            app.configure_override(restore=True)
+            main.messagebox.askyesno.assert_called_once()
+            app.s = replace(app.s, route_bindings={**app.s.route_bindings, "other": "DIRECT"})
+            app.configure_override()
+            self.assertEqual(main.messagebox.askyesno.call_count, 2)
+            stop.assert_not_called()
+
+    def test_settings_recovery_retry_current_without_reverting_to_older_backup(self):
+        app = self.app
+        app.config_read_failed = True
+        app.quick_button.set_text("重新读取配置")
+        app.fields["api"].set("http://127.0.0.1:12345")
+        main.messagebox.askyesno.return_value = False
+        original = self.file.read_bytes()
+        with patch("main.write_config_json") as write:
+            app.quick_action()
+            self.assertTrue(app.config_read_failed)
+            self.assertEqual(app.fields["api"].get(), "http://127.0.0.1:12345")
+            self.assertEqual(self.file.read_bytes(), original)
+            main.messagebox.askyesno.return_value = True
+            self.file.write_bytes(b"{broken")
+            app.quick_action()
+            self.assertTrue(app.config_read_failed)
+            self.assertEqual(self.file.read_bytes(), b"{broken")
+            self.assertIn("恢复", app.status.get())
+            self.file.unlink()
+            app.quick_action()
+            self.assertTrue(app.config_read_failed)
+            self.assertFalse(self.file.exists())
+            self.file.with_suffix(".backup.json").write_bytes(b'{"group":"old"}')
+            self.file.write_bytes(b'{"group":"recent","paused":true,"unknown_switch":"kept"}')
+            app.quick_action()
+            self.assertFalse(app.config_read_failed)
+            self.assertTrue(app.s.paused)
+            self.assertEqual(app.s.group, "recent")
+            self.assertEqual(app.group.get(), "recent")
+            self.assertEqual(app.s.extra["unknown_switch"], "kept")
+            self.assertEqual(app.quick_button.label.cget("text"), "一键自查")
+            self.assertIn("重新读取", app.status.get())
+            self.assertEqual(self.file.with_suffix(".backup.json").read_bytes(), b'{"group":"old"}')
+            write.assert_not_called()
+
+    def test_settings_recovery_busy_file_prompts_for_reread_not_restore(self):
+        app = self.app
+        app.config_read_failed = True
+        before = self.file.read_bytes()
+        with patch.object(Path, "read_bytes", side_effect=PermissionError("read lock")), \
+                patch("main.install_backup") as install:
+            app.quick_action()
+            self.assertTrue(app.config_read_failed)
+            self.assertIn("重新读取", app.status.get())
+            self.assertNotIn("从文件恢复", app.status.get())
+            install.assert_not_called()
+        self.assertEqual(self.file.read_bytes(), before)
+        app.quick_action()
+        self.assertFalse(app.config_read_failed)
+
+    def test_settings_recovery_post_commit_errors_do_not_report_unsaved(self):
+        app = self.app
+        token = app.cancel
+        with patch.object(app, "_sync_backup_action", side_effect=OSError("hidden@example.invalid")):
+            self.assertTrue(app.save(paused=True))
+        self.assertTrue(token.is_set())
+        self.assertTrue(app.s.paused)
+        self.assertEqual(app.pause_button.label.cget("text"), "恢复自动切换")
+        self.assertTrue(config_store.decode_config(self.file.read_bytes()).paused)
+        self.assertIn("已保存", app.status.get())
+        self.assertNotIn("hidden@", str(app.logs))
+        with patch.object(app, "_refresh_mode_desc", side_effect=ValueError("private@example.invalid")):
+            app.toggle_pause()
+        self.assertFalse(app.s.paused)
+        self.assertEqual(app.pause_button.label.cget("text"), "暂停自动切换")
+        self.assertFalse(config_store.decode_config(self.file.read_bytes()).paused)
+        self.assertNotIn("private@", str(app.logs))
+        with patch.object(app, "update_live_route_conflicts", side_effect=tk.TclError("stale")):
+            self.assertTrue(app.save(codex_domains=("example.invalid",)))
+        self.assertEqual(app.s.codex_domains, ("example.invalid",))
+        self.assertIn("已保存", app.status.get())
+        self.assertEqual(app.runtime_next_due, 0)
+        self.assertTrue(any("界面" in str(row) for row in app.logs))
+
+    def test_settings_recovery_hide_explains_pending_pause_and_preserves_stop(self):
+        app = self.app
+        with patch("main.write_config_json", side_effect=PermissionError("read only")), \
+                patch.object(app.root, "withdraw") as hide:
+            app.toggle_pause()
+            self.assertTrue(app._pause_dirty)
+            main.messagebox.askyesno.return_value = True
+            app.hide()
+            hide.assert_called_once()
+            note = main.messagebox.askyesno.call_args.args[1]
+            self.assertIn("暂停", note)
+            self.assertIn("重试", note)
+            self.assertNotIn("放弃未保存修改", note)
+            self.assertTrue(app._pause_dirty)
+            self.assertTrue(app.s.paused)
+        self.assertTrue(app._commit_before_leaving())
+        self.assertTrue(config_store.decode_config(self.file.read_bytes()).paused)
+        self.assertFalse(app._pause_dirty)
+
+    def test_disabled_route_shows_real_exit_and_can_be_viewed_without_enabling(self):
+        app = self.app
+        data = example_data()
+        app.ensure_route_policies(tuple(data))
+        for slot in ("muse", "other"):
+            target = app.s.route_bindings[slot]
+            self.assertFalse(group_policy(app.s, target)["monitor_enabled"])
+            old = data[target]["now"]
+            fresh = "美国 手动 " + slot
+            data[fresh] = {"type": "Vless"}
+            data[target] = selector(fresh, old)
+            with patch("main.write_config_json", wraps=config_store.write_config_json) as write:
+                app.apply_node_snapshot(deepcopy(data), quiet=True)
+                write.assert_not_called()
+            card = app.route_cards[slot]
+            self.assertEqual(card._node, fresh)
+            self.assertIn("监控关闭", card._badges)
+            app.focus_route(slot)
+            self.assertEqual(app.active_page, 0)
+            self.assertTrue(card._selected)
+            self.assertEqual(app.current, fresh)
+            self.assertNotIn(target, app.due_groups())
+            self.assertFalse(group_policy(app.s, target)["auto_switch_enabled"])
+            with patch("main.write_config_json") as write:
+                data[target]["now"] = old
+                app.apply_node_snapshot(deepcopy(data), quiet=True)
+                self.assertEqual(app.hero_node_var.get(), old)
+                self.assertEqual(card._node, old)
+                write.assert_not_called()
+        main.Controller.return_value.switch.assert_not_called()
+
+    def test_disabled_route_does_not_keep_poll_error_or_previous_delay(self):
+        app = self.app
+        group = app.s.group
+        disabled = {**group_policy(app.s, group), "monitor_enabled": False, "auto_switch_enabled": False}
+        app.ensure_route_policies(tuple(app.data))
+        app.values = {app.current: 44}
+        app.route_results[group] = monitor.GroupCheckResult(group, app.current, app.values, None, "上一次失败")
+        app.update_route_cards()
+        self.assertEqual(app.route_cards["codex"]._status, "巡检异常")
+        self.assertTrue(app.save(group_policies={**app.s.group_policies, group: disabled}))
+        app.render()
+        self.assertEqual(app.values, {})
+        self.assertNotIn(group, app.route_results)
+        self.assertEqual(app.route_cards["codex"]._delay, "—")
+        self.assertIn("监控关闭", app.route_cards["codex"]._badges)
+        self.assertNotEqual(app.route_cards["codex"]._status, "巡检异常")
+
+    def test_settings_recovery_has_inline_retry_in_backup_row_until_loaded(self):
+        app = self.app
+        app.config_read_failed = True
+        self.file.write_bytes(b"{broken")
+        app.select_page(2)
+        self.assertEqual(app.backup_btn.label.cget("text"), "重新读取配置")
+        app.backup_config()
+        self.assertTrue(app.config_read_failed)
+        self.file.write_bytes(b'{"group":"current"}')
+        with patch("main.filedialog.asksaveasfilename") as picker:
+            app.backup_config()
+            picker.assert_not_called()
+        self.assertFalse(app.config_read_failed)
+        self.assertEqual(app.s.group, "current")
+        self.assertEqual(app.backup_btn.label.cget("text"), "备份配置到文件")
+
+    def test_settings_recovery_committed_restore_survives_widget_error(self):
+        app = self.app
+        self.file.with_suffix(".backup.json").write_bytes(b'{"group":"restored","paused":true}')
+        with patch.object(app, "_sync_backup_action", side_effect=tk.TclError("stale widget")):
+            app.restore_config(automatic=True)
+        self.assertTrue(config_store.decode_config(self.file.read_bytes()).paused)
+        self.assertEqual(app.s.group, "restored")
+        self.assertEqual(app.pause_button.label.cget("text"), "恢复自动切换")
+        self.assertIn("已保存", app.status.get())
+        self.assertIn("刷新", app.status.get())
+        self.assertTrue(list(self.file.parent.glob("config.pre-restore-*.json")))
+
+    def test_animation_lifetime_destroy_releases_tk_owners_before_background_gc(self):
+        # Never leave a Tk variable for the next controller worker to finalize.
+        def exercise(kind, cancel):
+            value = tk.BooleanVar(master=self.root)
+            if kind == "toggle":
+                control = ui_kit.ToggleSwitch(self.root, value)
+            elif kind == "chip":
+                control = ui_kit.FilterChip(self.root, "区域", command=lambda _: value.set(True))
+            else:
+                control = ui_kit.NavRailItem(self.root, "A", "测试", command=lambda: value.set(True))
+            control.winfo_viewable = lambda: True
+            control.set_animation_enabled(True)
+            if kind == "toggle":
+                control._toggle()
+            else:
+                control.set_selected(True)
+            self.assertIsNotNone(control._animation_job)
+            if cancel:
+                control.set_animation_enabled(False)
+            control.destroy()
+            return weakref.ref(value), weakref.ref(control)
+
+        was_enabled = gc.isenabled()
+        gc.disable()
+        try:
+            for kind in ("toggle", "chip", "nav"):
+                for cancel in (True, False):
+                    with self.subTest(kind=kind, cancel=cancel):
+                        value, widget = exercise(kind, cancel)
+                        self.assertIsNone(value())
+                        self.assertIsNone(widget())
+        finally:
+            if was_enabled:
+                gc.enable()
+            gc.collect()
+
+    def test_animation_lifetime_frames_finish_and_theme_change_cancels(self):
+        controls = (ui_kit.ToggleSwitch(self.root, tk.BooleanVar(master=self.root)),
+                    ui_kit.FilterChip(self.root, "区域"), ui_kit.NavRailItem(self.root, "A", "测试"))
+        for control in controls:
+            self.addCleanup(control.destroy)
+            control.winfo_viewable = lambda: True
+            control.set_animation_enabled(True)
+            work = []
+
+            def next_frame(delay, callback, *args, pending=work):
+                self.assertGreater(delay, 0)
+                pending.append((callback, args))
+                return "test-after"
+
+            with patch.object(control, "after", side_effect=next_frame):
+                if control is controls[0]:
+                    control._toggle()
+                else:
+                    control.set_selected(True)
+                self.assertTrue(work)
+                count = 0
+                while work:
+                    callback, args = work.pop(0)
+                    callback(*args)
+                    count += 1
+                    self.assertLess(count, 8)
+                self.assertIsNone(control._animation_job)
+            if control is controls[0]:
+                control._toggle()
+            else:
+                control.set_selected(False)
+            self.assertIsNotNone(control._animation_job)
+            control.apply_theme(ui_kit.THEMES["light"])
+            self.assertIsNone(control._animation_job)
 
     def test_auto_bind_synchronizes_fields_and_each_route_without_external_access(self):
         app = self.app
@@ -1024,6 +3222,83 @@ class PanelIntegrationTest(unittest.TestCase):
         self.assertEqual(app.s.applied_domestic_domains, app.s.domestic_domains)
         self.assertEqual(app.s.api, verified[0])
 
+    def test_apply_observes_before_stop_and_publishes_latest_status_without_switch(self):
+        app = self.app
+        group = app.s.route_bindings["other"]
+        codex = app.s.group
+        data = example_data()
+        data["香港 A"] = {"type": "Vless"}
+        data[codex] = selector("日本 1", "香港 A")
+        app.s = load_settings({"group": group, "group_policies": {
+            codex: {"regions": ["日本"], "auto_switch_enabled": False},
+            group: {"regions": ["日本"], "monitor_enabled": True}}})
+        app.apply_node_snapshot(data)
+        live = deepcopy(data)
+        live[codex]["now"] = "香港 A"
+        api = main.Controller.return_value
+        api.configs.return_value = {"mode": "rule"}
+        api.rules.return_value = standard_rules(app.s)
+        api.proxies.return_value = live
+        snapshot = flclash_setup.SelectionSnapshot((1, "standard", None, 26), (), {codex: "日本 1"}, {})
+        steps = []
+
+        def capture(*args, **kwargs):
+            self.assertTrue(app.switch_lock.locked())
+            steps.append("capture")
+            return snapshot, ""
+
+        def write(*args, **kwargs):
+            self.assertIs(kwargs["selections"], snapshot)
+            steps.append("write")
+            return True
+
+        with patch("main.find_root", return_value=self.directory), \
+                patch("main.find_executable", return_value="fixture"), \
+                patch("main.check_current_profile", return_value=snapshot.profile), \
+                patch("main.capture_selections", side_effect=capture), \
+                patch("main.stop_flclash", side_effect=lambda *_: steps.append("stop") or True), \
+                patch("main.start_flclash", side_effect=lambda *_: steps.append("start")), \
+                patch("main.offline_lock", return_value=nullcontext()), \
+                patch("main.change_override", side_effect=write), \
+                patch("main.wait_verify", return_value=(app.s.api, "", data)), \
+                patch("main.threading.Thread", immediate_thread):
+            app.configure_override(confirmed=True)
+            self.drain_events()
+        self.assertEqual(steps, ["capture", "stop", "write", "start"])
+        self.assertEqual(app.s.group, group)  # Do not silently focus Google after applying.
+        self.assertEqual(app.route_cards["codex"]._node, "香港 A")
+        self.assertIn("覆写后首次读取时出口在池外", app.initial_pools[("codex", codex)])
+        self.assertIn("池外", main.messagebox.showinfo.call_args.args[1])
+        self.assertFalse(group_policy(app.s, codex)["auto_switch_enabled"])
+        api.switch.assert_not_called()
+
+    def test_startup_keeps_real_exit_separate_from_candidates_in_both_views(self):
+        app = self.app
+        group = app.s.group
+        data = example_data()
+        data["香港 1"] = {"type": "Vless"}
+        data[group] = selector("香港 1", "日本 1")
+        app.s = load_settings({"group": group, "group_policies": {
+            group: {"regions": ["日本"], "auto_switch_enabled": False}}})
+        before = self.file.read_bytes()
+        app.accept(("result", app.generation, data, None, "连接成功", True, group))
+        self.assertEqual(app.hero_node_var.get(), "香港 1")
+        self.assertEqual(app.route_cards["codex"]._node, "香港 1")
+        self.assertIn("池外", app.stats.get())
+        self.assertEqual([row[0] for row in app.card_grid._items], ["日本 1"])
+        self.assertFalse(any(row[5] for row in app.card_grid._items))
+        self.assertEqual(self.file.read_bytes(), before)
+        app.launch.assert_not_called()
+        app.switch_view_mode("table")
+        self.assertEqual(list(app._table_rows), ["日本 1"])
+        self.assertFalse(app._table_rows["日本 1"][4])
+        data = deepcopy(data)
+        data[group]["now"] = "日本 1"
+        app.accept(("node_snapshot", app.generation, data))
+        self.assertTrue(app._table_rows["日本 1"][4])
+        self.assertNotIn("池外", app.stats.get())
+        self.assertEqual(app.hero_node_var.get(), "日本 1")
+
     def test_cards_and_table_receive_the_same_latest_manual_selection(self):
         app = self.app
         app.s = replace(app.s, regions=("日本",), view_mode="table")
@@ -1037,6 +3312,25 @@ class PanelIntegrationTest(unittest.TestCase):
         self.assertTrue(app._table_rows["日本 3"][4])
         app.switch_view_mode("cards")
         self.assertTrue(next(row[5] for row in app.card_grid._items if row[0] == "日本 3"))
+
+    def test_empty_pool_blocks_outdated_clicks_and_clears_report_without_enabling_auto(self):
+        app = self.app
+        group = app.s.group
+        app.ensure_route_policies(tuple(app.data))
+        app.show_diagnostics(diagnostics.error_report("old"))
+        app.select_all(False)
+        self.assertIsNone(app.diagnostic_report)
+        app.select_mode("稳住 IP")
+        self.assertEqual(app.s.group_regions[group], [])
+        self.assertEqual(app.card_grid._items, [])
+        app.manual_node("日本 1")
+        app.launch.assert_not_called()
+        self.assertIn("候选地区已变化", app.status.get())
+        self.assertFalse(group_policy(app.s, group)["auto_switch_enabled"])
+        app.on_chip_click("日本")
+        app.values["日本 1"] = 0
+        app.render()
+        self.assertEqual(app.card_grid._items[0][2], "0 ms")
 
     def test_browsing_does_not_cancel_scheduled_work_or_change_its_deadline(self):
         app = self.app

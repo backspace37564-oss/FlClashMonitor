@@ -29,8 +29,8 @@ from diagnostics import (DiagnosticReport, Finding, diagnostic_repair_plan,
                          diagnostic_export_payload, retry_after_seconds, run_diagnostics,
                          recent_antigravity_issue)
 from flclash_setup import (LABEL, LEGACY_LABELS, LISTENER_SLOT, ROUTES, SCRIPT_NAME, SetupError,
-                           change_override, inject_legacy_managed_rules, matching_flclash_pids,
-                           read_preferences, verify_live)
+                           capture_selections, change_override, check_current_profile, inject_legacy_managed_rules,
+                           matching_flclash_pids, read_preferences, selection_feedback, verify_live)
 from monitor import _github_get, check_github_update, local_proxy_urls
 
 from monitor import (Controller, Settings, check, discover_controller, is_newer_version,
@@ -153,6 +153,25 @@ class FailoverTest(unittest.TestCase):
         self.assertFalse(self.changes)
         self.run_check()
         self.assertEqual(self.changes,["东京 02"])
+
+    def test_outside_pool_beats_latency_in_all_modes_on_first_silent_check(self):
+        for mode in ("速度优先", "稳住 IP", "阈值切换"):
+            with self.subTest(mode=mode):
+                self.current = "US-03"  # 5 ms, faster than every allowed node.
+                self.changes.clear()
+                options = {"group_modes": {"选择": mode}, "speed_delta": 500}
+                result = self.run_check(probe_all=False, **options)
+                self.assertEqual(self.changes, ["东京 02"])
+                self.assertEqual(result.current, "东京 02")
+                self.assertIn("候选", result.switch.reason)
+                self.run_check(probe_all=False, **options)
+                self.assertEqual(self.changes, ["东京 02"])
+
+    def test_empty_stable_selection_does_not_adopt_startup_region(self):
+        self.delays[self.current] = [0, 0]
+        self.run_check(group_modes={"选择": "稳住 IP"}, regions=(), group_regions={"选择": []})
+        self.assertFalse(self.changes)
+        self.assertNotIn("东京 02", self.probes)
 
     def test_empty_healthy_pool(self):
         self.delays["JP/01"] = [0]
@@ -735,6 +754,19 @@ class DiagnosticsTest(unittest.TestCase):
         self.assertEqual(payload["findings"][0]["retry_after"], 60)
         self.assertIn("route_bindings", payload)
 
+    def test_tun_notice_survives_export_and_distinguishes_missing_fields(self):
+        self.api.configs.return_value["tun"] = {"enable": True, "auto-route": True,
+                                                "dns-hijack": ["any:53"]}
+        report = self.report()
+        items = {f["code"]: f for f in diagnostic_export_payload(report, self.settings)["findings"]}
+        self.assertIn("未返回", items["leak.tun_strict_route"]["detail"])
+        self.assertIn("TCP 53", items["leak.dns_hijack_tcp"]["detail"])
+        self.assertEqual(items["leak.dns_hijack_tcp"]["level"], "info")
+        self.assertEqual(items["leak.tun_strict_route"]["level"], "warning")
+        self.assertNotIn("[URL]", items["leak.dns_hijack_tcp"]["detail"])
+        self.assertNotIn("leak.dns_hijack_udp", items)
+        self.assertIsNone(diagnostic_repair_plan(report))
+
     def test_export_redacts_urls(self):
         report = DiagnosticReport(datetime.now(), (
             Finding("订阅", "warning", "订阅 https://example.com/sub?token=abc 失败",
@@ -863,6 +895,229 @@ class OverrideTest(unittest.TestCase):
         with closing(sqlite3.connect(self.db)) as db:
             return db.execute("SELECT * FROM profiles ORDER BY id").fetchall()
 
+    def selection_fixture(self, version=26):
+        self.original_choices = {"Codex 出站": "旧选择", "🚀 节点选择": "保留 🎯", "其他": "日本 9"}
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute(f"PRAGMA user_version={version}")
+            db.execute("ALTER TABLE profiles ADD COLUMN selected_map TEXT DEFAULT '{}'")
+            db.execute("UPDATE profiles SET selected_map=? WHERE id=1", (json.dumps(self.original_choices),))
+        prefs, config, patch_config = read_preferences(self.root)
+        patch_config.update({"external-controller": "127.0.0.1:9090", "secret": "fixture"})
+        prefs["flutter.config"] = json.dumps(config)
+        self.prefs.write_text(json.dumps(prefs), encoding="utf-8")
+        self.opts = Settings(secret="fixture", group_policies={
+            group: {"regions": ["日本"], "auto_switch_enabled": False} for _, group, _ in ROUTES
+        })
+        self.live = {"日本 A": {"type": "Vless"}, "香港 A": {"type": "Vless"}, "日本 B": {"type": "SS"}}
+        self.live.update({group: {"type": "Selector", "all": ["香港 A", "日本 B", "日本 A"], "now": "日本 A"}
+                          for _, group, _ in ROUTES})
+        self.live["🚀 节点选择"] = {"type": "Selector", "all": ["日本 A"], "now": "日本 A"}
+        self.api = Mock()
+        self.api.proxies.return_value = self.live
+
+    def grab(self):
+        state = check_current_profile(self.root)
+        snapshot, note = capture_selections(self.root, self.opts, state, controller=lambda _: self.api)
+        self.assertFalse(note)
+        self.api.switch.assert_not_called()
+        self.api.delay.assert_not_called()
+        return snapshot
+
+    def apply_snapshot(self, snapshot):
+        change_override(self.root, override_script_text(self.opts), expected_profile=snapshot.profile,
+                        selections=snapshot)
+
+    def saved_selections(self):
+        return json.loads(self.profiles()[0][-1])
+
+    def set_choices(self, choices):
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("UPDATE profiles SET selected_map=? WHERE id=1", (json.dumps(choices),))
+
+    @patch("flclash_setup.port_listening", return_value=False)
+    def test_reapply_preserves_per_route_choices_and_restore_respects_user_changes(self, _):
+        self.selection_fixture()
+        foreign = self.profiles()[1]
+        before = (self.root / "profiles" / "1.yaml").read_bytes()
+        self.live["Claude 出站"]["now"] = "日本 B"
+        self.live["Muse 出站"]["now"] = "香港 A"
+        initial = self.grab()
+        self.assertEqual(initial.choices, {"Claude 出站": "日本 B", "Codex 出站": "日本 A",
+                                          "Antigravity 出站": "日本 A"})
+        self.apply_snapshot(initial)
+        expected = {**self.original_choices, **initial.choices}
+        self.assertEqual(self.saved_selections(), expected)
+        managed = self.root / "scripts" / f"{self.profiles()[0][3]}.js"
+        self.assertNotIn("旧选择", managed.read_text(encoding="utf-8"))
+        self.assertNotIn("日本 A", managed.read_text(encoding="utf-8"))
+        for _round in range(3):
+            # Recreate a selector with the foreign first choice and emulate
+            # FlClash's profile ForceSet followed by Mihomo selection fallback.
+            saved = self.saved_selections()
+            for group in initial.choices:
+                nodes = self.live[group]["all"]
+                self.live[group]["now"] = saved.get(group) if saved.get(group) in nodes else nodes[0]
+                self.assertEqual(self.live[group]["now"], expected[group])
+            self.apply_snapshot(self.grab())
+            self.assertEqual(self.saved_selections(), expected)
+        self.live["Codex 出站"]["now"] = "日本 B"
+        self.apply_snapshot(self.grab())
+        self.assertEqual(self.saved_selections()["Codex 出站"], "日本 B")
+        self.assertEqual(len(list(self.root.glob("flclashmonitor-selection-*.json"))), 1)
+        # An independent selection in FlClash after the last apply wins.
+        self.set_choices({**self.saved_selections(), "Claude 出站": "新选择"})
+        change_override(self.root, "", restore=True)
+        self.assertEqual(self.saved_selections(), {**self.original_choices, "Claude 出站": "新选择"})
+        self.assertEqual(self.profiles()[1], foreign)
+        self.assertFalse(list(self.root.glob("flclashmonitor-selection-*.json")))
+        self.assertEqual((self.root / "profiles" / "1.yaml").read_bytes(), before)
+
+    @patch("flclash_setup.port_listening", return_value=False)
+    def test_selection_scope_and_mismatch_are_reported_without_guessing(self, _):
+        self.selection_fixture(23)
+        self.live["Muse 出站"]["now"] = "香港 A"
+        self.live["Claude 出站"]["type"] = "URLTest"
+        self.opts.group_policies["Antigravity 出站"]["pinned_node"] = "日本 B"
+        self.opts.group_policies["🚀 节点选择"] = {"regions": ["日本"]}
+        snapshot = self.grab()
+        self.assertEqual(snapshot.choices, {"Codex 出站": "日本 A"})
+        self.apply_snapshot(snapshot)
+        self.assertEqual(self.saved_selections(), {**self.original_choices, **snapshot.choices})
+        self.live["Codex 出站"]["now"] = "香港 A"
+        text = selection_feedback(self.opts, snapshot, self.live)
+        self.assertIn("池外", text)
+        self.assertNotIn("已确认保留", text)
+        self.assertNotIn("香港 A", text)
+        change_override(self.root, "", restore=True)
+        self.assertEqual(self.saved_selections(), self.original_choices)
+
+    @patch("flclash_setup.port_listening", return_value=False)
+    def test_selected_map_and_profile_changes_abort_before_script_write(self, _):
+        self.selection_fixture()
+        first = self.grab()
+        second = {**self.original_choices, "Codex 出站": "刚刚手选"}
+        self.set_choices(second)
+        with self.assertRaises(SetupError):
+            self.apply_snapshot(first)
+        self.assertEqual(self.saved_selections(), second)
+        fresh = self.grab()
+        (self.root / "profiles" / "1.yaml").write_text("proxies: [changed]", encoding="utf-8")
+        with self.assertRaises(SetupError):
+            self.apply_snapshot(fresh)
+        self.assertEqual(self.profiles()[0][3], 11)
+        self.assertEqual(list((self.root / "scripts").glob("*.js")), [self.old_script])
+        self.assertFalse(list(self.root.glob("flclashmonitor-selection-*.json")))
+
+    @patch("flclash_setup.port_listening", return_value=False)
+    def test_only_identical_staged_backup_is_reused_after_interruption(self, _):
+        self.selection_fixture()
+        self.apply_snapshot(self.grab())
+        first = next(self.root.glob("flclashmonitor-selection-*.json"))
+        previous = first.read_bytes()
+        self.live["Codex 出站"]["now"] = "日本 B"
+        self.apply_snapshot(self.grab())
+        self.assertFalse(first.exists())
+        self.live["Codex 出站"]["now"] = "日本 A"
+        snapshot = self.grab()
+        first.write_bytes(b"unrelated")
+        before = self.profiles()
+        with self.assertRaisesRegex(SetupError, "备份文件内容不符"):
+            self.apply_snapshot(snapshot)
+        self.assertEqual(self.profiles(), before)
+        self.assertEqual(first.read_bytes(), b"unrelated")
+        first.write_bytes(previous)
+        self.apply_snapshot(snapshot)
+        self.assertEqual(first.read_bytes(), previous)
+        self.assertEqual(self.saved_selections()["Codex 出站"], "日本 A")
+        self.assertEqual(len(list(self.root.glob("flclashmonitor-selection-*.json"))), 1)
+
+    @patch("flclash_setup.port_listening", return_value=False)
+    def test_original_script_markers_do_not_own_saved_selections(self, _):
+        self.selection_fixture()
+        self.old_script.write_text(
+            'const custom = /* MONITOR_CODEX_TARGET */"其他"/* MONITOR_CODEX_TARGET_END */;\n'
+            'const main = (config) => config;', encoding="utf-8")
+        self.apply_snapshot(self.grab())
+        self.assertEqual(self.saved_selections()["Codex 出站"], "日本 A")
+        change_override(self.root, "", restore=True)
+        self.assertEqual(self.saved_selections(), self.original_choices)
+
+    @patch("flclash_setup.port_listening", return_value=False)
+    def test_same_choice_saved_by_client_on_exit_is_not_an_ownership_conflict(self, _):
+        self.selection_fixture()
+        snapshot = self.grab()
+        chosen = {**self.original_choices, "Codex 出站": "日本 A", "其他": "另一个选择"}
+        self.set_choices(chosen)
+        self.apply_snapshot(snapshot)
+        self.assertEqual(self.saved_selections(), {**chosen, **snapshot.choices})
+        change_override(self.root, "", restore=True)
+        self.assertEqual(self.saved_selections(), chosen)
+
+    @patch("flclash_setup.port_listening", return_value=False)
+    def test_bad_selection_backup_blocks_reapply_but_restore_can_detach_safely(self, _):
+        self.selection_fixture()
+        self.apply_snapshot(self.grab())
+        choices = self.saved_selections()
+        backup = next(self.root.glob("flclashmonitor-selection-*.json"))
+        backup.write_text('{"其他": ["fake", "untrusted"]}', encoding="utf-8")
+        with self.assertRaisesRegex(SetupError, "启动选点备份"):
+            check_current_profile(self.root)
+        state = check_current_profile(self.root, restore=True)
+        self.assertFalse(change_override(self.root, "", restore=True, expected_profile=state))
+        self.assertEqual(self.profiles()[0][3], 11)
+        self.assertEqual(self.saved_selections(), choices)
+        self.assertTrue(backup.exists())
+
+    @patch("flclash_setup.port_listening", return_value=False)
+    def test_selection_transaction_rollback_on_late_db_failure(self, _):
+        self.selection_fixture()
+        self.apply_snapshot(self.grab())
+        before = self.profiles()
+        managed = self.root / "scripts" / f"{before[0][3]}.js"
+        body = managed.read_bytes()
+        backups = list(self.root.glob("flclashmonitor-selection-*.json"))
+        self.live["Codex 出站"]["now"] = "日本 B"
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("CREATE TRIGGER reject_script BEFORE UPDATE ON scripts "
+                       "BEGIN SELECT RAISE(ABORT, 'synthetic error'); END")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.apply_snapshot(self.grab())
+        self.assertEqual(before, self.profiles())
+        self.assertEqual(body, managed.read_bytes())
+        self.assertEqual(list(self.root.glob("flclashmonitor-selection-*.json")), backups)
+
+    def test_missing_other_binding_rechecked_on_fresh_controller_before_stop(self):
+        self.selection_fixture()
+        state = check_current_profile(self.root)
+        other = self.opts.route_bindings["other"]
+        del self.live[other]
+        old = self.profiles()
+        with self.assertRaisesRegex(SetupError, "其他流量"):
+            capture_selections(self.root, self.opts, state, controller=lambda _: self.api)
+        for kind in ("Selector", "URLTest", "LoadBalance", "Fallback"):
+            self.live[other] = {"type": kind, "all": ["日本 A"], "now": "日本 A"}
+            snap, note = capture_selections(self.root, self.opts, state, controller=lambda _: self.api)
+            self.assertTrue(snap and not note)
+            self.assertNotIn(other, snap.choices)
+        self.assertEqual(self.profiles(), old)
+
+    def test_selection_capture_is_read_only_and_never_normalizes_corrupt_json(self):
+        self.selection_fixture()
+        state = check_current_profile(self.root)
+        for raw in ('{"A":"ok","A":"dup"}', '{"A": 10}', '[]', 'null', '{', None):
+            with closing(sqlite3.connect(self.db)) as db, db:
+                db.execute("UPDATE profiles SET selected_map=? WHERE id=1", (raw,))
+            snap, note = capture_selections(self.root, self.opts, state, controller=lambda _: self.api)
+            self.assertIsNone(snap)
+            self.assertTrue(note)
+            self.assertEqual(self.profiles()[0][-1], raw)
+        self.set_choices(self.original_choices)
+        for options in (replace(self.opts, api="http://127.0.0.1:9091"), replace(self.opts, secret="other")):
+            snap, note = capture_selections(self.root, options, state, controller=lambda _: self.api)
+            self.assertIsNone(snap)
+            self.assertNotIn("fixture", note)
+        self.api.proxies.assert_not_called()
+
     @patch("flclash_setup.port_listening", return_value=False)
     def test_install_retry_restore(self, _):
         for version in (23, 26):
@@ -898,7 +1153,6 @@ class OverrideTest(unittest.TestCase):
 
     @patch("flclash_setup.port_listening", return_value=False)
     def test_repair_requires_our_own_existing_override_at_preflight_and_write(self, _):
-        from flclash_setup import check_current_profile
         original = self.profiles()
         with self.assertRaisesRegex(SetupError, "没有可确认"):
             check_current_profile(self.root, managed_only=True)
@@ -912,7 +1166,6 @@ class OverrideTest(unittest.TestCase):
 
     @patch("flclash_setup.port_listening", return_value=False)
     def test_external_changes_block_reapply_before_stopping_and_survive_restore(self, _):
-        from flclash_setup import check_current_profile
         before = self.profiles()
         change_override(self.root, self.source)
         managed = self.root / "scripts" / f"{self.profiles()[0][3]}.js"
@@ -1016,6 +1269,137 @@ class OverrideTest(unittest.TestCase):
                 expected, {"flclash.exe": {10, 12}},
                 lambda pid: expected,
             )
+
+    @patch("flclash_setup.port_listening", return_value=False)
+    def test_settings_recovery_handles_transient_preference_read_and_script_cleanup(self, _):
+        before = self.profiles(), self.prefs.read_bytes()
+        original_read, original_unlink = Path.read_bytes, Path.unlink
+        denied = []
+
+        def read(path):
+            if path == self.prefs and "read" not in denied:
+                denied.append("read")
+                busy = PermissionError("transient read")
+                busy.winerror = 32
+                raise busy
+            return original_read(path)
+
+        def unlink(path, *args, **kwargs):
+            if path.suffix == ".js" and "delete" not in denied:
+                denied.append("delete")
+                busy = PermissionError("transient delete")
+                busy.winerror = 5
+                raise busy
+            return original_unlink(path, *args, **kwargs)
+
+        class FailCommit(sqlite3.Connection):
+            def commit(self):
+                raise sqlite3.OperationalError("late failure")
+
+        connect = sqlite3.connect
+
+        def db(*args, **kwargs):
+            return connect(*args, factory=FailCommit, **kwargs)
+
+        with patch("flclash_setup.sqlite3.connect", db), patch.object(Path, "read_bytes", read), \
+                patch.object(Path, "unlink", unlink), patch("time.sleep"), \
+                self.assertRaisesRegex(sqlite3.OperationalError, "late failure"):
+            change_override(self.root, self.source)
+        self.assertEqual(denied, ["read", "delete"])
+        self.assertEqual((self.profiles(), self.prefs.read_bytes()), before)
+        self.assertEqual(list(self.old_script.parent.iterdir()), [self.old_script])
+
+    @patch("flclash_setup.port_listening", return_value=False)
+    def test_locked_preferences_do_not_leave_an_orphan_override(self, _):
+        from flclash_setup import write_atomic
+
+        baseline, old = self.profiles(), self.prefs.read_bytes()
+
+        def deny_preferences(path, payload):
+            if path == self.prefs:
+                raise PermissionError("preferences locked")
+            write_atomic(path, payload)
+
+        with patch("flclash_setup.write_atomic", side_effect=deny_preferences), \
+                self.assertRaises(PermissionError):
+            change_override(self.root, self.source)
+        self.assertEqual(self.profiles(), baseline)
+        self.assertEqual(self.prefs.read_bytes(), old)
+        self.assertEqual(list(self.old_script.parent.iterdir()), [self.old_script])
+
+    @patch("flclash_setup.port_listening", return_value=False)
+    def test_rollback_restores_exact_managed_bytes_including_bom_and_crlf(self, _):
+        self.selection_fixture()
+        self.apply_snapshot(self.grab())
+        before = self.profiles()
+        script = self.root / "scripts" / f"{before[0][3]}.js"
+        raw = b"\xef\xbb\xbf" + script.read_bytes().replace(b"\n", b"\r\n")
+        script.write_bytes(raw)
+        self.live["Codex 出站"]["now"] = "日本 B"
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("CREATE TRIGGER deny_update BEFORE UPDATE ON scripts "
+                       "BEGIN SELECT RAISE(ABORT, 'reject script update'); END")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.apply_snapshot(self.grab())
+        self.assertEqual(self.profiles(), before)
+        self.assertEqual(script.read_bytes(), raw)
+
+    @patch("flclash_setup.port_listening", return_value=False)
+    def test_secondary_rollback_failure_preserves_selection_backup_and_warns(self, _):
+        from flclash_setup import write_atomic
+
+        self.selection_fixture()
+        self.apply_snapshot(self.grab())
+        before = self.profiles()
+        script = self.root / "scripts" / f"{before[0][3]}.js"
+        self.live["Codex 出站"]["now"] = "日本 B"
+        writes = []
+
+        def write_once(path, payload):
+            if path == script:
+                if writes:
+                    raise PermissionError("rollback failed")
+                writes.append(path)
+            write_atomic(path, payload)
+
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("CREATE TRIGGER deny_update BEFORE UPDATE ON scripts "
+                       "BEGIN SELECT RAISE(ABORT, 'reject script update'); END")
+        with patch("flclash_setup.write_atomic", side_effect=write_once), \
+                self.assertRaisesRegex(SetupError, "未能完整还原"):
+            self.apply_snapshot(self.grab())
+        self.assertEqual(self.profiles(), before)
+        self.assertEqual(len(list(self.root.glob("flclashmonitor-selection-*.json"))), 2)
+
+    @patch("flclash_setup.port_listening", return_value=False)
+    def test_late_commit_failure_reverts_existing_preferences_and_script_independently(self, _):
+        from flclash_setup import write_atomic
+
+        class FailCommit(sqlite3.Connection):
+            def commit(self):
+                raise sqlite3.OperationalError("late fixture failure")
+
+        connect = sqlite3.connect
+        before = self.profiles()
+        raw = b" " + self.prefs.read_bytes() + b"\r\n"
+        self.prefs.write_bytes(raw)
+        def fail_rollback(path, value):
+            if path == self.prefs and isinstance(value, bytes):
+                raise PermissionError("locked after preference change")
+            write_atomic(path, value)
+        def db(*args, **kwargs):
+            return connect(*args, factory=FailCommit, **kwargs)
+
+        with patch("flclash_setup.sqlite3.connect", db), self.assertRaises(sqlite3.OperationalError):
+            change_override(self.root, self.source)
+        self.assertEqual(self.profiles(), before)
+        self.assertEqual(self.prefs.read_bytes(), raw)
+        self.assertEqual(list(self.old_script.parent.iterdir()), [self.old_script])
+        with patch("flclash_setup.sqlite3.connect", db), patch("flclash_setup.write_atomic", fail_rollback), \
+                self.assertRaisesRegex(SetupError, "未能完整还原FlClash 偏好设置"):
+            change_override(self.root, self.source)
+        self.assertEqual(self.profiles(), before)
+        self.assertEqual(list(self.old_script.parent.iterdir()), [self.old_script])
 
     @patch("flclash_setup.port_listening", return_value=False)
     def test_failed_preferences_write_rolls_back(self, _):
@@ -1379,7 +1763,7 @@ class ReliabilityDiagnosticsTest(DiagnosticsTest):
         confirm.assert_called_once()
         evidence.assert_called_once_with(controller.return_value, app.s, "fixture-evidence")
         controller.return_value.set_mode.assert_called_once_with("rule")
-        recheck.assert_called_once_with(app.s)
+        recheck.assert_called_once_with(app.s, initial_pools={})
         app.configure_override.assert_not_called()
         self.assertEqual(app.events.put.call_args.args[0][0], "diagnostics_done")
 
@@ -2009,6 +2393,7 @@ class NodeOverrideTest(unittest.TestCase):
         proc = subprocess.run(
             [node, "-e", code, json.dumps(config, ensure_ascii=False)],
             input=script, capture_output=True, text=True, encoding="utf-8", timeout=30,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         return json.loads(proc.stdout)
@@ -2017,8 +2402,9 @@ class NodeOverrideTest(unittest.TestCase):
         return {
             "proxies": [{"name": "N1"}],
             "proxy-providers": {"provider": {}},
-            "proxy-groups": [{"name": "User Group", "type": "select", "proxies": ["N1"]}],
-            "rules": ["DOMAIN-SUFFIX,example.com,User Group", "MATCH,Old"],
+            "proxy-groups": [{"name": "User Group", "type": "select", "proxies": ["N1"]},
+                             {"name": "🚀 节点选择", "type": "select", "proxies": ["N1"]}],
+            "rules": ["DOMAIN-SUFFIX,example.com,User Group", "MATCH,User Group"],
             "listeners": [{"name": "user", "port": 7890, "type": "http"}],
             "sub-rules": {},
         }
@@ -2055,6 +2441,32 @@ class NodeOverrideTest(unittest.TestCase):
             next(item for item in config["listeners"] if item["name"] == "claude").update(patch_fields)
             self.assertEqual(self.run_node(script, config), config)
 
+    def test_missing_other_binding_preserves_fallback_when_subscription_drops_group(self):
+        config = self.base_config()
+        config["rules"][-1] = "MATCH,User Group"
+        config["proxy-groups"] = [group for group in config["proxy-groups"] if group["name"] == "User Group"]
+        script = override_script_text(Settings())
+        for fallback in ("MATCH,User Group", None):
+            if fallback is None:
+                config["rules"].pop()
+            out = self.run_node(script, config)
+            self.assertEqual([s for s in out["rules"] if s.startswith("MATCH,")], [fallback] if fallback else [])
+            self.assertIn("codex-routing", out["sub-rules"])
+            self.assertEqual(self.run_node(script, out), out)
+
+    def test_missing_other_binding_accepts_only_direct_or_an_existing_supported_group(self):
+        basic = Settings()
+        for kind in ("select", "url-test", "fallback", "load-balance", "relay", "DIRECT"):
+            config = self.base_config()
+            target = "DIRECT" if kind == "DIRECT" else "保留 原组"
+            if kind != "DIRECT":
+                config["proxy-groups"].append({"name": target, "type": kind, "proxies": ["N1"]})
+            config["rules"][-1] = "MATCH,User Group"
+            settings = replace(basic, route_bindings={**basic.route_bindings, "other": target})
+            result = self.run_node(override_script_text(settings), config)
+            self.assertEqual(result["rules"][-1], "MATCH," + ("User Group" if kind == "relay" else target))
+            self.assertEqual(result["proxy-groups"][:len(config["proxy-groups"])], config["proxy-groups"])
+
     def test_previous_override_can_mutate_input_without_returning_it(self):
         from flclash_setup import merged_script
         source = merged_script(1, "script", 11, "function main(config) { config.mine = 42; }",
@@ -2073,7 +2485,9 @@ class NodeOverrideTest(unittest.TestCase):
             claude_domains=("claude.test",),
             muse_domains=("muse.test",),
         )
-        out = self.run_node(override_script_text(settings), self.base_config())
+        config = self.base_config()
+        config["proxy-groups"].append({"name": "O", "type": "select", "proxies": ["N1"]})
+        out = self.run_node(override_script_text(settings), config)
         rules = out["rules"]
         self.assertIn("DOMAIN-SUFFIX,muse.test,MU", rules)
         self.assertIn("DOMAIN-SUFFIX,claude.test,CL", rules)
@@ -2446,6 +2860,20 @@ class LeakGuardTest(unittest.TestCase):
                 "ipv6": False, "dns": {"ipv6": False}}
         self.assertEqual(audit_capture(safe), [])
         self.assertEqual(audit_capture({"tun": {"enable": False}}), [])
+
+    def test_dns_wildcards_malformed_fields_and_manual_routes(self):
+        for raw in (["any:53"], "any:53", [" udp://0.0.0.0:53 "], ["tcp://[::]:53"]):
+            with self.subTest(raw=raw):
+                items = audit_capture({"tun": {"enable": True, "strict-route": True, "dns-hijack": raw}})
+                self.assertEqual([item.level for item in items], ["info"])
+                self.assertFalse(items[0].action)
+        for raw in ([], ["10.0.0.1:53"], ["any:5353"], [None], {}, 1, None):
+            with self.subTest(raw=raw):
+                items = audit_capture({"tun": {"enable": True, "auto-route": False, "dns-hijack": raw}})
+                self.assertEqual(items[0].level, "info")
+                self.assertEqual([item.level for item in items[1:]], ["warning", "warning"])
+        self.assertEqual(audit_capture({"tun": {"enable": True, "strict-route": True,
+                                               "dns-hijack": ["[::]:53", "tcp://0.0.0.0:53"]}}), [])
 
     def test_audit_match(self):
         proxies = self.proxies()

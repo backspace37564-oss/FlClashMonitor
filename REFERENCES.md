@@ -14,6 +14,28 @@
 | [SagerNet/sing-box](https://github.com/SagerNet/sing-box) | repo id `509091576`，default branch `testing` | 待核 | 2026-12-12 | route/DNS/TUN/sniff 参考 | 待核：仅作语义参考 |
 | [daeuniverse/dae](https://github.com/daeuniverse/dae) | repo id `592283952`，default branch `main` | 待核 | 2026-12-12 | eBPF 透明代理/分流参考 | 待核：仅作语义参考 |
 
+## 3.2.2 运行稳定性与离线验收
+
+2026-12-13 复用下节已记录的 FlClash 与 Mihomo 行为依据。本轮没有引入新的外部项目、运行依赖或第三方服务。仅用临时数据库、合成订阅和回环控制器复现选点问题。
+
+- 托盘边界依据本地依赖 pystray 0.19.5 的 _util/win32.py、_win32.py 和 _base.py。按 UTF-16 单元限制标题和通知长度，避免重复设置相同图标。
+- 启动选点继续用数据库版本 23 与 26 的临时样本。检查同名节点、延迟加载、旧备份、历史评分及未授权组。监控器执行切换时以控制器回读为准。
+- 本机临时目录连续保存时，在主配置与备份的 os.replace 上均复现过 WinError 5。file_ops.py 只对 Windows 5、32、33 错误做有界重试。验证覆盖外部编辑、持续占用、恢复前留档、模拟短时占用与真实 Windows 文件锁。
+- 使用本地 Inno Setup 6 编译。PowerShell 重定向日志可能在 EndUpdateResource 中间换行，按压缩空白后的错误与代码 110 识别。每次编译限定到本次已校验的暂存文件。
+- 复验入口为 verify.py 和 test_regressions.py。打包后先用 installer/verify_bundle.py 比对十一个模块与覆写脚本，再用 --offline-check 在隔离目录验证便携程序。完整命令见 README。
+
+## 3.2.1 启动选点与 TUN 自查
+
+2026-12-13 核对 FlClash 的发布标签及其实际绑定的核心提交，仅参考配置和状态恢复语义。未使用用户订阅作为测试夹具。
+
+| 来源 | 版本或 Git 标识 | 许可 | 结论与采用范围 |
+| --- | --- | --- | --- |
+| [FlClash 配置组装](https://github.com/concord-net/FlClash/blob/v0.9.5/lib/common/task.dart#L334) · [加载选点](https://github.com/concord-net/FlClash/blob/v0.9.5/core/config.go#L166) · [恢复策略组](https://github.com/concord-net/FlClash/blob/v0.9.5/core/proxy.go#L205-L214) | v0.9.3、v0.9.4、v0.9.5。proxy.go blob d4bef2518c8e628ceae73fa608e05920c13dd390 | GPL-3.0 | FlClash 关闭核心选点持久化，并在载入时应用当前订阅的选点映射。不能只调整脚本节点顺序。 |
+| [FlClash 订阅字段](https://github.com/concord-net/FlClash/blob/v0.9.5/lib/database/profiles.dart#L40) · [字符串映射转换](https://github.com/concord-net/FlClash/blob/v0.9.5/lib/database/converter.dart#L3-L18) | v0.9.3–v0.9.5。转换器 blob 14a1715dabc5b52ee7cf5086d6be100c65eada8f | GPL-3.0 | 仅支持已识别的 selected_map 字符串映射。确认应用后在离线事务中保留专用组已确认的池内选点，其他组不参与。 |
+| [Selector 取当前代理](https://github.com/chen08209/Clash.Meta/blob/fea29264f541cba170bb8b7dda84697aa1dbcc3b/adapter/outboundgroup/selector.go#L103-L111) | FlClash v0.9.3、v0.9.4、v0.9.5 的 core/Clash.Meta 分别指向 024245dc72bc、5b453f80dbce、fea29264f541。三版 selector.go blob 均为 0e0e318a3516686e5f6689ba5c2ec12bcfd688b5 | GPL-3.0 | 找不到已选名称时回退至第一项。按此构造组首在池外的重载与还原测试。 |
+| [TUN DNS 解析](https://github.com/chen08209/Clash.Meta/blob/fea29264f541cba170bb8b7dda84697aa1dbcc3b/listener/sing_tun/server.go#L283-L295) · [TCP 与 UDP 共用匹配](https://github.com/chen08209/Clash.Meta/blob/fea29264f541cba170bb8b7dda84697aa1dbcc3b/listener/sing_tun/dns.go#L21-L41) · [TUN 配置导出](https://github.com/chen08209/Clash.Meta/blob/fea29264f541cba170bb8b7dda84697aa1dbcc3b/listener/config/tun.go#L33) | 上述三个提交的 server.go、dns.go、tun.go blob 前缀均为 3373a464、3ae3981d、3cfa17a5 | GPL-3.0 | 自带核心去除协议前缀并共用目标地址匹配，未单列 TCP 时保留语法说明。strict-route 可在序列化时省略，区分状态未知和显式关闭。 |
+| [Mihomo TUN 配置](https://wiki.metacubex.one/config/inbound/tun/) | 2026-12-13 在线文档 | 仅参考公开配置说明 | 文档示例区分协议，严格路由依赖自动路由。实现以对应客户端版本为准。配置自查不能证明实际 DNS 路径，不自动修改宿主设置。 |
+
 ## 3.2.0 接口与构建依据
 
 下列资料于 2026-12-12 核对。表中源码使用 Git blob 标识，文档使用查阅时的版本或在线版。此次仅参考公开接口行为，没有复制上游实现。

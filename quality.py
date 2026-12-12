@@ -5,14 +5,14 @@ from dataclasses import dataclass
 import hashlib
 import json
 import math
-import os
 from pathlib import Path
 from statistics import median
-import tempfile
 import threading
 from functools import lru_cache
 import time
 from urllib.parse import urlsplit, urlunsplit
+
+from file_ops import atomic_write
 
 
 @dataclass(frozen=True)
@@ -23,6 +23,7 @@ class ProbeResult:
     url: str
 
 
+@lru_cache(maxsize=64)
 def probe_url_hash(url):
     parsed = urlsplit(str(url or ""))
     safe = urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
@@ -66,7 +67,8 @@ class QualitySnapshotChanged(ValueError):
         self.snapshot = snapshot
 
 
-def subscription_signature(proxies, bindings):
+def subscription_layout(proxies, bindings):
+    """Snapshot only the fields that participate in persisted quality identity."""
     groups = {}
     nodes = {}
     for name, item in proxies.items():
@@ -74,17 +76,36 @@ def subscription_signature(proxies, bindings):
             groups[name] = list(item.get("all") or [])
         else:
             nodes[name] = node_fingerprint(item) | {"testUrl": item.get("testUrl", "")}
-    payload = json.dumps({"groups": groups, "nodes": nodes, "bindings": bindings},
-                         ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return {"groups": groups, "nodes": nodes, "bindings": dict(bindings)}
+
+
+def layout_signature(layout):
+    payload = json.dumps(layout, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def subscription_signature(proxies, bindings):
+    return layout_signature(subscription_layout(proxies, bindings))
+
+
+HISTORY_WINDOW = 86400
+STALE_AFTER = 7200
+CLOCK_SKEW = 60
 
 
 def quality_score(samples, threshold, now=None):
     """Score full-scan samples with robust median/MAD and confidence gates."""
     values = list(samples)
+    stale = False
+    if now is not None and values:
+        # Twenty hourly scans fit in one day. Do not revive much older history
+        # with a single new sample, or let a bad system clock keep it current.
+        values = [item for item in values if now - HISTORY_WINDOW <= item.get("time", 0) <= now + CLOCK_SKEW]
+        stale = not values or max(item.get("time", 0) for item in values) < now - STALE_AFTER
     count = len(values)
-    latest = max((item.get("time", 0) for item in values), default=0)
-    stale = bool(now and latest and now - latest > 7200)
+    if stale:
+        return {"score": None, "grade": "—", "label": "数据过期", "count": count,
+                "recommend": False, "stale": True}
     if count < 3:
         return {"score": None, "grade": "—", "label": "样本不足", "count": count,
                 "recommend": False, "stale": stale}
@@ -148,12 +169,14 @@ class QualityStore:
     def __init__(self, path, max_bytes=1_000_000):
         self.path = Path(path)
         self.max_bytes = max_bytes
+        self._display_cache = {}
         self.data = {}
         self.dirty = False
         self.load_warning = ""
         self.save_blocked = False
 
     def load(self):
+        self._display_cache.clear()
         self.data = {}
         self.load_warning = ""
         self.save_blocked = False
@@ -167,7 +190,7 @@ class QualityStore:
             if size > self.max_bytes:
                 self.dirty = True
                 self.load_warning = "质量历史超过保存上限，下次保存时将优先保留近期评分样本。"
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            raw = json.loads(self.path.read_text(encoding="utf-8-sig"))
             if not isinstance(raw, dict):
                 raise ValueError("质量历史格式错误")
             for key, samples in raw.items():
@@ -229,6 +252,7 @@ class QualityStore:
         if result.status not in {"success", "failed", "timeout"}:
             return
         key = self.key(route, provider, node, url)
+        self._display_cache.pop(key, None)
         if key not in self.data:
             self.data[key] = deque(maxlen=20)
         window = self.data[key]
@@ -259,11 +283,38 @@ class QualityStore:
         samples = self.samples(route, provider, node, url, signature, fingerprint)
         return quality_score(samples, threshold, now=now)
 
-    def prune(self, valid_keys):
+    def display_score(self, route, provider, node, url, threshold, signature, fingerprint, now):
+        # UI only. Reuse computed statistics until a sample ages in/out, a new
+        # result arrives or the policy, subscription, node or clock changes.
+        key = self.key(route, provider, node, url)
+        if key not in self.data:
+            return quality_score((), threshold)
+        cached = self._display_cache.get(key)
+        if cached:
+            start, end, limit, sig, identity, result = cached
+            if (start <= now <= end and threshold == limit and signature == sig
+                    and identity == fingerprint):
+                return result.copy()
+        samples = self.samples(route, provider, node, url, signature, fingerprint)
+        result = quality_score(samples, threshold, now)
+        end = now + 30
+        for item in samples:
+            stamp = item["time"]
+            if stamp > now + CLOCK_SKEW:
+                end = min(end, math.nextafter(stamp - CLOCK_SKEW, -math.inf))
+            elif stamp + STALE_AFTER >= now:
+                end = min(end, stamp + STALE_AFTER)
+            elif stamp + HISTORY_WINDOW >= now:
+                end = min(end, stamp + HISTORY_WINDOW)
+        self._display_cache[key] = (now, end, threshold, signature, dict(fingerprint), result.copy())
+        return result
+
+    def prune(self, valid_keys, *, pending_routes=()):
         valid = set(valid_keys)
         for key in tuple(self.data):
-            if key not in valid:
+            if key not in valid and key.partition("\u001f")[0] not in pending_routes:
                 self.data.pop(key, None)
+                self._display_cache.pop(key, None)
                 self.dirty = True
 
     def save(self):
@@ -318,14 +369,7 @@ class QualityStore:
                                    for k, v in parts.items()) + b"}"
         if len(encoded) > self.max_bytes:
             return
-        fd, name = tempfile.mkstemp(dir=self.path.parent, prefix=".quality-", suffix=".tmp")
-        tmp = Path(name)
-        try:
-            with os.fdopen(fd, "wb") as fp:
-                fp.write(encoded)
-            tmp.replace(self.path)
-        finally:
-            tmp.unlink(missing_ok=True)
+        atomic_write(self.path, encoded, durable=False)
         # Disk trimming must not erase the live confidence window for large pools.
         self.dirty = False
 
