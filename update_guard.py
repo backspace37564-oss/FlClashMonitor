@@ -3,11 +3,11 @@
 import hashlib
 import hmac
 import os
-from pathlib import Path
 import re
 import uuid
+from html.parser import HTMLParser
+from pathlib import Path
 from urllib.parse import unquote, urlsplit
-
 
 ASSET_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,100}$")
 ALLOWED_ASSET_SUFFIXES = {".exe"}
@@ -43,7 +43,7 @@ def installed_build(executable):
 
 def release_kind(name, tag):
     match = re.fullmatch(r"FlClashMonitor(?:-(Setup|Portable))?(?:-[vV]?([0-9]+(?:\.[0-9]+){1,3}))?\.exe",
-                         safe_asset_name(name), flags=re.I)
+                         safe_asset_name(name), flags=re.IGNORECASE)
     if not match:
         raise ValueError("更新文件与当前产品不匹配。")
     if match[2] and match[2] != tag.lstrip("vV"):
@@ -110,11 +110,67 @@ def sha256_file(path):
 
 def normalize_digest(digest):
     text = str(digest or "").strip().lower()
-    if text.startswith("sha256:"):
-        text = text[7:]
+    text = text.removeprefix("sha256:")
     if not re.fullmatch(r"[0-9a-f]{64}", text):
         raise ValueError("更新校验值必须是 SHA256。")
     return text
+
+
+class _ReleaseRows(HTMLParser):
+    """Read only GitHub's expanded-assets list, never Markdown release notes."""
+
+    def __init__(self, prefix):
+        super().__init__()
+        self.prefix = prefix
+        self.files = {}
+        self._row = None
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "li":
+            self._row = (set(), set())
+        elif tag == "a":
+            href = dict(attrs).get("href") or ""
+            href = href.removeprefix("https://github.com")
+            if href.startswith(self.prefix):
+                name = href[len(self.prefix):]
+                if not ASSET_NAME_RE.fullmatch(name):
+                    return
+                self.files.setdefault(name, "")
+                if self._row is not None:
+                    self._row[0].add(name)
+        elif tag == "clipboard-copy":
+            self._digest(dict(attrs).get("value") or "")
+
+    def handle_data(self, data):
+        self._digest(data.strip())
+
+    def _digest(self, text):
+        if self._row is not None and text.lower().startswith("sha256:"):
+            self._row[1].add("sha256:" + normalize_digest(text))
+
+    def handle_endtag(self, tag):
+        if tag != "li" or self._row is None:
+            return
+        names, digests = self._row
+        self._row = None
+        if not names or not digests:
+            return
+        if len(names) != 1 or len(digests) != 1:
+            raise ValueError("发布页中的文件与 SHA-256 无法一一对应，已停止更新。")
+        name, digest = next(iter(names)), next(iter(digests))
+        if self.files[name] and self.files[name] != digest:
+            raise ValueError("同一文件存在不同的 SHA-256，已停止更新。")
+        self.files[name] = digest
+
+
+def release_page_assets(repo, tag, html):
+    """Keep a missing hash empty. Do not borrow a hash from a neighbouring file."""
+    if len(html) > 2 * 1024 * 1024:
+        raise ValueError("GitHub 发布文件列表过大，已停止检查。")
+    parser = _ReleaseRows(f"/{repo}/releases/download/{tag}/")
+    parser.feed(html)
+    parser.close()
+    return parser.files
 
 
 def verify_file_digest(path, digest):

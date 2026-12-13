@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import dataclass, field, fields, replace
@@ -17,12 +18,13 @@ from urllib.parse import quote, urljoin, urlsplit
 
 import requests
 from file_ops import replace_staged
+from github_cli import query_account
 from quality import ProbeResult, grade_for_score, node_fingerprint, quality_score as robust_quality_score
-from update_guard import (MAX_UPDATE_BYTES, normalize_digest, release_kind, releases_page,
+from update_guard import (MAX_UPDATE_BYTES, normalize_digest, release_kind, release_page_assets, releases_page,
                           validate_download_url, validate_release_asset, verify_file_digest)
 
 
-APP_VERSION = "3.2.2"
+APP_VERSION = "3.3.1"
 DEFAULT_UPDATE_REPO = "backspace37564-oss/FlClashMonitor"
 CORE_MODES = ("rule", "global", "direct")
 CORE_MODE_LABELS = {"rule": "规则", "global": "全局", "direct": "直连"}
@@ -162,6 +164,7 @@ class Settings:
     speed_delta: int = 80
     update_repo: str = DEFAULT_UPDATE_REPO
     auto_check_update: bool = True
+    use_github_cli: bool = False
     theme: str = "dark"
     theme_mode: str = "system"
     view_mode: str = "cards"
@@ -268,7 +271,7 @@ def validated(s):
             raise ValueError("策略组和控制器凭据需为字符串")
     if s.group and (not s.group.strip() or any(c in s.group for c in "\0\r\n")):
         raise ValueError("策略组名称不能为空白或包含控制字符")
-    for name in ("notify", "paused", "auto_check_update"):
+    for name in ("notify", "paused", "auto_check_update", "use_github_cli"):
         if type(getattr(s, name)) is not bool:
             raise ValueError(f"{name} 需为布尔值")
     if type(s.domestic_timeout_ms) is not int or s.domestic_timeout_ms not in (4000, 8000, 15000, 30000):
@@ -858,18 +861,21 @@ def read_windows_proxy_state():
         return {"enabled": None, "server": ""}
 
 
+def _github_proxies(url):
+    # Never retry a chosen proxy via an AI-only port or a direct connection.
+    selected = requests.utils.select_proxy(url, requests.utils.get_environ_proxies(url))
+    return (selected,) if selected else tuple(local_proxy_urls()) or (None,)
+
+
+def github_account(repo=None, timeout=10):
+    url = "https://api.github.com/" + (f"repos/{repo}/releases/latest" if repo is not None else "rate_limit")
+    return query_account(repo, proxy=_github_proxies(url)[0], timeout=timeout)
+
+
 def _github_get(url, *, headers=None, timeout=10, stream=False, allow_redirects=True):
     req_headers = {"User-Agent": f"FlClashMonitor/{APP_VERSION}", **(headers or {})}
     last_err = None
-    # Honor the chosen HTTPS proxy. Falling through to a dedicated AI port or
-    # an unproxied request on failure would bypass the user's routing choice.
-    system = requests.utils.get_environ_proxies(url)
-    selected = requests.utils.select_proxy(url, system)
-    if selected:
-        plans = [selected]
-    else:
-        plans = list(local_proxy_urls()) or [None]
-    for proxy in plans:
+    for proxy in _github_proxies(url):
         proxies = {"http": proxy, "https": proxy} if proxy else None
         with requests.Session() as session:
             session.trust_env = False
@@ -882,72 +888,62 @@ def _github_get(url, *, headers=None, timeout=10, stream=False, allow_redirects=
     raise last_err
 
 
-def _check_github_web_fallback(repo, current_version, timeout):
-    resp = _github_get(f"https://github.com/{repo}/releases/latest", timeout=timeout)
-    if resp.status_code == 404:
-        return None
-    if not 200 <= resp.status_code < 300:
-        raise ValueError(f"GitHub 返回 HTTP {resp.status_code}")
-    m = re.search(r"/releases/tag/([^/?#]+)", resp.url)
-    if not m:
-        return None
-    tag = m.group(1).strip()
-    if not is_newer_version(tag, current_version):
-        return None
-    asset_name = download_url = ""
-    is_installer = False
-    try:
-        assets_resp = _github_get(f"https://github.com/{repo}/releases/expanded_assets/{tag}", timeout=timeout)
-        if 200 <= assets_resp.status_code < 300:
-            links = re.findall(r'href="(/[^"]+/releases/download/[^"]+\.exe)"', assets_resp.text, re.I)
-            prefix = f"/{repo}/releases/download/{tag}/".lower()
-            links = [link for link in links if link.lower().startswith(prefix)]
-            chosen_link = next((l for l in links if "setup" in l.lower()), links[0] if links else "")
-            if chosen_link:
-                download_url = "https://github.com" + chosen_link
-                asset_name = chosen_link.rsplit("/", 1)[-1]
-                is_installer = "setup" in asset_name.lower()
-    except requests.RequestException:
-        pass
-    return UpdateInfo(
-        version=tag.lstrip("vV"),
-        tag=tag,
-        notes="",
-        asset_name=asset_name,
-        download_url=download_url,
-        html_url=releases_page(repo),
-        is_installer=is_installer,
-    )
+_GITHUB_API_RETRY_AT = 0.0
 
 
-def check_github_update(repo=DEFAULT_UPDATE_REPO, current_version=APP_VERSION, timeout=10, *, prefer_installer=None):
-    repo = (repo or "").strip()
-    if not repo:
-        raise ValueError("未配置 GitHub 仓库地址")
-    releases_page(repo)
-    url = f"https://api.github.com/repos/{repo}/releases/latest"
-    try:
-        resp = _github_get(url, headers={"Accept": "application/vnd.github+json"}, timeout=timeout)
-    except (requests.ConnectionError, requests.Timeout):
+def _remember_github_limit(response):
+    """The public REST limit is shared by the current egress. Never switch routes."""
+    global _GITHUB_API_RETRY_AT
+    headers = getattr(response, "headers", None)
+    if not isinstance(headers, Mapping):
+        return
+    headers = {str(k).lower(): v for k, v in headers.items()}
+    exhausted = str(headers.get("x-ratelimit-remaining")) == "0"
+    delay = retry_after_seconds(headers) if response.status_code in (403, 429) else 0
+    if exhausted:
         try:
-            return _check_github_web_fallback(repo, current_version, timeout)
-        except (requests.ConnectionError, requests.Timeout):
-            raise ValueError(
-                "当前网络路径无法访问 GitHub。"
-                "请确认 FlClash 已联网，或使用新版安装包离线覆盖升级。"
-            ) from None
-    if resp.status_code == 404:
-        return None
-    if resp.status_code in (403, 429) or resp.status_code >= 500:
-        return _check_github_web_fallback(repo, current_version, timeout)
-    if not 200 <= resp.status_code < 300:
-        raise ValueError(f"GitHub 返回 HTTP {resp.status_code}")
-    data = resp.json()
-    tag = str(data.get("tag_name") or "").strip()
-    if not tag or not is_newer_version(tag, current_version):
-        return None
+            delay = max(delay, int(headers["x-ratelimit-reset"]) - time.time() + 1)
+        except (KeyError, ValueError, TypeError, OverflowError):
+            pass
+    if delay or exhausted or response.status_code == 429:
+        _GITHUB_API_RETRY_AT = time.monotonic() + min(86400, delay or 60)
+
+
+def _latest_web_tag(repo, timeout):
+    # Read the single GitHub redirect, not the release notes or arbitrary links.
+    url = f"{releases_page(repo)}/latest"
+    resp = _github_get(url, timeout=timeout, allow_redirects=False)
+    if resp.status_code in (301, 302, 303, 307, 308):
+        location = resp.headers.get("Location") or ""
+        if not location.startswith(("/", "https://github.com/")):
+            raise ValueError("GitHub 发布页跳转地址无效。")
+        target = urljoin(url, location)
+    elif resp.status_code == 200:
+        target = resp.url
+    else:
+        raise ValueError(f"GitHub 发布页返回 HTTP {resp.status_code}，请核对仓库或稍后再试。")
+    match = re.fullmatch(re.escape(f"{releases_page(repo)}/tag/") + r"([vV]?[0-9]+(?:\.[0-9]+){1,3})",
+                         target, flags=re.I | re.ASCII)
+    if not match:
+        raise ValueError("未能核对 GitHub 发布页的仓库和正式版本号，请稍后重试。")
+    return match[1]
+
+
+def _web_release_assets(repo, tag, timeout):
+    url = f"{releases_page(repo)}/expanded_assets/{tag}"
+    resp = _github_get(url, timeout=timeout, allow_redirects=False)
+    if resp.status_code != 200:
+        raise ValueError(f"GitHub 发布文件列表返回 HTTP {resp.status_code}，请稍后重试。")
+    return [
+        {"name": name, "digest": digest,
+         "browser_download_url": f"{releases_page(repo)}/download/{tag}/{name}"}
+        for name, digest in release_page_assets(repo, tag, resp.text).items()
+    ]
+
+
+def _select_release_asset(repo, tag, assets, prefer_installer):
     candidates = {}
-    for asset in data.get("assets") or ():
+    for asset in assets:
         if not isinstance(asset, dict):
             continue
         name = str(asset.get("name") or "")
@@ -959,21 +955,94 @@ def check_github_update(repo=DEFAULT_UPDATE_REPO, current_version=APP_VERSION, t
         if kind not in candidates or (asset.get("digest") and not candidates[kind].get("digest")):
             candidates[kind] = asset
     if prefer_installer is None:
-        chosen = candidates.get("installer") or candidates.get("portable")
-    else:
-        chosen = candidates.get("installer" if prefer_installer else "portable")
-    is_installer = bool(chosen and chosen is candidates.get("installer"))
+        return candidates.get("installer") or candidates.get("portable")
+    return candidates.get("installer" if prefer_installer else "portable")
+
+
+def _release_info(repo, tag, assets, prefer_installer, notes="", *, supplement_timeout=None):
+    asset = _select_release_asset(repo, tag, assets, prefer_installer) or {}
+    name = str(asset.get("name") or "")
+    digest = str(asset.get("digest") or "")
+    if name and not digest and supplement_timeout is not None:
+        # An older API response may omit the digest. Pin both the tag and the file.
+        for other in _web_release_assets(repo, tag, supplement_timeout):
+            if other["name"] == name:
+                digest = other["digest"]
+                break
+    if digest:
+        normalize_digest(digest)
+    size = asset.get("size") or 0
+    if type(size) is not int or not 0 <= size <= MAX_UPDATE_BYTES:
+        raise ValueError("更新文件大小超出允许范围。")
     return UpdateInfo(
         version=tag.lstrip("vV"),
         tag=tag,
-        notes=str(data.get("body") or "").strip(),
-        asset_name=str(chosen.get("name") or "") if chosen else "",
-        download_url=str(chosen.get("browser_download_url") or "") if chosen else "",
+        notes=notes,
+        asset_name=name,
+        download_url=str(asset.get("browser_download_url") or ""),
         html_url=releases_page(repo),
-        is_installer=is_installer,
-        digest=str(chosen.get("digest") or "") if chosen else "",
-        size=int(chosen.get("size") or 0) if chosen else 0,
+        is_installer=bool(name and release_kind(name, tag) == "installer"),
+        digest=digest,
+        size=size,
     )
+
+
+def _check_github_web_fallback(repo, current_version, timeout, *, prefer_installer=None, notice_only=False):
+    tag = _latest_web_tag(repo, timeout)
+    if not is_newer_version(tag, current_version):
+        return None
+    if notice_only:
+        # Startup only updates the badge. Recheck the exact file on explicit confirmation.
+        return UpdateInfo(tag.lstrip("vV"), tag, "", "", "", releases_page(repo), False)
+    assets = _web_release_assets(repo, tag, timeout)
+    return _release_info(repo, tag, assets, prefer_installer)
+
+
+def _github_latest_metadata(repo, timeout):
+    """Return None only when the caller should use the public release page."""
+    url = f"https://api.github.com/repos/{repo}/releases/latest"
+    try:
+        resp = _github_get(url, headers={"Accept": "application/vnd.github+json"},
+                           timeout=timeout, allow_redirects=False)
+    except (requests.ConnectionError, requests.Timeout):
+        return None
+    _remember_github_limit(resp)
+    if resp.status_code in (403, 429) or resp.status_code >= 500:
+        return None
+    if resp.status_code != 200:
+        raise ValueError(f"GitHub 返回 HTTP {resp.status_code}，请核对发布仓库。")
+    data = resp.json()
+    if not isinstance(data, dict) or not isinstance(data.get("assets", []), list):
+        raise ValueError("GitHub 返回的版本信息格式错误。")
+    return data
+
+
+def check_github_update(repo=DEFAULT_UPDATE_REPO, current_version=APP_VERSION, timeout=10, *,
+                        prefer_installer=None, notice_only=False, use_github_cli=False, account_callback=None):
+    repo = (repo or "").strip()
+    if not repo:
+        raise ValueError("未配置 GitHub 仓库地址")
+    releases_page(repo)
+    try:
+        data = None
+        if not notice_only and use_github_cli:
+            state, data = github_account(repo, timeout)
+            if account_callback:
+                account_callback(state)
+        if data is None and not notice_only and time.monotonic() >= _GITHUB_API_RETRY_AT:
+            data = _github_latest_metadata(repo, timeout)
+        if data is None:
+            return _check_github_web_fallback(repo, current_version, timeout, prefer_installer=prefer_installer,
+                                              notice_only=notice_only)
+        tag = str(data.get("tag_name") or "").strip()
+        if not re.fullmatch(r"[vV]?[0-9]+(?:\.[0-9]+){1,3}", tag):
+            raise ValueError("GitHub 未返回有效的正式版本号。")
+        if not is_newer_version(tag, current_version):
+            return None
+        return _release_info(repo, tag, data.get("assets") or (), prefer_installer,
+                             str(data.get("body") or "").strip(), supplement_timeout=timeout)
+    except requests.RequestException:
+        raise ValueError("当前网络路径无法获取 GitHub 更新信息，请检查连接后重试。") from None
 
 
 def download_update(url, dest, progress=None, cancel=None, timeout=20, expected_digest="",
@@ -1417,7 +1486,7 @@ def candidate_pool(proxies, group, policy):
 
 
 def check(api, proxies, valid, progress, probe_all: bool = True, delay=None, *, allow_switch=True,
-          remeasure=None, before_switch=None, write_lock=None):
+          remeasure=None, before_switch=None, write_lock=None, current_only=False):
     s = api.s
     policy = group_policy(s, s.group)
     selection = candidate_pool(proxies, s.group, policy)
@@ -1433,6 +1502,9 @@ def check(api, proxies, valid, progress, probe_all: bool = True, delay=None, *, 
         raise ProbeUnavailable("当前出口不是独立代理节点，已跳过探测。请先选择组内节点。")
     probe_delay = delay or api.delay
     values = {current: probe_delay(current)}
+    # A dashboard retest is one sample. Do not expand the pool or attempt a switch.
+    if current_only:
+        return CheckResult(current, values, None)
 
     def healthy(n):
         value = values.get(n)
@@ -1517,7 +1589,8 @@ def check(api, proxies, valid, progress, probe_all: bool = True, delay=None, *, 
 
 
 def check_groups(settings, groups, proxies, valid, progress, probe_all=True,
-                 coordinator=None, max_workers=4, *, allow_switch=True, before_switch=None, write_lock=None):
+                 coordinator=None, max_workers=4, *, allow_switch=True, before_switch=None, write_lock=None,
+                 current_only=False):
     """Probe and switch independently managed groups without sharing failures."""
     coordinator = coordinator or ProbeCoordinator()
     unique = tuple(dict.fromkeys(group for group in groups if group in proxies))
@@ -1541,9 +1614,10 @@ def check_groups(settings, groups, proxies, valid, progress, probe_all=True,
                 lambda message, g=group: progress(f"{g} · {message}"),
                 probe_all=probe_all,
                 delay=lambda node: measure(
-                    api, node, fresh=node == item.get("now") and api.s.interval <= coordinator.ttl),
+                    api, node, fresh=current_only or (node == item.get("now") and api.s.interval <= coordinator.ttl)),
                 remeasure=lambda node: measure(api, node, fresh=True),
                 allow_switch=allow_switch, before_switch=before_switch, write_lock=write_lock,
+                current_only=current_only,
             )
             return GroupCheckResult(group, result.current, result.values, result.switch, "")
         except SwitchVerificationError as exc:

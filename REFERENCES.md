@@ -60,3 +60,26 @@
 - 不复制 GPL 代码到本项目；仅记录公开功能思路与 API 语义。
 - 不采纳 README 中的机场推广、账号池、token 托管或风控规避内容。
 - 新增参考必须追加行：来源、SHA/版本、许可、日期、借鉴点、采纳/驳回原因。
+
+## 2026-12-13 · v3.3.0 首页与出口观察
+
+| 参考资料 | 版本或定位 | 本项目的取舍 |
+| --- | --- | --- |
+| [ClaudeYes 首页](https://claudeyes.com/) 与 [演示样式](https://claudeyes.com/_astro/background-service.D-QiqtD_.css) | CSS SHA-256 `1402c9ee8a7a5c9df7a7a8e3f13d7960972f3675485af581c7f6a5386cfa4a24`，检索 `.cy-hero`、`.cy-switch`、`.cy-strip`、`.cy-cards`、`.cy-env` | 对照公开页面的状态层级、浅灰底色、三栏布局及收起展开。用 Tk 自绘，按钮改为全局暂停自动切换，服务入口显示六路分流。未引入第三方 HTML、CSS、脚本、图标或商标 |
+| [官方演示视频](https://static.claudeyes.com/video/claudeyes-intro-20261116-1080.mp4) | SHA-256 `03e299f523f3230205c81cab180ab035869603746b0a043c94c7a5356d716b06`。重点画面在 43、52、62 秒 | 参考首页、线路和故障提示。上游为演示，不能据此验证真实业务连通或账号状态。原短视频未能读取，用户提供的截图出现 NOBAN，品牌更名未证实 |
+| [Windows 下载](https://claudeyes.com/download) · [安装说明](https://claudeyes.com/docs/install-windows) | 1.0.2.91，Spelve Technology Limited，Authenticode 验签通过。安装包 SHA-256 `1e803ed6ea1e1326d9dc12c0682fd862bddb06552d83845ed1876b58ee0a50aa` | 经本地文件清单及资源名核对，Windows 客户端为编译产物，未找到公开的原生客户端源码和复用许可。未安装运行客户端，项目及发布包均不包含安装包、专有代码或媒体 |
+| [FlClash v0.9.5 profiles 表](https://github.com/concord-net/FlClash/blob/v0.9.5/lib/database/profiles.dart) 和 [字段模型](https://github.com/concord-net/FlClash/blob/v0.9.5/lib/models/profile.dart) | GPL-3.0。文件 blob 分别为 `448a0f621639cc115233b7aa5d447728cd5616b3`、`d8fe988c240156f8d05c3c74e701ea8b21f2a929` | 核对当前订阅 `subscription_info` 的字节计数与到期秒数。只查询该列，未知或不匹配时不推断用量与周期，未移植 Dart 实现 |
+
+Windows 动画偏好读取按 [Microsoft SystemParametersInfoW](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-systemparametersinfow) 的 SPI_GETCLIENTAREAANIMATION 定义使用 Win32 BOOL 接收结果。无须调用命令行探测系统版本。
+
+后续调整先查本表。官网演示可检索 `data-cy` 定位状态变化，网站更新后资源路径和摘要可能变化。参考展示仅用于交互设计，不提供账号承诺，不修改地区、时区或浏览器设置。
+
+## 2026-12-13 · v3.3.0 在线更新
+
+- [GitHub REST API 限额](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api) 说明匿名请求按出口 IP 计数。读取响应中的剩余额度和恢复时间。启动检查只取公开版本号，手动检查在限额期间直接读取官方发布页。
+- [GitHub Release 资产元数据](https://docs.github.com/en/rest/releases/assets) 和 [本项目 v3.2.2 发布页](https://github.com/backspace37564-oss/FlClashMonitor/releases/tag/v3.2.2) 用于核对文件、版本与摘要。发布页的列表结构可能变化，缺少对应 SHA-256 时终止自动安装。界面提供单独的打开发布页按钮。客户端不读取浏览器登录态、Git 凭证或用户令牌。
+
+## 2026-12-13 · v3.3.1 可选 GitHub CLI 授权
+
+- [gh api](https://cli.github.com/manual/gh_api)、[环境变量](https://cli.github.com/manual/gh_help_environment) 与 [gh auth login](https://cli.github.com/manual/gh_auth_login) 用于核实固定主机的只读查询、禁用交互提示和手动浏览器授权。程序只调用本机已安装的 CLI 查询账号额度及发布信息，不随安装包分发 CLI。
+- [GitHub REST 额度查询](https://docs.github.com/en/rest/rate-limit/rate-limit) 与[请求限额](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api) 用于核实核心请求计数、响应头与重置时间。下载阶段独立校验仓库、标签、安装方式和文件摘要，不向下载地址附带登录凭据。

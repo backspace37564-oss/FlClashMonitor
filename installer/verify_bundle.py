@@ -11,7 +11,8 @@ from PyInstaller.archive.readers import CArchiveReader
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULES = ("main", "monitor", "diagnostics", "egress_probe", "leakguard", "quality",
-           "flclash_setup", "config_store", "update_guard", "ui_kit", "file_ops")
+           "flclash_setup", "config_store", "update_guard", "ui_kit", "file_ops",
+           "observations", "route_insights", "overview", "overview_state", "subscription_summary", "github_cli")
 SCRIPT = "installer/FlClash双出站覆写脚本.js"
 
 

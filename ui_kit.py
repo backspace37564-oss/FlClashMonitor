@@ -1,6 +1,7 @@
-"""FlClash Material Design 3 风格桌面 UI 组件库（Tkinter + Pillow）。"""
+"""FlClash 节点监控的桌面组件与矢量图标。"""
 import ctypes
-import platform
+import sys
+from ctypes import wintypes
 from functools import lru_cache
 import tkinter as tk
 from tkinter import ttk
@@ -20,13 +21,13 @@ FONT_METRIC = (FONT_FAMILY, 14, "bold")
 
 def system_animations_enabled():
     """Read Windows' client-area animation preference without a polling loop."""
-    if platform.system() != "Windows":
+    if sys.platform != "win32":
         return True
     try:
-        enabled = ctypes.c_bool()
+        enabled = wintypes.BOOL()
         return bool(ctypes.windll.user32.SystemParametersInfoW(
             0x1042, 0, ctypes.byref(enabled), 0
-        )) and enabled.value
+        )) and bool(enabled.value)
     except (AttributeError, OSError, TypeError, ValueError):
         return True
 
@@ -44,7 +45,7 @@ def mix_color(start, end, fraction):
 
 
 _ICON_PALETTES = {
-    "brand": ((32, 178, 255), (0, 102, 255), (55, 65, 220)),
+    "brand": ((243, 148, 95), (207, 88, 55), (164, 61, 37)),
     "#007aff": ((32, 178, 255), (0, 102, 255), (55, 65, 220)),
     "#3b6fe0": ((32, 178, 255), (0, 102, 255), (55, 65, 220)),
     "#219b67": ((52, 211, 153), (16, 163, 107), (5, 122, 85)),
@@ -135,85 +136,88 @@ def save_app_ico(path):
     base.save(path, format="ICO", sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
 
 
+# Color pairs use a single blue for focus/selection. Green is reserved for observed health.
 THEMES = {
     "dark": {
         "name": "dark",
-        "bg": "#111318",
-        "rail": "#161922",
-        "card": "#1c202b",
-        "card_alt": "#232836",
-        "card_hover": "#283044",
-        "input_bg": "#151922",
-        "border": "#2b3245",
-        "border_strong": "#3c4760",
-        "primary": "#3b93ff",
-        "primary_hover": "#5aa5ff",
+        "bg": "#171918",
+        "rail": "#1c1e1d",
+        "card": "#222523",
+        "card_alt": "#2d302e",
+        "card_hover": "#323834",
+        "input_bg": "#1d201e",
+        "border": "#3a403c",
+        "border_strong": "#666e68",
+        "primary": "#126f5c",
+        "primary_hover": "#0a644f",
         "primary_fg": "#ffffff",
-        "primary_container": "#193254",
-        "on_primary_container": "#93c5fd",
-        "active_card": "#132924",
-        "active_border": "#22c55e",
-        "active_badge_bg": "#143d2e",
-        "active_badge_fg": "#4ade80",
-        "text": "#f1f5f9",
-        "muted": "#94a3b8",
-        "subtle": "#64748b",
-        "success": "#34d399",
-        "warn": "#fbbf24",
-        "danger": "#f87171",
-        "danger_bg": "#32191e",
-        "idle": "#94a3b8",
-        "tree_sel": "#1e3a5f",
-        "tree_head": "#212634",
-        "scroll_thumb": "#394257",
-        "switch_off": "#374151",
-        "switch_thumb": "#f8fafc",
+        "primary_container": "#25443a",
+        "on_primary_container": "#b7efdc",
+        "active_card": "#1e3932",
+        "active_border": "#63b99f",
+        "active_badge_bg": "#2a4f43",
+        "active_badge_fg": "#c0f8df",
+        "text": "#f5f4ef",
+        "muted": "#b8bcb6",
+        "subtle": "#9ba69e",
+        "success": "#68d9af",
+        "warn": "#f2bd77",
+        "danger": "#ff9e93",
+        "danger_bg": "#482e2b",
+        "idle": "#b7bfbb",
+        "tree_sel": "#264d40",
+        "tree_head": "#2c302e",
+        "scroll_thumb": "#47514a",
+        "switch_off": "#626a65",
+        "switch_thumb": "#ffffff",
         "status_inks": {
-            "gray": "#94a3b8",
-            "#219b67": "#34d399",
-            "#deab22": "#fbbf24",
-            "#db4444": "#f87171",
+            "gray": "#b8bcb6",
+            "#219b67": "#68d9af",
+            "#deab22": "#f2bd77",
+            "#db4444": "#ff9e93"
         },
+        "switch_on": "#108465"
     },
     "light": {
         "name": "light",
-        "bg": "#f3f6fb",
-        "rail": "#e9eff9",
+        "bg": "#f6f5f3",
+        "rail": "#eeecea",
         "card": "#ffffff",
-        "card_alt": "#f1f5fa",
-        "card_hover": "#e7effb",
-        "input_bg": "#ffffff",
-        "border": "#dce4f0",
-        "border_strong": "#b8cae4",
-        "primary": "#007aff",
-        "primary_hover": "#0062cc",
+        "card_alt": "#f5f4f2",
+        "card_hover": "#efefeb",
+        "input_bg": "#fcfbf9",
+        "border": "#e4e2de",
+        "border_strong": "#b7b5ae",
+        "primary": "#242222",
+        "primary_hover": "#3d3938",
         "primary_fg": "#ffffff",
-        "primary_container": "#dbeafe",
-        "on_primary_container": "#1d4ed8",
-        "active_card": "#ecfdf5",
-        "active_border": "#16a34a",
-        "active_badge_bg": "#dcfce7",
-        "active_badge_fg": "#15803d",
-        "text": "#0f172a",
-        "muted": "#64748b",
-        "subtle": "#94a3b8",
-        "success": "#16a34a",
-        "warn": "#d97706",
-        "danger": "#dc2626",
-        "danger_bg": "#fef2f2",
-        "idle": "#64748b",
-        "tree_sel": "#dbeafe",
-        "tree_head": "#eef2f8",
-        "scroll_thumb": "#cbd5e1",
-        "switch_off": "#cbd5e1",
+        "primary_container": "#e0eee9",
+        "on_primary_container": "#185d50",
+        "active_card": "#e9f5f0",
+        "active_border": "#308471",
+        "active_badge_bg": "#d8eee6",
+        "active_badge_fg": "#155d4b",
+        "text": "#201e1e",
+        "muted": "#625f5c",
+        "subtle": "#706e69",
+        "success": "#0d715b",
+        "warn": "#965108",
+        "danger": "#bb3432",
+        "danger_bg": "#fce9e7",
+        "idle": "#6e6965",
+        "tree_sel": "#deeee9",
+        "tree_head": "#f4f3f1",
+        "scroll_thumb": "#c6c3bd",
+        "switch_off": "#969593",
         "switch_thumb": "#ffffff",
         "status_inks": {
-            "gray": "#64748b",
-            "#219b67": "#15803d",
-            "#deab22": "#b45309",
-            "#db4444": "#b91c1c",
+            "gray": "#625f5c",
+            "#219b67": "#0d715b",
+            "#deab22": "#965108",
+            "#db4444": "#bb3432"
         },
-    },
+        "switch_on": "#10836a"
+    }
 }
 
 
@@ -669,7 +673,7 @@ class ToggleSwitch(tk.Canvas):
         self.delete("all")
         on = bool(self._var.get())
         w, h = self._sw_w, self._sw_h
-        track = p["primary"] if on and self._enabled else p["switch_off"]
+        track = p["switch_on"] if on and self._enabled else p["switch_off"]
         draw_rounded_rect(self, 1, 1, w - 1, h - 1, h / 2, fill=track, outline="")
         pad = max(3, h // 7)
         d = h - pad * 2
@@ -709,6 +713,13 @@ class SegmentedControl(tk.Frame):
     def _set_hover(self, val):
         self._hover = val
         self._refresh()
+
+    def set_padding(self, width):
+        if getattr(self, "_option_padding", 12) == width:
+            return
+        self._option_padding = width
+        for button in self._buttons.values():
+            button.configure(padx=width)
 
     def _move(self, direction):
         keys = list(self._buttons)
@@ -888,7 +899,10 @@ class NavRailItem(tk.Frame):
         self._animation_job = None
         self.pill = tk.Frame(self, bd=0, highlightthickness=1, padx=12, pady=8, cursor="hand2")
         self.pill.pack(fill="x", padx=10, pady=3)
-        self.icon_lbl = tk.Label(self.pill, text=icon_text, font=(FONT_FAMILY, 11), width=2, cursor="hand2")
+        self._glyph = icon_text
+        self._edge = round(max(1, self.winfo_fpixels("1i") / 96) * 19)
+        self.icon_lbl = tk.Canvas(self.pill, bd=0, highlightthickness=0, width=self._edge,
+                                  height=self._edge, cursor="hand2")
         self.icon_lbl.pack(side="left")
         self.text_lbl = tk.Label(self.pill, text=label_text, font=FONT, anchor="w", cursor="hand2")
         self.text_lbl.pack(side="left", padx=(6, 0), fill="x", expand=True)
@@ -944,7 +958,7 @@ class NavRailItem(tk.Frame):
             self._refresh()
             return
         start = self.pill.cget("bg")
-        end = self._palette["primary_container"] if self._selected else self._palette["rail"]
+        end = self._palette["card"] if self._selected else self._palette["rail"]
         if self._animation_job is not None:
             self.after_cancel(self._animation_job)
             self._animation_job = None
@@ -975,9 +989,9 @@ class NavRailItem(tk.Frame):
         p = self._palette
         super().configure(bg=p["rail"])
         if self._selected:
-            bg = p["primary_container"]
-            fg = p["on_primary_container"]
-            border = p["primary"]
+            bg = p["card"]
+            fg = p["text"]
+            border = p["border"]
             font = FONT_BOLD
         elif self._hovered:
             bg = p["card_hover"]
@@ -990,7 +1004,9 @@ class NavRailItem(tk.Frame):
             border = p["rail"]
             font = FONT
         self.pill.configure(bg=bg, highlightbackground=border, highlightcolor=p["primary"])
-        self.icon_lbl.configure(bg=bg, fg=fg)
+        self.icon_lbl.configure(bg=bg)
+        self.icon_lbl.delete("all")
+        stroke_icon(self.icon_lbl, self._glyph, 0, 0, self._edge, fg)
         self.text_lbl.configure(bg=bg, fg=fg, font=font)
 
 
@@ -1009,111 +1025,337 @@ class CardFrame(tk.Frame):
         self.body.configure(bg=palette["card"])
 
 
-class RouteStatusCard(tk.Frame):
-    """Compact, clickable route card used by the six-route dashboard."""
+def fit_text(measure, text, width, *, tail=False):
+    """Fit to actual font metrics, retaining differentiating node suffixes."""
+    text = " ".join(str(text).split())
+    if width <= 0:
+        return ""
+    if len(text) <= 240 and measure(text) <= width:
+        return text
+    if measure("…") > width:
+        return ""
+    low, high = 0, min(240, len(text))
 
-    def __init__(self, master, route_key, title, command=None):
-        super().__init__(master, bd=0, highlightthickness=1, cursor="hand2" if command else "arrow",
-                         takefocus=bool(command))
-        self.route_key = route_key
-        self._command = command
+    def label(n):
+        end = min(max(4, n // 3), max(0, n - 2)) if tail else 0
+        return text[:n - end] + "…" + (text[-end:] if end else "")
+
+    while low < high:
+        mid = (low + high + 1) // 2
+        if measure(label(mid)) <= width:
+            low = mid
+        else:
+            high = mid - 1
+    return label(low)
+
+
+def stroke_icon(canvas, style, x, y, edge, ink):
+    """Small vector marks on a 20-unit grid; no symbol font dependency."""
+    unit = edge / 20
+    width = max(1.5, unit * 1.65)
+
+    def line(*points):
+        canvas.create_line(*(round((x if i % 2 == 0 else y) + v * unit) for i, v in enumerate(points)),
+                           fill=ink, width=width, capstyle="round", joinstyle="round")
+
+    def circle(a, b, c, d, fill=""):
+        canvas.create_oval(x + a*unit, y + b*unit, x + c*unit, y + d*unit, fill=fill, outline=ink, width=width)
+
+    if style == "home":
+        line(2, 8, 10, 2, 18, 8, 18, 17, 13, 17, 13, 11, 7, 11, 7, 17, 2, 17, 2, 8)
+    elif style == "power":
+        line(10, 1.8, 10, 10)
+        line(6, 4, 3, 7, 2.5, 11, 4.2, 15, 7, 17, 10, 18, 13, 17, 15.8, 15, 17.5, 11, 17, 7, 14, 4)
+    elif style == "calendar":
+        line(3, 5, 17, 5, 17, 18, 3, 18, 3, 5)
+        line(3, 9, 17, 9)
+        line(6, 2, 6, 6)
+        line(14, 2, 14, 6)
+    elif style == "info":
+        circle(2, 2, 18, 18)
+        line(10, 6, 10, 10)
+        line(10, 13.5, 10, 14)
+    elif style == "next":
+        line(1, 10, 18, 10)
+        line(13, 5, 18, 10, 13, 15)
+    elif style in ("up", "down"):
+        y1, y2 = (13, 7) if style == "up" else (7, 13)
+        line(4, y1, 10, y2, 16, y1)
+    elif style == "google":
+        circle(2, 2, 18, 18)
+        circle(7, 2, 13, 18)
+        line(2, 10, 18, 10)
+    elif style == "codex":
+        line(6, 5, 1, 10, 6, 15)
+        line(14, 5, 19, 10, 14, 15)
+        line(12, 3, 8, 17)
+    elif style == "claude":
+        line(10, 1, 10, 19)
+        line(1, 10, 19, 10)
+        line(4, 4, 16, 16)
+        line(4, 16, 16, 4)
+    elif style == "muse":
+        line(2, 12, 2, 8)
+        line(6, 16, 6, 4)
+        line(10, 12, 10, 8)
+        line(14, 17, 14, 3)
+        line(18, 13, 18, 7)
+    elif style == "domestic":
+        line(2, 9, 10, 2, 18, 9)
+        line(4, 8, 4, 17, 16, 17, 16, 8)
+        line(9, 17, 9, 12, 11, 12, 11, 17)
+    elif style == "other":
+        line(3, 16, 16, 3)
+        line(7, 3, 16, 3, 16, 12)
+        line(11, 16, 17, 16)
+    elif style == "quality":
+        line(3, 17, 17, 17)
+        for a, b in ((5, 10), (10, 6), (15, 3)):
+            line(a, b, a, 14)
+    elif style == "routes":
+        line(2, 6, 18, 6, 14, 2)
+        line(18, 14, 2, 14, 6, 18)
+    elif style == "watch":
+        line(1, 10, 5, 10, 8, 3, 12, 17, 15, 10, 19, 10)
+    elif style == "history":
+        circle(2, 2, 18, 18)
+        line(10, 5, 10, 10, 14, 12)
+    elif style == "settings":
+        for a, b in ((5, 6), (10, 14), (15, 8)):
+            line(2, a, b - 2, a)
+            line(b + 2, a, 18, a)
+            circle(b - 1.5, a - 1.5, b + 1.5, a + 1.5)
+    else:
+        line(10, 2, 17, 4, 17, 11, 15, 15, 10, 18, 5, 15, 3, 11, 3, 4, 10, 2)
+        line(7, 10, 9, 12, 13, 8)
+
+
+def draw_history(canvas, points, x1, y1, x2, y2, palette, *, total=0, muted=False, small=False):
+    """Samples are evenly spaced by round. Missing responses are gaps, never zero latency."""
+    if not points or x2 <= x1 or y2 <= y1:
+        return ()
+    s = max(1.0, canvas.winfo_fpixels("1i") / 96)
+    ink = palette["subtle"] if muted else palette["active_border"]
+    fail = palette["subtle"] if muted else palette["danger"]
+    peak = total or max((p.value or 0 for p in points), default=0) or 1
+    step = (x2 - x1) / max(1, len(points) - 1)
+    coords = []
+    prev = None
+    for index, point in enumerate(points):
+        x = x1 + step * index if len(points) > 1 else (x1 + x2) / 2
+        y = y2 - (y2 - y1) * (point.value or 0) / peak
+        coords.append((x, y))
+        if point.value is None:
+            size = 1.8*s if small else 3.7*s
+            for dx in (-size, size):
+                canvas.create_line(x-dx, y-size, x+dx, y+size, fill=fail, width=max(1, 1.6*s))
+            prev = None
+            continue
+        if prev:
+            canvas.create_line(*prev, x, y, fill=ink, width=(1.5 if small else 2)*s, capstyle="round")
+        if not small or not prev or index == len(points) - 1:
+            color = (palette["warn"] if not muted and total and point.value < total else ink)
+            r = (1.4 if small else 3.2)*s
+            canvas.create_oval(x-r, y-r, x+r, y+r, fill=color, outline="")
+        prev = (x, y)
+    return tuple(coords)
+
+
+class PaintSurface(tk.Canvas):
+    """Coalesce layout changes. Repaint only visible widgets with new content."""
+
+    def __init__(self, master, height, **kwargs):
+        self.scale = max(1, master.winfo_fpixels("1i") / 96)
+        super().__init__(master, width=1, height=round(height * self.scale), bd=0,
+                         highlightthickness=0, **kwargs)
         self._palette = THEMES["dark"]
-        self._selected = False
-        self._status = "待连接"
-        self._status_color = "gray"
-        self._node = "尚未读取"
-        self._delay = "—"
-        self._badges = ()
-        self._hover = False
-
-        body = self.body = tk.Frame(self, bd=0)
-        body.pack(fill="both", expand=True, padx=13, pady=11)
-        top = self.top = tk.Frame(body, bd=0)
-        top.pack(fill="x")
-        self.title = tk.Label(top, text=title, font=FONT_BOLD, anchor="w", cursor="hand2")
-        self.title.pack(side="left", fill="x", expand=True)
-        self.state = tk.Label(top, text="● 待连接", font=(FONT_FAMILY, 8, "bold"), cursor="hand2")
-        self.state.pack(side="right")
-        self.node = tk.Label(body, text="尚未读取", font=FONT_SM, anchor="w", justify="left", cursor="hand2")
-        self.node.pack(fill="x", pady=(10, 0))
-        bottom = self.bottom = tk.Frame(body, bd=0)
-        bottom.pack(fill="x", pady=(10, 0))
-        self.delay = tk.Label(bottom, text="—", font=FONT_METRIC, anchor="w", cursor="hand2")
-        self.delay.pack(side="left")
-        self.badges = tk.Frame(bottom, bd=0)
-        self.badges.pack(side="right")
-
-        for widget in (self, body, top, self.title, self.state, self.node, bottom,
-                       self.delay, self.badges):
-            if not command:
-                widget.configure(cursor="arrow")
-                continue
-            widget.bind("<ButtonRelease-1>", self._click)
-            widget.bind("<Enter>", self._enter)
-            widget.bind("<Leave>", self._leave)
-        if command:
-            self.bind("<Return>", self._click)
-            self.bind("<space>", self._click)
-        self._refresh()
-
-    def _click(self, _=None):
-        if self._command and _release_inside(self, _):
-            self._command()
-
-    def _enter(self, _=None):
-        self._hover = True
-        self._refresh()
-
-    def _leave(self, _=None):
-        self._hover = False
-        self._refresh()
-
-    def set_state(self, *, status, status_color="gray", node="", delay="—",
-                  badges=(), selected=False):
-        state = (status or "未知", status_color, node or "未绑定", delay or "—", tuple(badges), bool(selected))
-        if state == (self._status, self._status_color, self._node, self._delay, self._badges, self._selected):
-            return
-        if state[4] != self._badges:
-            for widget in self.badges.winfo_children():
-                widget.destroy()
-            for text in badges:
-                badge = tk.Label(self.badges, text=text, font=(FONT_FAMILY, 8), padx=6, pady=2,
-                                 cursor="hand2" if self._command else "arrow")
-                badge.pack(side="left", padx=(5, 0))
-                if self._command:
-                    badge.bind("<ButtonRelease-1>", self._click)
-        self._status, self._status_color, self._node, self._delay, self._badges, self._selected = state
-        self._refresh()
+        self._scheduled = None
+        self._seen_size = None
+        self.bind("<Configure>", self._resized)
+        self.bind("<Map>", self._schedule_paint)
+        self.bind("<Unmap>", self._stop_pending)
 
     def apply_theme(self, palette):
         self._palette = palette
-        self._refresh()
+        self.configure(bg=palette["card"])
+        self._schedule_paint()
 
-    def _refresh(self):
-        p = self._palette
-        active = self._selected
-        bg = p["active_card"] if active else (p["card_hover"] if self._hover else p["card"])
-        border = p["active_border"] if active else (p["primary"] if self._hover else p["border"])
-        super().configure(bg=bg, highlightbackground=border, highlightcolor=p["primary"])
-        for widget in (self.body, self.top, self.bottom, self.badges):
-            widget.configure(bg=bg)
-        self.title.configure(bg=bg, fg=p["text"])
-        self.node.configure(bg=bg, fg=p["muted"], text=self._node)
-        self.delay.configure(
-            bg=bg,
-            fg=p["status_inks"].get(self._status_color, p["muted"]),
-            text=self._delay,
-        )
-        self.state.configure(
-            bg=bg,
-            fg=p["status_inks"].get(self._status_color, p["muted"]),
-            text=f"● {self._status}",
-        )
-        for widget in self.badges.winfo_children():
-            widget.configure(
-                bg=p["active_badge_bg"] if active else p["card_alt"],
-                fg=p["active_badge_fg"] if active else p["muted"],
-            )
+    def _stop_pending(self, _event=None):
+        if self._scheduled is not None:
+            self.after_cancel(self._scheduled)
+            self._scheduled = None
+
+    def _resized(self, event):
+        if (event.width, event.height) != self._seen_size:
+            self._seen_size = (event.width, event.height)
+            self._schedule_paint(delay=32)
+
+    def _schedule_paint(self, _event=None, *, delay=0):
+        if self._scheduled is None and self.winfo_ismapped():
+            self._scheduled = self.after(delay, self._flush_paint) if delay else self.after_idle(self._flush_paint)
+
+    def _flush_paint(self):
+        self._scheduled = None
+        if self.winfo_ismapped():
+            self.paint(self.winfo_width(), self.winfo_height())
+
+    def destroy(self):
+        self._stop_pending()
+        super().destroy()
+
+    def measure(self, text, font):
+        return int(self.tk.call("font", "measure", font, text))
+
+    def label(self, x, y, text, width, font, color, *, anchor="w", tail=False, **kwargs):
+        value = fit_text(lambda part: self.measure(part, font), text, width, tail=tail)
+        if value:
+            self.create_text(x, y, anchor=anchor, text=value, fill=color, font=font, **kwargs)
+        return self.measure(value, font)
+
+
+class RouteStatusCard(PaintSurface):
+    """Single lightweight surface with semantic status, an exit and recent measurements."""
+
+    TITLES = {"google": "反重力 / Google", "codex": "Codex", "claude": "Claude",
+              "muse": "Muse", "domestic": "国产直连", "other": "其他流量", "quality": "节点质量"}
+    ACCENTS = {"google": ("#2a61c4", "#88b4ff"), "codex": ("#146e67", "#55d7c7"),
+               "claude": ("#b5532d", "#ffa87f"), "muse": ("#8042bd", "#c6a2ff"),
+               "domestic": ("#0c7860", "#6bd8b4"), "other": ("#466583", "#a0b6cf"),
+               "quality": ("#3854c0", "#8ea9ff")}
+
+    def __init__(self, master, route_key, title, command=None, inspect=None):
+        super().__init__(master, 97, cursor="hand2" if command else "arrow", takefocus=bool(command))
+        self.route_key = route_key
+        self.title = self.TITLES.get(route_key, title)
+        self._command = command
+        self._inspect = inspect
+        self._selected = self._hover = self._focused = self._compact = False
+        self._status = "待连接"
+        self._status_color = "gray"
+        self._node = "等待同步"
+        self._delay = "—"
+        self._badges = ()
+        self._series = None
+        if command:
+            self.bind("<ButtonRelease-1>", self._click)
+            self.bind("<Enter>", self._enter)
+            self.bind("<Leave>", self._leave)
+            self.bind("<FocusIn>", self._focus)
+            self.bind("<FocusOut>", self._blur)
+            _activation_keys(self, self._click)
+        if inspect:
+            self.bind("<Button-3>", self._inspect_route)
+            self.bind("<Shift-F10>", self._inspect_route)
+
+    def destroy(self):
+        self._inspect = self._command = None
+        super().destroy()
+
+    def _click(self, event=None):
+        if self._command and _release_inside(self, event):
+            self._command()
+
+    def _inspect_route(self, _=None):
+        if self._inspect:
+            self._inspect()
+        return "break"
+
+    def _focus(self, _=None):
+        self._focused = True
+        self._schedule_paint()
+
+    def _blur(self, _=None):
+        self._focused = False
+        self._schedule_paint()
+
+    def _enter(self, _=None):
+        self._hover = True
+        self._schedule_paint()
+
+    def _leave(self, _=None):
+        self._hover = False
+        self._schedule_paint()
+
+    def set_compact(self, compact):
+        if self._compact != compact:
+            self._compact = compact
+            self.configure(height=round((46 if compact else 97) * self.scale))
+            self._schedule_paint()
+
+    def set_series(self, series):
+        if series != self._series:
+            self._series = series
+            self._schedule_paint()
+
+    def set_state(self, *, status, status_color="gray", node="", delay="—", badges=(), selected=False):
+        state = (status or "未知", status_color, node or "未绑定", delay or "—", tuple(badges), bool(selected))
+        if state == (self._status, self._status_color, self._node, self._delay, self._badges, self._selected):
+            return
+        self._status, self._status_color, self._node, self._delay, self._badges, self._selected = state
+        self._schedule_paint()
+
+    def paint(self, width, height):
+        self.delete("all")
+        p, s = self._palette, self.scale
+        if width < 20*s or height < 14*s:
+            return
+        bg = p["active_card"] if self._selected else (p["card_hover"] if self._hover else p["input_bg"])
+        border = p["active_border"] if self._selected or self._focused or self._hover else p["border"]
+        draw_rounded_rect(self, 2, 2, width-2, height-2, 11*s, fill=bg, outline=border,
+                          width=max(1, round(s*(2 if self._selected or self._focused else 1))))
+        accent = self.ACCENTS.get(self.route_key, self.ACCENTS["other"])[p["name"] == "dark"]
+        status_ink = p["status_inks"].get(self._status_color, p["muted"])
+        left, right = round(13*s), width-round(13*s)
+        cy = height / 2 if self._compact else 21*s
+        draw_rounded_rect(self, left, cy-11*s, left+22*s, cy+11*s, 6*s,
+                          fill=mix_color(bg, accent, .12), outline="")
+        stroke_icon(self, self.route_key, left+3*s, cy-8*s, 16*s, accent)
+        title_x = left + 29*s
+        small = (FONT_FAMILY, 8)
+        strong = (FONT_FAMILY, 8, "bold")
+        if self._compact:
+            action = "收起" if self._selected else "展开"
+            count = self._delay + "   " + action
+            count_w = self.label(right, cy, count, max(0, right-title_x-80*s), FONT_SM,
+                                 p["on_primary_container"], anchor="e")
+            limit = right - count_w - 12*s
+            label_w = self.label(title_x, cy, self.title, min(78*s, limit-title_x), FONT_BOLD, p["text"])
+            x = title_x + label_w + 14*s
+            self.label(x, cy, self._node if self._status != "评估中" else self._status,
+                       limit-x, FONT_SM, status_ink)
+            return
+        status_w = min(self.measure(self._status, strong), max(0, right-title_x-56*s))
+        title = self.title
+        if self.route_key == "google" and self.measure(title, FONT_BOLD) > right-status_w-title_x-18*s:
+            title = "反重力"
+        self.label(title_x, cy, title, right-status_w-title_x-18*s, FONT_BOLD, p["text"])
+        self.label(right, cy, self._status, status_w, strong, status_ink, anchor="e")
+        self.create_oval(right-status_w-11*s, cy-3*s, right-status_w-5*s, cy+3*s,
+                         fill=status_ink, outline="")
+        node = self._node.replace("\n", "   /   ")
+        self.label(left, 47*s, node, right-left-2, FONT_SM, p["text"], tail=True)
+        y = height-21*s
+        delay_w = self.label(left, y, self._delay, right-left, (FONT_FAMILY, 11, "bold"), status_ink)
+        x = left + delay_w + 8*s
+        badges = tuple(str(b) for b in self._badges if b)
+        if len(badges) > 1:
+            priorities = ("出口在池外", "地区无节点", "未选地区", "自动控制暂停", "已锁定")
+            badges = tuple(sorted(badges, key=lambda b: b not in priorities))
+        if badges:
+            tag = " · ".join(badges)
+            if self.measure(tag, small) > right-x-12*s:
+                tag = badges[0] + (f" +{len(badges)-1}" if len(badges) > 1 else "")
+            tag = fit_text(lambda t: self.measure(t, small), tag, right-x-12*s)
+            if tag:
+                w = self.measure(tag, small) + 12*s
+                draw_rounded_rect(self, right-w, y-10*s, right, y+10*s, 6*s,
+                                  fill=p["active_badge_bg"] if self._selected else p["card_alt"], outline="")
+                self.create_text(right-w/2, y, text=tag, font=small,
+                                 fill=p["active_badge_fg"] if self._selected else p["muted"])
+                right -= w + 8*s
+        if self._series and not self._series.stale and len(self._series.points) >= 2 and right-x >= 46*s:
+            draw_history(self, self._series.points[-12:], x, y-7*s, min(x+88*s, right), y+7*s, p,
+                         total=self._series.total, small=True)
 
 
 class ScrollArea(tk.Frame):
@@ -1372,17 +1614,7 @@ class NodeCardGrid(tk.Frame):
         self._redraw()
 
     def _fit_title(self, text, width):
-        if self._measure_title(text) <= width:
-            return text
-        ellipsis = "…"
-        lo, hi = 0, len(text)
-        while lo < hi:
-            mid = (lo + hi + 1) // 2
-            if self._measure_title(text[:mid] + ellipsis) <= width:
-                lo = mid
-            else:
-                hi = mid - 1
-        return text[:lo] + ellipsis
+        return fit_text(self._measure_title, text, width, tail=True)
 
     def _geometry(self):
         width = max(320, self.canvas.winfo_width())

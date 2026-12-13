@@ -154,6 +154,8 @@ def restore_candidate(current, data):
     # History of deployed rules belongs to the running installation, never to a backup.
     return validate_route_domains(validated(replace(
         candidate, domestic_domains=domains, domestic_domain_exclusions=exclusions,
+        # A backup cannot opt this machine into using a local GitHub account.
+        use_github_cli=current.use_github_cli and candidate.update_repo == current.update_repo,
         domestic_probe_domains=tuple(d for d in candidate.domestic_probe_domains if d in domains),
         applied_domestic_domains=current.applied_domestic_domains,
         domestic_rules_verified=False,

@@ -681,7 +681,9 @@ class DiagnosticsTest(unittest.TestCase):
                                  codex_domains=("openai.com",))
         self.api = Mock()
         proxy = {"type": "Vless"}
-        select = lambda endpoint: {"type": "Selector", "now": endpoint, "all": [endpoint]}
+        def select(endpoint):
+            return {"type": "Selector", "now": endpoint, "all": [endpoint]}
+
         self.api.proxies.return_value = {
             "Antigravity 出站": select("日本 A"), "Codex 出站": select("日本 B"),
             "Claude 出站": select("日本 D"), "日本 D": proxy,
@@ -2980,8 +2982,14 @@ class EgressProbeTest(unittest.TestCase):
 
 
 def load_tests(loader, tests, pattern):
+    import test_github_cli
+    import test_observations
+    import test_overview
     import test_regressions
+    tests.addTests(loader.loadTestsFromModule(test_github_cli))
     tests.addTests(loader.loadTestsFromModule(test_regressions))
+    tests.addTests(loader.loadTestsFromModule(test_observations))
+    tests.addTests(loader.loadTestsFromModule(test_overview))
     return tests
 
 

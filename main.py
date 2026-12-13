@@ -13,7 +13,7 @@ import webbrowser
 import winreg
 from collections import deque
 from datetime import datetime
-from functools import lru_cache
+from functools import lru_cache, partial
 import sys
 import time
 import threading
@@ -33,6 +33,7 @@ from diagnostics import (
     route_rule_findings, run_diagnostics,
 )
 from file_ops import replace_staged, retry_if_busy
+from github_cli import AccountState
 from flclash_setup import (
     SCRIPT_NAME, SetupError, capture_selections, change_override, check_current_profile, find_executable, find_root,
     offline_lock, require_other_group, selection_feedback, start_flclash, stop_flclash, wait_verify,
@@ -44,13 +45,18 @@ from monitor import (
     DOMESTIC_DEFAULTS_VERSION, DOMESTIC_HEALTH_DOMAINS,
     SwitchInfo, active_mode, candidate_pool, check_github_update, check_groups, checked_group_results,
     direct_member, pool_state,
-    Controller, core_mode, detect_system_theme, discover_controller, download_update, effective_group_chain, group_policy,
+    Controller, core_mode, detect_system_theme, discover_controller, download_update, effective_group_chain, github_account, group_policy,
     confirm_manual_selection, initial_regions, members, normalize_group_policy, probe_domains,
     normalize_cooldowns, reconcile_group_measurements, reconcile_group_snapshot,
     read_windows_proxy_state, region, resolved_theme, route_cooldown_remaining, route_group_options, validated,
     domestic_probe_targets, route_domain_conflicts, validate_route_domains,
     quality_grade,
 )
+from observations import RouteWatch, path_identity, recent_series
+from overview import HomePage
+from overview_state import NAMES as HOME_NAMES, Signals
+from subscription_summary import Subscription, read_subscription
+from route_insights import ObservationPage
 from quality import (
     ProbeResult, QualitySnapshotChanged, QualityStore, node_fingerprint, probe_shard, subscription_signature,
     layout_signature, quality_score, subscription_layout,
@@ -59,7 +65,7 @@ from ui_kit import (
     CardFrame, FONT, FONT_BOLD, FONT_FAMILY, FONT_HERO, FONT_METRIC, FONT_SM, FONT_TITLE,
     FilterChip, NavRailItem, NodeCardGrid, PillButton, RouteStatusCard, ScrollArea, SegmentedControl,
     THEMES, ToggleSwitch, apply_win_titlebar, configure_ttk_style, render_app_icon,
-    system_animations_enabled,
+    fit_text, system_animations_enabled,
 )
 from update_guard import (download_dest, installed_build, normalize_digest, release_kind, releases_page,
                           sha256_file, upgrade_script_text, validate_release_asset, verify_file_digest)
@@ -296,6 +302,15 @@ class App:
         self.generation = 0
         self.cancel = threading.Event()
         self.logs = deque(maxlen=200)
+        self.watch = RouteWatch()
+        self._home_started = time.monotonic()
+        self._home_runtime_read = 0.
+        self._home_proxy = None
+        self._home_subscription = Subscription()
+        self._home_measuring = ""
+        self._home_pools = {}
+        self._home_failed_runtime = False
+        self._home_exit_note = ""
         self.route_results = {}
         self.initial_pools = {}
         self.probe_coordinator = ProbeCoordinator()
@@ -342,6 +357,7 @@ class App:
         self.pending_applied_domestic_domains = None
         self.pending_domestic_rules_verified = False
         self.updating = False
+        self._github_seq = 0
         self.runtime = {}
         self.live_other_target = ""
         self.live_rules = None
@@ -389,7 +405,9 @@ class App:
         w = min(int(1220 * self.scale), root.winfo_screenwidth() - 40)
         h = min(int(860 * self.scale), root.winfo_screenheight() - 90)
         root.geometry(f"{w}x{h}")
-        root.minsize(900, 660)
+        # Leave room for the navigation rail plus at least 350 logical pixels.
+        root.minsize(min(w, max(900, round(586*self.scale))),
+                     min(h, max(660, round(456*self.scale))))
         root.protocol("WM_DELETE_WINDOW", self.hide)
         self.window_icon = ImageTk.PhotoImage(render_app_icon("brand", size=64), master=root)
         root.iconphoto(True, self.window_icon)
@@ -400,7 +418,7 @@ class App:
             warning = f"{warning}\n{note}" if warning else note
         self._build_layout(warning)
         self.apply_theme(self.effective_theme)
-        self.select_page(0)
+        self.select_page(5)
 
         root.bind("<Control-f>", self._shortcut_search)
         root.bind("<F5>", lambda _: self.launch_multi(allow_switch=False))
@@ -484,10 +502,21 @@ class App:
 
         self.nav_items = []
         for idx, (ico, title) in enumerate(
-                [("⇄", "路由与托管"), ("☰", "切换日志"), ("⚙", "连接与设置"), ("✓", "一键自查")]):
-            command = self.quick_action if idx == 3 else lambda i=idx: self.select_page(i)
+                [("routes", "线路与托管"), ("history", "切换日志"), ("settings", "连接与设置"),
+                 ("check", "一键自查"), ("watch", "出口观察"), ("home", "首页")]):
+            if idx == 3:
+                command = self.quick_action
+            elif idx == 4:
+                command = self._observe_focused
+            else:
+                command = partial(self.select_page, idx)
             nav = NavRailItem(self.rail, ico, title, command=command)
-            nav.pack(fill="x")
+            if idx == 5:
+                nav.pack(fill="x", before=self.nav_items[0])
+            elif idx == 4:
+                nav.pack(fill="x", before=self.nav_items[1])
+            else:
+                nav.pack(fill="x")
             self.nav_items.append(nav)
             self._themed_widgets.append(nav)
 
@@ -512,7 +541,7 @@ class App:
         self.rail_countdown_lbl.pack(fill="x", pady=(3, 0))
 
         self.theme_toggle_btn = PillButton(
-            rail_foot, text="🌓 跟随系统", command=self.toggle_theme, variant="tonal", padx=10, pady=6
+            rail_foot, text="跟随系统", command=self.toggle_theme, variant="tonal", padx=10, pady=6
         )
         self.theme_toggle_btn.pack(fill="x")
         self._themed_widgets.append(self.theme_toggle_btn)
@@ -528,6 +557,8 @@ class App:
         self._themed_widgets.append(self.hero_card)
         hb = self.hero_card.body
 
+        self._hero_compact = False
+        self._hero_labels_job = None
         hero_left = tk.Frame(hb, bd=0)
         hero_left.pack(side="left", fill="x", expand=True)
         self._card_frames.append(hero_left)
@@ -538,22 +569,28 @@ class App:
         self.lamp = tk.Label(hero_top, text="●", font=(FONT_FAMILY, 12))
         self.lamp.pack(side="left")
         self.hero_node_var = tk.StringVar(value="尚未连接 FlClash")
-        self.hero_node_lbl = tk.Label(hero_top, textvariable=self.hero_node_var, font=FONT_HERO, anchor="w")
+        self.hero_node_lbl = tk.Label(hero_top, width=1, font=FONT_HERO, anchor="w")
         self.hero_node_lbl.pack(side="left", padx=(8, 0), fill="x", expand=True)
         self._text_labels.append(self.hero_node_lbl)
 
         self.summary = tk.StringVar(value="等待巡检")
-        self.hero_sub_lbl = tk.Label(hero_left, textvariable=self.summary, font=FONT_SM, anchor="w")
+        self.hero_sub_lbl = tk.Label(hero_left, width=1, font=FONT_SM, anchor="w")
         self.hero_sub_lbl.pack(fill="x", pady=(3, 0))
         self._muted_labels.append(self.hero_sub_lbl)
 
-        hero_right = tk.Frame(hb, bd=0)
+        for variable in (self.hero_node_var, self.summary):
+            self._watch_value(variable, self._queue_hero)
+        self.hero_node_lbl.bind("<Configure>", self._queue_hero)
+        self.hero_sub_lbl.bind("<Configure>", self._queue_hero)
+        hb.bind("<Configure>", self._queue_hero)
+        self.hero_right = hero_right = tk.Frame(hb, bd=0)
         hero_right.pack(side="right", padx=(12, 0), before=hero_left)
         self._card_frames.append(hero_right)
 
         self.delay_badge = tk.Frame(hero_right, bd=0, highlightthickness=1, padx=12, pady=4)
         self.delay_badge.pack(side="left", padx=(0, 10))
         self.hero_delay_var = tk.StringVar(value="—")
+        self._watch_value(self.hero_delay_var, self._queue_hero)
         self.hero_delay_lbl = tk.Label(self.delay_badge, textvariable=self.hero_delay_var, font=FONT_METRIC)
         self.hero_delay_lbl.pack()
 
@@ -583,7 +620,7 @@ class App:
         self.page_host.pack(fill="both", expand=True)
         self._bg_frames.append(self.page_host)
 
-        self.pages = [tk.Frame(self.page_host, bd=0) for _ in range(4)]
+        self.pages = [tk.Frame(self.page_host, bd=0) for _ in range(6)]
         for pg in self.pages:
             self._bg_frames.append(pg)
 
@@ -591,6 +628,13 @@ class App:
         self._build_log_page(self.pages[1])
         self._build_settings_page(self.pages[2])
         self._build_diagnostic_page(self.pages[3])
+        self.observation = ObservationPage(self.pages[4], self._refresh_observation, self._back_to_routes,
+                                           self._copy_observations)
+        self.observation.pack(fill="both", expand=True)
+        self._themed_widgets.append(self.observation)
+        self.home = HomePage(self.pages[5], self._home_action)
+        self.home.pack(fill="both", expand=True)
+        self._themed_widgets.append(self.home)
 
         # 底部状态条（Material 3 圆角提示条）
         self.status_bar = CardFrame(self.main_area, padx=12, pady=7)
@@ -605,6 +649,28 @@ class App:
         self._pending_status_width = 0
         self._last_status_width = -1
         self.status_bar.bind("<Configure>", self._schedule_status_wrap)
+
+    def _queue_hero(self, *_):
+        if self._hero_labels_job is None:
+            self._hero_labels_job = self.root.after_idle(self._fit_hero)
+
+    def _fit_hero(self):
+        self._hero_labels_job = None
+        width = self.hero_card.body.winfo_width()
+        if width < 2:
+            return
+        compact = width < self.hero_right.winfo_reqwidth() + round(self.scale * 228)
+        if compact != self._hero_compact:
+            self._hero_compact = compact
+            self.hero_right.pack_configure(side="bottom" if compact else "right",
+                                           fill="x" if compact else "none",
+                                           padx=0 if compact else (12, 0), pady=(8, 0) if compact else 0)
+        for widget, var, font in ((self.hero_node_lbl, self.hero_node_var, FONT_HERO),
+                                  (self.hero_sub_lbl, self.summary, FONT_SM)):
+            value = fit_text(lambda text, f=font: int(self.root.tk.call("font", "measure", f, text)),
+                             var.get(), widget.winfo_width()-8, tail=True)
+            if widget.cget("text") != value:
+                widget.configure(text=value)
 
     def _schedule_status_wrap(self, event):
         self._pending_status_width = int(event.width)
@@ -650,35 +716,25 @@ class App:
         self.probe_selector_btn.pack(side="right")
         self._themed_widgets.append(self.probe_selector_btn)
         route_hint = tk.Label(
-            route_head, text="六路独立托管", font=(FONT_FAMILY, 8), anchor="e"
+            route_head, text="单击查看   ·   右键观察趋势", font=(FONT_FAMILY, 8), anchor="e"
         )
         route_hint.pack(side="right", padx=(0, 10))
         self._muted_labels.append(route_hint)
         self.route_grid = route_grid = tk.Frame(route_card.body, bd=0)
         route_grid.pack(fill="x")
         self._card_frames.append(route_grid)
-        for column in range(3):
-            route_grid.columnconfigure(column, weight=1, uniform="route-card")
-        route_grid.rowconfigure(0, weight=1, uniform="route-row")
-        route_grid.rowconfigure(1, weight=1, uniform="route-row")
         self.route_cards = {}
-        icons = {"google": "G · ", "codex": "C · ", "claude": "A · ", "muse": "M · ", "domestic": "CN · ", "other": "↗ · "}
-        for index, slot in enumerate(ROUTE_ORDER):
+        for slot in ROUTE_ORDER:
             card = RouteStatusCard(
-                route_grid, slot, icons[slot] + ROUTE_SPECS[slot]["title"],
+                route_grid, slot, ROUTE_SPECS[slot]["title"],
                 command=lambda key=slot: self.focus_route(key),
-            )
-            card.grid(
-                row=index // 3, column=index % 3, sticky="nsew",
-                padx=(0 if index % 3 == 0 else 4, 4 if index % 3 < 2 else 0),
-                pady=(0, 6),
+                inspect=lambda key=slot: self.open_observation(key),
             )
             self.route_cards[slot] = card
             self._themed_widgets.append(card)
         self.quality_card = RouteStatusCard(
-            route_grid, "quality", "Q · 节点质量", command=self.toggle_quality_panel,
+            route_grid, "quality", "节点质量", command=self.toggle_quality_panel,
         )
-        self.quality_card.grid(row=1, column=2, sticky="nsew", padx=(4, 0), pady=(0, 6))
         self._themed_widgets.append(self.quality_card)
         self.quality_panel = tk.Frame(route_card.body, bd=0)
         self._card_frames.append(self.quality_panel)
@@ -1108,12 +1164,28 @@ class App:
                 uniform="route-card" if active else "",
             )
         cards = [*self.route_cards.values(), self.quality_card]
+        self.quality_card.set_compact(columns < 4)
         for index, card in enumerate(cards):
             row, column = divmod(index, columns)
-            colspan = columns - column if index == len(cards) - 1 else 1
-            self.route_grid.rowconfigure(row, weight=1, uniform="route-row")
+            colspan = columns - column if card is self.quality_card else 1
+            if card is not self.quality_card or columns == 4:
+                self.route_grid.rowconfigure(row, weight=1, uniform="route-row")
             card.grid_configure(row=row, column=column, columnspan=colspan,
                                 sticky="nsew", padx=3, pady=(0, 6))
+
+    def _fit_policy_rows(self, event):
+        if event.width < 2:
+            return
+        threshold = max(a.winfo_reqwidth() + b.winfo_reqwidth() for a, b in self._policy_rows)
+        compact = event.width < threshold+4
+        self._policy_hint.configure(wraplength=max(120, event.width-8))
+        if compact == self._policy_compact:
+            return
+        self._policy_compact = compact
+        for identity, actions in self._policy_rows:
+            identity.pack_configure(side="top" if compact else "left", fill="x", expand=not compact)
+            actions.pack_configure(side="top" if compact else "right", fill="x" if compact else "none",
+                                   pady=(4, 0) if compact else 0)
 
     def _build_settings_page(self, page):
         self.settings_scroll = ScrollArea(page, bg_key="bg")
@@ -1222,6 +1294,7 @@ class App:
 
         # 卡片 3：策略组独立托管与域名分流
         manage_card = CardFrame(host, padx=16, pady=14)
+        self._route_settings_card = manage_card
         manage_card.pack(fill="x", pady=(0, 12), padx=(0, 6))
         self._themed_widgets.append(manage_card)
         self._add_card_header(
@@ -1235,15 +1308,23 @@ class App:
         self.route_auto_vars = {}
         self.route_auto_switches = {}
         self.route_lock_buttons = {}
+        self._policy_rows = []
+        self._policy_compact = None
         for slot in ("google", "codex", "claude", "muse", "other"):
             row = tk.Frame(manage_card.body, bd=0)
             row.pack(fill="x", pady=5)
             self._card_frames.append(row)
-            title = tk.Label(row, text=ROUTE_SPECS[slot]["title"], font=FONT_BOLD, width=18, anchor="w")
+            identity = tk.Frame(row, bd=0)
+            actions = tk.Frame(row, bd=0)
+            self._card_frames.extend((identity, actions))
+            self._policy_rows.append((identity, actions))
+            identity.pack(side="left", fill="x", expand=True)
+            actions.pack(side="right")
+            title = tk.Label(identity, text=ROUTE_SPECS[slot]["title"], font=FONT_BOLD, width=17, anchor="w")
             title.pack(side="left")
             self._text_labels.append(title)
-            combo = ttk.Combobox(row, state="readonly", width=20)
-            combo.pack(side="left", padx=(0, 8))
+            combo = ttk.Combobox(identity, state="readonly", width=17)
+            combo.pack(side="left", fill="x", expand=True, padx=(0, 8))
             combo.set(self.s.route_bindings.get(slot, ROUTE_SPECS[slot]["default_group"]))
             combo.bind("<<ComboboxSelected>>", lambda _, key=slot: self.bind_route_group(key))
             self.settings_scroll.protect_combobox(combo)
@@ -1252,11 +1333,11 @@ class App:
 
             monitor_var = tk.BooleanVar(value=False)
             self.route_monitor_vars[slot] = monitor_var
-            monitor_label = tk.Label(row, text="监控", font=FONT_SM)
+            monitor_label = tk.Label(actions, text="监控", font=FONT_SM)
             monitor_label.pack(side="left", padx=(4, 0))
             self._text_labels.append(monitor_label)
             monitor_switch = ToggleSwitch(
-                row, monitor_var, command=lambda key=slot: self.update_route_policy(key, "monitor_enabled"),
+                actions, monitor_var, command=lambda key=slot: self.update_route_policy(key, "monitor_enabled"),
                 scale=self.scale * 0.82,
             )
             monitor_switch.pack(side="left", padx=(4, 9))
@@ -1265,11 +1346,11 @@ class App:
 
             auto_var = tk.BooleanVar(value=False)
             self.route_auto_vars[slot] = auto_var
-            auto_label = tk.Label(row, text="自动执行", font=FONT_SM)
+            auto_label = tk.Label(actions, text="自动执行", font=FONT_SM)
             auto_label.pack(side="left", padx=(0, 0))
             self._text_labels.append(auto_label)
             auto_switch = ToggleSwitch(
-                row, auto_var, command=lambda key=slot: self.update_route_policy(key, "auto_switch_enabled"),
+                actions, auto_var, command=lambda key=slot: self.update_route_policy(key, "auto_switch_enabled"),
                 scale=self.scale * 0.82,
             )
             auto_switch.pack(side="left", padx=(4, 9))
@@ -1277,7 +1358,7 @@ class App:
             self._themed_widgets.append(auto_switch)
 
             lock_btn = PillButton(
-                row, text="锁定节点", command=lambda key=slot: self.toggle_route_node_lock(key),
+                actions, text="锁定节点", command=lambda key=slot: self.toggle_route_node_lock(key),
                 variant="tonal", padx=9, pady=4,
             )
             lock_btn.pack(side="right")
@@ -1292,6 +1373,8 @@ class App:
         )
         route_hint.pack(fill="x", pady=(3, 4))
         route_hint.configure(wraplength=580)
+        self._policy_hint = route_hint
+        manage_card.body.bind("<Configure>", self._fit_policy_rows, add="+")
         self._muted_labels.append(route_hint)
 
         direct_row = tk.Frame(manage_card.body, bd=0)
@@ -1463,6 +1546,27 @@ class App:
         self._add_switch_row(c4.body, "启动时自动检查 GitHub 新版本", self.auto_update,
                              lambda: self._save_toggle("auto_check_update", self.auto_update))
 
+        self.github_enabled = tk.BooleanVar(value=self.s.use_github_cli)
+        self.github_switch = self._add_switch_row(
+            c4.body, "使用本机 GitHub CLI 账号检查更新", self.github_enabled, self._toggle_github,
+        )
+        account_row = tk.Frame(c4.body, bd=0)
+        account_row.pack(fill="x", pady=(1, 5))
+        self._card_frames.append(account_row)
+        self.github_refresh = PillButton(
+            account_row, text="刷新额度", command=self.refresh_github_account, variant="tonal", padx=10, pady=5,
+        )
+        self._themed_widgets.append(self.github_refresh)
+        self.github_status = tk.StringVar()
+        self.github_label = tk.Label(
+            account_row, textvariable=self.github_status, anchor="w", justify="left",
+            font=(FONT_FAMILY, 9), wraplength=360,
+        )
+        self.github_label.pack(side="left", fill="x", expand=True)
+        self.github_label.bind("<Configure>", self._size_github_status)
+        self._muted_labels.append(self.github_label)
+        self._reset_github_account()
+
         upd_btns = tk.Frame(c4.body, bd=0)
         upd_btns.pack(fill="x", pady=(8, 0))
         self._card_frames.append(upd_btns)
@@ -1473,7 +1577,7 @@ class App:
         )
         self.update_btn.pack(side="left", padx=(0, 8))
         self._themed_widgets.append(self.update_btn)
-        rel_btn = PillButton(upd_btns, text="打开 Releases", command=self.open_releases, variant="tonal", padx=14, pady=6)
+        rel_btn = PillButton(upd_btns, text="打开发布页", command=self.open_releases, variant="tonal", padx=14, pady=6)
         rel_btn.pack(side="left")
         self._themed_widgets.append(rel_btn)
 
@@ -1932,6 +2036,7 @@ class App:
 
     def _invalidate_evidence(self, reason):
         self.evidence_revision = getattr(self, "evidence_revision", 0) + 1
+        self._home_exit_note = ""
         self.leak_fingerprint = ""
         if getattr(self, "egress_cancel", None) is not None:
             self.egress_cancel.set()
@@ -2000,6 +2105,8 @@ class App:
         if retry:
             detail += f" 回显服务要求等待 {retry} 秒。"
         self.egress_note.set(detail)
+        self._home_exit_note = detail
+        self._refresh_home()
         color = "#219b67" if status in ("ok", "baseline") else "#deab22"
         self.display(f"出口检查 · {detail}", color)
 
@@ -2038,17 +2145,164 @@ class App:
             self.secret_entry.configure(show="●")
             self.reveal_btn.set_text("显示")
 
+    def _refresh_home(self):
+        if getattr(self, "active_page", None) != 5 or not hasattr(self, "home"):
+            return
+        tick = time.monotonic()
+        problem = ""
+        if self.connection_stale:
+            problem = "控制器未连通"
+        elif self._home_failed_runtime:
+            problem = "未读到运行状态"
+        elif (getattr(self, "_watch_degraded", False) or self.override_cancel is not None
+              or self.runtime_busy or self.diagnostic_repairing
+              or (self._home_runtime_read and tick - self._home_runtime_read > 95)):
+            problem = "状态待同步"
+        waits, errors = {}, set()
+        for slot, group in self.s.route_bindings.items():
+            if slot == "domestic":
+                waits[slot] = self.domestic_retry_until - tick
+                continue
+            waits[slot] = self.group_retry_until.get(group, 0) - tick
+            result = self.route_results.get(group)
+            if result and result.error:
+                errors.add(slot)
+        model = Signals(
+            self.s, self.data, self.watch, self.quality_signature, time.time(), self._home_started, tick,
+            mode=self.runtime.get("mode", ""), findings=self.route_evidence, errors=errors, waits=waits,
+            pools=self._home_pools, other=self.active_other_target(), problem=problem,
+            config=CONFIG.exists(), failed=self.config_read_failed,
+            checking=self.runtime_loading or self.busy or self.diagnostic_busy,
+            system_proxy=self._home_proxy, tun=self._current_tun(), subscription=self._home_subscription,
+            temporary=self._pause_dirty, measuring=self._home_measuring, exit_note=self._home_exit_note,
+        )
+        self.home.surface.present(model.snapshot())
+
+    def _home_action(self, key, slot):
+        if key in ("quick", "connect"):
+            self.quick_action()
+        elif key in ("settings", "group-settings"):
+            self.select_page(2)
+            if key == "group-settings" and not self.config_read_failed:
+                self.root.after_idle(self._scroll_to_groups)
+        elif key == "pause":
+            self.toggle_pause()
+        elif key.startswith("mode/") or key == "lock":
+            self._set_home_policy(slot, key)
+        elif key == "manage":
+            self.focus_route(slot)
+        elif key == "observe":
+            self.open_observation(slot)
+        elif key == "measure":
+            self._refresh_home()
+            state = self.home.surface.model.line(slot)
+            if not state.checkable:
+                self.display("线路状态已变化，请先核对当前策略组。", "#deab22")
+                return
+            if self.busy or self.override_cancel is not None:
+                self.display("当前任务完成后可复测本组，不会额外排队全量测速。", "gray")
+                return
+            self.launch_multi(probe_all=False, allow_switch=False, only_slot=slot)
+        self._refresh_home()
+
+    def _scroll_to_groups(self):
+        if self.closing or self.active_page != 2:
+            return
+        scroll = self.settings_scroll
+        scroll.canvas.yview_moveto(self._route_settings_card.winfo_y() / max(1, scroll.inner.winfo_height()))
+
+    def _set_home_policy(self, slot, key):
+        before = self.home.surface.model.line(slot)
+        self._refresh_home()
+        current = self.home.surface.model.line(slot)
+        group = self.s.route_bindings.get(slot)
+        controls = current.controls
+        if (not controls or group != current.group or before.group != group or slot == "domestic"
+                or before.controls != controls or before.node != current.node or self.config_read_failed):
+            self.display("线路状态已改变，请核对本组后再操作。", "#deab22")
+            return
+        if key == "lock":
+            if controls.locked or controls.can_lock:
+                self.toggle_route_node_lock(slot)
+            return
+        mode = key.partition("/")[2]
+        if mode not in ("manual", "monitor", "auto") or mode == controls.mode:
+            return
+        if mode == "auto" and not controls.automatic:
+            return
+        # The same guarded save path is used by both the inline toolbar and Settings.
+        self.refresh_route_settings()
+        if mode == "manual" or (mode == "monitor" and controls.mode == "manual"):
+            self.route_monitor_vars[slot].set(mode == "monitor")
+            self.update_route_policy(slot, "monitor_enabled")
+        else:
+            self.route_auto_vars[slot].set(mode == "auto")
+            self.update_route_policy(slot, "auto_switch_enabled")
+
+    def _copy_observations(self, text):
+        if self._copy_text(text):
+            self.display("已复制本组测速统计，不含节点名、地址或订阅信息。", "#219b67")
+
+    def _observe_focused(self):
+        key = self.home.surface.slot if self.active_page == 5 else self.route_for_group(self.s.group)
+        self.open_observation(key if key in ROUTE_ORDER else self.observation.slot)
+
+    def _back_to_routes(self):
+        if getattr(self, "_watch_origin", 0) == 5:
+            self.home.surface.activate("pick/" + self.observation.slot)
+            self.select_page(5)
+        else:
+            self.select_page(0)
+
+    def open_observation(self, slot):
+        if slot in ROUTE_ORDER:
+            if self.active_page != 4:
+                self._watch_origin = 5 if self.active_page == 5 else 0
+            self.observation.back.configure(text="返回首页" if getattr(self, "_watch_origin", 0) == 5 else "返回线路")
+            self.observation._choose(slot)
+            self.select_page(4)
+
+    def _refresh_observation(self):
+        if getattr(self, "active_page", None) != 4 or not hasattr(self, "observation"):
+            return
+        slot = self.observation.slot
+        mode = self.runtime.get("mode")
+        group = self.s.route_bindings.get(slot, "")
+        reason = ""
+        if self.connection_stale or getattr(self, "_watch_degraded", False):
+            reason = "状态待同步"
+        elif mode in ("direct", "global"):
+            reason = CORE_MODE_LABELS[mode] + "模式"
+        elif slot == "other" and self.active_other_target() and group != self.active_other_target():
+            reason = "其他流量待应用"
+        elif slot in self.route_conflicts:
+            reason = "待应用"
+        elif mode != "rule" or self.live_rules is None:
+            reason = "路由待确认"
+        self.observation.show_readings(
+            self.s, self.data, self.quality_signature, self.watch, self.quality_store,
+            self.route_cards[slot], stale=self.connection_stale, unavailable=reason,
+        )
+
     def select_page(self, idx):
         if idx != 2:
             self._conceal_secret()
         self.active_page = idx
+        if idx in (4, 5):
+            self.hero_card.pack_forget()
+        elif not self.hero_card.winfo_manager():
+            self.hero_card.pack(fill="x", pady=(0, 12), before=self.status_bar)
         for i, page in enumerate(self.pages):
             if i == idx:
                 page.pack(fill="both", expand=True)
             else:
                 page.pack_forget()
             self.nav_items[i].set_selected(i == idx)
-        if idx == 0:
+        if idx == 5:
+            self._refresh_home()
+        elif idx == 4:
+            self._refresh_observation()
+        elif idx == 0:
             self._queue_controls_size()
         elif idx == 1:
             self._refresh_log_table()
@@ -2058,6 +2312,9 @@ class App:
             if self.config_read_failed:
                 self.settings_scroll.canvas.yview_moveto(1)
                 return
+            if (self.s.use_github_cli and (not self._github_checked_at
+                    or time.monotonic() - self._github_checked_at > 300)):
+                self.refresh_github_account()
             self.refresh_runtime(manual=False)
             if not self.data and CONFIG.exists() and not self.busy:
                 self.launch("refresh")
@@ -2157,9 +2414,9 @@ class App:
             chip.apply_theme(p)
 
         theme_text = (
-            f"🌓 跟随系统 · {'深色' if theme_name == 'dark' else '浅色'}"
+            f"跟随系统 · {'深色' if theme_name == 'dark' else '浅色'}"
             if self.s.theme_mode == "system"
-            else ("🌙 深色主题" if theme_name == "dark" else "☀ 浅色主题")
+            else ("深色主题" if theme_name == "dark" else "浅色主题")
         )
         self.theme_toggle_btn.set_text(theme_text)
         self.theme_seg.set(self.s.theme_mode)
@@ -2383,6 +2640,7 @@ class App:
         finally:
             self._loading_form = self._loading_domains = False
         self._reset_connection()
+        self._reset_github_account()
         self._set_update_notice()
         self.update_pause_label()
         self._refresh_group_timing()
@@ -2400,6 +2658,15 @@ class App:
 
     def _reset_connection(self):
         self._waiting_first_bind = False
+        if hasattr(self, "watch"):
+            self.watch.reset()
+        self._watch_degraded = False
+        self._home_runtime_read = 0.
+        self._home_proxy = None
+        self._home_failed_runtime = False
+        self._home_subscription = Subscription()
+        self._home_pools = {}
+        self._home_exit_note = ""
         self.initial_pools = {}
         self.data, self.values, self.current = {}, {}, ""
         self.group["values"] = ()
@@ -2470,6 +2737,58 @@ class App:
         self._release_variable_traces()
         self.root.destroy()
 
+    def _size_github_status(self, event):
+        width = max(110, event.width - 6)
+        if abs(int(float(self.github_label.cget("wraplength"))) - width) > 3:
+            self.github_label.configure(wraplength=width)
+
+    def _set_github_state(self, state):
+        self._github_state = state
+        if state.code in ("disabled", "idle"):
+            self._github_checked_at = 0.0
+        elif state.code != "pending":
+            self._github_checked_at = time.monotonic()
+        self.github_status.set(state.message())
+        if self.s.use_github_cli:
+            if not self.github_refresh.winfo_manager():
+                self.github_refresh.pack(side="right", padx=(8, 0), before=self.github_label)
+            self.github_refresh.configure(state="disabled" if state.code == "pending" else "normal")
+        else:
+            self.github_refresh.pack_forget()
+
+    def _reset_github_account(self):
+        self._github_seq += 1
+        self.github_enabled.set(self.s.use_github_cli)
+        self._set_github_state(AccountState("idle" if self.s.use_github_cli else "disabled"))
+
+    def _toggle_github(self):
+        enabled = self.github_enabled.get()
+        if not self.save(use_github_cli=enabled):
+            self.github_enabled.set(self.s.use_github_cli)
+            return
+        if enabled:
+            self.refresh_github_account()
+
+    def _begin_github_query(self):
+        self._github_seq += 1
+        self._set_github_state(AccountState("pending"))
+        return self._github_seq
+
+    def refresh_github_account(self):
+        if (not self.s.use_github_cli or self.closing or self.config_read_failed
+                or self._github_state.code == "pending"):
+            return
+        seq = self._begin_github_query()
+
+        def worker():
+            try:
+                state, _ = github_account()
+            except Exception:
+                state = AccountState("error")
+            self.events.put(("github_account", seq, state))
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def _set_update_notice(self, tag=""):
         label = f"检查更新 · {tag} 可用" if tag else "检查更新"
         if label != self.update_label:
@@ -2494,20 +2813,40 @@ class App:
         if manual:
             self.display(f"正在从 GitHub ({repo}) 检查更新…", "gray")
 
+        # Startup needs only the version redirect. Account queries are opt-in
+        # and never pass the user's session into the download path.
+        use_cli = manual and self.s.use_github_cli and not self._github_state.cooling
+        seq = self._begin_github_query() if use_cli else None
+
         def worker():
+            states = []
+            info, error = None, ""
             try:
                 prefer_setup = installed_build(sys.executable) if getattr(sys, "frozen", False) else None
-                info = check_github_update(repo, APP_VERSION, prefer_installer=prefer_setup)
-                self.events.put(("update_checked", manual, info, "", repo))
+                info = check_github_update(
+                    repo, APP_VERSION, prefer_installer=prefer_setup, notice_only=not manual,
+                    use_github_cli=use_cli, account_callback=states.append,
+                )
             except Exception as exc:
-                self.events.put(("update_checked", manual, None, redact_text(exc), repo))
+                error = redact_text(exc)
+            if seq is not None:
+                self.events.put(("github_account", seq, states[-1] if states else AccountState("error")))
+            self.events.put(("update_checked", manual, info, error, repo, seq))
 
         threading.Thread(target=worker, daemon=True).start()
 
+    @staticmethod
+    def _update_problem(info):
+        if not info.download_url:
+            return f"{info.tag} 尚无匹配当前安装方式的文件。请稍后重试。"
+        if not info.digest:
+            return f"{info.tag} 缺少对应文件的 SHA-256 校验值，已停止更新。请稍后重试。"
+        return ""
+
     def start_upgrade(self, info):
-        if not info.download_url or not info.digest:
-            self.display("此版本没有可自动校验的安装包，请到 GitHub 发布页自行核验。", "#deab22")
-            self.open_releases()
+        problem = self._update_problem(info)
+        if problem:
+            self.display(problem, "#deab22")
             return
         try:
             validate_release_asset(self.s.update_repo.strip(), info.tag, info.asset_name, info.download_url)
@@ -3199,6 +3538,7 @@ class App:
             return
         live_target = self.active_other_target()
         mode = self.runtime.get("mode")
+        self._home_pools = {}
         for slot in ROUTE_ORDER:
             target = self.s.route_bindings.get(slot, ROUTE_SPECS[slot]["default_group"])
             card = self.route_cards[slot]
@@ -3332,6 +3672,7 @@ class App:
                 badges = ["仅监控" if monitored else "监控关闭"]
             if group_type == "selector":
                 state = pool_state(self.data, target, policy)
+                self._home_pools[slot] = state
                 if state == "outside":
                     badges.append("出口在池外")
                 elif state == "unavailable":
@@ -3349,6 +3690,17 @@ class App:
             )
         if not hasattr(self, "quality_card"):
             return
+        if hasattr(self, "watch"):
+            recent = self.watch.trails
+            now = time.time()
+            for key, tile in self.route_cards.items():
+                usable = (not self.connection_stale and not getattr(self, "_watch_degraded", False)
+                          and mode not in ("direct", "global")
+                          and key not in self.route_conflicts and tile._status not in (
+                              "待应用", "未加载", "探测暂停", "等待测速", "未选择", "巡检异常", "规则待核验"))
+                tile.set_series(recent_series(recent.get(key), now) if usable else None)
+            self._refresh_observation()
+            self._refresh_home()
         summary = self.quality_summary()
         evaluating = self.busy and self.last_launch_kind == "quality"
         score = summary["score"]
@@ -3374,6 +3726,9 @@ class App:
 
     def apply_runtime(self, data, proxy):
         self.runtime = {**data, "mode": core_mode(data)} if isinstance(data, dict) else {}
+        self._home_runtime_read = time.monotonic()
+        self._home_proxy = proxy.get("enabled")
+        self._home_failed_runtime = False
         mode = self.runtime.get("mode", "")
         if mode in CORE_MODES:
             self.runtime_mode_seg.set(mode)
@@ -3406,6 +3761,7 @@ class App:
         s = self.s
         generation = self.generation
         revision = self.runtime_revision
+        signature = self.quality_signature
 
         def worker():
             try:
@@ -3418,7 +3774,7 @@ class App:
                     except (OSError, ValueError, KeyError, TypeError):
                         pass
                 self.events.put(("runtime_loaded", generation, revision, manual, data,
-                                 read_windows_proxy_state(), rules, ""))
+                                 read_windows_proxy_state(), rules, "", read_subscription(s), signature))
             except Exception as exc:
                 error = str(exc)
                 if s.secret:
@@ -3752,6 +4108,8 @@ class App:
                     self._show_timing_state()
                     self.update_route_cards()
                     self.display("本次运行已暂停自动切换，写入失败。请检查文件权限，保存成功前重启可能恢复自动切换。", "#db4444")
+            elif not self.config_read_failed:
+                self.display("恢复失败，仍处于暂停状态。请检查设置文件的写入权限。", "#db4444")
             return
         self.update_route_cards()
         self._show_timing_state()
@@ -3867,6 +4225,8 @@ class App:
 
     def _apply_saved_settings(self, old, updates, confirmed_pin):
         s = self.s
+        if hasattr(self, "watch"):
+            self.watch.settings_changed(old, s)
         affected = (
             "group", "regions", "api", "url", "secret", "threshold",
             "group_modes", "paused", "route_bindings", "group_policies",
@@ -3933,6 +4293,8 @@ class App:
             self.quick_button.set_text("一键自查")
         if s.update_repo != old.update_repo:
             self._set_update_notice()
+        if s.use_github_cli != old.use_github_cli or s.update_repo != old.update_repo:
+            self._reset_github_account()
         self.update_pause_label()
         self._refresh_tray_menu()
         self._sync_backup_action()
@@ -4453,7 +4815,13 @@ class App:
         finally:
             self.table_menu.grab_release()
 
-    def launch_multi(self, probe_all=True, groups=None, *, allow_switch=True):
+    def launch_multi(self, probe_all=True, groups=None, *, allow_switch=True, only_slot=None):
+        if only_slot is not None:
+            # A local retest cannot become a queued all-route scan or a failover.
+            if only_slot not in ROUTE_ORDER or self.busy:
+                return
+            allow_switch = probe_all = False
+            groups = () if only_slot == "domestic" else (self.s.route_bindings[only_slot],)
         if self.config_read_failed:
             self.display("配置暂时不可用，请先点「重新读取配置」。", "#db4444")
             return
@@ -4475,13 +4843,24 @@ class App:
         now = time.monotonic()
         blocked = {group for group, deadline in self.group_retry_until.items() if deadline > now}
         domestic_wait = max(0, math.ceil(self.domestic_retry_until - now)) if self.s.domestic_probe_domains else 0
-        domestic_due = not domestic_wait and (not allow_switch or now >= self.domestic_next_due)
+        domestic_due = (only_slot in (None, "domestic") and not domestic_wait
+                        and (not allow_switch or now >= self.domestic_next_due))
+        if only_slot:
+            if ((only_slot == "domestic" and (domestic_wait or not domestic_probe_targets(self.s)))
+                    or any(g in blocked for g in requested_groups)
+                    or route_cooldown_remaining(self.s, only_slot)):
+                self.display("当前组暂不可测速，请检查冷却时间和已选测速项。", "#deab22")
+                return
+            self._home_measuring = only_slot
+            self.display(f"正在复测 {HOME_NAMES[only_slot]}，不切换节点。", "gray")
         self.busy = True
         self.active_worker_generation = self.generation
         self.last_launch_kind = "multi" if allow_switch else "measure"
         s, generation = self.s, self.generation
         token = self.cancel
         coordinator = self.probe_coordinator if allow_switch else ProbeCoordinator()
+        active_group = requested_groups[0] if only_slot and requested_groups else ""
+        expected = path_identity(self.data, active_group) if active_group else ()
 
         def probe_domestic(api):
             targets = domestic_probe_targets(s)
@@ -4507,11 +4886,14 @@ class App:
                 api = Controller(s)
                 # A domestic-only tick has no group result. Do not replace the
                 # monitored routes' summary or fetch an unnecessary proxy list.
-                if allow_switch and requested_groups == ():
+                if (allow_switch or only_slot == "domestic") and requested_groups == ():
                     if valid() and domestic_due:
                         probe_domestic(api)
                     return
                 data = api.proxies()
+                if active_group and (not expected or path_identity(data, active_group) != expected):
+                    emit("retest_moved", only_slot, data)
+                    return
                 available = self.managed_group_names(data, s, include_unmonitored=not allow_switch)
                 focused_slot = next((k for k, g in s.known_bindings.items() if g == s.group), "")
                 if (not allow_switch and route_policy_support(data, "google", s.group)[1]
@@ -4522,32 +4904,37 @@ class App:
                 )
                 skipped = sum(group in blocked for group in selected)
                 selected = tuple(group for group in selected if group not in blocked)
+                options = {"current_only": True} if only_slot else {}
                 results = check_groups(
                     s, selected, data, valid,
                     lambda message: emit("progress", message),
                     probe_all=probe_all,
                     coordinator=coordinator,
                     max_workers=min(4, max(1, len(selected))),
-                    allow_switch=allow_switch, before_switch=verify_switch_route, write_lock=self.switch_lock,
+                    allow_switch=allow_switch, before_switch=verify_switch_route, write_lock=self.switch_lock, **options,
                 )
                 if not valid():
                     return
                 measured = data
                 data, snapshot_error = reconcile_group_snapshot(measured, results, api.proxies)
+                if active_group and not snapshot_error and path_identity(data, active_group) != expected:
+                    emit("retest_moved", only_slot, data)
+                    return
                 results = checked_group_results(measured, data, results)
                 for group, result in results.items():
                     if result.error:
                         emit("audit", group, result.error, None)
                     elif result.switch:
                         emit("audit", group, result.switch.reason, result.switch)
-                emit("multi_result", data, results, snapshot_error, allow_switch, skipped, domestic_wait)
+                emit("multi_result", data, results, snapshot_error, allow_switch, skipped,
+                     domestic_wait if not only_slot else 0)
                 if valid() and domestic_due:
                     probe_domestic(api)
             except Exception as exc:
                 error = str(exc)
                 if s.secret:
                     error = error.replace(s.secret, "•••")
-                emit("audit", s.group, error, None)
+                emit("audit", s.route_bindings.get(only_slot, s.group), error, None)
                 emit("error", error)
             finally:
                 emit("done")
@@ -4678,7 +5065,7 @@ class App:
         self.hero_node_var.set(self.current or "未选择节点")
         self.hero_delay_var.set("超时" if self.current in self.values and delay is None else metric(delay))
 
-    def apply_node_snapshot(self, data, results=None, *, quiet=False):
+    def apply_node_snapshot(self, data, results=None, *, quiet=False, manual=False, degraded=False):
         old = self.data
         changed = (self.connection_stale or old.keys() != data.keys() or any(
             any(item.get(key) != old[name].get(key) for key in ("type", "now", "all"))
@@ -4709,6 +5096,8 @@ class App:
         if signature != self.quality_signature:
             changed = True
             if self.quality_signature:
+                self._home_subscription = Subscription()
+                self.runtime_next_due = 0
                 self.route_results.clear()
                 self.route_next_due.clear()
                 self.quality_last_full_scan = None
@@ -4726,6 +5115,12 @@ class App:
         self.monitor_retry_at = 0
         self.next_node_sync = time.monotonic() + (25 if self.root.state() in ("withdrawn", "iconic") else 5)
         self.route_results = reconcile_group_measurements(data, self.route_results, results or {})
+        if hasattr(self, "watch"):
+            if getattr(self, "_watch_degraded", False) != degraded:
+                changed = True
+            self._watch_degraded = degraded
+            if not degraded and (changed or results or self.watch.signature != signature):
+                self.watch.observe(self.s, data, signature, results, manual=manual)
         if changed or not quiet:
             self.group["values"] = route_group_options(data, "google")
             self.sync_focused_node()
@@ -4741,6 +5136,10 @@ class App:
                 return
             self.active_worker_generation = None
             self.busy = False
+            if getattr(self, "_home_measuring", "") and generation != self.generation:
+                self.display(f"{HOME_NAMES[self._home_measuring]} 复测已取消，设置发生变化。", "#deab22")
+            self._home_measuring = ""
+            self._refresh_home()
             self.next_run = self.earliest_due()
             if generation != self.generation:
                 self.next_node_sync = 0
@@ -4774,6 +5173,10 @@ class App:
         if kind == "error":
             self.monitor_retry_at = time.monotonic() + 15
             self.connection_stale = True
+            self._home_subscription = Subscription()
+            self.runtime_next_due = 0
+            if hasattr(self, "watch"):
+                self.watch.reset()
             self._invalidate_evidence("连接中断，请重新连接后自查。")
             self.route_results.clear()
             self.sync_focused_node()
@@ -4782,10 +5185,16 @@ class App:
             self.summary.set(f"{self.s.group or '未选择策略组'} · 控制器未连通")
             self.rail_state_var.set("连接失败")
             self.render()
-            self.display(f"控制器请求失败 | {args[0]}", "gray")
+            focus = getattr(self, "_home_measuring", "")
+            label = f"{HOME_NAMES[focus]} 复测失败" if focus else "控制器请求失败"
+            self.display(f"{label} | {args[0]}", "#db4444" if focus else "gray")
         elif kind == "progress":
             self.rail_state_var.set(args[0])
             self.display(args[0], "#db4444")
+        elif kind == "retest_moved":
+            slot, latest = args
+            self.apply_node_snapshot(latest, quiet=True)
+            self.display(f"{HOME_NAMES[slot]} 当前出口已变化，未沿用旧结果，请复测。", "#deab22")
         elif kind == "domestic_error":
             self.domestic_health.clear()
             retry = args[0] if args else 60
@@ -4794,6 +5203,14 @@ class App:
             self.display(f"国产模型测速未完成，{retry} 秒后重试。其他策略组继续监控。", "#deab22")
         elif kind == "domestic_result":
             self.domestic_health = dict(args[0])
+            if hasattr(self, "watch"):
+                manual = getattr(self, "_home_measuring", "") == "domestic"
+                self.watch.domestic(self.s, self.domestic_health, manual=manual)
+                if manual:
+                    passed = sum(bool(v.get("ok")) for v in self.domestic_health.values())
+                    count = len(self.domestic_health)
+                    self.display(f"国产模型复测完成 · {passed}/{count} 可达 · 未更改直连规则",
+                                 "#219b67" if passed == count and count else "#deab22")
             self.domestic_retry_until = 0
             self.domestic_next_due = time.monotonic() + 300
             self.update_route_cards()
@@ -4811,9 +5228,7 @@ class App:
             snapshot_error = args[2] if len(args) > 2 else ""
             scheduled = args[3] if len(args) > 3 else True
             skipped = args[4] if len(args) > 4 else 0
-            for group, result in results.items():
-                self.record_quality_values(group, result.values)
-            self.apply_node_snapshot(data, results)
+            self.apply_node_snapshot(data, results, manual=not scheduled, degraded=bool(snapshot_error))
             now = time.monotonic()
             self.group_retry_until = {g: t for g, t in self.group_retry_until.items() if t > now}
             for group, result in results.items():
@@ -4844,7 +5259,23 @@ class App:
                 summary += f" · 已跳过 {skipped} 个等待重试的组"
             if not scheduled and len(args) > 5 and args[5]:
                 summary += f" · 国产测速 {args[5]} 秒后重试"
-            if not scheduled and any(self.s.route_bindings.get(slot) in results for slot in RELIABILITY_ROUTES):
+            focus = getattr(self, "_home_measuring", "")
+            if not scheduled and focus:
+                if failures or snapshot_error:
+                    summary = f"{HOME_NAMES[focus]} 复测未成功 · 未切换节点"
+                elif results:
+                    item = results.get(self.s.route_bindings.get(focus))
+                    if item and item.values:
+                        elapsed = next(iter(item.values.values()))
+                        result_text = "超时" if elapsed is None else f"{elapsed} ms"
+                        summary = f"{HOME_NAMES[focus]} 复测 · {result_text} · 未切换节点"
+                        if elapsed is None:
+                            color = "#db4444"
+                    else:
+                        summary, color = "未取得当前节点的结果，请稍后重试。", "#deab22"
+                else:
+                    summary, color = "策略组暂不可测，请核对最新绑定和运行状态。", "#deab22"
+            elif not scheduled and any(self.s.route_bindings.get(slot) in results for slot in RELIABILITY_ROUTES):
                 summary += " · Claude/Muse 仅测当前节点"
             self.display(
                 summary
@@ -4960,7 +5391,8 @@ class App:
             self.render()
             self.refresh_runtime(manual=False)
             if setup_dual or all(group in selectors for group in dual_groups):
-                self.select_page(0)
+                if getattr(self, "active_page", None) != 5:
+                    self.select_page(0)
                 self.display(
                     f"已核验六路分流，正在监控「{chosen}」…" if setup_dual else f"已从 {source} 绑定「{chosen}」，正在测速…",
                     "#219b67",
@@ -5188,11 +5620,16 @@ class App:
                     parent=self.root,
                 )
         elif event[0] == "runtime_loaded":
-            _, generation, revision, manual, data, proxy, rules, err = event
+            _, generation, revision, manual, data, proxy, rules, err, *quota = event
             self.runtime_loading = False
             if generation != self.generation or revision != self.runtime_revision:
                 self.runtime_next_due = 0
                 return
+            if len(quota) > 1 and quota[1] and quota[1] != self.quality_signature:
+                self.runtime_next_due = 0
+                return
+            self._home_subscription = quota[0] if quota and not err else Subscription()
+            self._home_failed_runtime = bool(err)
             if err:
                 self._invalidate_evidence("运行状态读取失败，请重新自查。")
                 self.runtime, self.live_rules, self.live_other_target = {}, None, ""
@@ -5248,13 +5685,25 @@ class App:
                 self.runtime_next_due = 0
                 self.refresh_runtime(manual=False)
                 self.display(message, "#219b67")
+        elif event[0] == "github_account":
+            _, seq, state = event
+            if seq == self._github_seq and self.s.use_github_cli and not self.closing:
+                self._set_github_state(state)
         elif event[0] == "update_checked":
             _, manual, info, err, *origin = event
             self.updating = False
             self.update_btn.configure(state="normal")
+            if len(origin) > 1 and origin[1] is not None and origin[1] != self._github_seq:
+                self.display("账号选项已变化，已忽略旧的检查结果。请重新检查更新。", "#deab22")
+                return
             if origin and origin[0] != self.s.update_repo.strip():
                 self.display("仓库设置已变化，已忽略之前的检查结果。请重新检查更新。", "#deab22")
                 return
+            account_note = ""
+            if manual and self.s.use_github_cli:
+                used_account = len(origin) > 1 and origin[1] is not None and self._github_state.code == "ok"
+                if not used_account:
+                    account_note = "\n本次使用免登录查询。可在「连接与设置」刷新账号额度。"
             if err:
                 if manual:
                     self.display(f"检查更新失败：{err}", "gray")
@@ -5263,30 +5712,43 @@ class App:
                 self._set_update_notice()
                 if manual:
                     self.display(f"当前已是最新版本 v{APP_VERSION}", "#219b67")
-                    messagebox.showinfo("检查更新", f"当前已是最新版本 v{APP_VERSION}。", parent=self.root)
+                    messagebox.showinfo("检查更新", f"当前已是最新版本 v{APP_VERSION}。" + account_note,
+                                        parent=self.root)
             else:
                 self._set_update_notice(info.tag)
                 if not manual:
                     return
-                notes = info.notes or "暂无更新说明"
+                notes = info.notes
                 if len(notes) > 400:
                     notes = notes[:400] + "…"
                 self.root.deiconify()
                 self.root.lift()
-                if not (info.download_url and info.digest):
-                    question = "没有适合当前版本且可校验的更新文件，是否打开发布页？"
-                elif not getattr(sys, "frozen", False):
+                problem = self._update_problem(info)
+                if problem:
+                    self.display(problem, "#deab22")
+                    messagebox.showwarning(
+                        "暂时无法一键更新",
+                        problem + "\n\n如需手动核对，请在「连接与设置」的「软件更新」中点「打开发布页」。",
+                        parent=self.root,
+                    )
+                    return
+                if not getattr(sys, "frozen", False):
                     question = "当前为源码模式，是否仅下载并校验新版本？"
                 else:
                     channel = "安装版" if info.is_installer else "便携版"
                     question = f"是否下载并校验{channel}更新？完成后会重启监控器，保留已有配置。"
                 ok = messagebox.askyesno(
                     "发现新版本",
-                    f"检测到新版本 {info.tag}（当前 v{APP_VERSION}）\n\n更新内容：\n{notes}\n\n"
+                    f"检测到新版本 {info.tag}（当前 v{APP_VERSION}）" + account_note + "\n\n"
+                    + (f"{notes}\n\n" if notes else "")
+                    + f"{info.asset_name}\n已从 GitHub 获取对应的 SHA-256，下载后将核对文件。\n\n"
                     + question,
                     parent=self.root,
                 )
                 if ok:
+                    if len(origin) > 1 and origin[1] is not None and origin[1] != self._github_seq:
+                        self.display("账号选项已变化，请重新检查更新。", "#deab22")
+                        return
                     if origin and origin[0] != self.s.update_repo.strip():
                         self.display("仓库已变化，请重新检查更新。", "#deab22")
                         return
@@ -5362,6 +5824,10 @@ class App:
             if remaining != self._last_clock_state:
                 self._last_clock_state = remaining
                 self.update_route_cards()
+            if getattr(self, "active_page", None) == 4:
+                self._refresh_observation()
+            elif getattr(self, "active_page", None) == 5:
+                self._refresh_home()
             self.next_run = self.earliest_due()
             self._refresh_countdown(now)
 
