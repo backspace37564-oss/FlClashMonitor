@@ -21,6 +21,7 @@ from unittest.mock import Mock, patch
 from urllib.parse import unquote, urlsplit
 from datetime import datetime
 
+import flclash_setup
 import requests
 import tkinter as tk
 import yaml
@@ -31,7 +32,7 @@ from diagnostics import (DiagnosticReport, Finding, diagnostic_repair_plan,
 from flclash_setup import (LABEL, LEGACY_LABELS, LISTENER_SLOT, ROUTES, SCRIPT_NAME, SetupError,
                            capture_selections, change_override, check_current_profile, inject_legacy_managed_rules,
                            matching_flclash_pids, read_preferences, selection_feedback, verify_live)
-from monitor import _github_get, check_github_update, local_proxy_urls
+from monitor import _github_get, check_github_update, local_proxy_urls, read_strict_route
 
 from monitor import (Controller, Settings, check, discover_controller, is_newer_version,
                      DOMESTIC_HEALTH_DOMAINS, DOMESTIC_PROVIDERS,
@@ -62,6 +63,9 @@ class FailoverTest(unittest.TestCase):
         self.config_patches = []
         self.core_mode = "rule"
         self.tun_enabled = True
+        self.tun_fields = {}
+        self.core_version = "v1.19.33"
+        self.reject_strict = False
         owner = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -86,8 +90,10 @@ class FailoverTest(unittest.TestCase):
                     self.answer({
                         "mode": owner.core_mode,
                         "mixed-port": 7890,
-                        "tun": {"enable": owner.tun_enabled},
+                        "tun": {"enable": owner.tun_enabled, **owner.tun_fields},
                     })
+                elif path == "/version":
+                    self.answer({"meta": True, "version": owner.core_version})
                 elif path == "/rules":
                     self.answer({"rules": [{"type": "Domain", "proxy": "DIRECT"},
                                            {"type": "Match", "proxy": "选择"}]})
@@ -120,7 +126,14 @@ class FailoverTest(unittest.TestCase):
                         return
                     owner.core_mode = payload["mode"]
                 if "tun" in payload:
+                    # The bundled core treats a missing enable as false and
+                    # omits strict-route on GET when it is disabled.
                     owner.tun_enabled = bool(payload["tun"].get("enable"))
+                    if not owner.reject_strict and "strict-route" in payload["tun"]:
+                        if payload["tun"]["strict-route"]:
+                            owner.tun_fields["strict-route"] = True
+                        else:
+                            owner.tun_fields.pop("strict-route", None)
                 self.answer({})
         self.server = ThreadingHTTPServer(("127.0.0.1",0),Handler)
         threading.Thread(target=self.server.serve_forever,daemon=True).start()
@@ -434,6 +447,45 @@ class FailoverTest(unittest.TestCase):
             api.set_mode("twice")
         with self.assertRaises(ValueError):
             api.set_tun("off")
+
+    def test_strict_route_round_trip_preserves_adapter_and_rechecks_omitted_false(self):
+        self.tun_fields = {"auto-route": True, "auto-detect-interface": True, "device": "test",
+                           "dns-mode": "", "dns-hijack": ["any:53"], "stack": "mixed"}
+        api = Controller(self.settings)
+        state = read_strict_route(api, api.configs())
+        self.assertEqual((state.value, state.inferred, state.adjustable), (False, True, True))
+        initial = dict(self.tun_fields)
+        for target in (True, False):
+            data, state = api.set_strict_route(target, state, cancelled=lambda: False)
+            self.assertTrue(data["tun"]["enable"])
+            self.assertTrue(data["tun"]["auto-route"])
+            self.assertEqual((state.value, state.inferred), (target, not target))
+        self.assertEqual(self.config_patches, [{"tun": {"enable": True, "strict-route": target}}
+                                               for target in (True, False)])
+        self.assertEqual(initial, self.tun_fields)
+        self.assertEqual(self.changes, [])
+
+    def test_strict_route_stale_cancelled_or_unknown_is_never_written_and_mismatch_is_not_retried(self):
+        self.tun_fields = {"auto-route": True, "auto-detect-interface": True, "device": "test",
+                           "dns-mode": "hijack", "dns-hijack": ["any:53"], "stack": "mixed"}
+        api = Controller(self.settings)
+        state = read_strict_route(api, api.configs())
+        for change in ({"device": "other"}, {"auto-route": False}, {"strict-route": True}, {"stack": "system"}):
+            with patch.dict(self.tun_fields, change), self.assertRaises(ValueError):
+                api.set_strict_route(True, state, cancelled=lambda: False)
+        for target in (False, None, "true", 1, True):
+            with self.assertRaises(ValueError):
+                api.set_strict_route(target, state, cancelled=lambda: target is True)
+        self.core_version = "unverified"
+        self.assertFalse(read_strict_route(api, api.configs()).adjustable)
+        with self.assertRaises(ValueError):
+            api.set_strict_route(True, state, cancelled=lambda: False)
+        self.assertEqual(self.config_patches, [])
+        self.core_version = "v1.19.33"
+        self.reject_strict = True
+        with self.assertRaisesRegex(ValueError, "未能确认"):
+            api.set_strict_route(True, state, cancelled=lambda: False)
+        self.assertEqual(len(self.config_patches), 1)
 
     def test_group_policies_are_independent(self):
         settings = Settings(
@@ -756,6 +808,22 @@ class DiagnosticsTest(unittest.TestCase):
         self.assertEqual(payload["findings"][0]["retry_after"], 60)
         self.assertIn("route_bindings", payload)
 
+    def test_verified_omitted_strict_is_optional_not_a_repair_or_an_outage(self):
+        self.api.s = self.settings
+        self.api.request.return_value.json.return_value = {"meta": True, "version": "v1.19.33"}
+        self.api.configs.return_value["tun"] = {
+            "enable": True, "auto-route": True, "auto-detect-interface": True, "device": "test",
+            "stack": "mixed", "dns-mode": "", "dns-hijack": ["any:53"]}
+        report = self.report()
+        entry = next(item for item in report.findings if item.code == "leak.tun_strict_route")
+        self.assertEqual((entry.level, entry.action), ("info", ""))
+        self.assertIn("推断未开启", entry.detail)
+        self.assertNotIn(entry, report.important_findings)
+        self.assertIn("严格路由", report.summary())
+        self.assertIsNone(diagnostic_repair_plan(report))
+        self.api.request.assert_called_once_with("GET", "/version", timeout=1.5)
+        self.api.patch_configs.assert_not_called()
+
     def test_tun_notice_survives_export_and_distinguishes_missing_fields(self):
         self.api.configs.return_value["tun"] = {"enable": True, "auto-route": True,
                                                 "dns-hijack": ["any:53"]}
@@ -917,6 +985,146 @@ class OverrideTest(unittest.TestCase):
         self.api = Mock()
         self.api.proxies.return_value = self.live
 
+    def legacy_fixture(self, schema=23, *, wrapped=True):
+        self.selection_fixture(schema)
+        self.raw_file = self.root / "profiles" / "1.yaml"
+        self.runtime = self.root / "config.yaml"
+        self.listeners = [dict(name=name, proxy=group, port=port, type="http", listen="127.0.0.1")
+                          for name, group, port in ROUTES[:2]]
+        self.config = {"external-controller": "127.0.0.1:9090", "secret": "fixture",
+                       "listeners": self.listeners, "sub-rules": None}
+        self.initial = {"proxies": [{"name": "日本 A"}, {"name": "日本 B"}],
+                        "proxy-groups": [{"type": "select", "name": "🚀 节点选择", "proxies": ["日本 B"]}],
+                        "rules": ["RULE-SET,subscription,DIRECT", "MATCH,🚀 节点选择"]}
+        self.raw_file.write_text(json.dumps(self.initial), encoding="utf-8")
+        self.runtime.write_text(yaml.safe_dump(self.config), encoding="utf-8")
+        source = "function main(c) {\n  c.listeners=" + json.dumps(self.listeners) + ";\n  return c;\n}"
+        self.old_script.write_text(source, encoding="utf-8-sig", newline="\r\n")
+        self.original_bytes = self.old_script.read_bytes()
+        self.template = override_script_text(self.opts)
+        # Recreate the previous release's wrapper before recognizing the fixture.
+        if wrapped:
+            change_override(self.root, self.template)
+            self.managed = self.root / "scripts" / f"{self.profiles()[0][3]}.js"
+        stock = patch.object(flclash_setup, "_OLD_ROUTING_TEMPLATES", {flclash_setup._digest(source)})
+        stock.start()
+        self.addCleanup(stock.stop)
+        self.proof = flclash_setup.pending_legacy_upgrade(self.root, self.opts) if wrapped else ""
+        if wrapped:
+            self.assertTrue(self.proof)
+
+    @patch("flclash_setup.port_listening", return_value=False)
+    def test_legacy_managed_pair_migrates_once_preserves_choices_and_restores(self, _):
+        self.legacy_fixture()
+        self.assertIn("const monitorPrevious", self.managed.read_text(encoding="utf-8"))
+        del self.live["Claude 出站"], self.live["Muse 出站"]
+        selection = self.grab()
+        self.assertEqual(set(selection.choices), {"Antigravity 出站", "Codex 出站"})
+        self.assertTrue(change_override(self.root, self.template, managed_only=True, selections=selection,
+                                        expected_profile=selection.profile, expected_legacy=self.proof))
+        migrated = self.managed.read_text(encoding="utf-8")
+        self.assertTrue(flclash_setup.managed_copy_unchanged(migrated))
+        self.assertNotIn("const monitorPrevious", migrated)
+        self.assertIn("codex-routing", migrated)
+        self.assertEqual(self.old_script.read_bytes(), self.original_bytes)
+        self.assertEqual(self.saved_selections(), {**self.original_choices, **selection.choices})
+        self.assertFalse(flclash_setup.pending_legacy_upgrade(self.root, self.opts))
+        change_override(self.root, self.template, managed_only=True, selections=self.grab())
+        self.assertEqual(self.managed.read_text(encoding="utf-8"), migrated)
+        change_override(self.root, "", restore=True)
+        self.assertEqual(self.profiles()[0][2:4], ("script", 11))
+        self.assertFalse(self.managed.exists())
+        self.assertEqual(self.old_script.read_bytes(), self.original_bytes)
+        self.assertEqual(self.saved_selections(), self.original_choices)
+
+    @patch("flclash_setup.port_listening", return_value=False)
+    def test_legacy_initial_apply_and_modified_original_are_distinct(self, _):
+        self.legacy_fixture(26, wrapped=False)
+        change_override(self.root, self.template)
+        path = self.root / "scripts" / f"{self.profiles()[0][3]}.js"
+        self.assertNotIn("const monitorPrevious", path.read_text(encoding="utf-8"))
+        self.old_script.write_bytes(self.original_bytes + b"\r\n// local changes")
+        change_override(self.root, self.template)
+        custom = path.read_text(encoding="utf-8")
+        self.assertIn("const monitorPrevious", custom)
+        self.assertIn("// local changes", custom)
+        self.assertFalse(flclash_setup.pending_legacy_upgrade(self.root, self.opts))
+        change_override(self.root, "", restore=True)
+        self.assertEqual(self.old_script.read_bytes(), self.original_bytes + b"\r\n// local changes")
+
+    @patch("flclash_setup.port_listening", return_value=False)
+    def test_legacy_upgrade_requires_current_subscription_and_original_file(self, _):
+        self.legacy_fixture(26)
+        before = self.managed.read_bytes(), self.profiles(), self.prefs.read_bytes()
+        for path in (self.raw_file, self.old_script, self.managed):
+            with self.subTest(path=path.name):
+                saved = path.read_bytes()
+                path.write_bytes(saved + (b"\n# changed" if path == self.raw_file else b"\n// changed"))
+                with self.assertRaises(SetupError):
+                    change_override(self.root, self.template, managed_only=True, expected_legacy=self.proof)
+                self.assertTrue(path.read_bytes().endswith(b"changed"))
+                path.write_bytes(saved)
+                self.assertEqual(before, (self.managed.read_bytes(), self.profiles(), self.prefs.read_bytes()))
+
+    @patch("flclash_setup.port_listening", return_value=False)
+    def test_legacy_upgrade_rejects_own_ports_rules_and_invalid_input_before_restart(self, _):
+        self.legacy_fixture()
+        before = self.managed.read_bytes()
+        for extra in ({"listeners": [{"port": "17891"}]}, {"listeners": [{"name": "muse", "port": 8890}]},
+                      {"listeners": "broken"}, {"mixed-port": 17893}, {"sub-rules": {"codex-routing": []}},
+                      {"sub-rules": {"monitor-domestic-routing": []}}, {"proxies": []}):
+            with self.subTest(key=next(iter(extra))):
+                self.raw_file.write_text(json.dumps({**self.initial, **extra}), encoding="utf-8")
+                with self.assertRaises(SetupError):
+                    check_current_profile(self.root)
+                with self.assertRaises(SetupError):
+                    change_override(self.root, self.template, managed_only=True, expected_legacy=self.proof)
+                self.assertEqual(before, self.managed.read_bytes())
+        change_override(self.root, "", restore=True)
+        self.assertEqual(self.profiles()[0][3], 11)
+
+    @patch("flclash_setup.port_listening", return_value=False)
+    def test_legacy_proof_requires_local_matching_controller_and_exact_pair(self, _):
+        self.legacy_fixture()
+        with patch("flclash_setup.find_root", return_value=self.root):
+            for opts in (replace(self.opts, secret=""), replace(self.opts, secret="wrong"),
+                         replace(self.opts, api="http://127.0.0.1:9092"),
+                         replace(self.opts, api="http://example.com:9090")):
+                self.assertFalse(flclash_setup.legacy_upgrade_evidence(opts))
+            for extra in ({"allow-lan": True}, {"listen": "0.0.0.0"}, {"proxy": "DIRECT"},
+                          {"rule": "custom"}, {"users": []}, {"port": "17891"}):
+                config = {**self.config, "listeners": [self.listeners[0], {**self.listeners[1], **extra}]}
+                self.runtime.write_text(yaml.safe_dump(config), encoding="utf-8")
+                self.assertFalse(flclash_setup.legacy_upgrade_evidence(self.opts))
+            for sub in ([], {"codex-routing": []}, "wrong"):
+                self.runtime.write_text(yaml.safe_dump({**self.config, "sub-rules": sub}), encoding="utf-8")
+                self.assertFalse(flclash_setup.legacy_upgrade_evidence(self.opts))
+            self.runtime.write_text("listeners: [", encoding="utf-8")
+            self.assertFalse(flclash_setup.legacy_upgrade_evidence(self.opts))
+
+    @patch("flclash_setup.port_listening", return_value=False)
+    def test_legacy_javascript_replay_and_live_verification_agree(self, _):
+        self.legacy_fixture()
+        def render():
+            return NodeOverrideTest.run_node(self, self.managed.read_text(encoding="utf-8"), self.initial)
+        self.assertEqual(render()["listeners"], self.listeners)
+        with self.assertRaisesRegex(SetupError, "旧双出站"):
+            verify_live(self.root, self.opts.route_bindings, settings=self.opts)
+        change_override(self.root, self.template, managed_only=True, expected_legacy=self.proof)
+        result = render()
+        self.assertEqual([item["port"] for item in result["listeners"]], [port for _, _, port in ROUTES])
+        self.assertTrue(all(item["allow-lan"] is False for item in result["listeners"]))
+        self.assertEqual(result["rules"][-2:], self.initial["rules"])
+        self.assertEqual(len(result["proxy-groups"]), 5)
+        self.runtime.write_text(yaml.safe_dump({**self.config, **result}), encoding="utf-8")
+        with patch("flclash_setup.Controller", return_value=self.api), \
+                patch("flclash_setup.port_listening", return_value=True):
+            self.assertEqual(verify_live(self.root, self.opts.route_bindings, settings=self.opts)[2], self.live)
+        result["sub-rules"]["codex-routing"][-1] = "MATCH,DIRECT"
+        self.runtime.write_text(yaml.safe_dump({**self.config, **result}), encoding="utf-8")
+        with self.assertRaisesRegex(SetupError, "兜底组"):
+            verify_live(self.root, self.opts.route_bindings, settings=self.opts)
+
     def grab(self):
         state = check_current_profile(self.root)
         snapshot, note = capture_selections(self.root, self.opts, state, controller=lambda _: self.api)
@@ -987,7 +1195,7 @@ class OverrideTest(unittest.TestCase):
         self.assertEqual(self.saved_selections(), {**self.original_choices, **snapshot.choices})
         self.live["Codex 出站"]["now"] = "香港 A"
         text = selection_feedback(self.opts, snapshot, self.live)
-        self.assertIn("池外", text)
+        self.assertIn("不在候选范围内", text)
         self.assertNotIn("已确认保留", text)
         self.assertNotIn("香港 A", text)
         change_override(self.root, "", restore=True)
@@ -1606,6 +1814,110 @@ class UpdateTest(unittest.TestCase):
         self.assertEqual(retry_after_seconds({"retry-after": "invalid"}), 0)
 
 class ReliabilityDiagnosticsTest(DiagnosticsTest):
+    def old_pair_report(self, proof="", active=(17890, 17891)):
+        self.api.proxies.return_value.pop("Claude 出站", None)
+        self.api.proxies.return_value.pop("Muse 出站", None)
+        self.api.rules.return_value = [
+            {"type": "RuleSet", "payload": "user", "proxy": "DIRECT"},
+            {"type": "Match", "proxy": "🚀 节点选择"},
+        ]
+        with patch("diagnostics.legacy_upgrade_evidence", return_value=proof):
+            return run_diagnostics(self.settings, controller=lambda _: self.api, log_path=self.log,
+                                   port_open=active.__contains__, windows_proxy=lambda: {"enabled": False},
+                                   now=self.now)
+
+    def test_ambiguous_rules_show_only_aggregates_without_enabling_a_repair(self):
+        client = Controller(self.settings)
+        token = "not-in-report"
+        def entry(host, path):
+            return {"metadata": {"host": host, "sourceIP": "192.0.2.5", "process": token}, "chains": path}
+        snapshot = {"connections": [
+            entry("DAILY-cloudcode-pa.googleapis.com.", [token, "🚀 节点选择"]),
+            entry("aicode.googleapis.com", [token, "🚀 节点选择"]),
+            entry("api.openai.com", [token, "Codex 出站"]),
+            entry("x.openai.com", [token, "🚀 节点选择"]),
+            entry("private.deepseek.com", ["DIRECT"]),
+            entry("notopenai.com", ["DIRECT"]), entry("api.openai.com.example", ["DIRECT"]),
+            entry("deepseek.com", ["DIRECT", "🚀 节点选择"]),
+            entry("api.openai.com", ["Unknown Group"]), entry("example.com", [token]),
+            entry("api.openai.com", [None]), entry(None, ["DIRECT"]), None, [],
+        ]}
+        response = requests.Response()
+        response.status_code = 200
+        response._content = json.dumps(snapshot).encode()
+        response._content_consumed = True
+        self.api.active_route_counts = client.active_route_counts
+        with patch.object(client, "request", return_value=response) as request:
+            report = self.old_pair_report()
+        request.assert_called_once_with("GET", "/connections", timeout=1.5, stream=True)
+        notes = [i.detail for i in report.findings if i.code == "route.uncertain"]
+        self.assertTrue(any("其他流量组 2 条" in note for note in notes))
+        self.assertTrue(any("Codex 组 1 条、其他流量组 1 条" in note for note in notes))
+        self.assertTrue(any("直连 1 条" in note for note in notes))
+        self.assertIsNone(diagnostic_repair_plan(report))
+        exported = report.summary() + json.dumps(diagnostic_export_payload(report, self.settings))
+        for value in (token, "private.deepseek.com", "192.0.2.5", "x.openai.com"):
+            self.assertNotIn(value, exported)
+
+    def test_observation_is_optional_local_bounded_and_skipped_for_decidable_rules(self):
+        self.api.active_route_counts = Mock()
+        self.report()
+        self.api.active_route_counts.assert_not_called()
+        remote = Controller(replace(self.settings, api="http://example.org:9090"))
+        with patch.object(remote, "request") as request:
+            self.assertEqual(remote.active_route_counts({"codex": ("openai.com",)}), {})
+            request.assert_not_called()
+        client = Controller(self.settings)
+        self.api.active_route_counts = client.active_route_counts
+        for body in (b"invalid", b"[]", b'{"connections":[{}]}', b"x" * (2 * 1024 * 1024 + 1)):
+            response = requests.Response()
+            response.status_code = 200
+            response._content = body
+            response._content_consumed = True
+            with patch.object(client, "request", return_value=response):
+                report = self.old_pair_report()
+            self.assertNotIn("现有连接中", report.summary())
+            self.assertIn("route.uncertain", {f.code for f in report.findings})
+        with patch.object(client, "request", side_effect=requests.Timeout("private failure")):
+            report = self.old_pair_report("private-proof")
+        self.assertTrue(report.legacy_upgrade)
+        self.assertNotIn("private failure", report.summary())
+
+    def test_diagnostics_recognize_only_a_proven_old_pair_and_omit_private_proof(self):
+        report = self.old_pair_report("private-proof")
+        self.assertTrue(any(f.code == "route.uncertain" for f in report.findings))
+        self.assertEqual(report.ordered_findings[0].code, "route.legacy_pair")
+        self.assertNotIn("route.unsupported", {f.code for f in report.findings})
+        plan = diagnostic_repair_plan(report)
+        self.assertEqual(plan.kind, "override")
+        self.assertIn("旧双出站", plan.summary)
+        self.assertIn("重启 FlClash", plan.detail)
+        self.assertIsNone(diagnostic_repair_plan(replace(report, legacy_upgrade="")))
+        self.assertNotIn("private-proof", report.summary() + repr(report))
+        self.assertNotIn("private-proof", json.dumps(diagnostic_export_payload(report, self.settings)))
+        self.api.switch.assert_not_called()
+        for code in ("route.conflict", "route.read_error", "route.unsafe_terminal", "route.unsupported",
+                     "route.result_stale", "route.incomplete", "route.repair_unchanged"):
+            changed = replace(report, findings=report.findings + (Finding("blocked", "error", "", code=code),))
+            self.assertIsNone(diagnostic_repair_plan(changed), code)
+
+    def test_missing_groups_or_port_counts_do_not_prove_legacy_ownership(self):
+        for proof, ports in (("", (17890, 17891)), ("proof", (17890, 17891, 17892)), ("proof", (17891,))):
+            report = self.old_pair_report(proof, ports)
+            self.assertFalse(report.legacy_upgrade)
+            self.assertIn("route.unsupported", {f.code for f in report.findings})
+            self.assertIsNone(diagnostic_repair_plan(report))
+        self.api.proxies.return_value["Codex 出站"]["type"] = "URLTest"
+        self.assertFalse(self.old_pair_report("proof").legacy_upgrade)
+
+    def test_legacy_upgrade_discarded_when_live_selection_changes_while_checking(self):
+        with patch("diagnostics.require_current_evidence", side_effect=ValueError("changed")):
+            report = self.old_pair_report("proof")
+        self.assertFalse(report.legacy_upgrade)
+        self.assertFalse(report.evidence)
+        self.assertEqual(report.findings[0].code, "route.result_stale")
+        self.assertIsNone(diagnostic_repair_plan(report))
+
     def test_rate_limit_and_spend_cap_have_distinct_cooldowns(self):
         self.api.service_probe.side_effect = lambda *args, **kwargs: ServiceProbe(
             429, 10, {"retry-after-ms": "2500"}, {"error": {"details": {}}}
@@ -1981,7 +2293,8 @@ class OtherRouteTest(unittest.TestCase):
         switch._var.set.assert_not_called()
         switch._command.assert_not_called()
         switch._enabled = True
-        switch._stop_animation = Mock()
+        switch._cancel_job = Mock()
+        switch._to = Mock()
         switch._animation_enabled = False
         ToggleSwitch._toggle(switch)
         switch._var.set.assert_called_once_with(True)
@@ -2078,6 +2391,47 @@ class QualityEngineTest(unittest.TestCase):
 
 
 class WindowLayoutTest(unittest.TestCase):
+    def test_contour_assets_have_alpha_antialiasing_at_five_device_scales(self):
+        import surface_art as art
+        for zoom in (1., 1.25, 1.5, 1.75, 2.):
+            w, h, r = round(220*zoom), round(46*zoom), round(17*zoom)
+            surface = art.round_rect(w, h, r, "#789abc", "#123456", 1)
+            alpha = surface.getchannel("A")
+            self.assertEqual(alpha.getpixel((w//2, h//2)), 255)
+            self.assertLess(alpha.getpixel((0, 0)), 8)
+            self.assertGreater(len(alpha.crop((0, 0, r, r)).getcolors(256)), 8)
+            self.assertEqual(alpha.crop((0, 0, r, r)).tobytes(),
+                             art.corner(r, 1, "#789abc", "#123456", 0).getchannel("A").tobytes())
+            for name in ("power", "google", "codex", "claude", "muse", "domestic", "other",
+                         "home", "routes", "history", "watch", "check", "settings"):
+                icon = art.icon(name, round(18*zoom), "#123456").getchannel("A")
+                self.assertGreater(len(icon.getcolors(256)), 12, name)
+
+    def test_history_graph_timeout_is_a_gap_and_never_a_zero_sample(self):
+        import surface_art as art
+        missing = art.sparkline(110, 40, (55, None, 55), 1., 100, 0, False,
+                                "#3261cf", "#ffcccc", "#b30000")
+        alpha = missing.getchannel("A")
+        self.assertIsNone(alpha.crop((20, 0, 40, 40)).getbbox())
+        self.assertIsNone(alpha.crop((70, 0, 90, 40)).getbbox())
+        self.assertIsNotNone(alpha.crop((50, 28, 60, 40)).getbbox())
+        self.assertIsNotNone(alpha.crop((0, 9, 12, 26)).getbbox())
+        self.assertIsNotNone(alpha.crop((98, 9, 110, 26)).getbbox())
+
+    def test_text_remains_readable_on_primary_and_secondary_surfaces(self):
+        from ui_kit import THEMES
+        def adjusted_luminance(color):
+            channels = (int(color[i:i+2], 16)/255 for i in (1, 3, 5))
+            linear = (v/12.92 if v <= .04045 else ((v+.055)/1.055)**2.4 for v in channels)
+            return .05 + sum(v*c for v, c in zip(linear, (.2126, .7152, .0722), strict=True))
+        for p in THEMES.values():
+            for fg, bg in (("text", "card"), ("muted", "rail"), ("muted", "card_alt"), ("muted", "card"),
+                           ("subtle", "card"), ("success", "card"), ("warn", "card"), ("danger", "card"),
+                           ("primary_fg", "primary"), ("on_primary_container", "primary_container"),
+                           ("active_badge_fg", "active_badge_bg")):
+                a, b = sorted((adjusted_luminance(p[fg]), adjusted_luminance(p[bg])))
+                self.assertGreaterEqual(b/a, 4.5, (p["name"], fg, bg))
+
     def test_filter_chip_rapid_changes_keep_one_animation_job(self):
         root = tk.Tk()
         # Tk interpreters must be finalized on the thread that created them.
@@ -2090,11 +2444,29 @@ class WindowLayoutTest(unittest.TestCase):
         chip.after = Mock(return_value="animation-job")
         chip.after_cancel = Mock()
         chip.set_animation_enabled(True)
-        for _ in range(10):
-            chip.set_selected(not chip._selected)
+        now = [1.]
+        with patch("ui_kit._clock", side_effect=lambda: now[0]):
+            # A reversal before the first visible frame should cancel the
+            # pending animation without scheduling a no-op return trip.
+            chip.set_selected(True)
+            chip.set_selected(False)
+            self.assertEqual(chip.after_cancel.call_count, 1)
+            self.assertEqual(chip.after.call_count, 1)
+            self.assertFalse(chip._animating)
+            self.assertIsNone(chip._animation_job)
+            chip.after_cancel.reset_mock()
+            chip.after.reset_mock()
+            for _ in range(10):
+                chip.set_selected(not chip._selected)
+                now[0] += .017
+                chip.after.call_args.args[1]()
+                self.assertEqual(chip._animation_job, "animation-job")
+                self.assertEqual(chip.label.cget("text").startswith("✓"), chip._selected)
         self.assertEqual(chip.after_cancel.call_count, 9)
-        self.assertEqual(chip.after.call_count, 10)
+        self.assertEqual(chip.after.call_count, 20)
         chip.set_animation_enabled(False)
+        self.assertEqual(chip.after_cancel.call_count, 10)
+        self.assertEqual(chip._current, chip._goal)
         chip.after.reset_mock()
         chip.set_selected(not chip._selected)
         chip.after.assert_not_called()
@@ -2135,12 +2507,19 @@ class WindowLayoutTest(unittest.TestCase):
         for width in range(700, 800):
             NodeCardGrid._schedule_resize(grid, SimpleNamespace(width=width, height=500))
         self.assertEqual(len(pending), 1)
-        self.assertEqual(grid.after.call_count, 100)
-        self.assertEqual(grid.after_cancel.call_count, 99)
+        self.assertEqual(grid.after.call_count, 1)
+        grid.after_cancel.assert_not_called()
+        self.assertEqual(grid._canvas_size, (799, 500))
         pending.pop("callback")()
         self.assertIsNone(grid._resize_job)
         self.assertEqual(grid._cols, 3)
         grid._schedule_redraw.assert_called_once_with()
+        # The next frame must still be delivered while resizing continues.
+        grid.canvas.winfo_width.return_value = 650
+        grid._schedule_resize(SimpleNamespace(width=650, height=500))
+        pending.pop("callback")()
+        self.assertEqual(grid._cols, 2)
+        self.assertEqual(grid._schedule_redraw.call_count, 2)
 
 
 class OverrideRenderTest(unittest.TestCase):
@@ -2588,6 +2967,19 @@ class RepairWhitelistTest(unittest.TestCase):
 
 
 class DocumentationConsistencyTest(unittest.TestCase):
+    def test_instructions_match_visible_controls_and_scope(self):
+        for name in ("README.md", "installer/使用说明.md"):
+            text = (Path(__file__).parent / name).read_text("utf-8-sig")
+            for label in ("自动切换总开关", "本组自动切换", "定时测速", "稳定优先", "超限切换",
+                          "TUN 严格路由（可选）", "关（推断）", "代理订阅", "线路与节点", "测试连接",
+                          "一键修复", "修复并复测", "修复直连", "修复分流", "补齐 MiniMax 直连…",
+                          "api.minimax.cn", "api.minimax.io", "重评节点", "重试更新", "刷新显示",
+                          "修复连接", "恢复设置…", "重启 FlClash"):
+                self.assertIn(label, text, (name, label))
+            for obsolete in ("「连接与设置」", "「线路与托管」", "「自动执行」", "「测试并刷新」",
+                             "「还原当前订阅覆写」", "「一键修复并复查」", "「稳住 IP」"):
+                self.assertNotIn(obsolete, text, (name, obsolete))
+
     def test_six_routes_and_central_config(self):
         readme = Path(__file__).with_name("README.md").read_text(encoding="utf-8")
         guide = (Path(__file__).with_name("installer") / "使用说明.md").read_text(encoding="utf-8")
@@ -2986,8 +3378,10 @@ def load_tests(loader, tests, pattern):
     import test_observations
     import test_overview
     import test_regressions
+    import test_recovery
     tests.addTests(loader.loadTestsFromModule(test_github_cli))
     tests.addTests(loader.loadTestsFromModule(test_regressions))
+    tests.addTests(loader.loadTestsFromModule(test_recovery))
     tests.addTests(loader.loadTestsFromModule(test_observations))
     tests.addTests(loader.loadTestsFromModule(test_overview))
     return tests

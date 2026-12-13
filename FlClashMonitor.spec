@@ -5,7 +5,12 @@ a = Analysis(
     ['main.py'],
     pathex=[],
     binaries=[],
-    datas=[('installer/FlClash双出站覆写脚本.js', 'installer')],
+    datas=[
+        ('installer/FlClash双出站覆写脚本.js', 'installer'),
+        ('assets/brands/openai.png', 'assets/brands'),
+        ('assets/brands/muse.png', 'assets/brands'),
+        ('assets/brands/LICENSE-lobe-icons.txt', 'assets/brands'),
+    ],
     hiddenimports=['pystray._win32'],
     hookspath=[],
     hooksconfig={},

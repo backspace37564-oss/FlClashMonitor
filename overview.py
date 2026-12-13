@@ -3,16 +3,25 @@
 import time
 import unicodedata
 
+import surface_art as art
 from monitor import ROUTE_ORDER
 from ui_kit import (
     FONT_FAMILY,
     PaintSurface,
     ScrollArea,
+    accent_for,
+    draw_dot,
     draw_rounded_rect,
+    ease,
     mix_color,
+    service_icon_ink,
     stroke_icon,
     system_animations_enabled,
 )
+
+
+FONT_BADGE = (FONT_FAMILY, 9, "bold")
+PROFILE_PAGE_SIZE = 4
 
 
 class HomePage(ScrollArea):
@@ -38,15 +47,24 @@ class Dashboard(PaintSurface):
         self.view = viewport
         self.model = None
         self.slot = "claude"
-        self.expanded = True
+        self.expanded = False
+        self._profiles_open = False
+        self._profile_page = 0
         self.tools = False
         self._pressed_view = None
+        self._shown_actions = {}
+        self._keyboard = False
+        self._content_width = 0.
+        self._sections = {}
         self._reveal = ""
+        self._reveal_job = None
         self.hits = {}
         self.hover = self.pressed = self.focus_key = ""
         self._animation = None
         self._animate = system_animations_enabled()
         self._knob = 0.
+        self._switch_position = self._tab_item = self._tab_target = None
+        self._slide_job = self._slide_from = None
         self.bind("<Motion>", self._motion)
         self.bind("<Leave>", self._leave)
         self.bind("<ButtonPress-1>", self._press)
@@ -59,12 +77,15 @@ class Dashboard(PaintSurface):
         self.bind("<Shift-Tab>", self._key)
 
     def apply_theme(self, palette):
+        self._stop_slide()
+        self._stop_switch()
         super().apply_theme(palette)
         self.configure(bg=palette["bg"])
 
     def set_animation_enabled(self, enabled):
         self._animate = bool(enabled)
         if not enabled:
+            self._stop_slide()
             self._stop_switch()
 
     def _stop_switch(self):
@@ -77,10 +98,10 @@ class Dashboard(PaintSurface):
 
     def _move_knob(self, start, origin):
         self._animation = None
-        elapsed = min(1., (time.monotonic() - start) / .16)
+        elapsed = min(1., (time.monotonic() - start) / .19)
         target = float(not self.model.paused and bool(self.model.automatic))
-        self._knob = target + (origin - target) * (1 - elapsed) ** 3
-        self._schedule_paint()
+        self._knob = origin + (target - origin)*ease(elapsed)
+        self._switch_frame()
         if elapsed < 1 and self.winfo_ismapped():
             self._animation = self.after(16, self._move_knob, start, origin)
 
@@ -89,6 +110,11 @@ class Dashboard(PaintSurface):
             return
         old = self.model
         self.model = model
+        if len(model.profiles) < 2:
+            self._profiles_open = False
+        if not self._profiles_open or (old and old.profiles and old.profiles[0].name != model.profiles[0].name):
+            self._profile_page = 0
+        self._profile_page = min(self._profile_page, max(0, (len(model.profiles)-2)//PROFILE_PAGE_SIZE))
         if not old or model.paused != old.paused or bool(model.automatic) != bool(old.automatic):
             origin = self._knob
             self._stop_switch()
@@ -96,12 +122,23 @@ class Dashboard(PaintSurface):
                 self._move_knob(time.monotonic(), origin)
         self._schedule_paint()
 
+    def _stop_reveal(self):
+        if self._reveal_job is not None:
+            self.after_cancel(self._reveal_job)
+            self._reveal_job = None
+        self._reveal = ""
+
     def _unmap(self, _):
+        self._stop_reveal()
+        self._stop_slide()
         self._stop_switch()
         self.pressed = self.hover = self.focus_key = ""
+        self._pressed_view = None
         self.configure(cursor="")
 
     def destroy(self):
+        self._stop_reveal()
+        self._stop_slide()
         self._stop_switch()
         self.command = self.view = None
         super().destroy()
@@ -110,62 +147,108 @@ class Dashboard(PaintSurface):
         x, y = event.x / self.scale, event.y / self.scale
         return next((k for k, (a, b, c, d) in self.hits.items() if a <= x < c and b <= y < d), "")
 
-    def _motion(self, event):
-        key = self._hit(event)
-        if key != self.hover:
-            self.hover = key
-            self.configure(cursor="hand2" if key else "")
+    def _state(self, key):
+        return 2 if key == self.pressed else int(key == self.hover)
+
+    def _highlight(self, key):
+        if not key or key not in self.hits:
+            return
+        state = self._state(key)
+        if not self.restyle(key, state):
             self._schedule_paint()
+        if key == "pause" and self._switch_position:
+            cx, cy, _ = self._switch_position
+            self._switch_position = (cx, cy, bool(state))
+            self._switch_frame()
+            self.itemconfigure("switch-label", text=self._switch_labels[bool(state)])
+        elif key in ("attention", "details"):
+            rest = "warn" if key == "attention" else "muted"
+            self.itemconfigure("hint-"+key, fill=self._palette["text" if state else rest])
+
+    def _hover_over(self, key):
+        if key != self.hover:
+            previous, self.hover = self.hover, key
+            self.configure(cursor="hand2" if key else "")
+            self._highlight(previous)
+            self._highlight(key)
+
+    def _motion(self, event):
+        self._hover_over(self._hit(event))
 
     def _leave(self, _):
-        self.hover = ""
-        self.configure(cursor="")
-        self._schedule_paint()
+        self._hover_over("")
 
     def _action_identity(self, key):
         if not self.model:
             return None
         row = self.model.line(self.slot)
+        if key.startswith("pick/") or key in ("details", "attention", "pick-other"):
+            return key
+        if key in ("subscriptions", "profiles-back", "profiles-next"):
+            return key, self._profiles_open, self._profile_page, self.model.profiles
         if key in ("pause", "configure"):
-            return (key, self.model.paused, self.model.automatic, self.model.connected)
+            return (key, self.model.paused, self.model.automatic, self.model.connected,
+                    self.slot if key == "configure" else None)
         if key in ("quick", "connect"):
             return (key, self.model.quick)
         return (key, self.slot, row.group, row.node, row.controls)
 
     def _press(self, event):
         self.pressed = self._hit(event)
-        self._pressed_view = self._action_identity(self.pressed)
+        self._pressed_view = self._shown_actions.get(self.pressed)
         if self.pressed:
             self.focus_set()
+            self._keyboard = False
             self.focus_key = ""
-        self._schedule_paint()
+            self.delete("key-ring")
+            self._highlight(self.pressed)
 
     def _release(self, event):
         initial, self.pressed = self.pressed, ""
+        self._highlight(initial)
         if (initial and initial == self._hit(event)
                 and self._pressed_view == self._action_identity(initial)):
+            self.focus_key = initial
             self.activate(initial)
         self._pressed_view = None
-        self._schedule_paint()
 
     def _focus(self, _):
         if not self.pressed and not self.focus_key:
             self._move_focus("pick/" + self.slot)
 
     def _blur(self, _):
+        previous = self.pressed
         self.focus_key = self.pressed = ""
-        self._schedule_paint()
+        self._pressed_view = None
+        self._highlight(previous)
+        self.delete("key-ring")
+
+    def _show_range(self, top, bottom):
+        if self.view is None:
+            return
+        position = self.view.canvasy(0) / self.scale
+        height = self.view.winfo_height() / self.scale
+        if height < 2 or (top >= position and bottom <= position+height):
+            return
+        # A tall panel must reveal its first interactive row, not the footer.
+        y = top-9 if top < position or bottom-top+18 > height else bottom-height+9
+        extent = max(1, int(self.cget("height")))
+        self.view.yview_moveto(max(0., min(1., y*self.scale/extent)))
 
     def _move_focus(self, key):
         self.focus_key = key
-        if self.view is not None and key in self.hits:
+        self._keyboard = True
+        if key in self.hits:
             _, top, _, bottom = self.hits[key]
-            offset = self.view.canvasy(0) / self.scale
-            height = self.view.winfo_height() / self.scale
-            if top < offset or bottom > offset + height:
-                y = (top - 10) if top < offset else (bottom - height + 10)
-                self.view.yview_moveto(max(0., y * self.scale / max(1, self.winfo_height())))
-        self._schedule_paint()
+            self._show_range(top, bottom)
+        self._draw_focus()
+
+    def _draw_focus(self):
+        self.delete("key-ring")
+        if self._keyboard and self.focus_key in self.hits:
+            a, b, c, d = self.hits[self.focus_key]
+            self._box(max(1, a-1), b-1, min(self._content_width-1, c+1), d+1, 11, "",
+                      self._palette["active_border"], tags="key-ring")
 
     def _key(self, event):
         key = event.keysym
@@ -186,10 +269,20 @@ class Dashboard(PaintSurface):
                 return
             self._move_focus(keys[nxt % len(keys)])
         elif key == "Escape":
-            self.expanded = self.tools = False
-            self._move_focus("pick/" + self.slot)
+            self._stop_reveal()
+            if self._profiles_open:
+                self._profiles_open = False
+                self._profile_page = 0
+                self._move_focus("subscriptions")
+            else:
+                self.expanded = self.tools = False
+                self._move_focus("pick/" + self.slot)
+            self._schedule_paint()
         elif self.focus_key in self.hits:
-            self.activate(self.focus_key)
+            key = self.focus_key
+            self._move_focus(key)
+            if self._shown_actions.get(key) == self._action_identity(key):
+                self.activate(key)
         return "break"
 
     def activate(self, key):
@@ -204,28 +297,50 @@ class Dashboard(PaintSurface):
             issues = [r.slot for r in self.model.issues]
             if issues:
                 self.slot = issues[(issues.index(self.slot) + 1) % len(issues)] if self.slot in issues else issues[0]
+        elif key == "subscriptions":
+            if len(self.model.profiles) < 2:
+                return
+            self._profiles_open = not self._profiles_open
+            self._profile_page = 0
+            self._reveal = key if self._profiles_open else ""
+            if self._profiles_open and self.command:
+                self.command(key, self.slot)
+        elif key in ("profiles-back", "profiles-next"):
+            if self._profiles_open:
+                last = (len(self.model.profiles)-2)//PROFILE_PAGE_SIZE
+                self._profile_page = max(0, min(last, self._profile_page + (1 if key == "profiles-next" else -1)))
+                self._reveal = "subscriptions"
         elif key == "details":
             self.expanded = not self.expanded
             self._reveal = "details" if self.expanded else ""
         elif key in ("controls", "configure"):
-            if self.model.line(self.slot).controls:
+            controls = self.model.line(self.slot).controls
+            if key == "configure" and not (controls and controls.automatic):
+                if self.command:
+                    self.command("group-settings", self.slot)
+            elif controls:
                 self.tools = key == "configure" or not self.tools
                 self._reveal = "controls" if self.tools else ""
-            elif key == "configure" and self.command:
-                self.command("group-settings", self.slot)
         elif key == "pick-other":
             self.slot = "other"
         elif self.command:
             self.command(key, self.slot)
         if previous != self.slot:
+            self._stop_reveal()
             self.tools = False
+            self._stop_slide()
+            if self._animate and self.winfo_ismapped() and self._tab_item:
+                coords = self.coords(self._tab_item)
+                if coords:
+                    self._slide_from = time.monotonic(), coords[0]
         self._schedule_paint()
 
-    def _box(self, a, b, c, d, r, bg, border=""):
+    def _box(self, a, b, c, d, r, bg, border="", *, tags=()):
         s = self.scale
-        draw_rounded_rect(self, a*s, b*s, c*s, d*s, r*s, fill=bg, outline=border, width=1)
+        draw_rounded_rect(self, a*s, b*s, c*s, d*s, r*s, fill=bg, outline=border, width=1,
+                          tags=tags, stretch=True)
 
-    def _text(self, x, y, text, width, size=10, color="text", bold=False, anchor="w", tail=False):
+    def _text(self, x, y, text, width, size=10, color="text", bold=False, anchor="w", tail=False, *, tags=()):
         font = (FONT_FAMILY, size, "bold" if bold else "normal")
         # Controller-provided names may contain line separators.
         text = " ".join(str(text).split())
@@ -237,56 +352,80 @@ class Dashboard(PaintSurface):
         ink = self._palette.get(color, color)
         s = self.scale
         return self.label(round(x*s), round(y*s), text, max(0, round(width*s)-3),
-                          font, ink, anchor=anchor, tail=tail) / s
+                          font, ink, anchor=anchor, tail=tail, tags=tags) / s
 
     def _dot(self, x, y, r, color):
         s = self.scale
-        self.create_oval((x-r)*s, (y-r)*s, (x+r)*s, (y+r)*s, fill=color, outline="")
+        draw_dot(self, x*s, y*s, r*s, color)
 
     def _icon(self, name, x, y, edge, color):
         stroke_icon(self, name, x*self.scale, y*self.scale, edge*self.scale, color)
 
     def _rule(self, x, y, end, color=None):
-        self.create_line(x*self.scale, y*self.scale, end*self.scale, y*self.scale,
+        self.create_line(round(x*self.scale), round(y*self.scale), round(end*self.scale), round(y*self.scale),
                          fill=color or self._palette["border"])
 
     def _hot(self, key, a, b, c, d):
         self.hits[key] = (a, b, c, d)
         return key in (self.hover, self.pressed)
 
+    def _face(self, key, x, y, right, bottom, radius, normal, hover, outline=""):
+        self._hot(key, x, y, right, bottom)
+        s = self.scale
+        self.face(key, (x*s, y*s, right*s, bottom*s), radius*s,
+                  (normal, hover, mix_color(hover, self._palette["text"], .08)),
+                  outlines=(outline,), state=self._state(key))
+
     def _button(self, key, x, y, width, label, *, dark=False):
         p = self._palette
-        hot = self._hot(key, x, y-17, x+width, y+17)
-        bg = p["text"] if dark else p["card_hover" if hot else "card_alt"]
-        if dark and hot:
-            bg = mix_color(bg, p["card"], .13)
-        self._box(x, y-17, x+width, y+17, 10, bg)
-        self._text(x+width/2, y, label, width-8, 9, "card" if dark else "text", True, "center")
+        self._face(key, x, y-17, x+width, y+17, 12, p["primary" if dark else "card_alt"],
+                   p["primary_hover" if dark else "card_hover"])
+        self._text(x+width/2, y, label, width-8, 9, "primary_fg" if dark else "text", True, "center")
+
+    def _switch_frame(self):
+        if self._switch_position is None:
+            return
+        cx, cy, hot = self._switch_position
+        p, s = self._palette, self.scale
+        color = mix_color(p["switch_off"], p["switch_on"], self._knob)
+        if hot:
+            color = mix_color(color, p["text"], .075)
+        track, thumb, mark = self._switch_parts
+        w, h = round(70*s), round(38*s)
+        track = self.stamp(cx*s-w/2, cy*s-h/2, art.round_rect, w, h, h//2, color, "", 0, item=track)
+        x = (cx - 16 + 32*self._knob)*s
+        thumb = draw_dot(self, x, cy*s, 16*s, p["switch_thumb"], item=thumb)
+        ink = "#166957" if self._knob >= .5 else "#5b6782"
+        mark = stroke_icon(self, "power", x-8*s, (cy-8)*s, 16*s, ink, item=mark)
+        self._switch_parts = (track, thumb, mark)
 
     def _power(self, w, compact):
         p, d = self._palette, self.model
-        cx = w - (69 if compact else 92)
+        cx = w - (71 if compact else 97)
+        self._switch_position = None
+        self._switch_parts = (None, None, None)
         if not d.connected:
-            self._button("connect", cx-49, 70, 98, d.quick, dark=True)
+            self._button("connect", cx-49, 78, 98, d.quick, dark=True)
             return
         configure = not d.automatic and not d.paused
-        hot = self._hot("configure" if configure else "pause", cx-57, 19, cx+57, 140)
-        self._box(cx-64, 13, cx+64, 148, 18, p["card_hover" if hot else "card_alt"])
-        y = 68
-        ink = mix_color(p["switch_off"], p["switch_on"], self._knob)
-        if hot:
-            ink = mix_color(ink, p["text"], .13)
-        self._box(cx-42, y-23, cx+42, y+23, 23, ink)
-        x = cx - 19 + self._knob * 38
-        self._dot(x, y, 19.25, "#ffffff")
-        self._icon("power", x-10, y-10, 20, ink)
-        self._text(cx, 110, "自动切换", 116, 10, "text", True, "center")
-        state = ("本次已暂停" if d.temporary else "已暂停") if d.paused else f"{d.automatic} 组已授权"
+        half = 54 if compact else 69
+        key = "configure" if configure else "pause"
+        hot = bool(self._state(key))
+        self._face(key, cx-half, 20, cx+half, 146, 23, p["glass"], p["card"], p["rim"])
+        self._text(cx, 45, "自动切换总开关", 2*half-8, 9 if compact else 10, "text", True, "center")
         if configure:
-            state = "设置本组 ›" if hot else "未授权 · 设置"
-        elif hot:
-            state = "恢复各组" if d.paused else "暂停各组"
-        self._text(cx, 132, state, 118, 9, "muted", anchor="center")
+            # No enabled group: show a setup action, never a fake toggle.
+            controls = d.line(self.slot).controls
+            action = "设置本组" if controls and controls.automatic else "设置分流"
+            self._text(cx, 77, "各组均未开启", 2*half-8, 9, "muted", anchor="center")
+            self._box(cx-41, 99, cx+41, 131, 10, p["primary_container"])
+            self._text(cx, 115, action, 78, 9, "on_primary_container", True, "center")
+            return
+        self._switch_position = (cx, 83, hot)
+        self._switch_frame()
+        state = ("本次已暂停" if d.temporary else "已暂停") if d.paused else f"已允许 {d.automatic} 组"
+        self._switch_labels = (state, "恢复各组" if d.paused else "暂停各组")
+        self._text(cx, 122, self._switch_labels[hot], 2*half-8, 9, "muted", anchor="center", tags="switch-label")
 
     def _chips(self, x, y, end, row):
         p = self._palette
@@ -295,156 +434,341 @@ class Dashboard(PaintSurface):
             options.append((row.node, "text", True))
         if row.metric:
             options.append((row.metric, row.tone, False))
-        if end-x >= 322 or not options:
+        if end-x >= 332 or not options:
             options.append((row.rule, "muted", False))
-        rooms = end-x
+        widths = []
+        for title, tone, _ in options:
+            mark = 13 if tone not in ("muted", "text") else 0
+            widths.append(max(52, self.measure(title, (FONT_FAMILY, 9, "bold")) / self.scale+26+mark))
         for idx, (title, tone, tail) in enumerate(options):
-            left = len(options) - idx - 1
-            limit = rooms - 106*left
-            if limit < 58:
+            limit = end-x-sum(min(111, v)+8 for v in widths[idx+1:])
+            if limit < 54:
                 continue
             has_dot = tone not in ("muted", "text")
             mark = 13 if has_dot else 0
-            length = self.measure(title, (FONT_FAMILY, 9, "bold")) / self.scale
-            width = min(limit, max(64, length + 26 + mark))
-            self._box(x, y-15, x+width, y+15, 9, p["card"], p["border"])
+            width = min(limit, widths[idx])
+            self._box(x, y-15, x+width, y+15, 15, p["glass"], p["border"])
             if has_dot:
-                self._dot(x+13, y, 3.3, p[tone])
-            self._text(x+(width+mark)/2, y, title, width-16-mark, 9, tone, True, "center", tail)
+                self._dot(x+13, y, 3.5, p[tone])
+            self._text(x+(width+mark)/2, y, title, width-14-mark, 9, tone, True, "center", tail)
             x += width+8
-            rooms = end-x
+
+    def _stop_slide(self):
+        if self._slide_job is not None:
+            self.after_cancel(self._slide_job)
+            self._slide_job = None
+        self._slide_from = None
+
+    def _step_slide(self):
+        self._slide_job = None
+        if not self._tab_item or not self._slide_from:
+            return
+        left, top = self._tab_target
+        start, origin = self._slide_from
+        t = (time.monotonic()-start)/.195
+        if t >= 1 or not self.winfo_ismapped() or not self._animate:
+            self._slide_from = None
+            x = left
+        else:
+            x = origin+(left-origin)*ease(t)
+            self._slide_job = self.after(15, self._step_slide)
+        self.coords(self._tab_item, round(x), top)
+
+    def _service_strip(self, w, pad, top, cols):
+        p, d, s = self._palette, self.model, self.scale
+        space = (w-2*pad+6)/cols
+        width = space-6
+        tabs = []
+        for idx, item in enumerate(d.lines):
+            x, y = pad+idx % cols*space, top+46*(idx // cols)
+            key = "pick/" + item.slot
+            if item.slot == self.slot:
+                self._hot(key, x, y-19, x+width, y+19)
+            else:
+                self._face(key, x, y-19, x+width, y+19, 13, p["card"], p["card_hover"])
+            tabs.append((item, x, y))
+        current_x, current_y = next((x, y) for item, x, y in tabs if item.slot == self.slot)
+        target = round(current_x*s), round((current_y-19)*s)
+        if self._tab_target and self._tab_target[1] != target[1]:
+            self._stop_slide()
+        self._tab_target = target
+        self._tab_item = self.stamp(*target, art.round_rect, max(1, round(width*s)), round(38*s),
+                                    round(13*s), p["primary_container"], "", 0)
+        if self._slide_from:
+            if self._slide_job is not None:
+                self.after_cancel(self._slide_job)
+            self._step_slide()
+        for item, x, y in tabs:
+            current = item.slot == self.slot
+            font_width = self.measure(item.name, (FONT_FAMILY, 9, "bold")) / s
+            icon = width >= font_width+45
+            room = font_width + (24 if icon else 0) + 14
+            offset = max(4, (width-room)/2)
+            if icon:
+                self._icon(item.slot, x+offset, y-9, 18, service_icon_ink(item.slot, p))
+            xtext = x+offset+(23 if icon else 0)
+            self._text(xtext, y, item.name, x+width-xtext-14, 9,
+                       "on_primary_container" if current else "text", current)
+            self._dot(x+min(width-8, xtext-x+font_width+10), y, 3.2,
+                      p["border_strong" if item.tone == "muted" else item.tone])
 
     def _hero(self, w, pad, row):
-        p, d = self._palette, self.model
-        small = w < 555
-        cols = 3 if w < 620 else 6
-        tiny = w < 396
+        p, d, s = self._palette, self.model, self.scale
+        small, tiny = w < 555, w < 396
+        cols = 3 if w < 636 else 6
         extra = 36 if tiny and d.connected else 0
-        bottom = 222 + (46 if cols == 3 else 0) + extra
-        self._box(1, 1, w-1, bottom, 18, p["card"], p["border"])
+        bottom = 221 + (46 if cols == 3 else 0) + extra
+        self._box(1, 3, w-1, bottom+2, 22, p["shade"])
+        self._box(1, 1, w-1, bottom, 22, p["card"])
+        # The glow stays anchored behind the switch throughout a drag.
+        # Only reflow breakpoints change the illustration, never every pixel.
+        band = next(size for limit, size in ((396, 222), (490, 294), (555, 356), (636, 404),
+                                            (720, 474), (850, 538), (1050, 700), (1400, 804),
+                                            (float("inf"), 996)) if w < limit)
+        art_width = max(1, round(min(band, w-2-22)*s))
+        self.stamp(round((w-1)*s)-art_width, s, art.header, art_width, round((162+extra)*s),
+                   round(22*s), p["name"] == "dark")
         link = p["success" if d.connected else ("danger" if row.tone == "danger" else "muted")]
-        pill = 112 if d.connected else 78
-        self._box(pad, 19, pad+pill, 45, 13, mix_color(p["card"], link, .115))
-        self._dot(pad+15, 32, 3.5, link)
-        self._text(pad+26, 32, d.connection, pill-30, 9, link, True)
-        end = w - (139 if small else 173)
+        pill = 112 if d.connected else max(78, min(135, self.measure(d.connection, FONT_BADGE)/s+37))
+        self._box(pad, 20, pad+pill, 46, 13, mix_color(p["card"], link, .11))
+        self._dot(pad+15, 33, 3.5, link)
+        self._text(pad+26, 33, d.connection, pill-30, 9, link, True)
+        end = w - (136 if small else 181)
         count = len(d.issues)
-        left = pad+pill+13
-        if d.connected and end-left >= 272:
-            self._text(left, 32, "监控已运行 " + d.uptime, 173, 9, "muted")
-            left += 178
+        left = pad+pill+14
+        if d.connected and end-left >= 267:
+            self._text(left, 33, "程序已运行 " + d.uptime, 161, 9, "muted")
+            left += 166
         if d.connected:
             if count and end-left >= 95:
-                hot = self._hot("attention", left, 16, left+95, 48)
-                self._text(left+2, 32, f"{count} 路待查看  ›", 90, 9, "text" if hot else "warn", True)
-            elif not count and end-left >= 80:
-                self._text(left, 32, f"{d.ready} / 6 路就绪", end-left, 9, "muted")
+                hot = self._hot("attention", left, 17, left+95, 49)
+                self._text(left+2, 33, f"{count} 路需查看  ›", 90, 9, "text" if hot else "warn", True,
+                           tags="hint-attention")
+            elif not count and end-left >= 82:
+                self._text(left, 33, f"{d.ready} / 6 路通过", end-left, 9, "muted")
         elif end-left > 110:
-            self._text(left, 32, "FlClash 节点监控", end-left, 9, "muted")
+            self._text(left, 33, "FlClash 节点监控", end-left, 10, "muted")
         self._power(w, small)
-        size = 24 if w >= 720 else (21 if w >= 490 else 17)
-        while self.measure(row.title, (FONT_FAMILY, size, "bold")) / self.scale > end-pad-5 and size > 14:
+        size = 25 if w >= 720 else (21 if w >= 490 else 17)
+        heading = pad
+        accent = accent_for(row.slot, p)
+        if d.connected and w >= 640:
+            self._box(pad, 62, pad+42, 104, 14, mix_color(p["card"], accent, .11))
+            self._icon(row.slot, pad+7, 69, 28, service_icon_ink(row.slot, p))
+            heading += 55
+        while self.measure(row.title, (FONT_FAMILY, size, "bold")) / s > end-heading-4 and size > 14:
             size -= 1
         if tiny and d.connected and len(row.title) > 7:
             self._text(pad, 79, row.name, end-pad, 13, "muted", True)
             self._text(pad, 116, row.status, end-pad, 16, "text", True)
         else:
-            self._text(pad, 96 if tiny and d.connected else 80, row.title, end-pad, size, "text", True)
+            self._text(heading, 96 if tiny and d.connected else 82, row.title, end-heading, size, "text", True)
         if d.connected:
-            self._chips(pad, 128+extra, w-pad if tiny else end, row)
+            self._chips(pad, 133+extra, w-pad if tiny else end, row)
         else:
-            self._text(pad, 126, "核对核心与策略组", end-pad, 10, "muted")
-        self._rule(pad, 161+extra, w-pad)
-        space = (w-2*pad+6)/cols
-        for idx, item in enumerate(d.lines):
-            x, y = pad+idx % cols*space, 192+extra+46*(idx // cols)
-            width = space-6
-            current = item.slot == self.slot
-            key = "pick/" + item.slot
-            hot = self._hot(key, x, y-19, x+width, y+19)
-            if current or hot:
-                self._box(x, y-19, x+width, y+19, 10, p["active_card" if current else "card_hover"],
-                          p["active_border"] if current else "")
-            font_width = self.measure(item.name, (FONT_FAMILY, 9, "bold")) / self.scale
-            offset = max(6, (width-font_width-37)/2)
-            show_icon = width >= 95
-            if show_icon:
-                self._icon(item.slot, x+offset, y-8, 16, p["text" if current else "muted"])
-            xtext = x+offset+(22 if show_icon else 0)
-            self._text(xtext, y, item.name, x+width-xtext-17, 9, "text", current)
-            self._dot(x+min(width-10, xtext-x+font_width+10), y, 3.3,
-                      p["border_strong" if item.tone == "muted" else item.tone])
+            self._text(pad, 126, "检查 FlClash 连接", end-pad, 10, "muted")
+        self._service_strip(w, pad, 189+extra, cols)
+        return bottom
+
+    def _value(self, x, y, value, room, tone="text", size=16):
+        # Dates and numbers shrink before elision, including at fractional DPI.
+        while self.measure(value, (FONT_FAMILY, size, "bold")) / self.scale > room-5 and size > 10:
+            size -= 1
+        self._text(x, y, value, room, size, tone, True)
+
+    def _subscription_card(self, width, y):
+        p, d, s = self._palette, self.model, self.scale
+        pad = 20 if width >= 420 else 14
+        edge = width-pad
+        accent = accent_for("google", p)
+        current = d.profiles[0] if d.profiles else None
+        multiple = len(d.profiles) > 1
+        self._box(1, y+2, width-1, y+116, 19, p["shade"])
+        if multiple:
+            self._face("subscriptions", 1, y, width-1, y+114, 19, p["card"], p["card_hover"])
+            count = f"已载入 {len(d.profiles)} 份" if d.truncated else f"全部 {len(d.profiles)} 份"
+            text = "收起" if self._profiles_open else count
+            self._text(edge-20, y+24, text, 92, 9, "primary", True, "e")
+            self._icon("up" if self._profiles_open else "down", edge-15, y+16, 16, p["primary"])
+        else:
+            self._box(1, y, width-1, y+114, 19, p["card"])
+        self._icon("calendar", pad, y+15, 18, accent)
+        label = "本地配置" if current and current.local else "代理订阅"
+        missing = not current and d.expiry[0] == d.usage[0] == "未提供"
+        if current:
+            label += " · " + current.name
+        elif d.connected and missing:
+            label += " · 暂未读取，自动重试"
+        self._text(pad+25, y+24, label, edge-pad-25-(98 if multiple else 0), 10, "text", True, tail=True)
+
+        split = width*.49
+        room = split-pad-9
+        left, right = d.expiry, d.usage
+        if not d.connected:
+            left, right = ("—", "连接后读取到期日", "muted"), ("—", "连接后读取用量", "muted")
+        elif missing:
+            left, right = ("—", "到期时间", "muted"), ("—", "已用流量", "muted")
+        else:
+            if left[0] == "未提供":
+                left = ("不适用" if current and current.local else "未提供", "到期时间", "muted")
+            else:
+                remaining, deadline, tone = left
+                date, _, hour = deadline.partition(" ")
+                span = "剩 " + remaining if remaining.endswith("天") and remaining[0].isdigit() else remaining
+                info = f"{hour} 到期 · {span}"
+                if self.measure(info, (FONT_FAMILY, 9)) / s > room-4:
+                    info = f"{hour} · {span}"
+                left = (date, info, tone)
+            if right[0] == "未提供":
+                right = ("不适用" if current and current.local else "未提供", "已用流量", "muted")
+        self._value(pad, y+59, left[0], room, left[2])
+        self._text(pad, y+89, left[1], room, 9, "muted")
+
+        self.create_line(round(split*s), round((y+47)*s), round(split*s), round((y+95)*s), fill=p["border"])
+        x = split + pad
+        room = edge-x
+        value, detail, tone = right
+        if d.connected and value not in ("—", "不适用", "未提供"):
+            detail = "已用 · " + detail
+        ring = d.connected and d.fraction is not None and room >= 212
+        if d.connected and d.fraction is not None:
+            percent = f"{d.fraction*100:.1f}".removesuffix(".0")+"%"
+            if 0 < d.fraction < .01:
+                percent = "不足 1%"
+            elif d.fraction < 1 and percent == "100%":
+                percent = ">99.9%"
+            color = p[tone] if tone in ("warn", "danger") else accent
+            if ring:
+                cx = edge-29
+                self.stamp((cx-29)*s, (y+42)*s, art.usage_ring, round(58*s),
+                           round(d.fraction*1000), p["card_alt"], color)
+                self._text(cx, y+71, percent, 51, 8 if len(percent) > 4 else 9, tone, True, "center")
+                room -= 68
+            else:
+                if self.measure(detail+" · "+percent, (FONT_FAMILY, 9)) / s < room-4:
+                    detail += " · " + percent
+                self._box(x, y+98, edge, y+102, 2, p["border"])
+                if d.fraction:
+                    self._box(x, y+98, x+max(2, room*d.fraction), y+102, 2, color)
+        self._value(x, y+59, value, room, tone)
+        self._text(x, y+(84 if d.fraction is not None and not ring else 89), detail, room, 9, "muted")
+
+    def _other_card(self, x, y, edge, compact):
+        p, other = self._palette, self.model.line("other")
+        pad = 20 if edge-x >= 230 else 14
+        left, right = x+pad, edge-pad
+        bottom = y+(64 if compact else 114)
+        self._box(x+1, y+2, edge-1, bottom+2, 19, p["shade"])
+        self._face("pick-other", x+1, y, edge-1, bottom, 19, p["card"], p["card_hover"])
+        color = p[other.tone if other.tone != "muted" else "subtle"]
+        self._dot(left+4, y+(32 if compact else 24), 3.5, color)
+        self._text(left+14, y+(32 if compact else 24), "其他流量", 78, 10, "muted", True)
+        self._text(right, y+(32 if compact else 24), "›", 18, 14, "muted", anchor="e")
+        if compact:
+            self._text(right-21, y+32, other.node or other.status, right-left-112, 11, "text", True, "e", True)
+        else:
+            self._text(left, y+59, other.node or other.status, right-left, 14, "text", True, tail=True)
+            self._text(left, y+89, other.group or "查看线路", right-left, 9, "muted", tail=True)
+        return bottom
+
+    def _profile_rows(self, w, y):
+        # Paging bounds the number of canvas primitives even with many profiles.
+        # There is intentionally no per-row action that could switch the profile.
+        p, d = self._palette, self.model
+        pad = 20 if w >= 420 else 14
+        right = w-pad
+        compact = w < 605
+        step = 62 if compact else 46
+        start = self._profile_page * PROFILE_PAGE_SIZE
+        others = d.profiles[1:]
+        page = others[start:start+PROFILE_PAGE_SIZE]
+        pages = (len(others)+PROFILE_PAGE_SIZE-1)//PROFILE_PAGE_SIZE
+        bottom = y + 48 + len(page)*step + (46 if pages > 1 else 0)
+        self._box(1, y+2, w-1, bottom+2, 19, p["shade"])
+        self._box(1, y, w-1, bottom, 19, p["card"])
+        room = w-2*pad
+        deadline_x = pad+room*.35
+        label = "部分代理订阅" if d.truncated else "其他代理订阅"
+        self._text(pad, y+22, label, room-112 if compact else deadline_x-pad-8, 9, "muted", True)
+        if compact:
+            self._text(right, y+22, "到期时间", 112, 9, "muted", True, "e")
+        else:
+            self._text(deadline_x, y+22, "到期时间", 160, 9, "muted", True)
+            self._text(right, y+22, "已用 / 总量", 180, 9, "muted", True, "e")
+        for i, item in enumerate(page):
+            top = y+40+step*i
+            self._rule(pad, top, right)
+            date = item.deadline or "未提供日期"
+            if compact:
+                self._text(pad, top+19, item.name, room-144, 10, "text", True, tail=True)
+                self._text(right, top+19, date, 140, 10, item.tone, anchor="e")
+                self._text(pad, top+43, item.usage if item.usage != "未提供" else "未提供用量",
+                           room-86 if item.deadline else room, 9, item.usage_tone, tail=True)
+                if item.deadline:
+                    self._text(right, top+43, item.remaining, 82, 9, item.tone, anchor="e")
+            else:
+                self._text(pad, top+23, item.name, deadline_x-pad-10, 10, "text", True, tail=True)
+                if item.deadline and item.remaining == "已到期":
+                    date += " · 已到期"
+                self._text(deadline_x, top+23, date, 194, 10, item.tone)
+                self._text(right, top+23, item.usage, right-deadline_x-198, 10, item.usage_tone, anchor="e")
+        if pages > 1:
+            if start:
+                self._button("profiles-back", pad, bottom-27, 74, "上一页")
+            if self._profile_page+1 < pages:
+                self._button("profiles-next", right-74, bottom-27, 74, "下一页")
+            caption = f"{self._profile_page+1} / {pages}" + (" · 部分" if d.truncated else "")
+            self._text(w/2, bottom-27, caption, room-158, 9, "muted", anchor="center")
         return bottom
 
     def _metrics(self, w, y):
-        p, d = self._palette, self.model
-        other = d.line("other")
-        narrow = w < 556
-        gap = 12
-        width = (w-gap*(1 if narrow else 2)) / (2 if narrow else 3)
-        remaining, quota = ("订阅剩余", d.expiry, "calendar"), ("订阅用量", d.usage, "quality")
-        if d.connected and d.mode == "rule":
-            if d.expiry[0] == "未提供":
-                remaining = ("监控范围", (f"{d.monitor_count} 路", "订阅未提供到期时间", "text"), "watch")
-            if d.usage[0] == "未提供":
-                quota = ("规则核对", (f"{d.rule_count} / 6 路", "订阅未提供用量", "text"), "check")
-        elif not d.connected:
-            remaining = ("订阅剩余", ("—", "连接后读取", "muted"), "calendar")
-            quota = ("订阅用量", ("—", "连接后读取", "muted"), "quality")
-        for i, (name, data, icon) in enumerate((remaining, quota,
-                                                ("其他流量", (other.node or other.status,
-                                                 other.group or "查看线路", "text"), "other"))):
-            value, sub, tone = data
-            x, top, inner = i*(width+gap), y, width
-            if i == 2 and narrow:
-                x, top, inner = 0, y+126, w
-            pad = 19 if inner > 231 else 14
-            edge = x+inner-1
-            hot = i == 2 and self._hot("pick-other", x+1, top, edge, top+114)
-            self._box(x+1, top, edge, top+114, 15, p["card_hover" if hot else "card"], p["border"])
-            self._icon(icon, edge-pad-16, top+17, 16, p["muted"])
-            self._text(x+pad, top+25, name, inner-2*pad-23, 10, "muted", True)
-            size = 17 if i < 2 else 13
-            if tone == "muted":
-                size = 14
-            if i < 2:
-                while self.measure(value, (FONT_FAMILY, size, "bold"))/self.scale > inner-2*pad-6 and size > 12:
-                    size -= 1
-            self._text(x+pad, top+57, value, inner-2*pad, size, tone, True, tail=i == 2)
-            if i == 1 and d.fraction is not None:
-                percent = "不足 1%" if 0 < d.fraction < .01 else f"{d.fraction*100:.1f}".removesuffix(".0")+"%"
-                self._text(x+pad, top+83, sub, inner-2*pad-56, 9, "muted")
-                self._text(edge-pad, top+83, percent, 57, 9, tone, True, "e")
-                self._box(x+pad, top+97, edge-pad, top+101, 2, p["border"])
-                if d.fraction:
-                    bar = max(2, (edge-x-2*pad)*d.fraction)
-                    self._box(x+pad, top+97, x+pad+bar, top+101, 2, p[tone])
-            else:
-                self._text(x+pad, top+88, sub, inner-2*pad, 9, "muted", tail=i == 2)
-        return y + (240 if narrow else 114)
+        compact = w < 590
+        width = w if compact else (2*w-13)/3
+        self._subscription_card(width, y)
+        bottom = y+114
+        if not compact:
+            self._other_card(width+13, y, w, False)
+        if self._profiles_open and len(self.model.profiles) > 1:
+            bottom = self._profile_rows(w, bottom+9)
+            self._sections["subscriptions"] = (y, bottom)
+        if compact:
+            bottom = self._other_card(0, bottom+12, w, True)
+        return bottom
 
     def _path(self, w, pad, y, row):
         p = self._palette
         if not self.model.connected or not row.group:
             self._text(pad, y, "尚未取得有效的分流路径", w-2*pad, 10, "muted")
             return
-        items = ("本机", row.group, row.node or "待确认", row.name)
-        if row.group == "DIRECT" or row.node == row.group or w < 397:
-            items = ("本机", row.node or row.group, row.name)
-        span = w-2*pad
-        desired = [self.measure(s, (FONT_FAMILY, 9, "bold"))/self.scale+9 for s in items]
+        items = (("本机", "screen"), (row.group, "routes"), (row.node or "待确认", "terminal"),
+                 (row.name, row.slot))
+        if row.group == "DIRECT" or row.node == row.group or w < 430:
+            items = (items[0], (row.node or row.group, "terminal"), items[-1])
+        show = w >= 640
+        inset = 14 if show else 0
+        icon_space = 23 if show else 0
+        span = w-2*(pad+inset)
+        desired = [self.measure(t, FONT_BADGE)/self.scale+8+icon_space for t, _ in items]
         count = len(items)-1
-        max_label = max(48, (span-count*25-desired[0]-desired[-1])/(count-1))
-        widths = [min(length, max_label) if 0<i<count else length for i,length in enumerate(desired)]
-        gap = min(100, max(19, (span-sum(widths))/count))
-        left = pad
-        for idx, (text, width) in enumerate(zip(items, widths, strict=True)):
+        max_label = max(44, (span-count*23-desired[0]-desired[-1])/(count-1))
+        widths = [min(length, max_label) if 0<i<count else length for i, length in enumerate(desired)]
+        gap = max(18, (span-sum(widths))/count)
+        left = pad+inset
+        if show:
+            self._box(pad, y-20, w-pad, y+20, 13, p["card_alt"])
+        for idx, (pair, width) in enumerate(zip(items, widths, strict=True)):
+            text, glyph = pair
             if idx:
-                self._rule(left, y, left+gap-18, p["border_strong"])
-                self._icon("next", left+gap-18, y-7, 14, p["subtle"])
+                if gap > 29:
+                    self._rule(left+1, y, left+gap-18, p["border_strong"])
+                self._icon("next", left+gap-19, y-7, 14, p["subtle"])
                 left += gap
-            left += self._text(left, y, text, width, 9, "muted" if not idx else "text",
-                               idx == count, tail=True) + 8
+            if show:
+                color = accent_for(row.slot, p) if idx == count else p["muted"]
+                self._icon(glyph, left, y-8.5, 17, color)
+            self._text(left+icon_space, y, text, width-icon_space, 9,
+                       "muted" if not idx else "text", idx == count, tail=True)
+            left += width
 
     def _controls(self, w, pad, y, row):
         p, d, controls = self._palette, self.model, row.controls
@@ -454,28 +778,29 @@ class Dashboard(PaintSurface):
         self._box(pad, y, w-pad, y+(129 if narrow else 92), 12, p["card_alt"])
         start = pad+10
         end = w-pad-10
-        items = [("manual", "手动"), ("monitor", "仅监控")]
+        items = [("manual", "手动"), ("monitor", "仅测速")]
         if controls.automatic:
             items.append(("auto", "自动切换"))
         available = end-start-(0 if narrow else 124)
         cell = min(108, (available+5)/len(items))
         for i, (mode, label) in enumerate(items):
             x = start+i*cell
-            hot = self._hot("mode/"+mode, x, y+10, x+cell-5, y+44)
             selected = controls.mode == mode
-            self._box(x, y+10, x+cell-5, y+44, 9,
-                      p["text"] if selected else p["card_hover"] if hot else p["card"])
-            self._text(x+(cell-5)/2, y+27, label, cell-10, 9, "card" if selected else "text", True, "center")
+            self._face("mode/"+mode, x, y+10, x+cell-5, y+44, 9,
+                       p["primary_container"] if selected else p["card"],
+                       p["primary_container"] if selected else p["card_hover"])
+            self._text(x+(cell-5)/2, y+27, label, cell-10, 9,
+                       "on_primary_container" if selected else "text", True, "center")
         if controls.locked or controls.can_lock:
             self._button("lock", start if narrow else end-99, y+(68 if narrow else 27),
                          99, "解锁节点" if controls.locked else "锁定节点", dark=controls.locked)
         if controls.mode == "auto":
-            note = ("自动切换已暂停，巡检继续。" if d.paused else
-                    "节点已锁定，自动切换暂停。" if controls.locked else "按本组的候选地区和策略切换。")
+            note = ("总开关已关。本组保留设置，继续测速。" if d.paused else
+                    "节点已锁定，解锁后才能自动换点。" if controls.locked else "本组定时测速，按所选地区和策略换点。")
         elif controls.mode == "monitor":
-            note = "本组定时测速，监控器不换节点。"
+            note = "本组只定时测速，监控器不会自动换点。"
         else:
-            note = "已停止本组巡检和自动切换。"
+            note = "本组不定时测速，也不自动换点。"
         self._text(start+2, y+(105 if narrow else 66), note, end-start-2, 9, "muted")
 
     def _detail(self, w, pad, y, row):
@@ -483,27 +808,30 @@ class Dashboard(PaintSurface):
         narrow = w < 608
         actions = [("manage", "选择测速项" if row.slot == "domestic" else "管理线路"),
                    ("observe", "查看趋势")]
-        if row.action == "settings":
-            actions[0] = ("settings", "检查设置")
+        if row.action in ("settings", "group-settings"):
+            actions[0] = (row.action, "检查分流" if row.action == "group-settings" else "检查设置")
         if row.checkable:
             actions.append(("measure", "测速中…" if d.measuring == row.slot else "复测本组"))
         if not d.connected:
-            actions = [("settings", "连接与设置")]
+            actions = [("settings", "连接设置")]
         records = [
-            ("核心模式", {"rule": "规则模式", "global": "全局模式", "direct": "直连模式"}.get(d.mode, "待核对")),
+            ("代理模式", {"rule": "规则分流", "global": "全局代理", "direct": "全部直连"}.get(d.mode, "待核对")),
             ("网络入口", d.system),
             ("本组测速", row.sample),
         ]
         if row.slot in ("claude", "muse"):
-            records.append(("出口核对", d.exit_note or "尚未手动核对"))
+            records.append(("出口 IP", d.exit_note or "可在「一键自查」核对"))
         height = 205 + (48 if narrow else 0)
         opened = self.tools and row.controls
         controls_height = 145 if w < 550 else 108
         if opened:
             height += controls_height
+        horizontal = (w >= 760 and all(self.measure(val, FONT_BADGE)/self.scale <
+                      (w-2*pad)/len(records)-32 for _, val in records))
         if self.expanded:
-            height += 12+len(records)*36
-        self._box(1, y, w-1, y+height, 16, p["card"], p["border"])
+            height += 73 if horizontal else 12+len(records)*36
+        self._box(1, y+2, w-1, y+height+2, 21, p["shade"])
+        self._box(1, y, w-1, y+height, 21, p["card"])
         accent = p[row.tone]
         self._dot(pad+15, y+37, 15, mix_color(p["card"], accent, .115))
         self._icon("check" if row.tone == "success" else "info", pad+6, y+28, 18, accent)
@@ -511,8 +839,9 @@ class Dashboard(PaintSurface):
         self._text(pad+41, y+36, label, w-2*pad-144, 13, "text", True)
         self._button("quick", w-pad-98, y+36, 98, d.quick, dark=True)
         self._text(pad, y+76, row.reason, w-2*pad, 9 if w < 385 else 10, "muted")
-        self._path(w, pad, y+111, row)
-        self._rule(pad, y+137, w-pad)
+        self._path(w, pad, y+116, row)
+        if w < 640:
+            self._rule(pad, y+137, w-pad)
         x = pad
         size = min(105, (w-2*pad-16)/max(1, len(actions))) if narrow else 103
         for key, title in actions:
@@ -520,48 +849,72 @@ class Dashboard(PaintSurface):
             x += size + 8
         y += 171 + (48 if narrow else 0)
         if row.controls:
-            mode = {"manual": "手动", "monitor": "仅监控", "auto": "自动切换"}[row.controls.mode]
+            mode = {"manual": "手动", "monitor": "仅测速", "auto": "自动切换"}[row.controls.mode]
             if row.controls.locked:
                 mode = "节点锁定"
+            elif d.paused and row.controls.mode == "auto":
+                mode = "已暂停"
             self._button("controls", pad if narrow else x, y, 110, mode+" · "+("收起" if opened else "设置"),
                          dark=bool(opened))
         right = w-pad
         hot = self._hot("details", right-110, y-17, right, y+17)
         self._text(right-21, y, "收起详情" if self.expanded else "检查详情", 86, 9,
-                   "text" if hot else "muted", True, "e")
+                   "text" if hot else "muted", True, "e", tags="hint-details")
         self._icon("up" if self.expanded else "down", right-16, y-8, 16, p["muted"])
         if opened:
+            self._sections["controls"] = (y+28, y+controls_height+16)
             self._controls(w, pad, y+31, row)
             y += controls_height
         if self.expanded:
+            self._sections["details"] = (y+26, y+(92 if horizontal else 30+len(records)*36))
             self._rule(pad, y+26, right)
             for i, (name, value) in enumerate(records):
-                line = y+52+i*36
-                self._text(pad, line, name, 93, 10, "muted")
-                self._text(right, line, value, w-2*pad-99, 10, "text", anchor="e")
+                if horizontal:
+                    cell = (right-pad+22)/len(records)
+                    left = pad + i*cell
+                    if i:
+                        self.create_line(round((left-15)*self.scale), round((y+44)*self.scale),
+                                         round((left-15)*self.scale), round((y+85)*self.scale), fill=p["border"])
+                    self._text(left, y+51, name, cell-26, 9, "muted")
+                    self._text(left, y+77, value, cell-26, 9, "text", True)
+                else:
+                    line = y+52+i*36
+                    self._text(pad, line, name, 93, 10, "muted")
+                    self._text(right, line, value, w-2*pad-99, 10, "text", anchor="e")
         return height
 
     def paint(self, width, height):
         if not self.model or width < 32:
             return
-        self.delete("all")
+        # Keep the last frame attached until shared Tk image handles acquire
+        # their new owners. Detaching every image first recreates native pixmaps.
+        prior = self.find_all()
+        self._faces.clear()
         self.hits = {}
-        w = width / self.scale
+        self._sections = {}
+        self._content_width = w = width / self.scale
         pad = 24 if w >= 720 else (18 if w >= 490 else 12)
         row = self.model.line(self.slot)
         top = self._hero(w, pad, row)
         bottom = self._metrics(w, top+13)
         bottom += 13+self._detail(w, pad, bottom+13, row)
-        if self.focus_key in self.hits:
-            a, b, c, d = self.hits[self.focus_key]
-            self._box(max(1, a-1), b-1, min(w-1, c+1), d+1, 11, "", self._palette["active_border"])
+        if prior:
+            self.delete(*prior)
+        if self.focus_key in ("subscriptions", "profiles-next", "profiles-back") and self.focus_key not in self.hits:
+            self.focus_key = next((key for key in ("profiles-next", "profiles-back", "subscriptions")
+                                   if key in self.hits), "pick/" + self.slot)
+        self._shown_actions = {key: self._action_identity(key) for key in self.hits}
+        self._draw_focus()
         extent = round((bottom+3)*self.scale)
         if int(self.cget("height")) != extent:
             self.configure(height=extent)
         if self._reveal and self.view is not None and self.winfo_ismapped():
-            self._reveal = ""
-            self.after_idle(self._reveal_details)
+            if self._reveal_job is None:
+                # Allow the enclosing scroll area to commit its new scrollregion.
+                self._reveal_job = self.after(16, self._reveal_details)
 
     def _reveal_details(self):
-        if self.view is not None and self.winfo_ismapped():
-            self.view.yview_moveto(1.0)
+        self._reveal_job = None
+        target, self._reveal = self._reveal, ""
+        if target in self._sections and self.winfo_ismapped():
+            self._show_range(*self._sections[target])

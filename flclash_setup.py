@@ -142,7 +142,9 @@ def check_current_profile(root, *, restore=False, managed_only=False):
     db_path = root / "database.sqlite"
     with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as db:
         state = open_profile(db, config)
-        baseline, _ = inspect_profile(db, root, state, restore=restore, managed_only=managed_only)
+        baseline, previous = inspect_profile(db, root, state, restore=restore, managed_only=managed_only)
+        if not restore and legacy_route_template(previous):
+            _check_legacy_input((root / "profiles" / f"{state[0]}.yaml").read_bytes())
         if baseline is not None and not restore:
             profile, _, script_id, _ = state
             source = (root / "scripts" / f"{script_id}.js").read_text(encoding="utf-8-sig")
@@ -199,7 +201,7 @@ def _selection_groups(settings):
 
 def require_other_group(settings, live):
     if settings.known_bindings["other"] not in route_group_options(live, "other"):
-        raise SetupError("当前订阅未找到可用的「其他流量」策略组。请刷新节点，在「连接与设置」重新选择已有组或 DIRECT。")
+        raise SetupError("当前订阅未找到可用的「其他流量」策略组。请刷新节点，在「设置 → 分流」重新选择已有组或 DIRECT。")
 
 
 def capture_selections(root, settings, expected_profile, *, controller=Controller):
@@ -233,7 +235,7 @@ def capture_selections(root, settings, expected_profile, *, controller=Controlle
                 and policy["pinned_node"] in ("", pool.current)):
             choices[group] = pool.current
     if not choices:
-        return None, "没有可确认的池内原节点，未改写启动选点。"
+        return None, "当前节点未能确认为候选节点，未改写启动选点。"
     return SelectionSnapshot(expected_profile, stamp, choices,
                              {group: before.get(group) for group in choices}), ""
 
@@ -261,9 +263,9 @@ def selection_feedback(settings, snapshot, live):
     if changed:
         messages.append("原节点未恢复，请核对 · " + "、".join(changed))
     if unknown:
-        messages.append("未记录原节点，当前在池内 · " + "、".join(unknown))
+        messages.append("未记录原节点，当前节点在候选范围内 · " + "、".join(unknown))
     if outside:
-        messages.append("出口仍在池外 · " + "、".join(outside) + "。可在对应组双击候选节点。")
+        messages.append("当前节点不在候选范围内 · " + "、".join(outside) + "。可在对应组双击候选节点。")
     if unavailable:
         messages.append("候选地区或节点待核对 · " + "、".join(unavailable))
     return "\n".join(messages)
@@ -433,8 +435,126 @@ def _discard_backup(path):
             pass  # A leftover backup must not roll back a committed profile.
 
 
+# Only complete, unmodified routing templates may be superseded. The original
+# script ID still belongs to the profile backup and is restored verbatim.
+# These are SHA-256 hashes of LF-normalized script text, not subscription data.
+_OLD_ROUTING_TEMPLATES = frozenset({
+    "ca40e907db35da61d4046fd41a06f8cc77d67c37064e654b46fe7b8aab6fd132",  # original two-port script
+    "8d67f740add6bcaf83b07599621a3d4991896b0a40ed6e911dba320e57640bbe",  # d6f21d8
+    "8117ae8b6338f7f53c22d9322a7343a2af9a610b9f898d6296383dab2024609d",  # add5fe6
+    "f3c5d6ad5f2a0b145e13592aac246ce20c9705a88ce1f2e99f270b89d5ee90c4",  # 72161b6
+    "d442a5097b99874ce6605dd9c26f2f8e41571f964ffdc35b1948072e63619cad",  # 2def61f
+    "fd32be418b01522d766adce311e502dab6c95f12c786a2a8bf0723a33f99fe8c",  # 43071c2
+    "246580c314f6e04f5f1b63db83a8779655a35011e5bc955fea140850d9072065",  # 454e3ed
+    "518bd97d22655e9d510332d738276ca6cd8e644ac97223fa3900bb9b8a422bdd",  # df0dd02
+})
+
+
+def legacy_route_template(source):
+    normalized = source.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n").strip()
+    return bool(normalized) and _digest(normalized) in _OLD_ROUTING_TEMPLATES
+
+
+def _legacy_pair(listeners):
+    """A diagnostic symptom, never a reason to claim an arbitrary listener."""
+    if not isinstance(listeners, list) or len(listeners) != 2:
+        return False
+    for name, proxy, port in ROUTES[:2]:
+        expected = {"name": name, "type": "http", "listen": "127.0.0.1", "port": port, "proxy": proxy}
+        if not any(isinstance(item, dict) and item.get("allow-lan", False) is False
+                   and {k: v for k, v in item.items() if k != "allow-lan"} == expected for item in listeners):
+            return False
+    return True
+
+
+def _check_legacy_input(raw):
+    """Do not claim or modify a subscription's own ports or routing tables."""
+    try:
+        profile = yaml.safe_load(raw)
+    except (yaml.YAMLError, RecursionError) as exc:
+        raise SetupError("无法核对原订阅的监听器，已停止升级旧覆写。") from exc
+    if not isinstance(profile, dict) or not (profile.get("proxies") or profile.get("proxy-providers")):
+        raise SetupError("原订阅中没有可用节点或节点提供器，已停止升级旧覆写。")
+    listeners = profile.get("listeners")
+    sub_rules = profile.get("sub-rules")
+    if listeners is not None and not isinstance(listeners, list):
+        raise SetupError("原订阅的监听器格式不受支持，已停止升级旧覆写。")
+    if sub_rules is not None and (not isinstance(sub_rules, dict)
+                                  or {"codex-routing", "monitor-domestic-routing"}.intersection(sub_rules)):
+        raise SetupError("原订阅存在同名或无法核对的子规则，未覆盖。请先检查订阅。")
+    reserved = {port for _, _, port in ROUTES}
+    names = {name for name, _, _ in ROUTES}
+    try:
+        conflict = any(int(profile.get(k) or 0) in reserved for k in
+                       ("port", "mixed-port", "socks-port", "redir-port", "tproxy-port"))
+        conflict |= any(not isinstance(item, dict) or int(item.get("port") or 0) in reserved
+                        or item.get("name") in names for item in listeners or [])
+    except (TypeError, ValueError, OverflowError):
+        conflict = True
+    if conflict:
+        raise SetupError("原订阅的监听器与 17890–17893 或专用入口同名冲突，未覆盖。请先检查订阅。")
+
+
+def _upgrade_stamp(root, state, previous, managed):
+    if not (legacy_route_template(previous) and managed and managed_copy_unchanged(managed)):
+        return ""
+    wrapper = "const monitorPrevious = (() => {\n" + previous + "\nreturn main;\n})();\n"
+    if wrapper not in managed:
+        return ""
+    source = root / "profiles" / f"{state[0]}.yaml"
+    if source.is_symlink():
+        return ""
+    raw = source.read_bytes()
+    _check_legacy_input(raw)
+    profile_digest = hashlib.sha256(raw).hexdigest()
+    return _digest(json.dumps(state) + profile_digest + _digest(managed))
+
+
+def pending_legacy_upgrade(root, settings):
+    """Bind the old pair to this controller, subscription and intact managed copy."""
+    if not local_controller_port(settings.api):
+        return ""
+    raw = (root / "config.yaml").read_text(encoding="utf-8-sig")
+    api, secret = parse_yaml_controller(raw)
+    if (local_controller_port(api) != local_controller_port(settings.api) or not secret
+            or secret != settings.secret):
+        return ""
+    runtime = yaml.safe_load(raw)
+    if not isinstance(runtime, dict) or not _legacy_pair(runtime.get("listeners")):
+        return ""
+    routes = runtime.get("sub-rules")
+    if routes is not None and (not isinstance(routes, dict) or "codex-routing" in routes):
+        return ""
+    _, config, patch = read_preferences(root)
+    if (patch.get("secret") != secret
+            or local_controller_port("http://" + str(patch.get("external-controller"))) != local_controller_port(api)):
+        return ""
+    with closing(sqlite3.connect((root / "database.sqlite").as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+        state = open_profile(db, config)
+        baseline, previous = inspect_profile(db, root, state, restore=False, managed_only=True)
+        if not baseline or not legacy_route_template(previous):
+            return ""
+        managed = (root / "scripts" / f"{state[2]}.js").read_text(encoding="utf-8-sig")
+        return _upgrade_stamp(root, state, previous, managed)
+
+
+def legacy_upgrade_evidence(settings):
+    """Unknown ownership or unreadable local data must not enable a repair."""
+    if not local_controller_port(settings.api):
+        return ""
+    try:
+        return pending_legacy_upgrade(find_root(), settings)
+    except (OSError, TypeError, KeyError, ValueError, SetupError, sqlite3.Error, yaml.YAMLError, RecursionError):
+        return ""
+
+
 def merged_script(profile, mode, script_id, previous, script, *, selection_hash=""):
     header = MARKER + json.dumps([profile, mode, script_id]) + "\n"
+    # Running an old standalone template first creates two fixed listeners.
+    # The new template rightly rejects these as unowned. Skip only a known
+    # predecessor, preserving all unknown/custom code and all collision guards.
+    if previous and legacy_route_template(previous) and "MONITOR_MUSE_TARGET" in script and "codex-routing" in script:
+        previous = ""
     body = script if not previous else (
         "const monitorAddRoutes = (() => {\n" + script + "\nreturn main;\n})();\n"
         "const monitorPrevious = (() => {\n" + previous + "\nreturn main;\n})();\n"
@@ -633,7 +753,7 @@ def start_flclash(executable):
 
 
 def change_override(root, script, *, restore=False, expected_profile=None, managed_only=False,
-                    selections=None):
+                    selections=None, expected_legacy=""):
     """Update only the current profile. Caller must hold FlClash's lock."""
     prefs, config, patch = read_preferences(root)
     prefs_path = root / "shared_preferences.json"
@@ -698,9 +818,19 @@ def change_override(root, script, *, restore=False, expected_profile=None, manag
             old_managed_text = old_managed_bytes.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
             check_managed_copy(old_managed_text)
 
+        if legacy_route_template(previous) and not expected_legacy:
+            _check_legacy_input((root / "profiles" / f"{profile}.yaml").read_bytes())
+        if expected_legacy and _upgrade_stamp(root, state, previous, old_managed_text) != expected_legacy:
+            raise SetupError("旧版覆写或订阅已变化，未写入。请重新自查。")
+
         history_verified = baseline is None
         if old_managed_text is not None:
-            script, history_verified = inject_legacy_managed_rules(script, old_managed_text)
+            history = old_managed_text
+            if legacy_route_template(previous) and managed_copy_unchanged(history):
+                # A stock predecessor can itself contain an older set of markers.
+                # Only the outer managed template describes the last selected routes.
+                history = history.partition("\nconst monitorPrevious = (() => {\n")[0]
+            script, history_verified = inject_legacy_managed_rules(script, history)
 
         records, old_backup = _sync_selections(db, root, state, old_managed_text, script, selections)
         # Keep the original node names out of the JS. Stage an immutable backup
@@ -809,8 +939,13 @@ def verify_live(root, bindings=None, *, settings=None):
         routes = config.get("sub-rules")
         codex_rules = routes.get("codex-routing") if isinstance(routes, dict) else None
         codex = bindings.get("codex", "Codex 出站")
-        if not isinstance(codex_rules, list) or not codex_rules or codex_rules[-1] != f"MATCH,{codex}":
-            raise SetupError("Codex 专用端口的子规则缺失或兜底组与设置不符。")
+        if not isinstance(codex_rules, list) or not codex_rules:
+            if _legacy_pair(listeners):
+                raise SetupError("仍在使用旧双出站，17891 固定走 Codex，没有国产直连子规则。"
+                                 "请运行「一键自查」；如为自定义脚本，请检查 17890、17891 是否被占用。")
+            raise SetupError("未加载 Codex 的 codex-routing 子规则。请检查当前订阅覆写及 17891 端口冲突。")
+        if codex_rules[-1] != f"MATCH,{codex}":
+            raise SetupError("Codex 子规则的兜底组与当前设置不符，请核对 Codex 国际组绑定。")
         if settings is not None:
             expected = [
                 *(f"DOMAIN-SUFFIX,{domain},DIRECT" for domain in settings.domestic_domains),
@@ -850,6 +985,7 @@ def wait_verify(root, cancel, progress, bindings=None, *, settings=None):
             progress(reason)
             last_reason = reason
         if time.monotonic() >= deadline:
-            raise SetupError(reason + " 可再次核验，或点击「还原当前订阅覆写」。")
+            hint = "" if "一键自查" in reason else " 请先运行「一键自查」核对当前分流。"
+            raise SetupError(reason + hint + " 需要回退时，可点击「恢复原规则」。")
         cancel.wait(1)
     raise InterruptedError

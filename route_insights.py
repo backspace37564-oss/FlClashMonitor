@@ -16,7 +16,11 @@ from ui_kit import (
     PillButton,
     ScrollArea,
     SegmentedControl,
+    SoftCanvas,
+    draw_dot,
     draw_history,
+    service_icon_ink,
+    stroke_icon,
 )
 
 LABELS = dict(zip(ROUTE_ORDER, ("反重力", "Codex", "Claude", "Muse", "国产", "其他"), strict=True))
@@ -96,14 +100,19 @@ class HistoryChart(PaintSurface):
             x, y = self._coords[i]
             self.create_line(x, top, x, bottom, fill=p["subtle"], dash=(3, 3), tags="cursor")
             r = 6*s
-            self.create_oval(x-r, y-r, x+r, y+r, fill="", outline=p["text"], width=1.5*s, tags="cursor")
+            draw_dot(self, x, y, r, "", outline=p["text"], width=1.5*s, tags="cursor")
         if self.series.total:
             source, val = "直连", f"{point.value}/{self.series.total} 可达"
         else:
             source = "评估" if self.full else ("手测" if point.manual else "巡检")
             val = f"{point.value} ms" if point.value is not None else "未响应"
         detail = f"{i+1}/{count}   {clock(point.at)}   {source}   {val}"
-        self.label(right, top-24*s, detail, right-left-73*s, FONT_SM, p["text"], anchor="e", tags="cursor")
+        room = right-left-40*s
+        for shorter in (f"{clock(point.at)}  {source}  {val}", f"{source}  {val}", val):
+            if self.measure(" ".join(detail.split()), FONT_SM) <= room:
+                break
+            detail = shorter
+        self.label(right, top-24*s, detail, room, FONT_SM, p["text"], anchor="e", tags="cursor")
 
     def paint(self, width, height):
         self.delete("all")
@@ -119,6 +128,10 @@ class HistoryChart(PaintSurface):
                 self.create_line(i*stride, 8*s, i*stride, 52*s, fill=p["border"])
             self.label(start, 12*s, key, stride-17*s, FONT_SM, p["muted"])
             value_font = (FONT_FAMILY, 14 if stride >= 122*s else 11, "bold")
+            if self.measure(value, value_font) > stride-16*s:
+                value_font = (FONT_FAMILY, 9, "bold")
+            if self.measure(value, value_font) > stride-16*s:
+                value_font = (FONT_FAMILY, 8, "bold")
             self.label(start, 39*s, value, stride-16*s, value_font, p["text"])
         self.create_line(0, 66*s, width, 66*s, fill=p["border"])
         x1, x2 = 57*s, width-13*s
@@ -144,6 +157,8 @@ class HistoryChart(PaintSurface):
             self.label(x1, height-14*s, clock(series.points[0].at), 70*s, SMALL, p["muted"])
             self.label(x2, height-14*s, clock(series.points[-1].at), 70*s, SMALL, p["muted"], anchor="e")
         footer = "按轮次排列" + ("    × 未响应" if None in series.values else "")
+        if self.measure(footer, SMALL) > x2-x1-150*s and None in series.values:
+            footer = "× 未响应"
         self.label((x1+x2)/2, height-14*s, footer, x2-x1-150*s, SMALL, p["muted"], anchor="center")
         self._cursor()
 
@@ -177,8 +192,8 @@ class ObservationPage(ScrollArea):
         self.head = head
         self.back = PillButton(head, text="返回线路", command=back, variant="tonal", padx=12, pady=5)
         self.back.pack(side="right", padx=(8, 2))
-        label(head, "出口观察", FONT_HERO, bg="bg")
-        label(head, "只读查看各路记录，切换标签不会更换节点。", muted=True, bg="bg", wrap=True, pady=(3, 0))
+        label(head, "测速趋势", FONT_HERO, bg="bg")
+        label(head, "查看已有测速记录。切换标签不会测速或换节点。", muted=True, bg="bg", wrap=True, pady=(3, 0))
         self.tabs = SegmentedControl(self.inner, LABELS.items(), value=self.slot, command=self._choose, bg_key="bg")
         self.tabs.pack(anchor="w", pady=(0, 10))
         self.card = CardFrame(self.inner, padx=14, pady=12)
@@ -190,6 +205,11 @@ class ObservationPage(ScrollArea):
         self.top = top
         self.source_tabs = SegmentedControl(top, [("recent", "本次测速"), ("full", "24 小时评估")],
                                             value=self.source, command=self._source)
+        self._icon_edge = max(16, round(20*self.winfo_fpixels("1i")/96))
+        self.route_mark = SoftCanvas(top, bd=0, highlightthickness=0,
+                                     width=self._icon_edge, height=self._icon_edge)
+        self.route_mark.pack(side="left", padx=(0, 7))
+        self._mark = None
         self.route = label(top, font=FONT_BOLD)
         self.heading = label(body, font=(FONT_FAMILY, 13, "bold"), wrap=True, pady=(8, 4))
         self.context = label(body, muted=True, wrap=True, pady=(0, 8))
@@ -240,11 +260,16 @@ class ObservationPage(ScrollArea):
     def allows_full(self):
         return self.slot != "domestic" and self.slot not in RELIABILITY_ROUTES
 
+    def set_animation_enabled(self, enabled):
+        for control in (self.back, self.tabs, self.source_tabs, self.share):
+            control.set_animation_enabled(enabled)
+
     def apply_theme(self, palette):
         super().apply_theme(palette)
         self._palette = palette
         self.head.configure(bg=palette["bg"])
         self.top.configure(bg=palette["card"])
+        self.route_mark.configure(bg=palette["card"])
         for widget, bg, fg in self._rows:
             widget.configure(bg=palette[bg], fg=palette[fg])
         for widget in (*self._panels, self.back, self.tabs, self.source_tabs, self.chart, self.share):
@@ -280,11 +305,11 @@ class ObservationPage(ScrollArea):
             subtitle += f"   {series.grade} 级 · {series.score} 分"
         title = path[-1] if path else "正在等待节点加载"
         if slot == "domestic":
-            title = "国产模型 · DIRECT"
+            title = "国产模型 · 直连"
         elif stale:
             title = "上次节点  " + title
         else:
-            title = "组内选择  " + title
+            title = "当前节点  " + title
         badges = tuple(str(text) for text in card._badges if "勾选" not in text and "收起" not in text)
         context = "  ·  ".join((" → ".join(path[:-1]) or group, *badges))
         if full:
@@ -292,30 +317,30 @@ class ObservationPage(ScrollArea):
         elif slot == "domestic":
             hint = "每轮记录勾选目标中获得预期响应的数量。勾选范围或超时改变后重新累计。"
         elif series.points:
-            hint = "按最终测速结果统计。典型波动是成功延迟的绝对中位差，至少需 3 轮成功响应。"
+            hint = "按最终测速结果统计。波动越小越稳定。至少需要 3 轮成功测速才能计算。"
         else:
-            hint = "等待下一次成功完成的测速。也可返回「线路与托管」点「仅测速」。"
+            hint = "等待下一轮测速，或到「线路与节点」点「各组测速」。"
         if slot in RELIABILITY_ROUTES:
             hint += " 此路不参与全量评估。"
         if held:
             hint = "分流状态尚未确认。这里仅显示策略组记录。 " + hint
         if series.stale and not full:
-            hint = "记录已过期。 " + hint
+            hint = "记录超过 2 小时，建议重新评估。 " + hint
         count = trail.change_count if trail else 0
         if slot == "domestic":
             changes_head = "直连范围"
-            changes = "请在「线路与托管」的国产卡片中选择测速目标。测试结果不代表账号状态。"
+            changes = "请在「线路与节点」的国产卡片中选择测速目标。测试结果不代表账号状态。"
         else:
             changes_head = f"本次连接 · 观测到 {count} 次路径变化"
             changes = "\n".join(f"{clock(at)}     {old}  →  {new}" for at, old, new in
                                 reversed(trail.changes)) if count else (
-                "从首次读取开始记录。仅在控制器确认组内选择改变时更新。" if trail else "还未读到有效路径。")
+                "从首次读取开始记录。仅在控制器确认当前节点改变时更新。" if trail else "尚未读到当前线路。")
             if count > 5:
                 changes_head += " · 仅列最近 5 次"
             if not full:
                 policy = group_policy(settings, group)
                 if not policy["monitor_enabled"]:
-                    hint = "监控已关闭，仅记录手动测速。 " + hint
+                    hint = "定时测速已关闭，仅记录手动测速。 " + hint
         foot = ("仅统计近 24 小时、最多 20 轮全量评估。最新样本超过 2 小时则标记过期。" if full
                 else "仅保留本次连接中当前路径最近 20 轮的结果，不写入磁盘。切换路径后从头累计。")
         foot += " 组内变化不等于公网 IP 变化。"
@@ -345,6 +370,7 @@ class ObservationPage(ScrollArea):
         else:
             self.source_tabs.pack_forget()
         p = self._palette
+        self._mark = stroke_icon(self.route_mark, slot, 0, 0, self._icon_edge, service_icon_ink(slot, p), item=self._mark)
         self.route.configure(text=subtitle, fg=p["status_inks"].get(ink, p["muted"]))
         self.heading.configure(text=title)
         self.context.configure(text=context)

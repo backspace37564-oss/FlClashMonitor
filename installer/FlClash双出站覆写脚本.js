@@ -20,6 +20,7 @@ const domesticDomains = /* MONITOR_DOMESTIC_START */[
   "hunyuan.tencentcloudapi.com",
   "minimax.chat",
   "minimaxi.com",
+  "api.minimax.cn",
   "stepfun.com",
   "xf-yun.com",
   "siliconflow.cn",

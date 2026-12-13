@@ -10,6 +10,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
+from PIL import Image, ImageColor
+
+import surface_art
 import ui_kit
 from diagnostics import route_rule_findings
 from monitor import (
@@ -22,12 +25,36 @@ from monitor import (
 from observations import RouteWatch
 from overview_state import Signals
 from subscription_summary import (
+    PROFILE_LIMIT,
+    Profile,
     Subscription,
+    Subscriptions,
     format_bytes,
     parse_subscription,
     read_subscription,
+    read_subscriptions,
 )
 from test_regressions import example_data, selector, standard_rules
+
+
+class ProductIconTest(unittest.TestCase):
+    def test_chatgpt_for_codex_and_color_muse_are_the_packaged_marks_at_each_size(self):
+        assets = Path(__file__).parent / "assets" / "brands"
+        with Image.open(assets / "openai.png") as source:
+            mask = source.convert("RGBA").getchannel("A")
+        with Image.open(assets / "muse.png") as source:
+            muse = source.convert("RGBA")
+        for theme, palette in ui_kit.THEMES.items():
+            for size in (14, 16, 18, 20, 28, 40, 56):
+                with self.subTest(theme=theme, size=size):
+                    ink = ui_kit.service_icon_ink("codex", palette)
+                    mark = surface_art.icon("codex", size, ink)
+                    self.assertEqual(mark.mode, "RGBA")
+                    self.assertEqual(mark.getchannel("A").tobytes(),
+                                     mask.resize((size, size), Image.Resampling.LANCZOS).tobytes())
+                    self.assertEqual(mark.convert("RGB").getcolors(), [(size*size, ImageColor.getrgb(palette["text"]))])
+                    self.assertEqual(surface_art.icon("muse", size, ink).tobytes(),
+                                     muse.resize((size, size), Image.Resampling.LANCZOS).tobytes())
 
 
 class SystemMotionTest(unittest.TestCase):
@@ -144,6 +171,98 @@ class SubscriptionTest(unittest.TestCase):
         self.assertEqual(format_bytes(2**30), "1 GiB")
         self.assertEqual(format_bytes(3 * 2**29), "1.5 GiB")
 
+    def modern_profiles(self):
+        with closing(sqlite3.connect(self.db)) as db:
+            db.execute("ALTER TABLE profiles ADD COLUMN label TEXT")
+            db.execute("ALTER TABLE profiles ADD COLUMN type TEXT")
+            db.execute('ALTER TABLE profiles ADD COLUMN "order" INTEGER')
+            db.execute('UPDATE profiles SET label=?,type=?,"order"=3-id', ("备用线路", "url"))
+            db.execute("UPDATE profiles SET subscription_info=? WHERE id=1",
+                       ('{"upload":6,"download":5,"total":500,"expire":2000000000}',))
+            db.executemany('INSERT INTO profiles(id,type,label,"order",subscription_info) VALUES(?,?,?,?,?)', [
+                (3, "url", "无日期", 3, '{"upload":0,"download":0,"total":0,"expire":0}'),
+                (4, "file", "本地文件", 4, '{"upload":2,"download":2,"total":4,"expire":3000000000}')])
+            db.commit()
+
+    def test_multi_profile_reads_keep_duplicate_labels_tied_to_their_dates_after_switch(self):
+        self.modern_profiles()
+        before = self.db.read_bytes()
+        first = read_subscriptions(self.s, self.root)
+        self.assertEqual((first.current.name, first.active), ("1 · 备用线路", Subscription(3, 100, 1900000000)))
+        self.assertEqual([(p.name, p.usage.expires) for p in first.others],
+                         [("2 · 备用线路", 2000000000), ("无日期", None)])
+        self.set_profile(1)
+        second = read_subscriptions(self.s, self.root)
+        self.assertEqual(second.current, first.others[0])
+        self.assertEqual(second.others[0], first.current)
+        self.assertEqual(second.active, Subscription(11, 500, 2000000000))
+        self.assertEqual(self.db.read_bytes(), before)
+        self.assertNotIn("备用线路", repr(first))
+        self.assertNotIn("test-secret", repr(second))
+
+    def test_unavailable_expiry_and_local_file_never_borrow_another_profiles_usage(self):
+        self.modern_profiles()
+        for identity, name, local in ((3, "无日期", False), (4, "本地文件", True)):
+            self.set_profile(identity)
+            result = read_subscriptions(self.s, self.root)
+            self.assertEqual((result.current.name, result.current.local), (name, local))
+            self.assertEqual(result.active, Subscription())
+            self.assertEqual(result.others[0].usage.expires, 1900000000)
+        self.set_profile(404)
+        self.assertEqual(read_subscriptions(self.s, self.root), Subscriptions())
+
+    def test_multiple_profiles_read_only_no_urls_and_no_credentials_in_display_labels(self):
+        self.modern_profiles()
+        malicious = ("https://demo.invalid/?key=abc", "contact@invalid.net", "10.0.1.5", "k"*36, "abc\u202eabc",
+                     "代理\n标签", "令牌=ABC", "  ", "http：／／private")
+        with closing(sqlite3.connect(self.db)) as db:
+            db.executemany('INSERT INTO profiles(id,type,label,"order") VALUES(?,?,?,?)',
+                           [(i, "url", name, i) for i, name in enumerate(malicious, 5)])
+            db.commit()
+        original = sqlite3.connect
+        queries = []
+        def capture(path, **kw):
+            self.assertTrue(path.endswith("?mode=ro"))
+            db = original(path, **kw)
+            db.set_trace_callback(queries.append)
+            return db
+        with patch("subscription_summary.sqlite3.connect", side_effect=capture):
+            result = read_subscriptions(self.s, self.root)
+        self.assertEqual(len(result.others), 2 + len(malicious))
+        for item in result.others[2:]:
+            self.assertRegex(item.name, r"^订阅 \d+$")
+        self.assertTrue(any("query_only" in stmt for stmt in queries))
+        self.assertFalse(any("url" in stmt.lower() or "*" in stmt for stmt in queries))
+
+    def test_profile_lock_switch_mismatch_and_huge_ids_discard_the_entire_list(self):
+        self.modern_profiles()
+        with patch("subscription_summary.read_preferences", side_effect=[
+                ({}, {"currentProfileId": 2}, self.patch), ({}, {"currentProfileId": 1}, self.patch)]):
+            self.assertEqual(read_subscriptions(self.s, self.root), Subscriptions())
+        with closing(sqlite3.connect(self.db)) as db:
+            db.execute("BEGIN EXCLUSIVE")
+            self.assertEqual(read_subscriptions(self.s, self.root), Subscriptions())
+            db.rollback()
+        for settings in (Settings(secret="bad"), Settings(api="http://localhost:7676", secret="test")):
+            self.assertEqual(read_subscriptions(settings, self.root), Subscriptions())
+        for identity in (2**65, False, "2", -2**68):
+            self.set_profile(identity)
+            self.assertEqual(read_subscriptions(self.s, self.root), Subscriptions())
+
+    def test_bounded_list_always_includes_last_active_profile_and_tolerates_bad_sibling(self):
+        with closing(sqlite3.connect(self.db)) as db:
+            db.execute("UPDATE profiles SET subscription_info=? WHERE id=1", ("x"*8300,))
+            db.executemany("INSERT INTO profiles(id,subscription_info) VALUES(?,?)",
+                           [(i, json.dumps({"expire": 1900000000+i})) for i in range(3, PROFILE_LIMIT+9)])
+            db.commit()
+        self.set_profile(PROFILE_LIMIT+5)
+        result = read_subscriptions(self.s, self.root)
+        self.assertTrue(result.truncated)
+        self.assertEqual(result.active.expires, 1900000000+PROFILE_LIMIT+5)
+        self.assertLessEqual(len(result.others), PROFILE_LIMIT)
+        self.assertEqual(result.others[0].usage, Subscription())
+        self.assertEqual(result.others[1].usage.expires, 1900000000)
+
 
 class HomeStateTest(unittest.TestCase):
     def setUp(self):
@@ -159,6 +278,24 @@ class HomeStateTest(unittest.TestCase):
         current = self.data[group]["now"]
         result = GroupCheckResult(group, current, {current: delay}, None, "")
         self.watch.observe(self.s, self.data, "test", {group: result}, manual=manual, now=self.signals.now)
+
+    def test_subscription_projection_never_mixes_dates_quota_or_old_names(self):
+        now = self.signals.now
+        active = Profile(11, "主订阅", Subscription(3, 10, now-1))
+        other = Profile(22, "副订阅", Subscription(8, 12, now+36000))
+        model = replace(self.signals, subscription=Subscriptions(active, (other,)))
+        result = model.snapshot()
+        self.assertEqual(result.expiry[0], "已到期")
+        self.assertEqual(result.fraction, .3)
+        self.assertEqual(result.profiles[0].deadline, result.expiry[1])
+        self.assertEqual(result.profiles[1].remaining, "不足 1 天")
+        self.assertEqual(result.profiles[1].usage, "8 B / 12 B")
+        self.assertNotIn("主订阅", repr(result))
+        self.assertEqual(replace(model, problem="状态待同步").snapshot().profiles, ())
+        changed = replace(model, subscription=Subscriptions(other, (active,))).snapshot()
+        self.assertEqual(changed.profiles, result.profiles[::-1])
+        self.assertEqual(changed.expiry[1], result.profiles[1].deadline)
+        self.assertNotEqual(changed.fraction, result.fraction)
 
     def line(self, **updates):
         return replace(self.signals, **updates).snapshot().line("claude")
@@ -184,16 +321,16 @@ class HomeStateTest(unittest.TestCase):
         cooling = self.line(waits={"claude": 61})
         self.assertEqual((cooling.metric, cooling.checkable), ("1:01", False))
         self.sample()
-        self.assertEqual(self.line(pools={"claude": "outside"}).status, "出口在池外")
+        self.assertEqual(self.line(pools={"claude": "outside"}).status, "不在候选内")
         self.s.route_cooldowns["claude"] = self.signals.now+180
         self.assertEqual(self.line().status, "探测暂停")
 
     def test_manual_test_when_monitor_off_does_not_enable_it(self):
-        self.assertEqual(self.signals.snapshot().line("muse").status, "监控关闭")
+        self.assertEqual(self.signals.snapshot().line("muse").status, "仅手动测速")
         self.sample("muse")
-        self.assertEqual(self.signals.snapshot().line("muse").status, "监控关闭")
+        self.assertEqual(self.signals.snapshot().line("muse").status, "仅手动测速")
         self.sample("muse", manual=True)
-        self.assertIn("监控仍关闭", self.signals.snapshot().line("muse").reason)
+        self.assertIn("定时测速仍关闭", self.signals.snapshot().line("muse").reason)
         self.assertTrue(self.signals.snapshot().line("muse").one_off)
         self.assertEqual(self.signals.snapshot().ready, 1)
 
@@ -210,7 +347,7 @@ class HomeStateTest(unittest.TestCase):
         self.assertEqual((route.node, route.status), ("日本 1", "待应用"))
         self.assertFalse(route.checkable)
         self.data[self.s.route_bindings["other"]]["type"] = "URLTest"
-        self.assertEqual(self.signals.snapshot().line("other").status, "由核心管理")
+        self.assertEqual(self.signals.snapshot().line("other").status, "由 FlClash 选点")
 
     def test_domestic_probe_counts_are_bound_to_exact_selection(self):
         targets = domestic_probe_targets(self.s)
@@ -247,6 +384,23 @@ class HomeStateTest(unittest.TestCase):
         self.assertEqual(d.uptime, "1 分钟")
         self.assertEqual([line.slot for line in d.lines], list(ROUTE_ORDER))
         self.s.group_policies["Codex 出站"] = {"auto_switch_enabled": True}
+        self.assertEqual(self.signals.snapshot().automatic, 1)
+
+    def test_global_switch_only_counts_distinct_groups_eligible_in_settings(self):
+        selected = self.s.route_bindings["codex"]
+        other = self.s.route_bindings["other"]
+        for group in (selected, other):
+            self.s.group_policies[group] = {"monitor_enabled": True, "auto_switch_enabled": True}
+        self.assertEqual(self.signals.snapshot().automatic, 2)
+        self.data.pop(selected)
+        self.assertEqual(self.signals.snapshot().automatic, 1)
+        for kind in ("URLTest", "LoadBalance", "Fallback", "Direct"):
+            self.data[other]["type"] = kind
+            view = self.signals.snapshot()
+            self.assertEqual(view.automatic, 0)
+            self.assertEqual(view.line("other").controls.mode, "monitor")
+        self.data[other]["type"] = "Selector"
+        self.s.route_bindings["codex"] = other
         self.assertEqual(self.signals.snapshot().automatic, 1)
 
     def test_proxy_absence_is_distinct_from_controller_and_group_access(self):

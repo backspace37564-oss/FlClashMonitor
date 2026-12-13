@@ -1,5 +1,7 @@
 """FlClash 节点监控的桌面组件与矢量图标。"""
+from collections import OrderedDict
 import ctypes
+from time import perf_counter as _clock
 import sys
 from ctypes import wintypes
 from functools import lru_cache
@@ -8,6 +10,8 @@ from tkinter import ttk
 from tkinter import font as tkfont
 
 from PIL import Image, ImageDraw, ImageFilter, ImageTk
+
+import surface_art as art
 
 
 FONT_FAMILY = "Microsoft YaHei UI"
@@ -138,86 +142,36 @@ def save_app_ico(path):
 
 # Color pairs use a single blue for focus/selection. Green is reserved for observed health.
 THEMES = {
-    "dark": {
-        "name": "dark",
-        "bg": "#171918",
-        "rail": "#1c1e1d",
-        "card": "#222523",
-        "card_alt": "#2d302e",
-        "card_hover": "#323834",
-        "input_bg": "#1d201e",
-        "border": "#3a403c",
-        "border_strong": "#666e68",
-        "primary": "#126f5c",
-        "primary_hover": "#0a644f",
-        "primary_fg": "#ffffff",
-        "primary_container": "#25443a",
-        "on_primary_container": "#b7efdc",
-        "active_card": "#1e3932",
-        "active_border": "#63b99f",
-        "active_badge_bg": "#2a4f43",
-        "active_badge_fg": "#c0f8df",
-        "text": "#f5f4ef",
-        "muted": "#b8bcb6",
-        "subtle": "#9ba69e",
-        "success": "#68d9af",
-        "warn": "#f2bd77",
-        "danger": "#ff9e93",
-        "danger_bg": "#482e2b",
-        "idle": "#b7bfbb",
-        "tree_sel": "#264d40",
-        "tree_head": "#2c302e",
-        "scroll_thumb": "#47514a",
-        "switch_off": "#626a65",
-        "switch_thumb": "#ffffff",
-        "status_inks": {
-            "gray": "#b8bcb6",
-            "#219b67": "#68d9af",
-            "#deab22": "#f2bd77",
-            "#db4444": "#ff9e93"
-        },
-        "switch_on": "#108465"
-    },
     "light": {
-        "name": "light",
-        "bg": "#f6f5f3",
-        "rail": "#eeecea",
-        "card": "#ffffff",
-        "card_alt": "#f5f4f2",
-        "card_hover": "#efefeb",
-        "input_bg": "#fcfbf9",
-        "border": "#e4e2de",
-        "border_strong": "#b7b5ae",
-        "primary": "#242222",
-        "primary_hover": "#3d3938",
-        "primary_fg": "#ffffff",
-        "primary_container": "#e0eee9",
-        "on_primary_container": "#185d50",
-        "active_card": "#e9f5f0",
-        "active_border": "#308471",
-        "active_badge_bg": "#d8eee6",
-        "active_badge_fg": "#155d4b",
-        "text": "#201e1e",
-        "muted": "#625f5c",
-        "subtle": "#706e69",
-        "success": "#0d715b",
-        "warn": "#965108",
-        "danger": "#bb3432",
-        "danger_bg": "#fce9e7",
-        "idle": "#6e6965",
-        "tree_sel": "#deeee9",
-        "tree_head": "#f4f3f1",
-        "scroll_thumb": "#c6c3bd",
-        "switch_off": "#969593",
-        "switch_thumb": "#ffffff",
-        "status_inks": {
-            "gray": "#625f5c",
-            "#219b67": "#0d715b",
-            "#deab22": "#965108",
-            "#db4444": "#bb3432"
-        },
-        "switch_on": "#10836a"
-    }
+        "name": "light", "bg": "#f3f5f9", "rail": "#edf0f6", "card": "#ffffff",
+        "card_alt": "#f2f4f9", "card_hover": "#e8eef9", "input_bg": "#fafbfe",
+        "border": "#e0e5ee", "border_strong": "#a7b2c6", "shade": "#e9edf5",
+        "primary": "#225fd5", "primary_hover": "#194fba", "primary_fg": "#ffffff",
+        "primary_container": "#e2edff", "on_primary_container": "#164fad",
+        "active_card": "#edf4ff", "active_border": "#5286e7",
+        "active_badge_bg": "#dbe8ff", "active_badge_fg": "#174cac",
+        "text": "#181c27", "muted": "#586479", "subtle": "#687389",
+        "success": "#08755c", "warn": "#94500b", "danger": "#be354a", "danger_bg": "#ffe7eb",
+        "idle": "#657086", "tree_sel": "#e1ecff", "tree_head": "#f3f5fa",
+        "scroll_thumb": "#c2cad9", "switch_off": "#909bb0", "switch_thumb": "#ffffff",
+        "switch_on": "#109c70", "chart": "#336fda", "glass": "#f7fbff", "rim": "#ffffff",
+        "status_inks": {"gray": "#586479", "#219b67": "#08755c", "#deab22": "#94500b", "#db4444": "#be354a"},
+    },
+    "dark": {
+        "name": "dark", "bg": "#101218", "rail": "#151821", "card": "#1c202a",
+        "card_alt": "#272d39", "card_hover": "#313b50", "input_bg": "#202531",
+        "border": "#323948", "border_strong": "#717d92", "shade": "#0c0e14",
+        "primary": "#2763d6", "primary_hover": "#235bbf", "primary_fg": "#ffffff",
+        "primary_container": "#243e68", "on_primary_container": "#c6ddff",
+        "active_card": "#223453", "active_border": "#79acff",
+        "active_badge_bg": "#304d7c", "active_badge_fg": "#d8e9ff",
+        "text": "#f3f6fc", "muted": "#b6bfd2", "subtle": "#99a6be",
+        "success": "#6fe3b8", "warn": "#ffc47e", "danger": "#ff9aa7", "danger_bg": "#492934",
+        "idle": "#b2bfd7", "tree_sel": "#293d62", "tree_head": "#262c3a",
+        "scroll_thumb": "#4a566c", "switch_off": "#566176", "switch_thumb": "#ffffff",
+        "switch_on": "#128563", "chart": "#87b5ff", "glass": "#252d40", "rim": "#42516a",
+        "status_inks": {"gray": "#b6bfd2", "#219b67": "#6fe3b8", "#deab22": "#ffc47e", "#db4444": "#ff9aa7"},
+    },
 }
 
 
@@ -412,20 +366,175 @@ def configure_ttk_style(root, theme_name="dark"):
     return palette
 
 
-def draw_rounded_rect(canvas, x1, y1, x2, y2, r, **kwargs):
-    r = max(0, min(r, (x2 - x1) / 2, (y2 - y1) / 2))
-    points = [
-        x1 + r, y1,
-        x2 - r, y1,
-        x2, y1, x2, y1 + r,
-        x2, y2 - r,
-        x2, y2, x2 - r, y2,
-        x1 + r, y2,
-        x1, y2, x1, y2 - r,
-        x1, y1 + r,
-        x1, y1,
-    ]
-    return canvas.create_polygon(points, smooth=True, splinesteps=24, **kwargs)
+class _ImagePool:
+    """Short, bounded LRU for immutable art. Never share Tk handles across roots."""
+
+    def __init__(self):
+        self.images = OrderedDict()
+        self.pixels = 0
+
+    def get(self, canvas, painter, args):
+        key = painter, args
+        entry = self.images.get(key)
+        if entry is not None:
+            self.images.move_to_end(key)
+            return entry[0]
+        image = painter(*args)
+        pixels = image.width * image.height
+        handle = ImageTk.PhotoImage(image, master=canvas)
+        if pixels <= 1_900_000:
+            self.images[key] = (handle, pixels)
+            self.pixels += pixels
+            while self.pixels > 3_600_000 or len(self.images) > 340:
+                self.pixels -= self.images.popitem(last=False)[1][1]
+        return handle
+
+    def clear(self, _=None):
+        self.images.clear()
+        self.pixels = 0
+
+
+class SoftCanvas(tk.Canvas):
+    """Retain images for visible items even after eviction from the common cache."""
+
+    def __init__(self, master, **kw):
+        super().__init__(master, **kw)
+        root = self._root()
+        if not hasattr(root, "_art_pool"):
+            root._art_pool = _ImagePool()
+            # A root receives all child events too. Only clear on actual root teardown.
+            root.bind("<Destroy>", _release_art, add="+")
+        self._art = root._art_pool
+        self._pixels = {}
+        self._faces = {}
+
+    def stamp(self, x, y, painter, *args, tags=(), item=None):
+        handle = self._art.get(self, painter, args)
+        x, y = round(x), round(y)
+        if item is None:
+            item = self.create_image(x, y, anchor="nw", image=handle, tags=tags)
+        else:
+            if self._pixels.get(item) is not handle:
+                self.itemconfigure(item, image=handle)
+            self.coords(item, x, y)
+        self._pixels[item] = handle
+        return item
+
+    def face(self, key, bounds, radius, colors, *, outlines=(), state=0):
+        """Keep one surface per visible hit target. Pointer changes leave text and geometry intact."""
+        x1, y1, x2, y2 = bounds
+        fill = colors[min(state, len(colors)-1)]
+        outline = outlines[min(state, len(outlines)-1)] if outlines else ""
+        tag = f"face/{key}"
+        replacing = key in self._faces
+        if replacing:
+            under = self.find_below(tag)
+            self.delete(tag)
+        item = draw_rounded_rect(self, x1, y1, x2, y2, radius, fill=fill, outline=outline, tags=tag)
+        if replacing:
+            if under:
+                self.tag_raise(tag, under[0])
+            else:
+                self.tag_lower(tag)
+        self._faces[key] = item, bounds, radius, colors, outlines
+
+    def restyle(self, key, state):
+        if key not in self._faces:
+            return True
+        item, bounds, radius, colors, outlines = self._faces[key]
+        # Only oversize surfaces are split into independent corners and edges.
+        if item is None:
+            self.face(key, bounds, radius, colors, outlines=outlines, state=state)
+            return True
+        if item not in self._pixels:
+            return False
+        fill = colors[min(state, len(colors)-1)]
+        outline = outlines[min(state, len(outlines)-1)] if outlines else ""
+        x, y, right, bottom = map(round, bounds)
+        w, h = right-x, bottom-y
+        self.stamp(x, y, art.round_rect, w, h, max(0, min(round(radius), w//2, h//2)),
+                   fill, outline, int(bool(outline)), item=item)
+        return True
+
+    def delete(self, *tags):
+        if "all" in tags:
+            super().delete(*tags)
+            self._pixels.clear()
+            self._faces.clear()
+        elif self._pixels:
+            removed = (tags if all(isinstance(tag, int) for tag in tags) else
+                       [index for tag in tags for index in self.find_withtag(tag)])
+            super().delete(*tags)
+            for index in removed:
+                self._pixels.pop(index, None)
+        else:
+            super().delete(*tags)
+
+    def destroy(self):
+        super().destroy()
+        self._pixels.clear()
+        self._faces.clear()
+        self._art = None
+
+
+def _release_art(event):
+    if isinstance(event.widget, tk.Tk):
+        event.widget._art_pool.clear()
+
+
+def draw_rounded_rect(canvas, x1, y1, x2, y2, r, *, fill="", outline="", width=1, tags=(), stretch=False):
+    x, y = round(x1), round(y1)
+    w, h = round(x2)-x, round(y2)-y
+    if w < 1 or h < 1:
+        return None
+    stroke = max(1, round(width)) if outline else 0
+    radius = max(0, min(round(r), w//2, h//2))
+    small = w*h < 20_000 if stretch else w*h < 88_000 or (h < 224 and w*h <= 360_000)
+    if small or not radius or min(w, h) <= 2*radius:
+        return canvas.stamp(x, y, art.round_rect, w, h, radius, fill, outline, stroke, tags=tags)
+    # Large, resizable panels only need four rasterized corners. No full-window
+    # bitmap allocation during a resize and no half-pixel edges along the sides.
+    right, bottom = x+w, y+h
+    if fill:
+        canvas.create_rectangle(x, y+radius, right, bottom-radius, fill=fill, width=0, tags=tags)
+        canvas.create_rectangle(x+radius, y, right-radius, y+radius, fill=fill, width=0, tags=tags)
+        canvas.create_rectangle(x+radius, bottom-radius, right-radius, bottom, fill=fill, width=0, tags=tags)
+    if stroke:
+        for a, b in ((x, x+stroke), (right-stroke, right)):
+            canvas.create_rectangle(a, y+radius, b, bottom-radius, fill=outline, width=0, tags=tags)
+        for a, b in ((y, y+stroke), (bottom-stroke, bottom)):
+            canvas.create_rectangle(x+radius, a, right-radius, b, fill=outline, width=0, tags=tags)
+    for corner, (a, b) in enumerate(((x, y), (right-radius, y), (x, bottom-radius),
+                                       (right-radius, bottom-radius))):
+        canvas.stamp(a, b, art.corner, radius, stroke, fill, outline, corner, tags=tags)
+    return None
+
+
+def draw_dot(canvas, x, y, radius, color, *, outline="", width=1, tags=(), item=None):
+    # Keep the same diameter when a thumb moves by a fractional logical pixel.
+    d = max(2, round(2*radius))
+    return canvas.stamp(x-d/2, y-d/2, art.round_rect, d, d, d//2, color, outline,
+                        max(1, round(width)) if outline else 0, tags=tags, item=item)
+
+
+def stroke_icon(canvas, style, x, y, edge, ink, *, tags=(), item=None):
+    return canvas.stamp(x, y, art.icon, style, max(8, round(edge)), ink, tags=tags, item=item)
+
+
+def draw_history(canvas, points, x1, y1, x2, y2, palette, *, total=0, muted=False, small=False):
+    """Samples are evenly spaced by round. Missing responses are gaps, never zero latency."""
+    if not points or x2 <= x1 or y2 <= y1:
+        return ()
+    s = round(max(1.0, canvas.winfo_fpixels("1i") / 96), 3)
+    ink = palette["subtle"] if muted else palette["chart"]
+    fail = palette["subtle"] if muted else palette["danger"]
+    peak = max(1, total or max((p.value or 0 for p in points), default=0))
+    step = (x2 - x1) / max(1, len(points) - 1)
+    pad = round((3 if small else 5)*s)
+    canvas.stamp(x1-pad, y1-pad, art.sparkline, max(1, round(x2-x1))+2*pad, max(1, round(y2-y1))+2*pad,
+                 tuple(p.value for p in points), s, peak, total, small, ink, ink if muted else palette["warn"], fail)
+    return tuple(((x1 + step*i if len(points) > 1 else (x1+x2)/2), y2-(y2-y1)*(p.value or 0)/peak)
+                 for i, p in enumerate(points))
 
 
 def _release_inside(widget, event):
@@ -447,19 +556,151 @@ def _activation_keys(widget, command):
     widget.bind("<space>", invoke)
 
 
-class PillButton(tk.Frame):
-    """FlClash Material 3 风格胶囊/卡片按钮（支持 primary / tonal / outline / ghost）。"""
+class RoundPanel(SoftCanvas):
+    """Native child widgets live inside the radius; no bitmap text or copied backgrounds."""
+
+    def __init__(self, parent, radius=12, **kwargs):
+        super().__init__(parent, width=1, height=1, bd=0, highlightthickness=0, **kwargs)
+        self._radius = radius
+        self._panel_scale = max(1., self.winfo_fpixels("1i") / 96)
+        self._panel_style = None
+        self._panel_key = None
+        self._panel_focus = False
+        self._panel_id = None
+        self.bind("<Configure>", self._redraw_panel)
+        self.bind("<FocusIn>", self._focus_in)
+        self.bind("<FocusOut>", self._focus_out)
+
+    def _focus_in(self, _):
+        self._panel_focus = True
+        self._redraw_panel()
+
+    def _focus_out(self, _):
+        self._panel_focus = False
+        self._redraw_panel()
+
+    def panel(self, fill, border="", *, outside=None, focus=""):
+        if not outside:
+            try:
+                outside = self.master.cget("bg")
+            except tk.TclError:
+                outside = fill
+        style = fill, border, outside, focus
+        if self._panel_style == style:
+            return
+        if not self._panel_style or outside != self._panel_style[2]:
+            super().configure(bg=outside)
+        self._panel_style = style
+        self._redraw_panel()
+
+    def _redraw_panel(self, event=None):
+        if not self._panel_style:
+            return
+        w, h = (event.width, event.height) if event else (self.winfo_width(), self.winfo_height())
+        fill, edge, outside, focus = self._panel_style
+        focused = bool(self._panel_focus and focus)
+        outline = focus if focused else edge
+        key = w, h, fill, outline, focused
+        if self._panel_key == key or w < 3 or h < 3:
+            return
+        self._panel_key = key
+        radius = min(w//2, h//2, round(self._radius*self._panel_scale))
+        border = 2 if focused else int(bool(outline))
+        if w*h < 88_000:
+            if self._panel_id is None:
+                self.delete("all")
+            self._panel_id = self.stamp(0, 0, art.round_rect, w, h, radius, fill, outline, border,
+                                        item=self._panel_id)
+        else:
+            self.delete("all")
+            self._panel_id = None
+            draw_rounded_rect(self, 0, 0, w, h, radius, fill=fill, outline=outline, width=border)
+
+
+def ease(t):
+    """Fast response, a soft stop and no overshoot on a delayed Windows event loop."""
+    return 1 - (1 - min(1., max(0., t)))**3
+
+
+class Motion:
+    """One finite transition per widget, re-targetable from its last displayed frame."""
+
+    def _init_motion(self, value=None):
+        self._animation_enabled = system_animations_enabled()
+        self._animation_job = None
+        self._animating = False
+        self._current = self._goal = value
+        self.bind("<Unmap>", self._stop_animation, add="+")
+
+    def set_animation_enabled(self, enabled):
+        self._animation_enabled = bool(enabled)
+        if not enabled and self._animating:
+            self._stop_animation()
+
+    def _cancel_job(self):
+        if self._animation_job is not None:
+            try:
+                self.after_cancel(self._animation_job)
+            except tk.TclError:
+                pass
+            self._animation_job = None
+        self._animating = False
+
+    def _stop_animation(self, _=None):
+        self._cancel_job()
+        if self._goal is not None:
+            self._current = self._goal
+            self._frame(self._current)
+
+    def _to(self, goal, animate=True, duration=.155):
+        if self._goal == goal and self._animating and animate:
+            return
+        self._cancel_job()
+        self._goal = goal
+        if not (animate and self._animation_enabled and self._current is not None
+                and self._current != goal and self.winfo_viewable()):
+            self._current = goal
+            self._frame(goal)
+            return
+        self._animating = True
+        self._origin, self._started, self._duration = self._current, _clock(), duration
+        self._tick()
+
+    def _tick(self):
+        self._animation_job = None
+        if not self._animating:
+            return
+        start = _clock()
+        t = (start-self._started) / self._duration
+        if t >= 1. or not self.winfo_viewable():
+            self._stop_animation()
+            return
+        progress = ease(t)
+        if isinstance(self._origin, tuple):
+            self._current = tuple(mix_color(a, b, progress) for a, b in zip(self._origin, self._goal, strict=True))
+        else:
+            self._current = self._origin + (self._goal - self._origin)*progress
+        self._frame(self._current)
+        if self._animating:
+            self._animation_job = self.after(max(1, round(15 - (_clock()-start)*1000)), self._tick)
+
+    def destroy(self):
+        self._cancel_job()
+        self._animation_enabled = False
+        super().destroy()
+
+
+class PillButton(Motion, RoundPanel):
+    """Native text and hit area with a soft, short press transition."""
 
     def __init__(self, master, text="", command=None, variant="tonal", font=FONT_SM, padx=14, pady=6):
-        super().__init__(master, bd=0, highlightthickness=1, cursor="hand2")
-        self._variant = variant
-        self._command = command
-        self._disabled = False
-        self._hovered = False
-        self._pressed = False
+        super().__init__(master, radius=11, cursor="hand2")
+        self._variant, self._command = variant, command
+        self._disabled = self._hovered = self._pressed = False
         self._palette = THEMES["dark"]
-        self.label = tk.Label(self, text=text, font=font, padx=padx, pady=pady, cursor="hand2")
-        self.label.pack(fill="both", expand=True)
+        self.label = tk.Label(self, text=text, font=font, bd=0, padx=0, pady=0, cursor="hand2")
+        self.label.pack(padx=padx+2, pady=pady+2, expand=True)
+        self._init_motion()
         for widget in (self, self.label):
             widget.bind("<Enter>", self._on_enter)
             widget.bind("<Leave>", self._on_leave)
@@ -470,44 +711,47 @@ class PillButton(tk.Frame):
     def _on_press(self, _=None):
         if not self._disabled:
             self._pressed = True
-            self._refresh()
+            self._refresh(False)
 
     def _on_enter(self, _=None):
         if not self._disabled:
             self._hovered = True
-            self._refresh()
+            self._refresh(True)
 
-    def _on_leave(self, _=None):
-        self._hovered = False
-        self._pressed = False
-        self._refresh()
+    def _on_leave(self, event=None):
+        if event is not None and _inside_parent(self, event):
+            return
+        self._hovered = self._pressed = False
+        self._refresh(True)
 
     def _on_click(self, _=None):
         self._pressed = False
-        self._refresh()
+        self._refresh(True)
         if not self._disabled and self._command and _release_inside(self, _):
             self._command()
 
     def set_text(self, text):
-        self.label.configure(text=text)
+        if self.label.cget("text") != text:
+            self.label.configure(text=text)
 
     def set_variant(self, variant):
-        if variant == self._variant:
-            return
-        self._variant = variant
-        self._refresh()
+        if variant != self._variant:
+            self._variant = variant
+            self._refresh(False)
 
     def configure(self, cnf=None, **kw):
         if cnf:
             kw.update(cnf)
         if "text" in kw:
-            self.label.configure(text=kw.pop("text"))
+            self.set_text(kw.pop("text"))
         if "state" in kw:
             self._disabled = kw.pop("state") == "disabled"
+            if self._disabled:
+                self._hovered = self._pressed = False
             cursor = "" if self._disabled else "hand2"
             super().configure(cursor=cursor, takefocus=not self._disabled)
             self.label.configure(cursor=cursor)
-            self._refresh()
+            self._refresh(False)
         if "command" in kw:
             self._command = kw.pop("command")
         if kw:
@@ -517,85 +761,76 @@ class PillButton(tk.Frame):
 
     def apply_theme(self, palette):
         self._palette = palette
-        self._refresh()
+        self._refresh(False)
 
-    def _refresh(self):
+    def _refresh(self, animate):
         p = self._palette
         if self._disabled:
-            bg = p["card_alt"]
-            fg = p["subtle"]
-            border = p["border"]
+            bg, fg = p["card_alt"], p["subtle"]
         elif self._variant == "primary":
-            bg = p["primary_hover"] if self._hovered else p["primary"]
-            fg = p["primary_fg"]
-            border = bg
+            bg, fg = p["primary_hover" if self._hovered else "primary"], p["primary_fg"]
         elif self._variant == "active_tonal":
-            bg = p["primary_container"]
-            fg = p["on_primary_container"]
-            border = p["primary"]
+            bg, fg = p["primary_container"], p["on_primary_container"]
         elif self._variant == "danger":
-            bg = p["danger_bg"]
-            fg = p["danger"]
-            border = p["danger"] if self._hovered else p["border"]
+            bg, fg = p["danger_bg"], p["danger"]
         elif self._variant == "ghost":
-            bg = p["card_hover"] if self._hovered else p["card"]
-            fg = p["text"] if self._hovered else p["muted"]
-            border = p["border"] if self._hovered else p["card"]
-        else:  # tonal
-            bg = p["card_hover"] if self._hovered else p["card_alt"]
-            fg = p["text"]
-            border = p["border_strong"] if self._hovered else p["border"]
-        super().configure(bg=bg, highlightbackground=border, highlightcolor=p["primary"])
+            bg, fg = p["card_hover" if self._hovered else "card"], p["text" if self._hovered else "muted"]
+        else:
+            bg, fg = p["card_hover" if self._hovered else "card_alt"], p["text"]
         if self._pressed and not self._disabled:
-            bg = p["primary_container"]
-            fg = p["on_primary_container"]
-            border = p["primary"]
-            super().configure(bg=bg, highlightbackground=border, highlightcolor=p["primary"])
+            bg = mix_color(bg, fg, .11)
+        self._to((bg, fg), animate, .125)
+
+    def _frame(self, colors):
+        bg, fg = colors
+        self.panel(bg, self._palette["border"] if self._variant == "outline" else "",
+                   focus=self._palette["active_border"])
         self.label.configure(bg=bg, fg=fg)
 
+    def destroy(self):
+        super().destroy()
+        self._command = self.label = None
 
-class ToggleSwitch(tk.Canvas):
-    """Material Design 3 风格滑动开关。"""
+
+def _inside_parent(widget, event):
+    """Crossing a child label should not interrupt a press or restart a hover."""
+    if not hasattr(event, "x_root"):
+        return False
+    return (0 <= event.x_root-widget.winfo_rootx() < widget.winfo_width()
+            and 0 <= event.y_root-widget.winfo_rooty() < widget.winfo_height())
+
+
+class ToggleSwitch(Motion, SoftCanvas):
+    """Single live thumb. A rejected write never travels to the proposed state."""
 
     def __init__(self, master, variable: tk.BooleanVar, command=None, scale=1.0):
-        w = max(38, round(42 * scale))
-        h = max(22, round(24 * scale))
+        w, h = max(38, round(42 * scale)), max(22, round(24 * scale))
         super().__init__(master, width=w, height=h, bd=0, highlightthickness=0, cursor="hand2")
         self._sw_w, self._sw_h = w, h
-        self._var = variable
-        self._command = command
+        self._var, self._command = variable, command
         self._palette = THEMES["dark"]
         self._bg_key = "card"
         self._enabled = True
-        self._animation_enabled = system_animations_enabled()
-        self._animation_job = None
-        self._animating = False
+        self._editing = self._focused = False
+        self._track = self._thumb = None
+        self._init_motion(float(variable.get()))
         self.bind("<ButtonRelease-1>", self._toggle)
+        self.bind("<FocusIn>", self._focus_in)
+        self.bind("<FocusOut>", self._focus_out)
         _activation_keys(self, self._toggle)
-        self.bind("<Unmap>", self._stop_animation)
         self._trace_token = self._var.trace_add("write", self._on_variable)
 
+    def _focus_in(self, _):
+        self._focused = True
+        self._frame(self._current)
+
+    def _focus_out(self, _):
+        self._focused = False
+        self._frame(self._current)
+
     def _on_variable(self, *_):
-        if self._animating:
-            self._stop_animation()
-        else:
-            self._draw()
-
-    def set_animation_enabled(self, enabled):
-        self._animation_enabled = bool(enabled)
-        if not enabled:
-            self._stop_animation()
-
-    def _stop_animation(self, _=None):
-        if self._animation_job is not None:
-            try:
-                self.after_cancel(self._animation_job)
-            except tk.TclError:
-                pass
-            self._animation_job = None
-        self._animating = False
-        if self.winfo_exists():
-            self._draw()
+        if not self._editing:
+            self._to(float(self._var.get()), False)
 
     def destroy(self):
         if self._trace_token is not None:
@@ -604,13 +839,7 @@ class ToggleSwitch(tk.Canvas):
             except tk.TclError:
                 pass
             self._trace_token = None
-        if self._animation_job is not None:
-            try:
-                self.after_cancel(self._animation_job)
-            except tk.TclError:
-                pass
-            self._animation_job = None
-        self._animating = self._animation_enabled = self._enabled = False
+        self._enabled = False
         super().destroy()
         self._command = self._var = None
 
@@ -619,409 +848,427 @@ class ToggleSwitch(tk.Canvas):
 
     def set_enabled(self, enabled):
         enabled = bool(enabled)
-        if enabled == self._enabled:
-            return
-        self._enabled = enabled
-        self.configure(cursor="hand2" if self._enabled else "arrow", takefocus=self._enabled)
-        self._stop_animation()
+        if enabled != self._enabled:
+            self._enabled = enabled
+            self.configure(cursor="hand2" if enabled else "arrow", takefocus=enabled)
+            self._to(float(self._var.get()), False)
 
     def _toggle(self, _=None):
         if not self._enabled or not _release_inside(self, _):
             return
         old = bool(self._var.get())
-        self._stop_animation()
-        self._var.set(not old)
-        if self._command:
-            self._command()
-        # A rejected save, cancelled confirmation or runtime readback may
-        # already have restored the original value.
-        if (self._animation_enabled and self._enabled and old != bool(self._var.get())
-                and self.winfo_exists() and self.winfo_viewable()):
-            self._animating = True
-            w, h = self._sw_w, self._sw_h
-            pad = max(3, h // 7)
-            d = h - pad * 2
-            start = (w - pad - d) if old else pad
-            end = pad if old else (w - pad - d)
-            self._animate_thumb(start, end)
-
-    def _animate_thumb(self, start, end, index=1):
-        # Schedule the method, not a recursive closure holding a Tk variable
-        # until cyclic garbage collection happens on an arbitrary worker.
-        self._animation_job = None
-        if not self.winfo_exists() or not self.winfo_viewable():
-            self._stop_animation()
-            return
+        self._cancel_job()
+        self._editing = True
         try:
-            steps = 6
-            self._draw(start + (end - start) * index / steps)
-            if index < steps:
-                self._animation_job = self.after(16, self._animate_thumb, start, end, index + 1)
-            else:
-                self._animating = False
-                self._draw()
-        except tk.TclError:
-            self._animating = False
+            self._var.set(not old)
+            if self._command:
+                self._command()
+        finally:
+            self._editing = False
+            if self._var is not None:
+                target = bool(self._var.get())
+                self._to(float(target), self._enabled and target != old, .18)
 
     def apply_theme(self, palette):
         self._palette = palette
-        self._stop_animation()
+        self.configure(bg=palette.get(self._bg_key, palette["card"]))
+        self._to(float(self._var.get()), False)
 
-    def _draw(self, thumb_x=None):
+    def _frame(self, value):
         p = self._palette
-        self.configure(bg=p.get(self._bg_key, p["card"]))
-        self.delete("all")
-        on = bool(self._var.get())
         w, h = self._sw_w, self._sw_h
-        track = p["switch_on"] if on and self._enabled else p["switch_off"]
-        draw_rounded_rect(self, 1, 1, w - 1, h - 1, h / 2, fill=track, outline="")
-        pad = max(3, h // 7)
-        d = h - pad * 2
-        x = (w - pad - d) if on else pad
-        x = x if thumb_x is None else thumb_x
-        thumb = p["switch_thumb"] if self._enabled else p["muted"]
-        self.create_oval(x, pad, x + d, pad + d, fill=thumb, outline="")
+        tone = mix_color(p["switch_off"], p["switch_on"], value) if self._enabled else p["border"]
+        edge = p["active_border"] if self._focused else ""
+        self._track = self.stamp(1, 1, art.round_rect, w-2, h-2, (h-2)//2, tone, edge, 2 if edge else 0,
+                                 item=self._track)
+        pad = max(3, round(h * .13))
+        self._thumb = draw_dot(self, h/2+(w-h)*value, h/2, h/2-pad,
+                               p["switch_thumb"] if self._enabled else p["muted"], item=self._thumb)
 
 
-class SegmentedControl(tk.Frame):
-    """FlClash 风格分段选择器。"""
+class SegmentedControl(Motion, SoftCanvas):
+    """A single native-text segmented control with a sliding selected surface."""
 
     def __init__(self, master, options, value="", command=None, bg_key="card", allow_reselect=False):
-        super().__init__(master, bd=0, highlightthickness=1, padx=3, pady=3)
-        self._items = list(options)  # [(value, label), ...]
+        super().__init__(master, bd=0, highlightthickness=0, takefocus=True, cursor="hand2")
+        self._items = dict(options)
+        self._keys = tuple(self._items)
         self._value = value
         self._command = command
-        self._bg_key = bg_key
         self._allow_reselect = allow_reselect
-        self.configure(takefocus=True)
+        self._bg_key = bg_key
+        self._option_padding = None
+        self._layout_job = self._pending_width = None
+        self._hover = self._pressed = None
+        self._focused = False
+        self._palette = THEMES["dark"]
+        self._metrics = []
+        self._labels = []
+        self._tray = self._slider = None
+        self._dpi = max(1., self.winfo_fpixels("1i") / 96)
+        self._inset = round(4*self._dpi)
+        self._init_motion(self._index())
+        self._layout()
+        self.bind("<Configure>", self._queue_layout)
         self.bind("<Left>", lambda _: self._move(-1))
         self.bind("<Right>", lambda _: self._move(1))
         self.bind("<Return>", lambda _: self._select(self._value))
         self.bind("<space>", lambda _: self._select(self._value))
-        self._palette = THEMES["dark"]
-        self._buttons = {}
-        self._hover = None
-        for val, label in self._items:
-            btn = tk.Label(self, text=label, font=FONT_SM, padx=12, pady=5, cursor="hand2")
-            btn.pack(side="left", padx=1)
-            btn.bind("<ButtonRelease-1>", lambda event, v=val: (
-                self._select(v) if _release_inside(event.widget, event) else None))
-            btn.bind("<Enter>", lambda _, v=val: self._set_hover(v))
-            btn.bind("<Leave>", lambda _: self._set_hover(None))
-            self._buttons[val] = btn
+        self.bind("<ButtonPress-1>", self._press)
+        self.bind("<ButtonRelease-1>", self._release)
+        self.bind("<Motion>", self._over)
+        self.bind("<Leave>", self._leave)
+        self.bind("<FocusIn>", self._focus)
+        self.bind("<FocusOut>", self._blur)
+
+    def _index(self):
+        return float(self._keys.index(self._value)) if self._value in self._keys else -1.
+
+    def _queue_layout(self, event):
+        width = int(event.width)
+        if width == self._pending_width or (width == self._actual and self._layout_job is None):
+            return
+        self._pending_width = width
+        if self._layout_job is None:
+            self._layout_job = self.after_idle(self._flush_layout)
+
+    def _flush_layout(self):
+        self._layout_job = None
+        width, self._pending_width = self._pending_width, None
+        if width and width != self._actual:
+            self._layout(width)
+
+    def _layout(self, width=None):
+        if width is None:
+            bold = (FONT_FAMILY, 9, "bold")
+            padding = self._option_padding if self._option_padding is not None else round(12*self._dpi)
+            self._widths = tuple(int(self.tk.call("font", "measure", bold, title)) + 2*padding
+                                 for title in self._items.values())
+            self._height = int(self.tk.call("font", "metrics", bold, "-linespace")) + round(18*self._dpi)
+            desired = sum(self._widths) + 2*self._inset
+            self.configure(width=desired, height=self._height)
+            width = self.winfo_width() if self.winfo_width() > 2 else desired
+        if width <= 2*self._inset:
+            return
+        x, self._metrics = self._inset, []
+        factor = (width-2*self._inset)/max(1, sum(self._widths))
+        for size in self._widths:
+            cell = size*factor
+            self._metrics.append((round(x), max(1, round(x+cell)-round(x))))
+            x += cell
+        self._actual = width
+        self._draw()
+
+    def _draw(self):
+        p = self._palette
+        try:
+            bg = self.master.cget("bg")
+        except tk.TclError:
+            bg = p[self._bg_key]
+        if self.cget("bg") != bg:
+            self.configure(bg=bg)
+        radius = min(round(11*self._dpi), self._height//2)
+        edge = p["active_border"] if self._focused else ""
+        self._tray = self.stamp(0, 0, art.round_rect, self._actual, self._height, radius, p["card_alt"],
+                                edge, int(bool(edge)), item=self._tray)
+        self._frame(self._current)
+        for i, (key, (left, width)) in enumerate(zip(self._keys, self._metrics, strict=True)):
+            font = (FONT_FAMILY, 9, "bold") if key == self._value else FONT_SM
+            title = fit_text(lambda t: int(self.tk.call("font", "measure", font, t)), self._items[key], width-2)
+            if i >= len(self._labels):
+                self._labels.append(self.create_text(left+width/2, self._height/2,
+                                                     font=font, fill=self._ink(key), text=title))
+            else:
+                item = self._labels[i]
+                self.coords(item, left+width/2, self._height/2)
+                self.itemconfigure(item, font=font, fill=self._ink(key), text=title)
+
+    def _ink(self, key):
+        return self._palette["text" if key in (self._value, self._hover) else "muted"]
+
+    def _frame(self, position):
+        if not self._metrics or position < 0:
+            if self._slider is not None:
+                self.delete(self._slider)
+                self._slider = None
+            return
+        index = min(int(position), len(self._metrics)-1)
+        start, end = self._metrics[index], self._metrics[min(index+1, len(self._metrics)-1)]
+        left, w = (round(a+(b-a)*(position-index)) for a, b in zip(start, end, strict=True))
+        p = self._palette
+        face = p["card"] if p["name"] == "light" else "#3c4961"
+        first = self._slider is None
+        dy = round(3*self._dpi)
+        self._slider = self.stamp(left, dy, art.round_rect, w, self._height-2*dy, round(8*self._dpi),
+                                  face, "", 0, item=self._slider)
+        if first and self._labels:
+            self.tag_lower(self._slider, self._labels[0])
+
+    def _at(self, x):
+        return next((k for k, (left, w) in zip(self._keys, self._metrics) if left <= x < left+w), None)
+
+    def _press(self, event):
+        self._pressed = self._at(event.x)
+
+    def _release(self, event):
+        key, self._pressed = self._pressed, None
+        if key is not None and self._at(event.x) == key and _release_inside(self, event):
+            self._select(key)
+
+    def _over(self, event):
+        self._set_hover(self._at(event.x))
+
+    def _leave(self, _):
+        self._set_hover(None)
 
     def _set_hover(self, val):
-        self._hover = val
-        self._refresh()
+        if val != self._hover:
+            self._hover = val
+            for key, item in zip(self._keys, self._labels):
+                self.itemconfigure(item, fill=self._ink(key))
+
+    def _focus(self, _):
+        self._focused = True
+        self._draw()
+
+    def _blur(self, _):
+        self._focused = False
+        self._draw()
 
     def set_padding(self, width):
-        if getattr(self, "_option_padding", 12) == width:
-            return
-        self._option_padding = width
-        for button in self._buttons.values():
-            button.configure(padx=width)
+        if self._option_padding != width:
+            self._option_padding = width
+            self._layout()
+
+    def set_labels(self, labels):
+        if self._items != labels:
+            self._items.update({k: labels[k] for k in self._keys})
+            self._layout()
 
     def _move(self, direction):
-        keys = list(self._buttons)
-        if not keys:
-            return
-        index = keys.index(self._value) if self._value in keys else (-1 if direction > 0 else 0)
-        self._select(keys[(index + direction) % len(keys)])
+        if self._keys:
+            index = self._keys.index(self._value) if self._value in self._keys else (-1 if direction > 0 else 0)
+            self._select(self._keys[(index + direction) % len(self._keys)])
+        return "break"
 
     def _select(self, val):
-        if val in self._buttons and (val != self._value or self._allow_reselect):
-            self._value = val
-            self._refresh()
+        if val in self._items and (val != self._value or self._allow_reselect):
+            self.set(val)
             if self._command:
                 self._command(val)
+        return "break"
 
     def get(self):
         return self._value
 
     def set(self, val):
+        if val == self._value:
+            return
         self._value = val
-        self._refresh()
+        target = self._index()
+        self._to(target, target >= 0 and self._current >= 0)
+        self._draw()
 
     def apply_theme(self, palette):
         self._palette = palette
-        self._refresh()
+        self._cancel_job()
+        self._current = self._goal = self._index()
+        self._draw()
 
-    def _refresh(self):
-        p = self._palette
-        container_bg = p["card_alt"] if self._bg_key == "card" else p["card"]
-        super().configure(bg=container_bg, highlightbackground=p["border"], highlightcolor=p["border"])
-        for val, btn in self._buttons.items():
-            if val == self._value:
-                btn.configure(bg=p["primary"], fg=p["primary_fg"], font=(FONT_FAMILY, 9, "bold"))
-            elif val == self._hover:
-                btn.configure(bg=p["card_hover"], fg=p["text"], font=FONT_SM)
-            else:
-                btn.configure(bg=container_bg, fg=p["muted"], font=FONT_SM)
+    def destroy(self):
+        if self._layout_job is not None:
+            self.after_cancel(self._layout_job)
+            self._layout_job = None
+        super().destroy()
+        self._command = None
 
 
-class FilterChip(tk.Frame):
-    """Material 3 地区筛选芯片（选中带实心黑/亮圆点，支持单选和多选）。"""
+class FilterChip(Motion, RoundPanel):
+    """A check and color change without shifting neighboring chips."""
 
     def __init__(self, master, key, command=None):
-        super().__init__(master, bd=0, highlightthickness=1, cursor="hand2")
+        super().__init__(master, radius=24, cursor="hand2")
         self.key = key
-        self._selected = False
-        self._hovered = False
+        self._selected = self._hovered = False
         self._command = command
         self._palette = THEMES["dark"]
         self._enabled = True
-        self._animation_enabled = system_animations_enabled()
-        self._animation_job = None
-        self.label = tk.Label(self, text=key, font=FONT_SM, padx=10, pady=4, cursor="hand2")
-        self.label.pack()
+        self.label = tk.Label(self, text=key, font=FONT_SM, bd=0, padx=0, pady=0, cursor="hand2")
+        self._strong = (FONT_FAMILY, 9, "bold")
+        self._measure_label()
+        self._init_motion()
+        self._label()
         for w in (self, self.label):
             w.bind("<Enter>", self._on_enter)
             w.bind("<Leave>", self._on_leave)
             w.bind("<ButtonRelease-1>", self._on_click)
         _activation_keys(self, self._on_click)
-        self.bind("<Unmap>", self._cancel_animation)
+        self._refresh(False)
+
+    def _measure_label(self):
+        self._widths = [int(self.tk.call("font", "measure", f, text))
+                        for f, text in ((FONT_SM, self.key), (self._strong, "✓ " + self.key))]
+
+    def set_text(self, key):
+        if self.key != key:
+            self.key = key
+            self._measure_label()
+            self._label()
+
+    def _label(self):
+        diff = max(self._widths) - self._widths[self._selected]
+        self.label.configure(text="✓ "+self.key if self._selected else self.key,
+                             font=self._strong if self._selected else FONT_SM)
+        self.label.pack(padx=(9+diff//2, 9+diff-diff//2), pady=6)
 
     def set_enabled(self, enabled):
-        self._cancel_animation(refresh=False)
         self._enabled = bool(enabled)
+        if not self._enabled:
+            self._hovered = False
         cursor = "hand2" if self._enabled else "arrow"
         self.configure(cursor=cursor, takefocus=self._enabled)
         self.label.configure(cursor=cursor)
-        self._refresh()
-
-    def set_animation_enabled(self, enabled):
-        self._animation_enabled = bool(enabled)
-        if not enabled:
-            self._cancel_animation()
-
-    def _cancel_animation(self, _=None, refresh=True):
-        if self._animation_job is not None:
-            try:
-                self.after_cancel(self._animation_job)
-            except tk.TclError:
-                pass
-            self._animation_job = None
-        if refresh and self.winfo_exists():
-            self._refresh()
+        self._refresh(False)
 
     def destroy(self):
-        self._cancel_animation(refresh=False)
         self._enabled = False
         super().destroy()
         self._command = self.label = None
 
     def _on_enter(self, _=None):
-        if not self._enabled:
-            return
-        self._cancel_animation(refresh=False)
-        self._hovered = True
-        self._refresh()
+        if self._enabled:
+            self._hovered = True
+            self._refresh(True)
 
-    def _on_leave(self, _=None):
-        self._hovered = False
-        self._refresh()
+    def _on_leave(self, event=None):
+        if event is None or not _inside_parent(self, event):
+            self._hovered = False
+            self._refresh(True)
 
     def _on_click(self, _=None):
         if self._enabled and self._command and _release_inside(self, _):
             self._command(self.key)
 
     def set_selected(self, selected: bool):
-        if selected == self._selected:
-            return
-        start = self.label.cget("bg")
-        self._cancel_animation(refresh=False)
-        self._selected = bool(selected)
-        self._refresh(background=False)
-        if not self._animation_enabled or not self.winfo_viewable():
-            self._refresh()
-            return
-        p = self._palette
-        end = p["primary_container"] if self._selected else (
-            p["card_hover"] if self._hovered else p["card_alt"]
-        )
-        self._animate_background(start, end)
-
-    def _animate_background(self, start, end, index=1):
-        self._animation_job = None
-        if not self.winfo_exists() or not self.winfo_viewable():
-            self._cancel_animation()
-            return
-        try:
-            steps = 5
-            bg = mix_color(start, end, index / steps)
-            super().configure(bg=bg)
-            self.label.configure(bg=bg)
-            if index < steps:
-                self._animation_job = self.after(16, self._animate_background, start, end, index + 1)
-            else:
-                self._refresh()
-        except tk.TclError:
-            self._animation_job = None
+        if bool(selected) != self._selected:
+            self._selected = bool(selected)
+            self._label()
+            self._refresh(True)
 
     def apply_theme(self, palette):
-        self._cancel_animation(refresh=False)
         self._palette = palette
-        self._refresh()
+        self._refresh(False)
 
-    def _refresh(self, background=True):
+    def _refresh(self, animate):
         p = self._palette
         if not self._enabled:
             bg = p["card_alt"]
-            fg = p["subtle"]
-            border = p["border"]
         elif self._selected:
             bg = p["primary_container"]
-            fg = p["on_primary_container"]
-            border = p["primary"]
         else:
             bg = p["card_hover"] if self._hovered else p["card_alt"]
-            fg = p["text"] if self._hovered else p["muted"]
-            border = p["border_strong"] if self._hovered else p["border"]
-        text = f"✓ {self.key}" if self._selected else self.key
-        font = (FONT_FAMILY, 9, "bold") if self._selected else FONT_SM
-        if background:
-            super().configure(bg=bg)
-            self.label.configure(bg=bg)
-        super().configure(highlightbackground=border, highlightcolor=p["primary"])
-        self.label.configure(fg=fg, text=text, font=font)
+        self._to((bg,), animate, .14)
+
+    def _frame(self, colors):
+        p, bg = self._palette, colors[0]
+        fg = p["on_primary_container" if self._selected else "text" if self._hovered else "muted"]
+        self.panel(bg, p["active_border"] if self._selected and self._enabled else "",
+                   focus=p["active_border"])
+        self.label.configure(bg=bg, fg=fg if self._enabled else p["subtle"])
 
 
-class NavRailItem(tk.Frame):
-    """FlClash 左侧 NavigationRail 胶囊导航项。"""
+class NavRailItem(Motion, tk.Frame):
+    """Rounded sidebar button with static text during state transitions."""
 
     def __init__(self, master, icon_text, label_text, command=None):
         super().__init__(master, bd=0, cursor="hand2")
-        self._selected = False
-        self._hovered = False
+        self._selected = self._hovered = self._focused = False
         self._command = command
         self._palette = THEMES["dark"]
-        self._animation_enabled = system_animations_enabled()
-        self._animation_job = None
-        self.pill = tk.Frame(self, bd=0, highlightthickness=1, padx=12, pady=8, cursor="hand2")
-        self.pill.pack(fill="x", padx=10, pady=3)
+        self._init_motion()
+        self.pill = RoundPanel(self, radius=12, cursor="hand2")
+        self.pill.pack(fill="x", padx=10, pady=2)
         self._glyph = icon_text
         self._edge = round(max(1, self.winfo_fpixels("1i") / 96) * 19)
-        self.icon_lbl = tk.Canvas(self.pill, bd=0, highlightthickness=0, width=self._edge,
-                                  height=self._edge, cursor="hand2")
-        self.icon_lbl.pack(side="left")
-        self.text_lbl = tk.Label(self.pill, text=label_text, font=FONT, anchor="w", cursor="hand2")
-        self.text_lbl.pack(side="left", padx=(6, 0), fill="x", expand=True)
+        self.icon_lbl = SoftCanvas(self.pill, bd=0, highlightthickness=0, width=self._edge,
+                                   height=self._edge, cursor="hand2")
+        self.icon_lbl.pack(side="left", padx=(14, 0), pady=10)
+        self._icon = None
+        self.text_lbl = tk.Label(self.pill, text=label_text, font=FONT, anchor="w", cursor="hand2", bd=0)
+        self.text_lbl.pack(side="left", padx=(10, 7), fill="x", expand=True, pady=8)
         for w in (self, self.pill, self.icon_lbl, self.text_lbl):
             w.bind("<Enter>", self._on_enter)
             w.bind("<Leave>", self._on_leave)
             w.bind("<ButtonRelease-1>", self._on_click)
         _activation_keys(self, self._on_click)
-        self.bind("<Unmap>", self._cancel_animation)
-
-    def set_animation_enabled(self, enabled):
-        self._animation_enabled = bool(enabled)
-        if not enabled:
-            self._cancel_animation()
-
-    def _cancel_animation(self, _=None):
-        if self._animation_job is not None:
-            try:
-                self.after_cancel(self._animation_job)
-            except tk.TclError:
-                pass
-            self._animation_job = None
-        if self.winfo_exists():
-            self._refresh()
+        self.bind("<FocusIn>", self._focus)
+        self.bind("<FocusOut>", self._blur)
+        self._refresh(False)
 
     def destroy(self):
-        if self._animation_job is not None:
-            try:
-                self.after_cancel(self._animation_job)
-            except tk.TclError:
-                pass
-            self._animation_job = None
         super().destroy()
         self._command = self.pill = self.icon_lbl = self.text_lbl = None
 
-    def _on_enter(self, _=None):
-        self._hovered = True
-        self._refresh()
+    def _focus(self, _):
+        self._focused = True
+        self._frame(self._current)
 
-    def _on_leave(self, _=None):
-        self._hovered = False
-        self._refresh()
+    def _blur(self, _):
+        self._focused = False
+        self._frame(self._current)
+
+    def _on_enter(self, _=None):
+        if not self._hovered:
+            self._hovered = True
+            self._refresh(True)
+
+    def _on_leave(self, event=None):
+        if event is None or not _inside_parent(self, event):
+            self._hovered = False
+            self._refresh(True)
 
     def _on_click(self, _=None):
         if self._command and _release_inside(self, _):
             self._command()
 
     def set_selected(self, selected: bool):
-        if selected == self._selected:
-            return
-        self._selected = bool(selected)
-        if not self._animation_enabled or not self.winfo_viewable():
-            self._refresh()
-            return
-        start = self.pill.cget("bg")
-        end = self._palette["card"] if self._selected else self._palette["rail"]
-        if self._animation_job is not None:
-            self.after_cancel(self._animation_job)
-            self._animation_job = None
-        self._animate_background(start, end)
-
-    def _animate_background(self, start, end, index=1):
-        self._animation_job = None
-        if not self.winfo_exists() or not self.winfo_viewable():
-            self._cancel_animation()
-            return
-        try:
-            steps = 5
-            bg = mix_color(start, end, index / steps)
-            for widget in (self.pill, self.icon_lbl, self.text_lbl):
-                widget.configure(bg=bg)
-            if index < steps:
-                self._animation_job = self.after(16, self._animate_background, start, end, index + 1)
-            else:
-                self._refresh()
-        except tk.TclError:
-            self._animation_job = None
+        if selected != self._selected:
+            self._selected = bool(selected)
+            self._refresh(True)
 
     def apply_theme(self, palette):
         self._palette = palette
-        self._cancel_animation()
+        self._refresh(False)
 
-    def _refresh(self):
+    def _refresh(self, animate):
         p = self._palette
         super().configure(bg=p["rail"])
-        if self._selected:
-            bg = p["card"]
-            fg = p["text"]
-            border = p["border"]
-            font = FONT_BOLD
-        elif self._hovered:
-            bg = p["card_hover"]
-            fg = p["text"]
-            border = p["card_hover"]
-            font = FONT
-        else:
-            bg = p["rail"]
-            fg = p["muted"]
-            border = p["rail"]
-            font = FONT
-        self.pill.configure(bg=bg, highlightbackground=border, highlightcolor=p["primary"])
+        bg = p["card"] if self._selected else (p["card_hover"] if self._hovered else p["rail"])
+        fg = p["text"] if self._selected or self._hovered else p["muted"]
+        self.text_lbl.configure(fg=fg, font=FONT_BOLD if self._selected else FONT)
+        self._icon = stroke_icon(self.icon_lbl, self._glyph, 0, 0, self._edge,
+                                 p["chart"] if self._selected else fg, item=self._icon)
+        self._to((bg,), animate, .16)
+
+    def _frame(self, colors):
+        bg, p = colors[0], self._palette
+        self.pill.panel(bg, p["active_border"] if self._focused else "", outside=p["rail"])
         self.icon_lbl.configure(bg=bg)
-        self.icon_lbl.delete("all")
-        stroke_icon(self.icon_lbl, self._glyph, 0, 0, self._edge, fg)
-        self.text_lbl.configure(bg=bg, fg=fg, font=font)
+        self.text_lbl.configure(bg=bg)
 
 
-class CardFrame(tk.Frame):
-    """Material 3 卡片容器（1px 边框 + 内部间距）。"""
+class CardFrame(RoundPanel):
+    """A grouped native form with antialiased outer corners."""
 
     def __init__(self, master, padx=14, pady=12):
-        super().__init__(master, bd=0, highlightthickness=1)
+        super().__init__(master, radius=17)
         self.body = tk.Frame(self, bd=0)
-        self.body.pack(fill="both", expand=True, padx=padx, pady=pady)
+        self.body.pack(fill="both", expand=True, padx=padx+1, pady=pady+1)
         self._palette = THEMES["dark"]
 
     def apply_theme(self, palette):
         self._palette = palette
-        super().configure(bg=palette["card"], highlightbackground=palette["border"], highlightcolor=palette["border"])
+        self.panel(palette["card"], palette["border"], outside=palette["bg"])
         self.body.configure(bg=palette["card"])
 
 
@@ -1049,119 +1296,7 @@ def fit_text(measure, text, width, *, tail=False):
     return label(low)
 
 
-def stroke_icon(canvas, style, x, y, edge, ink):
-    """Small vector marks on a 20-unit grid; no symbol font dependency."""
-    unit = edge / 20
-    width = max(1.5, unit * 1.65)
-
-    def line(*points):
-        canvas.create_line(*(round((x if i % 2 == 0 else y) + v * unit) for i, v in enumerate(points)),
-                           fill=ink, width=width, capstyle="round", joinstyle="round")
-
-    def circle(a, b, c, d, fill=""):
-        canvas.create_oval(x + a*unit, y + b*unit, x + c*unit, y + d*unit, fill=fill, outline=ink, width=width)
-
-    if style == "home":
-        line(2, 8, 10, 2, 18, 8, 18, 17, 13, 17, 13, 11, 7, 11, 7, 17, 2, 17, 2, 8)
-    elif style == "power":
-        line(10, 1.8, 10, 10)
-        line(6, 4, 3, 7, 2.5, 11, 4.2, 15, 7, 17, 10, 18, 13, 17, 15.8, 15, 17.5, 11, 17, 7, 14, 4)
-    elif style == "calendar":
-        line(3, 5, 17, 5, 17, 18, 3, 18, 3, 5)
-        line(3, 9, 17, 9)
-        line(6, 2, 6, 6)
-        line(14, 2, 14, 6)
-    elif style == "info":
-        circle(2, 2, 18, 18)
-        line(10, 6, 10, 10)
-        line(10, 13.5, 10, 14)
-    elif style == "next":
-        line(1, 10, 18, 10)
-        line(13, 5, 18, 10, 13, 15)
-    elif style in ("up", "down"):
-        y1, y2 = (13, 7) if style == "up" else (7, 13)
-        line(4, y1, 10, y2, 16, y1)
-    elif style == "google":
-        circle(2, 2, 18, 18)
-        circle(7, 2, 13, 18)
-        line(2, 10, 18, 10)
-    elif style == "codex":
-        line(6, 5, 1, 10, 6, 15)
-        line(14, 5, 19, 10, 14, 15)
-        line(12, 3, 8, 17)
-    elif style == "claude":
-        line(10, 1, 10, 19)
-        line(1, 10, 19, 10)
-        line(4, 4, 16, 16)
-        line(4, 16, 16, 4)
-    elif style == "muse":
-        line(2, 12, 2, 8)
-        line(6, 16, 6, 4)
-        line(10, 12, 10, 8)
-        line(14, 17, 14, 3)
-        line(18, 13, 18, 7)
-    elif style == "domestic":
-        line(2, 9, 10, 2, 18, 9)
-        line(4, 8, 4, 17, 16, 17, 16, 8)
-        line(9, 17, 9, 12, 11, 12, 11, 17)
-    elif style == "other":
-        line(3, 16, 16, 3)
-        line(7, 3, 16, 3, 16, 12)
-        line(11, 16, 17, 16)
-    elif style == "quality":
-        line(3, 17, 17, 17)
-        for a, b in ((5, 10), (10, 6), (15, 3)):
-            line(a, b, a, 14)
-    elif style == "routes":
-        line(2, 6, 18, 6, 14, 2)
-        line(18, 14, 2, 14, 6, 18)
-    elif style == "watch":
-        line(1, 10, 5, 10, 8, 3, 12, 17, 15, 10, 19, 10)
-    elif style == "history":
-        circle(2, 2, 18, 18)
-        line(10, 5, 10, 10, 14, 12)
-    elif style == "settings":
-        for a, b in ((5, 6), (10, 14), (15, 8)):
-            line(2, a, b - 2, a)
-            line(b + 2, a, 18, a)
-            circle(b - 1.5, a - 1.5, b + 1.5, a + 1.5)
-    else:
-        line(10, 2, 17, 4, 17, 11, 15, 15, 10, 18, 5, 15, 3, 11, 3, 4, 10, 2)
-        line(7, 10, 9, 12, 13, 8)
-
-
-def draw_history(canvas, points, x1, y1, x2, y2, palette, *, total=0, muted=False, small=False):
-    """Samples are evenly spaced by round. Missing responses are gaps, never zero latency."""
-    if not points or x2 <= x1 or y2 <= y1:
-        return ()
-    s = max(1.0, canvas.winfo_fpixels("1i") / 96)
-    ink = palette["subtle"] if muted else palette["active_border"]
-    fail = palette["subtle"] if muted else palette["danger"]
-    peak = total or max((p.value or 0 for p in points), default=0) or 1
-    step = (x2 - x1) / max(1, len(points) - 1)
-    coords = []
-    prev = None
-    for index, point in enumerate(points):
-        x = x1 + step * index if len(points) > 1 else (x1 + x2) / 2
-        y = y2 - (y2 - y1) * (point.value or 0) / peak
-        coords.append((x, y))
-        if point.value is None:
-            size = 1.8*s if small else 3.7*s
-            for dx in (-size, size):
-                canvas.create_line(x-dx, y-size, x+dx, y+size, fill=fail, width=max(1, 1.6*s))
-            prev = None
-            continue
-        if prev:
-            canvas.create_line(*prev, x, y, fill=ink, width=(1.5 if small else 2)*s, capstyle="round")
-        if not small or not prev or index == len(points) - 1:
-            color = (palette["warn"] if not muted and total and point.value < total else ink)
-            r = (1.4 if small else 3.2)*s
-            canvas.create_oval(x-r, y-r, x+r, y+r, fill=color, outline="")
-        prev = (x, y)
-    return tuple(coords)
-
-
-class PaintSurface(tk.Canvas):
+class PaintSurface(SoftCanvas):
     """Coalesce layout changes. Repaint only visible widgets with new content."""
 
     def __init__(self, master, height, **kwargs):
@@ -1171,6 +1306,7 @@ class PaintSurface(tk.Canvas):
         self._palette = THEMES["dark"]
         self._scheduled = None
         self._seen_size = None
+        self._measures = {}
         self.bind("<Configure>", self._resized)
         self.bind("<Map>", self._schedule_paint)
         self.bind("<Unmap>", self._stop_pending)
@@ -1204,7 +1340,13 @@ class PaintSurface(tk.Canvas):
         super().destroy()
 
     def measure(self, text, font):
-        return int(self.tk.call("font", "measure", font, text))
+        # Repeated labels dominate the cost of a hover or style repaint.
+        key = text, font, self.scale
+        if key not in self._measures:
+            if len(self._measures) >= 512:
+                self._measures.clear()
+            self._measures[key] = int(self.tk.call("font", "measure", font, text))
+        return self._measures[key]
 
     def label(self, x, y, text, width, font, color, *, anchor="w", tail=False, **kwargs):
         value = fit_text(lambda part: self.measure(part, font), text, width, tail=tail)
@@ -1213,7 +1355,17 @@ class PaintSurface(tk.Canvas):
         return self.measure(value, font)
 
 
-class RouteStatusCard(PaintSurface):
+def accent_for(slot, palette):
+    colors = RouteStatusCard.ACCENTS
+    return colors.get(slot, colors["other"])[palette["name"] == "dark"]
+
+
+def service_icon_ink(slot, palette):
+    # The ChatGPT silhouette follows the theme's text contrast, independently of the route tint.
+    return palette["text"] if slot == "codex" else accent_for(slot, palette)
+
+
+class RouteStatusCard(Motion, PaintSurface):
     """Single lightweight surface with semantic status, an exit and recent measurements."""
 
     TITLES = {"google": "反重力 / Google", "codex": "Codex", "claude": "Claude",
@@ -1236,6 +1388,8 @@ class RouteStatusCard(PaintSurface):
         self._delay = "—"
         self._badges = ()
         self._series = None
+        self._surface = None
+        self._init_motion(self._tones())
         if command:
             self.bind("<ButtonRelease-1>", self._click)
             self.bind("<Enter>", self._enter)
@@ -1260,21 +1414,43 @@ class RouteStatusCard(PaintSurface):
             self._inspect()
         return "break"
 
+    def apply_theme(self, palette):
+        super().apply_theme(palette)
+        self._to(self._tones(), False)
+
+    def _tones(self):
+        p = self._palette
+        base = "active_card" if self._selected else "card_hover" if self._hover else "input_bg"
+        edge = "active_border" if self._selected or self._focused or self._hover else "border"
+        return p[base], p[edge]
+
+    def _line_width(self):
+        return max(1, round(self.scale*(2 if self._selected or self._focused else 1)))
+
+    def _frame(self, tones):
+        if self._surface:
+            item, w, h = self._surface
+            if item is None:
+                self._schedule_paint()
+            else:
+                self.stamp(2, 2, art.round_rect, w, h, min(round(15*self.scale), w//2, h//2),
+                           *tones, self._line_width(), item=item)
+
     def _focus(self, _=None):
         self._focused = True
-        self._schedule_paint()
+        self._to(self._tones(), False)
 
     def _blur(self, _=None):
         self._focused = False
-        self._schedule_paint()
+        self._to(self._tones(), False)
 
     def _enter(self, _=None):
         self._hover = True
-        self._schedule_paint()
+        self._to(self._tones(), True, .125)
 
     def _leave(self, _=None):
         self._hover = False
-        self._schedule_paint()
+        self._to(self._tones(), True, .14)
 
     def set_compact(self, compact):
         if self._compact != compact:
@@ -1291,28 +1467,47 @@ class RouteStatusCard(PaintSurface):
         state = (status or "未知", status_color, node or "未绑定", delay or "—", tuple(badges), bool(selected))
         if state == (self._status, self._status_color, self._node, self._delay, self._badges, self._selected):
             return
+        selection_changed = self._selected != state[-1]
         self._status, self._status_color, self._node, self._delay, self._badges, self._selected = state
+        if selection_changed:
+            self._to(self._tones(), True, .16)
         self._schedule_paint()
 
     def paint(self, width, height):
         self.delete("all")
+        self._surface = None
         p, s = self._palette, self.scale
         if width < 20*s or height < 14*s:
             return
-        bg = p["active_card"] if self._selected else (p["card_hover"] if self._hover else p["input_bg"])
-        border = p["active_border"] if self._selected or self._focused or self._hover else p["border"]
-        draw_rounded_rect(self, 2, 2, width-2, height-2, 11*s, fill=bg, outline=border,
-                          width=max(1, round(s*(2 if self._selected or self._focused else 1))))
+        bg, border = self._current
+        panel = draw_rounded_rect(self, 2, 2, width-2, height-2, 15*s, fill=bg, outline=border,
+                                  width=self._line_width())
+        self._surface = panel, width-4, height-4
         accent = self.ACCENTS.get(self.route_key, self.ACCENTS["other"])[p["name"] == "dark"]
         status_ink = p["status_inks"].get(self._status_color, p["muted"])
-        left, right = round(13*s), width-round(13*s)
+        narrow = width < 202*s and not self._compact
+        pad = round((10 if narrow else 13)*s)
+        left, right = pad, width-pad
         cy = height / 2 if self._compact else 21*s
-        draw_rounded_rect(self, left, cy-11*s, left+22*s, cy+11*s, 6*s,
-                          fill=mix_color(bg, accent, .12), outline="")
-        stroke_icon(self, self.route_key, left+3*s, cy-8*s, 16*s, accent)
-        title_x = left + 29*s
         small = (FONT_FAMILY, 8)
         strong = (FONT_FAMILY, 8, "bold")
+        title_font = (FONT_FAMILY, 9, "bold") if narrow else FONT_BOLD
+        title = self.title
+        space = right-left
+        state_width = self.measure(self._status, strong)
+        if self.route_key == "google" and self.measure(title, title_font)+state_width+47*s > space:
+            title = "反重力"
+        title_width = self.measure(title, title_font)
+        needed = title_width+state_width
+        title_x = left
+        if self._compact or needed+35*s <= space:
+            draw_rounded_rect(self, left, cy-11*s, left+22*s, cy+11*s, 6*s,
+                              fill=mix_color(p["input_bg"], accent, .12), outline="")
+            stroke_icon(self, self.route_key, left+3*s, cy-8*s, 16*s, service_icon_ink(self.route_key, p))
+            title_x += 29*s
+        elif needed+26*s <= space:
+            stroke_icon(self, self.route_key, left, cy-7*s, 14*s, service_icon_ink(self.route_key, p))
+            title_x += 20*s
         if self._compact:
             action = "收起" if self._selected else "展开"
             count = self._delay + "   " + action
@@ -1324,14 +1519,13 @@ class RouteStatusCard(PaintSurface):
             self.label(x, cy, self._node if self._status != "评估中" else self._status,
                        limit-x, FONT_SM, status_ink)
             return
-        status_w = min(self.measure(self._status, strong), max(0, right-title_x-56*s))
-        title = self.title
-        if self.route_key == "google" and self.measure(title, FONT_BOLD) > right-status_w-title_x-18*s:
-            title = "反重力"
-        self.label(title_x, cy, title, right-status_w-title_x-18*s, FONT_BOLD, p["text"])
+        show_dot = needed+18*s <= right-title_x
+        gap = (18 if show_dot else 6)*s
+        status_w = min(state_width, max(0, right-title_x-gap-min(36*s, title_width)))
+        self.label(title_x, cy, title, right-status_w-title_x-gap, title_font, p["text"])
         self.label(right, cy, self._status, status_w, strong, status_ink, anchor="e")
-        self.create_oval(right-status_w-11*s, cy-3*s, right-status_w-5*s, cy+3*s,
-                         fill=status_ink, outline="")
+        if show_dot:
+            draw_dot(self, right-status_w-8*s, cy, 3*s, status_ink)
         node = self._node.replace("\n", "   /   ")
         self.label(left, 47*s, node, right-left-2, FONT_SM, p["text"], tail=True)
         y = height-21*s
@@ -1339,12 +1533,14 @@ class RouteStatusCard(PaintSurface):
         x = left + delay_w + 8*s
         badges = tuple(str(b) for b in self._badges if b)
         if len(badges) > 1:
-            priorities = ("出口在池外", "地区无节点", "未选地区", "自动控制暂停", "已锁定")
+            priorities = ("不在候选内", "地区无节点", "未选地区", "自动暂停", "已锁定")
             badges = tuple(sorted(badges, key=lambda b: b not in priorities))
         if badges:
             tag = " · ".join(badges)
             if self.measure(tag, small) > right-x-12*s:
                 tag = badges[0] + (f" +{len(badges)-1}" if len(badges) > 1 else "")
+            if self.measure(tag, small) > right-x-12*s:
+                tag = badges[0]
             tag = fit_text(lambda t: self.measure(t, small), tag, right-x-12*s)
             if tag:
                 w = self.measure(tag, small) + 12*s
@@ -1371,7 +1567,11 @@ class ScrollArea(tk.Frame):
         self.scrollbar.pack(side="right", fill="y")
         self.canvas.pack(side="left", fill="both", expand=True)
         self.inner = tk.Frame(self.canvas, bd=0)
-        self._win_id = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
+        # Give the content an explicit width even before the first Configure.
+        # Otherwise a hidden/resized page can size itself from its own wrapping
+        # labels, alternating between two layouts forever during idle processing.
+        self._win_id = self.canvas.create_window(
+            (0, 0), window=self.inner, anchor="nw", width=max(1, self.canvas.winfo_reqwidth()))
         self.inner.bind("<Configure>", self._sync_scrollregion)
         self._scrollregion_job = None
         self._last_scrollregion = None
@@ -1406,10 +1606,13 @@ class ScrollArea(tk.Frame):
         width = int(event.width)
         if width == self._applied_width and self._width_job is None:
             return
+        if width <= 1:
+            return
         self._pending_width = width
-        if self._width_job is not None:
-            self.after_cancel(self._width_job)
-        self._width_job = self.after(80, self._apply_width)
+        if self._applied_width is None:
+            self._apply_width()
+        elif self._width_job is None:
+            self._width_job = self.after(24, self._apply_width)
 
     def _apply_width(self):
         self._width_job = None
@@ -1419,6 +1622,13 @@ class ScrollArea(tk.Frame):
         self._applied_width = width
         self.canvas.itemconfigure(self._win_id, width=width)
         self._on_canvas_width(width)
+
+    def destroy(self):
+        for handle in (self._width_job, self._scrollregion_job):
+            if handle is not None:
+                self.after_cancel(handle)
+        self._width_job = self._scrollregion_job = None
+        super().destroy()
 
     def _on_canvas_width(self, width):
         pass
@@ -1502,7 +1712,7 @@ class NodeCardGrid(tk.Frame):
         self._measure_state = lru_cache(maxsize=16)(self._small_bold.measure)
         self._measure_delay = lru_cache(maxsize=1024)(self._delay_font.measure)
 
-        self.canvas = tk.Canvas(self, bd=0, highlightthickness=0)
+        self.canvas = SoftCanvas(self, bd=0, highlightthickness=0)
         self.scrollbar = ttk.Scrollbar(self, orient="vertical", command=self._scroll)
         self.canvas.configure(yscrollcommand=self.scrollbar.set)
         self.scrollbar.pack(side="right", fill="y")
@@ -1522,9 +1732,18 @@ class NodeCardGrid(tk.Frame):
             root._scroll_wheel_bound = True
             root.bind_all("<MouseWheel>", _dispatch_mousewheel)
 
+    def destroy(self):
+        for token in (self._redraw_job, self._resize_job):
+            if token is not None:
+                self.after_cancel(token)
+        self._redraw_job = self._resize_job = None
+        self._on_switch = self._on_copy = self._on_stale = None
+        super().destroy()
+
     def _scroll(self, *args):
         self.canvas.yview(*args)
         self._hover = -1
+        self.canvas.configure(cursor="")
         self._viewport_changed = True
         self._schedule_redraw()
 
@@ -1543,11 +1762,10 @@ class NodeCardGrid(tk.Frame):
         if size == self._canvas_size:
             return
         self._canvas_size = size
-        if self._resize_job is not None:
-            self.after_cancel(self._resize_job)
-        # Canvas resize storms are rendered once when geometry settles. The
-        # native window and lightweight Tk frames continue to follow live.
-        self._resize_job = self.after(60, self._apply_resize)
+        # Take the newest size at each frame boundary. A continuous drag
+        # cannot postpone all drawing until the mouse button is released.
+        if self._resize_job is None:
+            self._resize_job = self.after(32, self._apply_resize)
 
     def _apply_resize(self):
         self._resize_job = None
@@ -1560,7 +1778,9 @@ class NodeCardGrid(tk.Frame):
             self._redraw_job = self.after_idle(self._redraw)
 
     def _draw_job_reset(self):
-        self._redraw_job = None
+        if self._redraw_job is not None:
+            self.after_cancel(self._redraw_job)
+            self._redraw_job = None
 
     def _menu_action(self, callback):
         node, self._menu_node = self._menu_node, None
@@ -1611,6 +1831,7 @@ class NodeCardGrid(tk.Frame):
         super().configure(bg=bg)
         self.canvas.configure(bg=bg)
         self.scrollbar.configure(style="Card.Vertical.TScrollbar" if self._bg_key == "card" else "Vertical.TScrollbar")
+        self._draw_job_reset()
         self._redraw()
 
     def _fit_title(self, text, width):
@@ -1648,18 +1869,20 @@ class NodeCardGrid(tk.Frame):
         index = row * cols + col
         return index if index < len(self._drawn_items) else None
 
-    def _on_motion(self, event):
-        index = self._index_at(event)
-        if index != self._hover:
-            self._hover = index
-            self.canvas.configure(cursor="hand2" if index is not None else "")
+    def _set_hover(self, index):
+        if index == self._hover:
+            return
+        previous, self._hover = self._hover, index
+        self.canvas.configure(cursor="hand2" if index >= 0 else "")
+        if not self.canvas.restyle(previous, 0) or not self.canvas.restyle(index, 1):
             self._schedule_redraw()
 
+    def _on_motion(self, event):
+        index = self._index_at(event)
+        self._set_hover(index if index is not None else -1)
+
     def _on_leave(self, _=None):
-        if self._hover != -1:
-            self._hover = -1
-            self.canvas.configure(cursor="")
-            self._schedule_redraw()
+        self._set_hover(-1)
 
     def _on_press(self, event):
         index = self._index_at(event)
@@ -1681,7 +1904,7 @@ class NodeCardGrid(tk.Frame):
         self._show_menu(event)
 
     def _redraw(self):
-        self._draw_job_reset()
+        self._redraw_job = None
         # Keep resize-only events coalesced. A scroll or data change must
         # repaint the visible band without waiting for a resize storm to end.
         if self._resize_job is not None and not self._viewport_changed:
@@ -1718,13 +1941,10 @@ class NodeCardGrid(tk.Frame):
                 y1 = margin + row * stride
                 x2 = x1 + card_w
                 y2 = y1 + card_h
-                hovered = index == self._hover
-                bg = p["active_card"] if is_active else (p["card_hover"] if hovered else p["card"])
-                border = p["active_border"] if is_active else (p["primary"] if hovered else p["border"])
-                draw_rounded_rect(
-                    self.canvas, x1, y1, x2, y2, 10,
-                    fill=bg, outline=border, width=1,
-                )
+                colors = (p["active_card"],) if is_active else (p["card"], p["card_hover"])
+                borders = (p["active_border"],) if is_active else (p["border"], p["primary"])
+                self.canvas.face(index, (x1, y1, x2, y2), 14*scale, colors,
+                                 outlines=borders, state=int(index == self._hover))
 
                 state_w = self._measure_state(state_text) + 12 if state_text else 0
                 title = self._fit_title(name, max(20, card_w - 30 - state_w))

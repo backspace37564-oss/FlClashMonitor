@@ -7,6 +7,8 @@ leave unverifiable surfaces explicitly marked.
 
 from typing import NamedTuple
 
+from tun_policy import strict_route_state
+
 from monitor import AUTO_GROUP_TYPES, RELIABILITY_ROUTES, ROUTE_ORDER, core_mode, members
 import hashlib
 import json
@@ -80,7 +82,7 @@ def _dns_capture(tun):
                            "可在 FlClash 核对 DNS 设置，此项仅检查配置。")
 
 
-def audit_capture(runtime):
+def audit_capture(runtime, strict=None):
     tun = runtime.get("tun") if isinstance(runtime.get("tun"), dict) else {}
     tun_enabled = tun.get("enable") is True
     items = []
@@ -88,18 +90,18 @@ def audit_capture(runtime):
         items.append(LeakItem("leak.capture_unverified", "warning", "接管状态待确认",
                               "未读到 TUN 状态，无法判断系统流量是否经过代理。"))
     if tun_enabled:
-        # Mihomo can omit strict-route when false. An absent field is not
-        # proof of the actual OS routing behaviour or a successful bypass.
-        if tun.get("strict-route") is not True:
-            if tun.get("auto-route") is False:
-                level = "info"
-                detail = "auto-route 已关闭，strict-route 依赖自动路由。请按实际网络核对手动路由。"
-            else:
-                level = "warning"
-                detail = ("strict-route 已关闭。" if tun.get("strict-route") is False
-                          else "控制器未返回有效的 strict-route 状态，无法确认是否开启。")
-                detail += "如需严格路由，请在 FlClash 核对 TUN 自动路由和严格路由。"
-            items.append(LeakItem("leak.tun_strict_route", level, "TUN 严格路由", detail))
+        strict = strict or strict_route_state(runtime)
+        if strict.value is not True or tun.get("auto-route") is False or tun.get("dns-mode") in ("native", "disabled"):
+            # Known disabled is an optional system protection, not a failed
+            # connectivity check. A malformed or incomplete response stays visible.
+            unknown = strict.value is None and tun.get("auto-route") is not False
+            detail = strict.detail
+            if strict.adjustable:
+                detail += "可在「设置 → 连接」手动切换，减少 DNS 查询经其他网卡发出的可能。"
+            elif strict.value is False and not strict.inferred:
+                detail = "严格路由已关闭。" + detail
+            items.append(LeakItem("leak.tun_strict_route", "warning" if unknown else "info",
+                                  "TUN 严格路由（可选）", detail, ""))
 
         items.extend(_dns_capture(tun))
     if runtime.get("ipv6") is True:
@@ -164,12 +166,15 @@ def audit_match(rules, proxies):
     return []
 
 
-def audit_reliability(settings, proxies):
+def audit_reliability(settings, proxies, *, other_target=""):
     items = []
     terminals = {}
     for slot in ("google", "codex", *RELIABILITY_ROUTES):
         target = settings.route_bindings.get(slot, "")
         terminals[slot] = resolve_terminal(target, proxies)
+    if other_target:
+        terminals["other"] = resolve_terminal(other_target, proxies)
+    titles = {"google": "Google", "codex": "Codex", "claude": "Claude", "other": "其他流量"}
     for slot in RELIABILITY_ROUTES:
         target = settings.route_bindings.get(slot, "")
         terminal, kind = terminals[slot]
@@ -196,13 +201,17 @@ def audit_reliability(settings, proxies):
                     f"leak.{slot}_not_selector", "warning", title,
                     f"{target} 不是独立 Selector；自动组可能改变出口地区。", slot,
                 ))
-            for other in (("google", "codex", "claude") if slot == "muse" else ("google", "codex")):
-                other_terminal, other_kind = terminals[other]
-                if other_kind == "node" and terminal == other_terminal:
-                    items.append(LeakItem(
-                        f"leak.{slot}_reused_{other}", "warning", title,
-                        f"{title}与 {other} 当前落到同一节点 {terminal}；独立出口边界需核对。", slot,
-                    ))
+            # Compare the core's terminal keys, not subscriber names or public IPs.
+            # Report each affected service once, even when several routes coincide.
+            shared = [key for key in titles if (key != "claude" or slot == "muse")
+                      and terminals.get(key) == (terminal, "node")]
+            if shared:
+                others = "、".join(titles[key] for key in shared)
+                items.append(LeakItem(
+                    f"leak.{slot}_reused_{shared[0]}", "warning", title,
+                    f"与 {others} 共用节点 {terminal}。如需分开，请在本组双击其他候选节点。实际出口 IP 未核对。",
+                    slot,
+                ))
             node = proxies.get(terminal) or {}
             if node.get("udp") is False:
                 items.append(LeakItem(
@@ -256,7 +265,7 @@ def fingerprint_config(runtime, rules, bindings=None, proxies=None):
         "mode": core_mode(runtime),
         "ipv6": runtime.get("ipv6"),
         "find-process-mode": runtime.get("find-process-mode"),
-        "tun": {key: tun.get(key) for key in ("enable", "auto-route", "strict-route", "dns-hijack")},
+        "tun": {key: tun.get(key) for key in ("enable", "auto-route", "strict-route", "dns-mode", "dns-hijack")},
         "dns": {key: dns.get(key) for key in ("enable", "enhanced-mode", "ipv6")},
         "routes": [(slot, bindings.get(slot), route_identity(bindings.get(slot), slot))
                    for slot in ROUTE_ORDER],

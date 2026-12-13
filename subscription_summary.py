@@ -1,10 +1,13 @@
-"""Only read the two optional counters published by the active FlClash profile."""
+"""Local, per-profile expiry and usage, keyed by the exact FlClash profile."""
 
 import json
 import math
+import re
 import sqlite3
+import unicodedata
+from collections import Counter
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 
 from flclash_setup import CONTROLLER, find_root, read_preferences
@@ -75,11 +78,96 @@ def parse_subscription(raw):
     return Subscription(used, total, expires)
 
 
-def read_subscription(settings, root=None):
-    """Called in the runtime worker only. No URLs, provider names or secrets in the result."""
+# Keep the query and the amount of text retained by the dashboard bounded.
+PROFILE_LIMIT = 128
+
+
+@dataclass(frozen=True)
+class Profile:
+    """Local identity and display text. Neither belongs in logs, telemetry or exports."""
+    identity: int = field(repr=False)
+    name: str = field(repr=False)
+    usage: Subscription
+    local: bool = False
+
+
+@dataclass(frozen=True)
+class Subscriptions:
+    current: Profile | None = None
+    others: tuple[Profile, ...] = ()
+    truncated: bool = False
+
+    @property
+    def active(self):
+        return self.current.usage if self.current else Subscription()
+
+
+def _display_name(label, number, local):
+    # FlClash permits a user to paste an entire link or account into its label.
+    # Prefer an ordinal to showing fragments of a URL, address, token or bidi text.
+    fallback = ("本地配置" if local else "订阅") + (f" {number}" if number else "")
+    if not isinstance(label, str):
+        return fallback
+    label = unicodedata.normalize("NFKC", label).strip(" ")
+    if (not re.fullmatch(r"[\w ()·\-]{1,40}", label)
+            or re.search(r"[a-zA-Z0-9_-]{20,}|\d{8,}|(?i:token|secret|bearer|password|https?|订阅链接|密钥)", label)
+            or not any(ch.isalnum() for ch in label)):
+        return fallback
+    return " ".join(label.split())
+
+
+def _read_profiles(db, active, *, all_profiles):
+    # No dependency on the optional label, order or type columns in old databases.
+    # Interpolate only our own fixed column expressions, never schema text.
+    columns = {row[1] for row in db.execute("PRAGMA table_info(profiles)")}
+    if not {"id", "subscription_info"} <= columns:
+        return Subscriptions()
+    label = "substr(label,1,41)" if "label" in columns else "NULL"
+    kind = 'substr("type",1,12)' if "type" in columns else "NULL"
+    ordering = '"order",id' if "order" in columns else "id"
+    fields = (f"SELECT id, {kind}, {label}, CASE WHEN typeof(subscription_info)='text' "
+              "AND length(subscription_info)<=8192 THEN subscription_info END FROM profiles")
+    rows = []
+    if all_profiles:
+        rows = db.execute(f"{fields} ORDER BY {ordering} LIMIT ?", (PROFILE_LIMIT + 1,)).fetchall()
+    truncated = len(rows) > PROFILE_LIMIT
+    rows = rows[:PROFILE_LIMIT]
+    numbered = list(enumerate(rows, 1))
+    if not any(row[0] == active for row in rows):
+        # Even a profile beyond the display cap owns its own date. Both queries
+        # share the same read transaction, including during a concurrent update.
+        row = db.execute(fields + " WHERE id=? LIMIT 1", (active,)).fetchone()
+        if not row:
+            return Subscriptions()
+        numbered.append((0, row))
+    profiles = []
+    for number, (identity, kind_name, raw, info) in numbered:
+        if type(identity) is not int:
+            continue
+        local = isinstance(kind_name, str) and kind_name.lower() in ("file", "local")
+        if local and identity != active:
+            continue
+        name = _display_name(raw, number, local)
+        profiles.append((number, Profile(identity, name, Subscription() if local else parse_subscription(info), local)))
+    # Use the order in FlClash for differentiation. Never use labels as keys or
+    # renumber two identically named subscriptions when the active one changes.
+    counts = Counter(profile.name.casefold() for _, profile in profiles)
+    current, others = None, []
+    for number, profile in profiles:
+        if counts[profile.name.casefold()] > 1:
+            profile = replace(profile, name=f"{number or '当前'} · {profile.name}")
+        if profile.identity == active:
+            current = profile
+        else:
+            others.append(profile)
+    return Subscriptions(current, tuple(others), truncated) if current else Subscriptions()
+
+
+def read_subscriptions(settings, root=None, *, all_profiles=True):
+    """One controller-matched, read-only local snapshot. Never fetch subscription URLs."""
     port = local_controller_port(settings.api)
     if not port:
-        return Subscription()
+        return Subscriptions()
     try:
         root = (root or find_root()).resolve()
 
@@ -90,24 +178,27 @@ def read_subscription(settings, root=None):
                     or patch.get("secret", "") != settings.secret):
                 return None
             value = config.get("currentProfileId")
-            return value if type(value) is int else None
+            return value if type(value) is int and -(2**63) <= value < 2**63 else None
 
         profile = profile_id()
         if profile is None:
-            return Subscription()
+            return Subscriptions()
         uri = (root / "database.sqlite").as_uri() + "?mode=ro"
         with closing(sqlite3.connect(uri, uri=True, timeout=.08)) as db:
             db.execute("PRAGMA query_only = ON")
             db.execute("PRAGMA trusted_schema = OFF")
-            db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 1_048_576)
-            row = db.execute(
-                "SELECT subscription_info FROM profiles WHERE id=? AND "
-                "typeof(subscription_info)='text' AND length(subscription_info)<=8192 LIMIT 1",
-                (profile,),
-            ).fetchone()
-        if row and profile_id() == profile:
-            return parse_subscription(row[0])
+            if hasattr(db, "setlimit"):
+                db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 1_048_576)
+            db.execute("BEGIN")
+            result = _read_profiles(db, profile, all_profiles=all_profiles)
+        if profile_id() == profile:
+            return result
     except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError,
             RecursionError, sqlite3.Error):
         pass
-    return Subscription()
+    return Subscriptions()
+
+
+def read_subscription(settings, root=None):
+    """Single-profile callers do not need to load other subscriptions."""
+    return read_subscriptions(settings, root, all_profiles=False).active

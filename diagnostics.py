@@ -8,16 +8,18 @@ import math
 import os
 from pathlib import Path
 import re
+from threading import Event
 from urllib.parse import urlsplit
 
 from requests import RequestException
 
-from flclash_setup import ROUTES, port_listening
+from flclash_setup import ROUTES, legacy_upgrade_evidence, port_listening
 from monitor import (
-    APP_VERSION, AUTO_GROUP_TYPES, COOLDOWN_KIND_LABELS, CORE_MODE_LABELS, RELIABILITY_ROUTES, ROUTE_ORDER, ROUTE_SPECS,
+    APP_VERSION, AUTO_GROUP_TYPES, COOLDOWN_KIND_LABELS, CORE_MODE_LABELS, MODE_LABELS, RELIABILITY_ROUTES, ROUTE_ORDER, ROUTE_SPECS,
     DEFAULT_DOMESTIC_DOMAINS, DEFAULT_CODEX_DOMAINS, DEFAULT_CLAUDE_DOMAINS, DEFAULT_MUSE_DOMAINS,
-    Controller, candidate_pool, core_mode, direct_member, domestic_probe_targets, group_policy, members,
-    read_windows_proxy_state, route_domain_conflicts,
+    Controller, NAMES, ProbeUnavailable, candidate_pool, core_mode, direct_member, domestic_probe_targets, group_policy, members, region,
+    MINIMAX_API, MINIMAX_HOSTS, domestic_probe_host, domestic_probe_url, minimax_rule_missing,
+    local_controller_port, read_strict_route, read_windows_proxy_state, route_domain_conflicts,
     retry_after_seconds, route_cooldown_remaining,
 )
 from leakguard import (audit_capture, audit_match, audit_mode, audit_reliability,
@@ -37,6 +39,11 @@ class Finding:
     code: str = ""
     retry_after: float = 0
     cooldown_kind: str = ""
+    history: str = ""
+
+    @property
+    def full_detail(self):
+        return self.detail + ("\n历史对照 · " + self.history + "。" if self.history else "")
 
 
 @dataclass(frozen=True)
@@ -45,6 +52,7 @@ class DiagnosticReport:
     findings: tuple
     evidence: str = ""
     private_names: tuple = field(default=(), compare=False, repr=False)
+    legacy_upgrade: str = field(default="", repr=False)
 
     @property
     def headline(self):
@@ -54,15 +62,26 @@ class DiagnosticReport:
 
     @property
     def action(self):
-        for level in ("error", "warning"):
-            for item in self.findings:
-                if item.action and item.level == level:
-                    return item.action
-        return ""
+        return next((item.action for item in self.important_findings
+                     if item.action and item.level in ("warning", "error")), "")
 
     @property
     def ordered_findings(self):
-        return tuple(item for level in LEVELS for item in self.findings if item.level == level)
+        def order(item):
+            # Keep errors first. Among warnings, offer direct navigation to
+            # the affected pool before generic settings or passive advisories.
+            if item.level == "warning":
+                priority = {"pool.outside": 0, "pool.unavailable": 0, "pool.empty": 0,
+                            "probe.unverified": 1, "leak.tun_strict_route": 3}.get(item.code, 2)
+                return 1, priority
+            return {"error": 0, "ok": 2, "info": 3}.get(item.level, 3), 0
+
+        return tuple(sorted(self.findings, key=order))
+
+    @property
+    def important_findings(self):
+        return tuple(item for item in self.ordered_findings if item.level in ("warning", "error")
+                     or item.code in ("service.cooldown", "service.skipped", "route.result_stale"))
 
     def summary(self):
         lines = [f"FlClash 节点监控 v{APP_VERSION} · 自查", self.time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -82,8 +101,19 @@ def diagnostic_repair_plan(report):
     """Return only repairs whose scope and ownership are known from the report."""
     if not report or not report.evidence:
         return None
-    if any(item.code in {"route.conflict", "route.uncertain", "route.unsupported", "route.repair_unchanged",
-                         "route.incomplete", "route.read_error", "route.result_stale"} for item in report.findings):
+    codes = {item.code for item in report.findings}
+    if codes & {"route.conflict", "route.unsupported", "route.repair_unchanged",
+                "route.incomplete", "route.read_error", "route.result_stale"}:
+        return None
+    if "route.legacy_pair" in codes:
+        if not report.legacy_upgrade or "route.unsafe_terminal" in codes:
+            return None
+        return RepairPlan(
+            "override", "升级旧双出站并复查",
+            "已确认旧版脚本先占用了 17890 和 17891。将为当前订阅恢复 Codex 国产直连分流，"
+            "补齐 Claude 和 Muse 专用组，保留原脚本供还原。确认后会重启 FlClash，网络会短暂中断。",
+        )
+    if "route.uncertain" in codes:
         return None
     override = any(item.code in {
         "route.mismatch", "route.stale", "route.other_mismatch",
@@ -91,15 +121,24 @@ def diagnostic_repair_plan(report):
     if override:
         return RepairPlan(
             "override", "应用六路分流并复查",
-            "将核对当前规则和托管脚本，重新应用本程序已有的覆写，并记住四个专用组已确认的池内节点。"
+            "将核对当前规则和托管脚本，重新应用本程序已有的覆写，并记住四个专用组已确认的候选节点。"
             "确认后需要重启 FlClash，网络会短暂中断。",
+        )
+    if ("domestic.minimax_missing" in codes and not codes.intersection({
+            "runtime.alternate_controller", "runtime.controller_nonloopback", "runtime.mode_global",
+            "runtime.mode_direct", "route.unsafe_terminal"})):
+        return RepairPlan(
+            "minimax", "补齐 MiniMax 国内直连并复查",
+            f"只在已保存的国产直连域名中补入 {MINIMAX_API}，保留原有测速勾选和各组设置。"
+            "此操作将重新应用本程序管理的六路分流，保留四个专用组已确认的候选节点。"
+            "确认后会重启 FlClash，整机网络可能短暂中断。取消不会改变配置。",
         )
     wrong_mode = any(item.code in {"runtime.mode_global", "runtime.mode_direct"}
                      for item in report.findings)
     if wrong_mode:
         return RepairPlan(
             "rule_mode", "切换规则模式并复查",
-            "只把 Mihomo 出站模式改为规则，不重启 FlClash，不切换节点或 TUN。",
+            "只将 FlClash 切回规则模式并重新自查。不会重启 FlClash、切换节点或修改 TUN。",
         )
     return None
 
@@ -215,7 +254,7 @@ def _shared_report(report, settings):
             return "external-controller 未限定为本机回环，请确认 Secret 与防火墙。"
         return clean(item.detail)
 
-    findings = tuple(replace(item, title=clean(item.title), detail=shared_detail(item))
+    findings = tuple(replace(item, title=clean(item.title), detail=shared_detail(item), history=clean(item.history))
                      for item in report.findings)
     return DiagnosticReport(report.time, findings)
 
@@ -236,7 +275,7 @@ def diagnostic_export_payload(report, settings, *, app_version=APP_VERSION):
     findings = [{
         "title": item.title,
         "level": item.level,
-        "detail": item.detail,
+        "detail": item.full_detail,
         "action": item.action,
         "code": item.code,
         "retry_after": item.retry_after,
@@ -298,15 +337,64 @@ def explicit_domain_target(rules, host):
     return "" if uncertain else target
 
 
-def route_rule_findings(settings, rules):
-    bindings = settings.route_bindings
-    hosts = {
+def _route_hosts(settings):
+    return {
         "google": ("daily-cloudcode-pa.googleapis.com", "aicode.googleapis.com"),
         "codex": settings.codex_domains,
         "claude": settings.claude_domains,
         "muse": settings.muse_domains,
         "domestic": settings.domestic_domains,
     }
+
+
+def _with_active_paths(api, settings, checks):
+    """A connection may predate a change or use a dedicated port. Never promote it to proof."""
+    targets = {slot: domains for slot, domains in _route_hosts(settings).items()
+               if checks[slot].code in {"route.uncertain", "route.incomplete"}}
+    if not targets or not local_controller_port(settings.api):
+        return checks
+    sample = getattr(api, "active_route_counts", None)
+    if not callable(sample):
+        return checks
+    try:
+        counts = sample(targets)
+    except READ_ERRORS + (RecursionError, OverflowError):
+        return checks
+    if not isinstance(counts, dict):
+        return checks
+    result = dict(checks)
+    labels = {"google": "Google 组", "codex": "Codex 组", "claude": "Claude 组",
+              "muse": "Muse 组", "domestic": "直连", "other": "其他流量组"}
+    for slot in targets:
+        row = counts.get(slot) or {}
+        paths = "、".join(f"{label} {row[key]} 条" for key, label in labels.items() if key in row)
+        if paths:
+            item = checks[slot]
+            detail = item.detail.removesuffix("若使用规则集，请核对实际连接。").removesuffix("请核对实际连接。")
+            result[slot] = replace(item, detail=detail + f"现有连接中，{paths}。可能包括旧连接或指定代理的请求。")
+    return result
+
+
+def minimax_gap_finding(settings, rules):
+    """Old saved routes stay untouched until an explicit, scoped repair."""
+    if not minimax_rule_missing(settings):
+        return None
+    target = explicit_domain_target(rules, MINIMAX_API)
+    if target == "DIRECT":
+        return None
+    selected = any(d in MINIMAX_HOSTS for d in domestic_probe_targets(settings))
+    if any(MINIMAX_API == d or MINIMAX_API.endswith("." + d) or d.endswith("." + MINIMAX_API)
+           for domains in (settings.codex_domains, settings.claude_domains, settings.muse_domains) for d in domains):
+        return Finding("MiniMax 国内接口", "warning" if selected else "info",
+                       f"{MINIMAX_API} 与其他分流设置重叠。请先在「设置 → 分流」核对域名。", "settings", "route.conflict")
+    return Finding("MiniMax 国内接口", "warning" if selected else "info",
+                   f"旧版直连清单未包含 {MINIMAX_API}，未确认该入口走直连。使用新版国内接口时可补齐，"
+                   "旧接口测速结果单独显示。", "domestic", "domestic.minimax_missing")
+
+
+def route_rule_findings(settings, rules):
+    bindings = settings.route_bindings
+    hosts = _route_hosts(settings)
     findings = {}
     conflicts = route_domain_conflicts(settings)
     for slot, domains in hosts.items():
@@ -337,7 +425,7 @@ def route_rule_findings(settings, rules):
         # Check service names as well as the configured suffix. A more specific
         # earlier rule may affect only the API host and leave the suffix intact.
         endpoints = {"claude": ("api.anthropic.com",), "codex": ("api.openai.com",),
-                     "muse": ("api.meta.ai",)}.get(slot, ())
+                     "muse": ("api.meta.ai",), "domestic": tuple(dict.fromkeys(MINIMAX_HOSTS.values()))}.get(slot, ())
         checked = (*domains, *(host for host in endpoints if host not in domains
                                and any(host.endswith("." + domain) for domain in domains)))
         evidence = [(host, *domain_evidence(rules, host)) for host in checked]
@@ -358,7 +446,7 @@ def route_rule_findings(settings, rules):
                                          f"当前域名均直连。已移除的 {broader} 仍命中更宽的规则，请核对订阅。",
                                          code="route.broader_direct")
             elif slot == "domestic" and not settings.domestic_rules_verified:
-                findings[slot] = Finding(title, "info", "当前域名均指向 DIRECT。缺少旧覆写记录，未核验已删除的历史域名。",
+                findings[slot] = Finding(title, "info", "当前域名均设置为直连。缺少旧覆写记录，未核验已删除的历史域名。",
                                          code="route.history_unknown")
             else:
                 findings[slot] = Finding(title, "ok", f"可读域名规则指向「{target}」。", code="route.ok")
@@ -418,7 +506,7 @@ def require_current_evidence(api, settings, expected):
 
 
 POOL_LABELS = {
-    "inside": "出口在池内", "outside": "出口在池外", "empty": "未选地区",
+    "inside": "节点在候选范围内", "outside": "节点不在候选范围内", "empty": "未选地区",
     "unavailable": "所选地区暂无节点", "pending": "等待节点加载", "indirect": "当前非组内代理节点",
 }
 
@@ -436,29 +524,35 @@ def first_pool_readings(settings, proxies, source):
     return observations
 
 
-def _pool_status(settings, data, slot, group, policy, initial, rules_ok):
+def _pool_status(settings, data, slot, group, policy, rules_ok):
     pool = candidate_pool(data, group, policy)
     state = pool.state
-    detail = f"{policy['mode']} · 已选 {len(pool.regions)} 个地区 · 候选 {len(pool.nodes)} 个 · {POOL_LABELS[state]}。"
-    if initial:
-        detail += initial + "。"
+    labels = [name for name in pool.regions if name in NAMES.values() or name == "其他"]
+    selected = "、".join(labels) if labels and len(labels) == len(pool.regions) <= 3 else f"{len(pool.regions)} 个地区"
+    detail = f"{MODE_LABELS[policy['mode']]} · 已选 {selected} · 候选 {len(pool.nodes)} 个 · {POOL_LABELS[state]}。"
     warning = state in ("outside", "unavailable") or (state == "empty" and policy["auto_switch_enabled"])
     if state == "outside":
-        if policy["pinned_node"] or settings.paused or not policy["auto_switch_enabled"]:
-            detail += "本组不会自动换点，可在监控面板双击池内节点。"
+        where = region(pool.current)
+        if where in NAMES.values():
+            detail += f"当前节点名对应{where}。"
+        if policy["pinned_node"]:
+            detail += "节点已锁定。需要换点时，先解锁再双击候选节点。"
+        elif settings.paused or not policy["auto_switch_enabled"] or not policy["monitor_enabled"]:
+            detail += "本组不会自动换点。可在「线路与节点」双击候选节点。"
         elif not rules_ok or route_cooldown_remaining(settings, slot):
             detail += "等待规则核验或冷却结束后再巡检。"
         else:
-            detail += "巡检时只会改选符合条件的池内节点。"
+            detail += "巡检时只会改选符合条件的候选节点。"
     elif state == "unavailable":
         detail += "已保留地区选择，请刷新订阅或重新选择地区。"
     elif warning:
         detail += "请先在监控面板点选候选地区。"
-    return warning, "pool." + state, detail
+    return warning, "pool." + state, detail, f"{POOL_LABELS[state]}（候选 {len(pool.nodes)} 个）"
 
 
 def run_diagnostics(settings, *, controller=Controller, windows_proxy=read_windows_proxy_state,
-                    port_open=port_listening, log_path=None, now=None, initial_pools=None):
+                    port_open=port_listening, log_path=None, now=None, initial_pools=None, routing_only=False,
+                    domestic_retry_after=0):
     now = now or datetime.now()
     api = controller(settings)
     try:
@@ -466,8 +560,15 @@ def run_diagnostics(settings, *, controller=Controller, windows_proxy=read_windo
         if not isinstance(data, dict):
             raise ValueError("invalid proxy snapshot")
     except READ_ERRORS as exc:
-        auth = (getattr(getattr(exc, "response", None), "status_code", None) in (401, 403)
-                or re.search(r"控制器返回\s*HTTP\s*(401|403)(?!\d)", str(exc)))
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        if type(status) is not int:
+            match = re.search(r"控制器返回\s*HTTP\s*(\d{3})(?!\d)", str(exc))
+            status = int(match[1]) if match else 0
+        if 500 <= status < 600:
+            return DiagnosticReport(now, (Finding(
+                "控制器连接", "error", f"读取代理列表时控制器返回 HTTP {status}。请稍后重新自查。",
+                "recheck", "controller.unavailable"),))
+        auth = status in (401, 403)
         detail = "控制器拒绝认证。请重新绑定 FlClash，或检查手动填写的 Secret。" if auth else (
             "无法读取代理列表。请确认 FlClash 已启动，再一键连接。")
         return DiagnosticReport(now, (Finding("控制器连接", "error", detail, "bind"),))
@@ -502,7 +603,7 @@ def run_diagnostics(settings, *, controller=Controller, windows_proxy=read_windo
     findings.append(Finding("运行模式", "ok" if runtime_ok else "warning", detail,
                             "" if runtime_ok else "settings", runtime_code))
     findings.extend(_leak_findings(audit_mode(runtime, data)))
-    findings.extend(_leak_findings(audit_capture(runtime)))
+    findings.extend(_leak_findings(audit_capture(runtime, read_strict_route(api, runtime))))
     alternates = [key for key in ("external-controller-tls", "external-controller-unix",
                                   "external-controller-pipe") if runtime.get(key)]
     if alternates:
@@ -531,20 +632,41 @@ def run_diagnostics(settings, *, controller=Controller, windows_proxy=read_windo
         try:
             rules = api.rules()
             route_checks = route_rule_findings(settings, rules)
-            findings.extend(route_checks.values())
+            findings.extend(_with_active_paths(api, settings, route_checks).values())
+            if "domestic" not in conflicts:
+                mini = minimax_gap_finding(settings, rules)
+                if mini:
+                    findings.append(mini)
             findings.extend(_leak_findings(audit_match(rules, data)))
         except READ_ERRORS:
             findings.append(Finding("分流规则", "warning", "规则读取失败，无法确认六路去向。", "settings", "route.read_error"))
     evidence = fingerprint_config(runtime, rules, bindings, data) if mode and (mode != "rule" or rules is not None) else ""
-    findings.extend(_leak_findings(audit_reliability(settings, data)))
+    active_match = match_target(rules) if rules and mode == "rule" and route_checks else ""
+    findings.extend(_leak_findings(audit_reliability(settings, data, other_target=active_match)))
     findings.extend(_leak_findings(static_advisories()))
 
+    upgrade = ""
     if urlsplit(settings.api).hostname in {"127.0.0.1", "localhost", "::1"}:
         ports = [port for _, _, port in ROUTES]
         listening = [str(port) for port in ports if port_open(port)]
         detail = f"{len(ports)} 个专用端口均可连接。" if len(listening) == len(ports) else (
             f"可连接：{'、'.join(listening) or '无'}。仅使用 TUN 分流时也可检查实际应用出口。")
         findings.append(Finding("专用代理端口", "ok" if len(listening) == len(ports) else "info", detail))
+
+        # A port check cannot establish ownership. Only the complete old
+        # template inside this subscription's intact wrapper can do that.
+        if (mode == "rule" and evidence and not conflicts and listening == ["17890", "17891"]
+                and all(bindings[slot] not in data for slot in ("claude", "muse"))
+                and all(data.get(bindings[slot], {}).get("type", "").lower() == "selector"
+                        for slot in ("google", "codex"))):
+            upgrade = legacy_upgrade_evidence(settings)
+            if upgrade:
+                findings.insert(0, Finding(
+                    "旧双出站覆写", "error",
+                    "旧脚本先占用了 17890、17891，六路分流未加载。17891 固定走 Codex，"
+                    "缺少国产直连子规则，Claude 和 Muse 专用组也未创建。",
+                    "settings", "route.legacy_pair",
+                ))
 
     probe_tasks = []
     targets_seen = set()
@@ -555,6 +677,9 @@ def run_diagnostics(settings, *, controller=Controller, windows_proxy=read_windo
         kind = item.get("type", "").lower()
         if target == "DIRECT" and slot in ("domestic", "other"):
             endpoint = "DIRECT"
+        elif upgrade and slot in ("claude", "muse"):
+            findings.append(Finding(title, "info", f"旧版覆写中没有「{target}」，升级后需复查。"))
+            continue
         elif kind not in ("selector", *(AUTO_GROUP_TYPES if slot == "other" else ())):
             findings.append(Finding(title, "error", f"「{target}」未加载或不支持这一流量用途。",
                                     "settings", "route.unsupported"))
@@ -568,34 +693,42 @@ def run_diagnostics(settings, *, controller=Controller, windows_proxy=read_windo
             endpoint, terminal_kind = resolve_terminal(target, data)
             if slot != "other" and (terminal_kind != "node" or endpoint != item.get("now")
                                     or not direct_member(data, target, endpoint)):
-                findings.append(Finding(title, "error", f"「{target}」当前未选中组内独立代理节点，已跳过探测。请双击池内节点。",
+                findings.append(Finding(title, "error", f"「{target}」当前未选中组内独立代理节点，已跳过探测。请在「线路与节点」双击候选节点。",
                                         slot, "route.unsafe_terminal"))
                 continue
             if slot == "other" and terminal_kind != "node":
                 endpoint = target
             policy = group_policy(settings, target)
-            state = "监控" if policy["monitor_enabled"] else "监控关闭"
+            state = "定时测速" if policy["monitor_enabled"] else "仅手动测速"
             pinned = policy["pinned_node"]
-            automatic = policy["auto_switch_enabled"] and not settings.paused and not pinned
-            state += " · " + ("自动切换开启" if automatic else "自动切换关闭")
-            if settings.paused:
-                state += " · 全局已暂停"
+            automatic = policy["auto_switch_enabled"]
+            if kind != "selector":
+                state += " · 由 FlClash 选点"
+            elif automatic:
+                state += " · 本组自动切换开启"
+                if settings.paused:
+                    state += " · 总开关已关闭"
+            else:
+                state += " · 本组自动切换关闭"
             if mode != "rule":
                 state += " · 分流未确认，仅检测指定节点"
             if pinned:
                 state += " · 已锁定" if pinned == endpoint else " · 锁定节点与当前出口不同"
             can_switch = kind == "selector" and members(data, target)
             warning = (pinned and pinned != endpoint) or (policy["auto_switch_enabled"] and not can_switch)
-            pool_detail, code = "", ""
+            pool_detail, code, history = "", "", ""
             if kind == "selector":
-                issue, code, pool_detail = _pool_status(
-                    settings, data, slot, target, policy, (initial_pools or {}).get((slot, target)),
+                issue, code, pool_detail, reading = _pool_status(
+                    settings, data, slot, target, policy,
                     slot in route_checks and route_checks[slot].level == "ok",
                 )
+                initial = (initial_pools or {}).get((slot, target))
+                if initial and not initial.endswith(reading):
+                    history = initial
                 warning = warning or issue
             findings.append(Finding(title, "warning" if warning else "ok",
                                     f"「{target}」 / {endpoint} · {state}。{pool_detail}",
-                                    slot if warning else "", code))
+                                    slot if warning else "", code, history=history))
         if slot == "google":
             probe_tasks.extend((
                 ("Google 通用连通", slot, endpoint, "https://www.gstatic.com/generate_204", "204"),
@@ -613,8 +746,14 @@ def run_diagnostics(settings, *, controller=Controller, windows_proxy=read_windo
                 findings.append(Finding("国产接口检查", "warning", "域名与其他策略组重叠，已暂停直连测速。", "settings"))
                 continue
             selected = domestic_probe_targets(settings)
-            probe_tasks.extend((f"国产接口 {domain}", slot, endpoint, f"https://{domain}/", "200-499")
-                               for domain in selected)
+            if selected and not routing_only and domestic_retry_after > 0:
+                findings.append(Finding("国产接口检查", "info",
+                                        f"控制器已暂停本轮直连测速，{math.ceil(domestic_retry_after)} 秒后可重试。",
+                                        "domestic", "domestic.cooldown"))
+                continue
+            for domain in selected:
+                name = ("MiniMax · " if domain in MINIMAX_HOSTS else "") + domestic_probe_host(domain)
+                probe_tasks.append((f"国产接口 {name}", slot, endpoint, domestic_probe_url(domain), "200-499"))
             findings.append(Finding(
                 "国产接口检查", "info",
                 f"已选择 {len(selected)}/{len(settings.domestic_domains)} 个域名；选择只影响测速，不改变 DIRECT 分流。",
@@ -645,8 +784,9 @@ def run_diagnostics(settings, *, controller=Controller, windows_proxy=read_windo
                     retry = retry_after_seconds(probe.headers) or 60
                     return Finding(title, "warning", f"控制器限制测速频率，暂停 {retry} 秒。",
                                    slot, "controller.rate_limit", retry, "rate_limit")
-                return Finding(title, "warning", f"未获得有效延迟（控制器 HTTP {probe.status}）。"
-                               "请检查节点或网络，模型服务状态未知。", slot, "probe.unverified")
+                return Finding(title, "warning", f"控制器测速未取得有效延迟（HTTP {probe.status}）。"
+                               "未获取模型服务的响应状态。可在首页选中该线路，点「复测本组」。",
+                               slot, "probe.unverified")
             if probe.status == 429:
                 body = probe.body if isinstance(probe.body, dict) else {}
                 error = body.get("error") if isinstance(body.get("error"), dict) else {}
@@ -670,16 +810,28 @@ def run_diagnostics(settings, *, controller=Controller, windows_proxy=read_windo
             return Finding(title, "warning", "未获得预期响应，请查看线路后重试。")
         timeout = settings.domestic_timeout_ms if slot == "domestic" else 4000
         delay = api.delay(endpoint, url=url, timeout_ms=timeout, expected=expected)
-        if delay is None:
-            return Finding(title, "warning", "未获得预期响应。可查看对应线路，再试一次自查。",
-                           slot if slot != "domestic" else "")
+        if type(delay) is not int or delay <= 0 or (slot == "domestic" and delay > timeout):
+            if slot == "domestic":
+                return Finding(title, "warning", "直连测速未获得有效延迟。可在「国产测速项」修复并复测，"
+                               "未验证模型回复和账号权限。", slot, "domestic.probe_failed")
+            return Finding(title, "warning", "未获得预期响应。可查看对应线路，再试一次自查。", slot, "probe.failed")
+        if slot == "domestic" and url.endswith("/v1/models"):
+            return Finding(title, "ok", f"API 入口直连可达，{delay} ms。未验证账号和模型回复。", code="domestic.probe_ok")
         return Finding(title, "ok", f"目标可达，{delay} ms。")
+
+    domestic_stopped = Event()
 
     def run_probe(item):
         try:
             return probe_one(item)
-        except READ_ERRORS:
+        except READ_ERRORS as exc:
             title, slot = item[:2]
+            if slot == "domestic" and isinstance(exc, ProbeUnavailable):
+                domestic_stopped.set()
+                retry = min(86400, max(1, math.ceil(exc.retry_after or 60)))
+                return Finding(title, "warning",
+                               f"控制器暂时无法测速，已暂停直连测试 {retry} 秒。请核对连接或稍后重试。",
+                               slot, "domestic.paused", retry_after=retry)
             return Finding(title, "warning", "本项测速未完成，请检查控制器和节点后重试。",
                            slot, "probe.unavailable")
 
@@ -687,7 +839,7 @@ def run_diagnostics(settings, *, controller=Controller, windows_proxy=read_windo
         results = []
         blocked = False
         for task in batch:
-            if blocked:
+            if blocked or (task[1] == "domestic" and domestic_stopped.is_set()):
                 results.append(Finding(task[0], "info", "同一线路已暂停探测，本项已跳过。",
                                        code="service.skipped"))
                 continue
@@ -697,12 +849,17 @@ def run_diagnostics(settings, *, controller=Controller, windows_proxy=read_windo
                        (result.retry_after > 0 and result.code != "service.cooldown"))
         return results
 
-    if probe_tasks:
+    if routing_only:
+        findings.append(Finding("检查范围", "info", "本次只核对连接、分流规则和运行状态，未向各服务发起测速。"))
+    elif probe_tasks:
         # Parallel across routes. A new backoff on the first service endpoint
         # must stop the next request for the same route in this very report.
         batches = {}
         for index, task in enumerate(probe_tasks):
             key = task[1] if task[1] in RELIABILITY_ROUTES else index
+            if task[1] == "domestic":
+                # Match the panel's four in-flight requests and honour a pause across all lanes.
+                key = ("domestic", index % 4)
             batches.setdefault(key, []).append(task)
         with ThreadPoolExecutor(max_workers=min(8, len(batches))) as executor:
             for results in executor.map(run_batch, batches.values()):
@@ -727,4 +884,4 @@ def run_diagnostics(settings, *, controller=Controller, windows_proxy=read_windo
         findings = [replace(item, title=_mask_secret(item.title, settings.secret),
                             detail=_mask_secret(item.detail, settings.secret)) for item in findings]
         names = {_mask_secret(name, settings.secret): alias for name, alias in names.items()}
-    return DiagnosticReport(now, tuple(findings), evidence, tuple(names.items()))
+    return DiagnosticReport(now, tuple(findings), evidence, tuple(names.items()), upgrade if evidence else "")

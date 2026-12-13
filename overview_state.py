@@ -11,10 +11,11 @@ from monitor import (
     domestic_probe_targets,
     group_policy,
     route_cooldown_remaining,
+    route_policy_support,
 )
 from observations import binding, route_path
 from quality import probe_url_hash
-from subscription_summary import Subscription
+from subscription_summary import Subscription, Subscriptions, format_bytes
 
 NAMES = {"google": "Google", "codex": "Codex", "claude": "Claude", "muse": "Muse",
          "domestic": "国产模型", "other": "其他流量"}
@@ -55,6 +56,29 @@ class Line:
 
 
 @dataclass(frozen=True)
+class ProfileLine:
+    name: str = field(repr=False)
+    deadline: str
+    remaining: str
+    tone: str
+    usage: str
+    usage_tone: str
+    local: bool
+
+    @classmethod
+    def describe(cls, profile, now):
+        remaining, deadline, tone = profile.usage.remaining(now)
+        used, _, usage_tone = profile.usage.usage()
+        if not profile.usage.expires:
+            deadline = ""
+        if profile.usage.total and profile.usage.used is not None:
+            used += " / " + format_bytes(profile.usage.total)
+        elif profile.usage.used is not None:
+            used = "已用 " + used
+        return cls(profile.name, deadline, remaining, tone, used, usage_tone, profile.local)
+
+
+@dataclass(frozen=True)
 class Overview:
     lines: tuple
     connected: bool
@@ -72,8 +96,8 @@ class Overview:
     mode: str = ""
     exit_note: str = ""
     no_default_entry: bool = False
-    rule_count: int = 0
-    monitor_count: int = 0
+    profiles: tuple[ProfileLine, ...] = ()
+    truncated: bool = False
 
     def line(self, slot):
         return self.lines[ROUTE_ORDER.index(slot)]
@@ -110,7 +134,7 @@ class Signals:
     checking: bool = False
     system_proxy: bool | None = None
     tun: bool | None = None
-    subscription: Subscription = field(default_factory=Subscription)
+    subscription: Subscription | Subscriptions = field(default_factory=Subscription)
     temporary: bool = False
     measuring: str = ""
     exit_note: str = ""
@@ -129,7 +153,7 @@ class Signals:
 
     def snapshot(self):
         lines = []
-        count, monitors = set(), set()
+        count = set()
         for slot in ROUTE_ORDER:
             line = self.describe(slot)
             group = binding(self.settings, slot)
@@ -137,31 +161,31 @@ class Signals:
                 p = group_policy(self.settings, group)
                 automatic = p["auto_switch_enabled"]
                 active = p["monitor_enabled"]
-                if active and automatic:
+                monitorable, selector = route_policy_support(self.data, slot, group)
+                if selector and active and automatic:
                     count.add(group)
-                kind = str(self.data.get(group, {}).get("type", "")).lower()
-                selector = kind == "selector" and group != "GLOBAL"
-                monitorable = selector or (slot == "other" and kind in (*AUTO_GROUP_TYPES, "direct"))
                 if (monitorable and self.mode == "rule" and line.group == group and not self.unavailable
                         and getattr(self.findings.get(slot), "level", None) == "ok"):
-                    if active:
-                        monitors.add(group)
                     mode = "auto" if selector and active and automatic else "monitor" if active else "manual"
                     pin = bool(p["pinned_node"])
                     can_lock = selector and bool(line.node) and resolve_terminal(group, self.data)[1] == "node"
                     line = replace(line, controls=Controls(mode, selector, pin, can_lock))
-            elif (domestic_probe_targets(self.settings) and line.group == "DIRECT" and self.mode == "rule"
-                  and getattr(self.findings.get(slot), "level", None) == "ok"):
-                monitors.add("DIRECT:domestic")
             lines.append(line)
         minutes = max(0, int((self.tick - self.started) // 60))
         up = f"{minutes // 60} 小时 {minutes % 60} 分" if minutes >= 60 else (
             f"{minutes} 分钟" if minutes else "不足 1 分钟")
         connected = not self.unavailable
         pending = self.problem == "状态待同步" or self.checking and not self.failed
-        connection = "控制器已连接" if connected else ("同步中" if pending else "未连接")
+        connection = "已连 FlClash" if connected else ("同步中" if pending else "未连接")
         no_default = connected and self.tun is False and self.system_proxy is False
         subscription = self.subscription if connected else Subscription()
+        profiles, truncated = (), False
+        if isinstance(subscription, Subscriptions):
+            if subscription.current:
+                profiles = tuple(ProfileLine.describe(item, self.now)
+                                 for item in (subscription.current, *subscription.others))
+                truncated = subscription.truncated
+            subscription = subscription.active
         labels = {True: "开", False: "关", None: "未知"}
         system = f"TUN {labels.get(self.tun, '未知')}  ·  系统代理 {labels.get(self.system_proxy, '未知')}"
         quick = "重新读取" if self.failed else ("一键连接" if not self.config else "一键自查")
@@ -169,21 +193,20 @@ class Signals:
                         system if connected else "等待读取", subscription.remaining(self.now),
                         subscription.usage(), subscription.fraction, quick, self.measuring,
                         self.temporary, self.mode if connected else "", self.exit_note if connected else "",
-                        no_default, sum(getattr(f, "level", None) == "ok" for f in self.findings.values())
-                        if connected and self.mode == "rule" else 0, len(monitors))
+                        no_default, profiles, truncated)
 
     def describe(self, slot):
         if self.unavailable:
             if self.problem == "状态待同步":
                 return Line(slot, "muted", "正在核对线路", "线路正在更新，暂不沿用上次结果。", action="connect")
             message = ("请检查配置文件，再重新读取。" if self.failed else
-                       "正在核对控制器和策略组，请稍候。" if self.checking else
+                       "正在核对 FlClash 和策略组，请稍候。" if self.checking else
                        "请启动 FlClash，再检查连接。")
             return Line(slot, "danger" if self.failed or self.problem else "muted",
                         self.unavailable, message, action="connect")
         if self.mode != "rule":
             mode = {"global": "全局模式", "direct": "直连模式"}.get(self.mode, "模式待确认")
-            return Line(slot, "warn", "未按规则分流", f"核心处于{mode}，请在设置中核对运行模式。",
+            return Line(slot, "warn", "未按规则分流", f"FlClash 处于{mode}，请在设置中核对运行模式。",
                         rule=mode, action="settings")
 
         s = self.settings
@@ -207,13 +230,13 @@ class Signals:
                         rule, checkable, sample, action)
 
         if selected != group:
-            return line("warn", "待应用", "实际分流和设置不同，下方显示当前线路。", "settings")
+            return line("warn", "待应用", "实际分流和设置不同，下方显示当前线路。", "group-settings")
         if level != "ok":
             text = "请先运行自查，核对实际规则与策略组绑定。"
             return line("danger" if level == "error" else "warn",
                         "规则冲突" if level == "error" else "规则待确认", text, "diagnose")
         if not domestic and group != "DIRECT" and group not in self.data:
-            return line("danger", "策略组缺失", "请检查订阅和当前策略组绑定。", "settings")
+            return line("danger", "策略组缺失", "请检查订阅和当前策略组绑定。", "group-settings")
         if kind == "blocked":
             return line("danger", "已拦截", "当前链路以拒绝规则结束，请查看线路。")
         if not domestic:
@@ -222,10 +245,10 @@ class Signals:
             if not node or kind not in ("direct", "node"):
                 return line("warn", "出口待确认", "未能解析到唯一出口，请查看线路详情。")
             if slot == "other" and (group_type in AUTO_GROUP_TYPES or len(path) > 2):
-                return line("muted", "由核心管理", "自动组或多级选择的出口可能变化。")
+                return line("muted", "由 FlClash 选点", "自动组或多级选择的出口可能变化。")
         else:
             if group != "DIRECT":
-                return line("warn", "直连待确认", "国产模型未绑定直连，请核对设置。", "settings")
+                return line("warn", "直连待确认", "国产模型未绑定直连，请核对设置。", "group-settings")
             if not domestic_probe_targets(s):
                 return line("muted", "未选测速项", "勾选测速目标不会影响直连规则。")
 
@@ -264,10 +287,10 @@ class Signals:
                 sample = "上次结果已失效"
 
         if self.pools.get(slot) in ("outside", "unavailable"):
-            return line("warn", "出口在池外", "节点不在所选地区，请核对地区池。")
+            return line("warn", "不在候选内", "当前节点不在已选地区的候选列表中，请核对地区。")
         if not fresh:
             if not domestic and not policy["monitor_enabled"]:
-                return line("muted", "监控关闭", "可单次测速，当前组的监控设置不会改变。", "measure")
+                return line("muted", "仅手动测速", "可单次测速，本组的定时测速设置不会改变。", "measure")
             return line("muted", "等待测速", "规则已核对，等待当前线路的有效测速。", "measure")
         if domestic:
             if point.value != trail.total:
@@ -279,7 +302,7 @@ class Signals:
         if point.value > policy["threshold"]:
             return line("warn", "延迟偏高", f"本次延迟超过 {policy['threshold']} ms，建议查看近期趋势。", "observe")
         if not policy["monitor_enabled"]:
-            return replace(line("success", "单次测速通过", "这是手动结果，监控仍关闭。", "observe"), one_off=True)
+            return replace(line("success", "单次测速通过", "这是手动结果，定时测速仍关闭。", "observe"), one_off=True)
         if self.system_proxy is False and self.tun is False and kind != "direct":
             return line("warn", "请核对入口", "系统代理和 TUN 均关闭，请核对应用入口。", "settings")
-        return line("success", "线路就绪", "规则和节点测速通过，不代表账号可用。", "observe")
+        return line("success", "线路就绪", "分流规则与节点测速通过，尚未验证账号状态。", "observe")

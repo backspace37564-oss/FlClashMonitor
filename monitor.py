@@ -20,11 +20,12 @@ import requests
 from file_ops import replace_staged
 from github_cli import query_account
 from quality import ProbeResult, grade_for_score, node_fingerprint, quality_score as robust_quality_score
+from tun_policy import StrictRoute, compatible_shape, strict_route_state
 from update_guard import (MAX_UPDATE_BYTES, normalize_digest, release_kind, release_page_assets, releases_page,
                           validate_download_url, validate_release_asset, verify_file_digest)
 
 
-APP_VERSION = "3.3.1"
+APP_VERSION = "3.4.1"
 DEFAULT_UPDATE_REPO = "backspace37564-oss/FlClashMonitor"
 CORE_MODES = ("rule", "global", "direct")
 CORE_MODE_LABELS = {"rule": "规则", "global": "全局", "direct": "直连"}
@@ -78,6 +79,14 @@ NON_NODE_TYPES = frozenset({
     "direct", "reject", "rejectdrop", "reject-drop", "pass", "compatible",
     "dns", "rematch", "selector", "relay", *AUTO_GROUP_TYPES,
 })
+# Older subscriptions may still use either of the other China endpoints.
+# Never redirect international .io traffic.
+MINIMAX_API = "api.minimax.cn"
+MINIMAX_HOSTS = {
+    "minimax.chat": "api.minimax.chat", "minimaxi.com": "api.minimaxi.com",
+    "minimax.cn": MINIMAX_API, MINIMAX_API: MINIMAX_API,
+    "api.minimax.chat": "api.minimax.chat", "api.minimaxi.com": "api.minimaxi.com",
+}
 DEFAULT_DOMESTIC_DOMAINS = (
     "deepseek.com",
     "kimi.com",
@@ -94,6 +103,7 @@ DEFAULT_DOMESTIC_DOMAINS = (
     "hunyuan.tencentcloudapi.com",
     "minimax.chat",
     "minimaxi.com",
+    MINIMAX_API,
     "stepfun.com",
     "xf-yun.com",
     "siliconflow.cn",
@@ -103,12 +113,14 @@ DEFAULT_DOMESTIC_DOMAINS = (
     "modelbest.cn",
     "infini-ai.com",
 )
+# Keep the v2 migration closed. Existing users explicitly opt in to the
+# new API rule. Bumping this marker would refill manually pruned lists.
 DOMESTIC_DEFAULTS_VERSION = 2
 LEGACY_DEFAULT_DOMESTIC_DOMAINS = ("deepseek.com", "kimi.com", "moonshot.cn", "bigmodel.cn")
 DOMESTIC_HEALTH_DOMAINS = (
     "deepseek.com", "kimi.com", "moonshot.cn", "bigmodel.cn", "zhipuai.cn", "chatglm.cn",
     "dashscope.aliyuncs.com", "doubao.com", "ark.cn-beijing.volces.com",
-    "minimax.chat", "minimaxi.com", "stepfun.com", "xf-yun.com",
+    "minimax.chat", "minimaxi.com", MINIMAX_API, "stepfun.com", "xf-yun.com",
 )
 DOMESTIC_PROVIDERS = (
     ("deepseek", "DeepSeek", ("deepseek.com",)),
@@ -119,7 +131,7 @@ DOMESTIC_PROVIDERS = (
     ("baidu", "百度千帆", ("qianfan.baidubce.com", "aip.baidubce.com")),
     ("doubao", "豆包 / 火山方舟", ("doubao.com", "ark.cn-beijing.volces.com")),
     ("hunyuan", "腾讯混元", ("hunyuan.tencentcloudapi.com",)),
-    ("minimax", "MiniMax", ("minimax.chat", "minimaxi.com")),
+    ("minimax", "MiniMax", tuple(MINIMAX_HOSTS)),
     ("stepfun", "阶跃星辰", ("stepfun.com",)),
     ("spark", "讯飞星火", ("xf-yun.com",)),
     ("siliconflow", "SiliconFlow", ("siliconflow.cn",)),
@@ -226,6 +238,31 @@ def validate_route_domains(settings):
     return settings
 
 
+def domestic_probe_host(domain):
+    return MINIMAX_HOSTS.get(domain, domain)
+
+
+def domestic_probe_url(domain):
+    host = domestic_probe_host(domain)
+    path = "/v1/models" if domain in MINIMAX_HOSTS else "/"
+    return f"https://{host}{path}"
+
+
+def minimax_rule_missing(settings):
+    domains = set(settings.domestic_domains)
+    return (bool(domains.intersection(MINIMAX_HOSTS))
+            and not any(MINIMAX_API == d or MINIMAX_API.endswith("." + d) for d in domains)
+            and not {MINIMAX_API, "minimax.cn"}.intersection(settings.domestic_domain_exclusions))
+
+
+def with_minimax_rule(settings):
+    """Candidate settings only. Preserve every selection and unrelated rule."""
+    if not minimax_rule_missing(settings):
+        raise ValueError("未发现可补齐的 MiniMax 国内接口，已保留当前域名选择。")
+    candidate = replace(settings, domestic_domains=(*settings.domestic_domains, MINIMAX_API))
+    return validate_route_domains(candidate)
+
+
 def domestic_probe_targets(settings):
     if "domestic" in route_domain_conflicts(settings):
         return ()
@@ -245,10 +282,10 @@ def _validate_policy_fields(group, policy):
         raise ValueError("策略组托管项需为具名 JSON 对象")
     for key in ("monitor_enabled", "auto_switch_enabled", "awaiting_initial_regions"):
         if key in policy and type(policy[key]) is not bool:
-            raise ValueError("监控和自动执行开关需为布尔值")
+            raise ValueError("定时测速和本组自动切换开关需为布尔值")
     for key, low, high, label in (("interval", 1, 86400, "巡检间隔"),
                                   ("threshold", 1, 120000, "超时阈值"),
-                                  ("speed_delta", 0, 5000, "防抖差值")):
+                                  ("speed_delta", 0, 5000, "最小延迟降幅")):
         if key not in policy:
             continue
         value = policy[key]
@@ -292,7 +329,7 @@ def validated(s):
             raise ValueError("控制器和测速地址端口必须为 1–65535")
     for value, low, high, label in [(s.interval, 1, 86400, "巡检间隔（秒）"),
                                      (s.threshold, 1, 120000, "超时阈值（毫秒）"),
-                                     (s.speed_delta, 0, 5000, "防抖差值（毫秒）")]:
+                                     (s.speed_delta, 0, 5000, "最小延迟降幅（毫秒）")]:
         if type(value) is not int or not low <= value <= high:
             raise ValueError(f"{label}应为 {low}–{high} 的整数")
     if not isinstance(s.update_repo, str):
@@ -541,6 +578,14 @@ def normalize_group_policy(raw, inherited=None):
     }
 
 
+def route_policy_support(proxies, slot, group):
+    """Use the same monitoring and manual-selection capabilities on every page."""
+    kind = str(proxies.get(group, {}).get("type", "")).lower()
+    selector = kind == "selector" and group != "GLOBAL"
+    monitor = selector or (slot == "other" and (kind in AUTO_GROUP_TYPES or kind == "direct"))
+    return monitor, selector
+
+
 def route_group_options(proxies, slot):
     """Return bindable groups for one route, excluding the global-mode selector."""
     selectable = ("selector", *AUTO_GROUP_TYPES) if slot == "other" else ("selector",)
@@ -737,6 +782,19 @@ def local_controller_port(api):
     except (TypeError, ValueError):
         pass
     return 0
+
+
+def read_strict_route(controller, runtime):
+    # Do not ask arbitrary remote peers for additional metadata. The normal
+    # refresh and self-check can still show explicit values on unknown cores.
+    api = getattr(getattr(controller, "s", None), "api", None)
+    version = None
+    if isinstance(api, str) and local_controller_port(api) and compatible_shape(runtime):
+        try:
+            version = controller.request("GET", "/version", timeout=1.5).json()
+        except (OSError, ValueError, AttributeError, TypeError, requests.RequestException):
+            pass
+    return strict_route_state(runtime, version)
 
 
 def discover_controller(candidates=None):
@@ -1245,6 +1303,45 @@ class Controller:
             raise ValueError("控制器返回的分流规则格式无效")
         return rules
 
+    def active_route_counts(self, targets):
+        """Read one bounded local snapshot. Return only counts by public route slot."""
+        if not targets or not local_controller_port(self.s.api):
+            return {}
+        started = time.monotonic()
+        body = bytearray()
+        with self.request("GET", "/connections", timeout=1.5, stream=True) as response:
+            for chunk in response.iter_content(65536):
+                if len(body) + len(chunk) > 2 * 1024 * 1024 or time.monotonic() - started > 2:
+                    return {}
+                body.extend(chunk)
+        payload = json.loads(body)
+        items = payload.get("connections") if isinstance(payload, dict) else None
+        if not isinstance(items, list) or len(items) > 4096:
+            return {}
+        bindings = self.s.route_bindings
+        counts = {}
+        for entry in items:
+            if not isinstance(entry, dict):
+                continue
+            metadata, chain = entry.get("metadata"), entry.get("chains")
+            host = metadata.get("host") if isinstance(metadata, dict) else None
+            if (not isinstance(host, str) or not host or len(host) > 254 or not isinstance(chain, list)
+                    or not chain or not all(isinstance(name, str) for name in chain)):
+                continue
+            host = host.lower().rstrip(".")
+            matches = [key for key, suffixes in targets.items()
+                       if any(host == d or host.endswith("." + d) for d in suffixes)]
+            # A nested path or overlapping suffixes do not prove one specific route.
+            paths = {slot for slot, name in bindings.items() if name in chain and name != "DIRECT"}
+            if "DIRECT" in chain:
+                paths.add("domestic")
+            if len(matches) != 1 or len(paths) != 1:
+                continue
+            row = counts.setdefault(matches[0], {})
+            path = paths.pop()
+            row[path] = row.get(path, 0) + 1
+        return counts
+
     def fallback_target(self):
         """Read the first terminal MATCH rule used by the running profile."""
         try:
@@ -1277,6 +1374,27 @@ class Controller:
         if actual is not enabled:
             raise ValueError("TUN 状态回读与目标不符")
         return data
+
+    def set_strict_route(self, enabled, expected, *, cancelled):
+        """One explicitly confirmed, runtime-only edit. Never start a stopped TUN."""
+        if (type(enabled) is not bool or not isinstance(expected, StrictRoute) or not expected.adjustable
+                or expected.value is enabled or not local_controller_port(self.s.api)):
+            raise ValueError("严格路由状态无法核实，未修改。请刷新状态后再试。")
+        if cancelled():
+            raise ValueError("操作已取消。")
+        before = self.configs()
+        if read_strict_route(self, before) != expected or cancelled():
+            raise ValueError("确认期间 TUN 配置发生变化或操作已取消，未修改。请刷新后重试。")
+        # In this core tunSchema.Enable is a plain bool. Omitting it disables
+        # the adapter. All other pointer fields retain their previous values.
+        after = self.patch_configs({"tun": {"enable": True, "strict-route": enabled}})
+        tun = after.get("tun")
+        if not isinstance(tun, dict) or tun.get("enable") is not True:
+            raise ValueError("未能确认 TUN 仍开启。请立即在 FlClash 核对虚拟网卡和网络连接。")
+        status = read_strict_route(self, after)
+        if not status.adjustable or status.value is not enabled:
+            raise ValueError("严格路由的实际状态未能确认，请刷新查看。不会自动重复修改。")
+        return after, status
 
     def delay(self, name, *, url=None, timeout_ms=None, expected=None):
         result = self.delay_result(name, url=url, timeout_ms=timeout_ms, expected=expected)
@@ -1424,7 +1542,9 @@ def effective_group_chain(proxies, group, max_depth=5):
     return chain
 
 
+# Settings use stable identifiers even if the display wording changes.
 MODES = ("阈值切换", "稳住 IP", "速度优先")
+MODE_LABELS = {"阈值切换": "超限切换", "稳住 IP": "稳定优先", "速度优先": "速度优先"}
 
 
 def initial_regions(proxies, group, mode):
@@ -1486,7 +1606,7 @@ def candidate_pool(proxies, group, policy):
 
 
 def check(api, proxies, valid, progress, probe_all: bool = True, delay=None, *, allow_switch=True,
-          remeasure=None, before_switch=None, write_lock=None, current_only=False):
+          remeasure=None, before_switch=None, write_lock=None, current_only=False, probe_workers=10):
     s = api.s
     policy = group_policy(s, s.group)
     selection = candidate_pool(proxies, s.group, policy)
@@ -1534,8 +1654,9 @@ def check(api, proxies, valid, progress, probe_all: bool = True, delay=None, *, 
             raise
 
     others = [n for n in pool if n != current]
-    with ThreadPoolExecutor(max_workers=10) as executor:
-        values.update(zip(others, executor.map(probe, others), strict=True))
+    if others and valid():
+        with ThreadPoolExecutor(max_workers=min(len(others), max(1, probe_workers))) as executor:
+            values.update(zip(others, executor.map(probe, others), strict=True))
     choices = sorted((n for n in pool if healthy(n)), key=lambda n: (values[n], n != current))
     if not choices or choices[0] == current or s.paused or not allow_switch or not valid():
         return CheckResult(current, values, None)
@@ -1594,6 +1715,13 @@ def check_groups(settings, groups, proxies, valid, progress, probe_all=True,
     """Probe and switch independently managed groups without sharing failures."""
     coordinator = coordinator or ProbeCoordinator()
     unique = tuple(dict.fromkeys(group for group in groups if group in proxies))
+    if not unique:
+        return {}
+    # Give concurrent routes their own share, even if the first pool is very large.
+    workers = min(max(1, max_workers), len(unique), 4)
+    probe_workers = min(10, 16 // workers)
+    if write_lock is None:
+        write_lock = threading.Lock()
 
     def measure(api, node, *, fresh=False):
         item = proxies.get(node, {})
@@ -1609,15 +1737,19 @@ def check_groups(settings, groups, proxies, valid, progress, probe_all=True,
                 # An automatic group's underlying terminal can change between ticks.
                 values = {group: measure(api, group, fresh=True)} if valid() else {}
                 return GroupCheckResult(group, current, values, None, "")
+            # A decision must not compare a newly measured exit to a previous
+            # round's cached candidate. In-flight probes are still coalesced.
+            decision = allow_switch and not api.s.paused
             result = check(
                 api, proxies, valid,
                 lambda message, g=group: progress(f"{g} · {message}"),
                 probe_all=probe_all,
                 delay=lambda node: measure(
-                    api, node, fresh=current_only or (node == item.get("now") and api.s.interval <= coordinator.ttl)),
+                    api, node, fresh=current_only or decision or
+                    (node == item.get("now") and api.s.interval <= coordinator.ttl)),
                 remeasure=lambda node: measure(api, node, fresh=True),
                 allow_switch=allow_switch, before_switch=before_switch, write_lock=write_lock,
-                current_only=current_only,
+                current_only=current_only, probe_workers=probe_workers,
             )
             return GroupCheckResult(group, result.current, result.values, result.switch, "")
         except SwitchVerificationError as exc:
@@ -1629,9 +1761,7 @@ def check_groups(settings, groups, proxies, valid, progress, probe_all=True,
             error = str(exc).replace(settings.secret, "•••") if settings.secret else str(exc)
             return GroupCheckResult(group, "", {}, None, error)
 
-    if not unique:
-        return {}
-    with ThreadPoolExecutor(max_workers=min(max(1, max_workers), len(unique))) as executor:
+    with ThreadPoolExecutor(max_workers=workers) as executor:
         results = list(executor.map(work, unique))
     return {result.group: result for result in results}
 
@@ -1701,7 +1831,7 @@ def checked_group_results(before, after, results):
     return checked
 
 
-def reconcile_group_measurements(proxies, previous, updates):
+def reconcile_group_measurements(proxies, previous, updates, *, current_only=False):
     """Associate measurements with their strategy group and use live selection for display."""
     resolved = {}
     for group, result in {**previous, **updates}.items():
@@ -1712,30 +1842,48 @@ def reconcile_group_measurements(proxies, previous, updates):
         if item.get("type", "").lower() in AUTO_GROUP_TYPES and result.current != current:
             continue
         available = set(item.get("all", ())) | {current, group}
-        values = {name: delay for name, delay in result.values.items() if name in available}
+        samples = result.values
+        prior = previous.get(group)
+        # A dashboard retest touches one exit. Preserve its siblings for display
+        # only, never for switching, scoring or a different subscription/exit.
+        if (current_only and group in updates and prior and current
+                and item.get("type", "").lower() == "selector"
+                and prior.current == current == result.current and set(samples) == {current}
+                and not (prior.error or result.error or result.switch)):
+            samples = {**prior.values, **samples}
+        values = {name: delay for name, delay in samples.items() if name in available}
         resolved[group] = result._replace(current=current, values=values)
     return resolved
 
 
-def probe_domains(api, domains, timeout_ms=4000, *, valid=None):
-    """Test provider roots using the controller's actual DIRECT outbound."""
+def probe_domains(api, domains, timeout_ms=4000, *, valid=None, extend=()):
+    """Probe the selected endpoints on DIRECT, independently from the live routing audit."""
     unique = tuple(dict.fromkeys(str(domain).strip() for domain in domains if str(domain).strip()))
     if not unique:
         return {}
 
     stop = threading.Event()
+    extended = frozenset(extend)
 
     def probe(domain):
         if stop.is_set() or (valid and not valid()):
             return None
         try:
-            delay = api.delay("DIRECT", url=f"https://{domain}/", timeout_ms=timeout_ms, expected="200-499")
+            limit = timeout_ms
+            if domain in extended:
+                limit = 15000 if timeout_ms < 15000 else 30000
+            delay = api.delay("DIRECT", url=domestic_probe_url(domain), timeout_ms=limit, expected="200-499")
         except ProbeUnavailable as exc:
             stop.set()
             return exc
         except (requests.RequestException, OSError, ValueError, TypeError):
             return domain, False, "控制器暂时无法测速"
-        return domain, delay is not None, f"{delay} ms" if delay is not None else "未获得预期响应"
+        valid_delay = type(delay) is int and 0 < delay <= limit
+        if valid_delay and limit > timeout_ms and timeout_ms < delay <= limit:
+            # Do not record a 10s response as passing a saved 4s limit.
+            suggested = next(t for t in (8000, 15000, 30000) if t >= delay)
+            return domain, False, f"{delay} ms，超过已保存的超时", suggested
+        return domain, valid_delay, f"{delay} ms" if valid_delay else "未获得有效延迟"
 
     with ThreadPoolExecutor(max_workers=min(4, len(unique))) as executor:
         replies = list(executor.map(probe, unique))
@@ -1744,7 +1892,12 @@ def probe_domains(api, domains, timeout_ms=4000, *, valid=None):
     errors = [item for item in replies if isinstance(item, ProbeUnavailable)]
     if errors:
         raise max(errors, key=lambda item: item.retry_after)
-    return {name: {"ok": ok, "detail": detail} for name, ok, detail in filter(None, replies)}
+    health = {}
+    for name, ok, detail, *suggested in filter(None, replies):
+        health[name] = {"ok": ok, "detail": detail}
+        if suggested:
+            health[name]["suggested_timeout_ms"] = suggested[0]
+    return health
 
 
 def quality_grade(score):

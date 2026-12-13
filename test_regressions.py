@@ -34,6 +34,8 @@ import update_guard
 import ui_kit
 from monitor import Controller, Settings, check_groups, group_policy, load_settings
 from quality import QualityStore, quality_score
+from subscription_summary import Profile, Subscriptions
+from tun_policy import strict_route_state
 
 
 def selector(*nodes):
@@ -209,6 +211,65 @@ class MonitorFlowTest(unittest.TestCase):
         self.assertTrue(app.busy)
         app.record.assert_not_called()
 
+    def test_auto_decision_never_reuses_a_previous_rounds_fast_candidate(self):
+        for mode in ("速度优先", "阈值切换"):
+            with self.subTest(mode=mode):
+                group, a, b = "分流", "日本 1", "日本 2"
+                s = Settings(group=group, group_policies={group: {
+                    "regions": ["日本"], "mode": mode, "auto_switch_enabled": True,
+                    "threshold": 500, "speed_delta": 50}})
+                data = {group: selector(a, b), a: {"type": "SS"}, b: {"type": "SS"}}
+                coordinator = monitor.ProbeCoordinator(ttl=15)
+                api = Mock(s=monitor.settings_for_group(s, group))
+                api.proxies.return_value = data
+                api.delay.side_effect = {a: 100, b: 10}.__getitem__
+                with patch("monitor.Controller", return_value=api):
+                    start = check_groups(s, [group], data, lambda: True, lambda _: None,
+                                         coordinator=coordinator, allow_switch=False)[group]
+                    self.assertEqual(start.values, {a: 100, b: 10})
+                    self.assertFalse(api.s.paused)
+                    api.delay.reset_mock()
+                    current = 250 if mode == "速度优先" else 700
+                    api.delay.side_effect = {a: current, b: 950}.__getitem__
+                    result = check_groups(s, [group], data, lambda: True, lambda _: None,
+                                          coordinator=coordinator, probe_all=False)[group]
+                self.assertFalse(result.error)
+                self.assertEqual(result.values, {a: current, b: 950})
+                self.assertIsNone(result.switch)
+                api.switch.assert_not_called()
+                self.assertEqual(api.delay.call_count, 2 if mode == "速度优先" else 3)
+
+    def test_simultaneous_groups_share_bounded_probe_and_write_capacity(self):
+        groups = tuple(f"G{i}" for i in range(5))
+        data = {g: selector("日本 1", "日本 2") for g in groups}
+        data.update({"日本 1": {"type": "SS"}, "日本 2": {"type": "SS"}})
+        grants = []
+        def remember(*args, **kwargs):
+            grants.append((kwargs["probe_workers"], kwargs["write_lock"]))
+            return monitor.CheckResult("日本 1", {}, None)
+        with patch("monitor.check", side_effect=remember):
+            results = check_groups(Settings(), (*groups, *groups), data, lambda: True, lambda _: None,
+                                   max_workers=50)
+        self.assertEqual(tuple(results), groups)
+        self.assertEqual(len(grants), len(groups))
+        self.assertIsNotNone(grants[0][1])
+        self.assertTrue(all(n == 4 and lock is grants[0][1] for n, lock in grants))
+
+    def test_partial_results_drop_old_siblings_after_exit_change_error_or_removal(self):
+        g, a, b, c = "G", "日本 1", "日本 2", "日本 3"
+        old = monitor.GroupCheckResult(g, a, {a: 42, b: 61, c: 90}, None, "")
+        part = monitor.GroupCheckResult(g, a, {a: None}, None, "")
+        def merge(item, previous=old, new=part, partial=True):
+            return monitor.reconcile_group_measurements(
+                {g: item}, {g: previous}, {g: new}, current_only=partial)[g].values
+        self.assertEqual(merge(selector(a, b)), {a: None, b: 61})
+        self.assertEqual(merge(selector(a, b), partial=False), {a: None})
+        self.assertEqual(merge(selector(a, b), new=part._replace(error="失败")), {a: None})
+        self.assertEqual(merge(selector(a, b), previous=old._replace(current=b)), {a: None})
+        self.assertEqual(merge(selector(b, a)), {a: None})
+        self.assertEqual(part.values, {a: None})
+        self.assertEqual(old.values, {a: 42, b: 61, c: 90})
+
     def test_probe_cache_identity_follows_changed_provider_not_only_node_label(self):
         data = example_data()
         s = Settings(group="Codex 出站")
@@ -363,6 +424,45 @@ class MonitorFlowTest(unittest.TestCase):
         self.assertIn("411", app.mode_desc_var.set.call_args.args[0])
 
 
+class StrictRouteTest(unittest.TestCase):
+    def test_unknown_cores_invalid_flags_and_inactive_adapters_never_look_enabled(self):
+        raw = {"enable": True, "auto-route": True, "auto-detect-interface": True, "stack": "mixed",
+               "device": "demo", "dns-mode": "", "dns-hijack": ["any:53"]}
+        version = {"version": "v1.19.33", "meta": True}
+        for overrides in ({"auto-route": False}, {"enable": False}, {"device": ""},
+                          {"strict-route": None}, {"strict-route": "false"}, {"strict-route": 0},
+                          {"dns-mode": "native"}, {"dns-mode": "disabled"}, {"dns-mode": "unknown"}):
+            with self.subTest(overrides=overrides):
+                status = strict_route_state({"tun": {**raw, **overrides}}, version)
+                self.assertFalse(status.adjustable)
+                self.assertIsNot(status.value, True)
+        for meta in (None, {}, {"version": "v1.19.33", "meta": 1}, {"version": "different", "meta": True}):
+            state = strict_route_state({"tun": raw}, meta)
+            self.assertIsNone(state.value)
+            self.assertFalse(state.inferred or state.adjustable)
+        remote = Controller(Settings(api="https://example.invalid"))
+        with patch.object(remote, "request", side_effect=AssertionError("unwanted network")):
+            self.assertFalse(monitor.read_strict_route(remote, {"tun": raw}).adjustable)
+        api = Controller(Settings())
+        with patch.object(api, "request", side_effect=TimeoutError()):
+            self.assertIsNone(monitor.read_strict_route(api, {"tun": raw}).value)
+        off = strict_route_state({"tun": {**raw, "strict-route": False}}, version)
+        self.assertEqual((off.value, off.adjustable, off.inferred), (False, True, False))
+
+    def test_invalid_runtime_metadata_prevents_inference_and_writes(self):
+        tun = {"enable": True, "auto-route": True, "auto-detect-interface": True, "device": "demo",
+               "dns-mode": "hijack", "dns-hijack": ["any:53"], "stack": "system"}
+        version = {"version": "v1.19.33", "meta": True}
+        for item in (float("nan"), set(), float("inf")):
+            with self.subTest(item=item):
+                state = strict_route_state({"tun": {**tun, "mtu": item}}, version)
+                self.assertIsNone(state.value)
+                self.assertFalse(state.adjustable or state.inferred)
+        known = strict_route_state({"tun": {**tun, "strict-route": True}}, {"meta": True, "version": "other"})
+        self.assertIs(known.value, True)
+        self.assertFalse(known.adjustable or known.inferred)
+
+
 class EvidenceTest(unittest.TestCase):
     def test_self_check_preserves_first_observation_without_reusing_first_node(self):
         settings = load_settings({"group": "Codex 出站", "domestic_rules_verified": True,
@@ -396,10 +496,79 @@ class EvidenceTest(unittest.TestCase):
         after = report()
         self.assertNotIn("ORIGINAL", json.dumps(after, ensure_ascii=False))
         detail = next(x["detail"] for x in after["findings"] if x["code"] == "pool.inside")
-        self.assertIn("覆写后首次读取时出口在池外", detail)
-        self.assertIn("候选 1 个 · 出口在池内", detail)
+        self.assertIn("覆写后首次读取时节点不在候选范围内", detail)
+        self.assertIn("候选 1 个 · 节点在候选范围内", detail)
         api.switch.assert_not_called()
         api.set_mode.assert_not_called()
+
+    def test_current_pool_is_primary_and_history_only_in_details_and_redacted_export(self):
+        group = "Muse 出站"
+        s = Settings(group=group, domestic_domains=(), domestic_rules_verified=True)
+        data = example_data()
+        data["英国 PRIVATE"] = {"type": "Vless"}
+        data[group] = selector("英国 PRIVATE", "日本 3")
+        s.group_policies[group] = {"regions": ["英国"], "auto_switch_enabled": False, "mode": "稳住 IP"}
+        initial = diagnostics.first_pool_readings(s, data, "覆写后")
+        s.group_policies[group]["regions"] = ["日本"]
+        api = Mock()
+        api.proxies.return_value = data
+        api.configs.return_value = {"mode": "rule", "tun": {"enable": True, "auto-route": True}}
+        api.rules.return_value = standard_rules(s)
+        api.delay.return_value = 55
+        api.service_probe.return_value = monitor.ServiceProbe(503, 0, {}, {}, "controller")
+        def check():
+            return diagnostics.run_diagnostics(s, initial_pools=initial, controller=lambda _: api,
+                        windows_proxy=lambda: {}, port_open=lambda _: True, log_path=Path("missing.log"))
+        report = check()
+        current = next(f for f in report.findings if f.code == "pool.outside")
+        self.assertIn("节点不在候选范围内", current.detail)
+        self.assertIn("英国", current.detail)
+        self.assertIn("日本", current.detail)
+        self.assertIn("双击", current.detail)
+        self.assertNotIn("候选范围内（", current.detail)
+        self.assertIn("节点在候选范围内", current.history)
+        self.assertEqual(report.action, "muse")
+        summary = diagnostics.diagnostic_share_summary(report, s)
+        self.assertNotIn("PRIVATE", summary)
+        self.assertNotIn("首次读取", summary)
+        payload = diagnostics.diagnostic_export_payload(report, s)
+        self.assertIn("历史对照", next(f["detail"] for f in payload["findings"] if f["code"] == "pool.outside"))
+        self.assertNotIn("PRIVATE", json.dumps(payload, ensure_ascii=False))
+        muse = next(f for f in report.findings if f.title == "Muse Model API")
+        self.assertIn("控制器测速", muse.detail)
+        self.assertIn("HTTP 503", muse.detail)
+        self.assertIn("复测本组", muse.detail)
+        self.assertFalse(muse.retry_after)
+        data[group]["now"] = "日本 3"
+        self.assertFalse(any(f.history for f in check().findings))
+        api.switch.assert_not_called()
+
+    def test_shared_exit_reports_all_related_groups_once_and_unknown_strict_route_is_passive(self):
+        s = Settings()
+        data = example_data()
+        for slot in ("codex", "claude", "muse", "other"):
+            data[s.route_bindings[slot]] = selector("日本 0")
+        items = leakguard.audit_reliability(s, data, other_target=s.route_bindings["other"])
+        self.assertEqual([item.action for item in items], ["claude", "muse"])
+        for item in items:
+            self.assertIn("Google、Codex", item.detail)
+            self.assertIn("其他流量", item.detail)
+            self.assertIn("实际出口 IP 未核对", item.detail)
+        self.assertIn("Claude", items[1].detail)
+        unknown = next(item for item in leakguard.audit_capture({"tun": {"enable": True, "auto-route": True}})
+                       if item.code == "leak.tun_strict_route")
+        self.assertEqual((unknown.level, unknown.action), ("warning", ""))
+        self.assertIn("未返回", unknown.detail)
+        self.assertNotIn("已关闭", unknown.detail)
+
+    def test_controller_unavailable_recommends_retry_not_rebinding_or_repair(self):
+        api = Mock()
+        api.proxies.side_effect = ValueError("控制器返回 HTTP 503: do-not-print")
+        report = diagnostics.run_diagnostics(Settings(), controller=lambda _: api)
+        self.assertEqual(report.action, "recheck")
+        self.assertEqual(report.findings[0].code, "controller.unavailable")
+        self.assertNotIn("do-not-print", report.summary())
+        self.assertIsNone(diagnostics.diagnostic_repair_plan(report))
 
     def test_controller_status_is_never_reported_as_a_model_response(self):
         s = Settings(domestic_domains=(), domestic_rules_verified=True)
@@ -871,6 +1040,8 @@ class StorageQualityTest(unittest.TestCase):
                 self.assertEqual(main.entry_point(["--offline-check"]), 13)
             with patch("main.tk.Tcl", side_effect=tk.TclError("missing Tcl data")):
                 self.assertEqual(main.entry_point(["--offline-check"]), 10)
+            with patch("surface_art._brand_source", side_effect=OSError("missing artwork")):
+                self.assertEqual(main.entry_point(["--offline-check"]), 18)
             for call in guarded:
                 call.assert_not_called()
         with patch("main.run_single") as run:
@@ -1552,6 +1723,9 @@ class PanelIntegrationTest(unittest.TestCase):
         app.closing = app.config_read_failed = app.connection_stale = app.updating = False
         app.override_cancel = app.pending = app.diagnostic_report = None
         app._last_override_evidence = ""
+        app._repair_request = app._pending_minimax = None
+        app._recovery_focus = ""
+        app._recovery_confirming = False
         app._waiting_first_bind = False
         app._cooldown_dirty = app._pause_dirty = False
         app.status.set("")
@@ -1604,7 +1778,7 @@ class PanelIntegrationTest(unittest.TestCase):
         app.watch.reset()
         app._watch_degraded = False
         app._home_runtime_read = 0
-        app._home_subscription = main.Subscription()
+        app._reset_subscriptions()
         app._home_failed_runtime = False
         app._home_proxy = None
         app._home_exit_note = app._home_measuring = ""
@@ -2231,6 +2405,268 @@ class PanelIntegrationTest(unittest.TestCase):
         self.assertEqual(clicked.call_count, 3)
         self.assertTrue(value.get())
 
+    def test_reversing_animation_uses_last_displayed_frame_and_skips_late_frames(self):
+        var = tk.BooleanVar(self.root)
+        toggle = ui_kit.ToggleSwitch(self.root, var)
+        self.addCleanup(toggle.destroy)
+        toggle.set_animation_enabled(True)
+        now = [10.]
+        callbacks = {}
+        def schedule(ms, fn):
+            self.assertIn(ms, range(1, 17))
+            token = object()
+            callbacks[token] = fn
+            return token
+        with patch.object(toggle, "winfo_viewable", return_value=True), \
+                patch.object(toggle, "after", side_effect=schedule), \
+                patch.object(toggle, "after_cancel", side_effect=callbacks.pop), \
+                patch("ui_kit._clock", side_effect=lambda: now[0]):
+            toggle._toggle()
+            ids = toggle.find_all()
+            now[0] += .055
+            callbacks.pop(toggle._animation_job)()
+            at = toggle._current
+            self.assertTrue(0 < at < 1)
+            toggle._toggle()
+            self.assertAlmostEqual(toggle._current, at)
+            self.assertEqual(len(callbacks), 1)
+            now[0] += .4
+            callbacks.pop(toggle._animation_job)()
+            self.assertEqual(toggle._current, 0.)
+            self.assertFalse(var.get() or callbacks or toggle._animating)
+            self.assertEqual(toggle.find_all(), ids)
+            toggle._toggle()
+            toggle.set_animation_enabled(False)
+            self.assertEqual(toggle._current, 1.)
+            self.assertFalse(callbacks)
+
+    def test_system_motion_change_reaches_detail_tabs_and_dashboard_without_theme_change(self):
+        app = self.app
+        app.s = replace(app.s, theme_mode="light", reduce_motion=False)
+        controls = (app.observation.tabs, app.observation.source_tabs, app.observation.back,
+                    app.observation.share, app.nav_items[0], app.mode_seg)
+        with patch.object(app.root, "after"), \
+                patch("main.system_animations_enabled", side_effect=[True, False, True]):
+            for expected in (True, False, True):
+                app.sync_system_theme()
+                self.assertEqual(app.home.surface._animate, expected)
+                self.assertTrue(all(c._animation_enabled == expected for c in controls))
+            app.s = replace(app.s, reduce_motion=True)
+            app.sync_system_theme()
+            self.assertFalse(any(c._animation_enabled for c in controls))
+            self.assertFalse(app.home.surface._animate)
+
+    def test_segmented_transition_theme_and_chip_width_remain_stable(self):
+        seg = ui_kit.SegmentedControl(self.root, (("a", "手动"), ("b", "自动切换")), value="a")
+        self.addCleanup(seg.destroy)
+        chip = ui_kit.FilterChip(self.root, "日本")
+        self.addCleanup(chip.destroy)
+        self.root.update_idletasks()
+        rest = chip.winfo_reqwidth()
+        chip.set_selected(True)
+        self.root.update_idletasks()
+        self.assertLessEqual(abs(chip.winfo_reqwidth()-rest), 1)
+        self.assertIn("✓", chip.label.cget("text"))
+        seg.set_animation_enabled(True)
+        with patch.object(seg, "winfo_viewable", return_value=True):
+            seg.set("b")
+            self.assertTrue(seg._animating)
+            seg.apply_theme(ui_kit.THEMES["light"])
+            self.assertIsNone(seg._animation_job)
+            self.assertEqual(seg._current, 1.)
+            self.assertEqual(seg.coords(seg._slider)[0], seg._metrics[1][0])
+            seg._move(1)
+            self.assertEqual(seg.get(), "a")
+            seg._stop_animation()
+            self.assertEqual(seg.coords(seg._slider)[0], seg._metrics[0][0])
+            seg.set("")
+            self.assertIsNone(seg._slider)
+
+    def test_grid_hover_changes_no_more_than_two_faces_and_never_rebuilds_list(self):
+        grid = self.app.card_grid
+        grid.set_items(self._card_rows(5000), context="hover-5000")
+        with patch.object(grid.canvas, "winfo_width", return_value=1080), \
+                patch.object(grid.canvas, "winfo_height", return_value=510), \
+                patch.object(grid, "_scale", 1.):
+            grid._apply_resize()
+            self.root.update_idletasks()
+            first = grid.canvas.find_all()
+            images = dict(grid.canvas._pixels)
+            with patch.object(grid, "_schedule_redraw") as redraw:
+                for column in (0, 1, 2, 1):
+                    grid._on_motion(SimpleNamespace(x=25+column*360, y=20))
+                    self.assertEqual(grid._hover, column)
+                    self.assertEqual(sum(value is not images[key] for key, value in grid.canvas._pixels.items()), 1)
+                    self.assertEqual(first, grid.canvas.find_all())
+                grid._on_leave()
+                self.assertEqual(images, grid.canvas._pixels)
+                redraw.assert_not_called()
+
+    def test_home_hover_and_press_update_live_parts_without_repainting_the_page(self):
+        app = self.app
+        app.s.group_policies["Codex 出站"] = {"auto_switch_enabled": True}
+        app.select_page(5)
+        app._refresh_home()
+        home = app.home.surface
+        home._unmap(None)
+        home.paint(round(912*home.scale), 640)
+        def event(key):
+            x, y, r, b = home.hits[key]
+            return SimpleNamespace(x=(x+r)*home.scale/2, y=(y+b)*home.scale/2)
+        original = home.find_all()
+        with patch.object(home, "_schedule_paint") as paint, patch.object(home, "focus_set"), \
+                patch.object(home, "activate") as activate:
+            home._motion(event("pause"))
+            self.assertEqual(home.itemcget("switch-label", "text"), "暂停各组")
+            home._motion(event("details"))
+            self.assertNotEqual(home.itemcget("switch-label", "text"), "暂停各组")
+            button = home._faces["quick"][0]
+            normal = home._pixels[button]
+            home._motion(event("quick"))
+            hovered = home._pixels[button]
+            self.assertIsNot(hovered, normal)
+            home._press(event("quick"))
+            self.assertIsNot(hovered, home._pixels[button])
+            home._motion(event("pick/muse"))
+            home._release(event("pick/muse"))
+            activate.assert_not_called()
+            home._leave(None)
+            self.assertIs(normal, home._pixels[button])
+            self.assertEqual(home.find_all(), original)
+            paint.assert_not_called()
+
+    def test_large_composite_face_recolors_below_text_without_leaking_items(self):
+        canvas = ui_kit.SoftCanvas(self.root)
+        self.addCleanup(canvas.destroy)
+        colors = ("#eeeeee", "#445566")
+        canvas.face("large", (1, 1, 602, 580), 22, colors)
+        caption = canvas.create_text(109, 66, text="顶部文字")
+        count = len(canvas.find_all())
+        self.assertIsNone(canvas._faces["large"][0])
+        for index in range(10):
+            state = index % 2
+            self.assertTrue(canvas.restyle("large", state))
+            self.assertEqual(len(canvas.find_all()), count)
+            self.assertEqual(canvas.find_all()[-1], caption)
+            self.assertEqual(canvas.itemcget(canvas.find_all()[0], "fill"), colors[state])
+            self.assertEqual(len(canvas._pixels), 4)
+        canvas.face("large", (1, 1, 180, 42), 12, colors)
+        self.assertEqual(len(canvas.find_all()), 2)
+        self.assertEqual(len(canvas._pixels), 1)
+        canvas.delete("all")
+        self.assertFalse(canvas._faces or canvas._pixels)
+
+    def test_segment_resize_burst_only_uses_latest_geometry_and_preserves_text_items(self):
+        control = ui_kit.SegmentedControl(self.root, (("a", "手动"), ("b", "自动切换")), value="a")
+        self.addCleanup(control.destroy)
+        old = control.find_all()
+        with patch.object(control, "_draw", wraps=control._draw) as draw:
+            for w in range(454, 554):
+                control._queue_layout(SimpleNamespace(width=w))
+            self.root.update_idletasks()
+            self.assertEqual(control._actual, 553)
+            draw.assert_called_once()
+            self.assertEqual(old, control.find_all())
+            self.assertEqual(sum(control._metrics[-1]), 553-control._inset)
+            control._queue_layout(SimpleNamespace(width=553))
+            self.assertIsNone(control._layout_job)
+            control.set("")
+            control.set("a")
+            self.assertLess(control.find_all().index(control._slider), control.find_all().index(control._labels[0]))
+
+    def test_route_hover_and_unmap_keep_status_and_cancel_motion(self):
+        card = ui_kit.RouteStatusCard(self.root, "claude", "Claude", command=Mock())
+        self.addCleanup(card.destroy)
+        card.set_animation_enabled(True)
+        card.apply_theme(ui_kit.THEMES["light"])
+        card.set_state(status="等待重试", node="日本 A")
+        card.paint(round(242*card.scale), round(97*card.scale))
+        ids = card.find_all()
+        with patch.object(card, "winfo_viewable", return_value=True):
+            card._enter()
+            self.assertTrue(card._animating)
+            card._stop_animation()
+            self.assertEqual(card._current, card._tones())
+            self.assertIsNone(card._animation_job)
+            self.assertEqual(ids, card.find_all())
+            self.assertEqual(card._status, "等待重试")
+            card._leave()
+            card.apply_theme(ui_kit.THEMES["dark"])
+            self.assertIsNone(card._animation_job)
+            self.assertEqual(card._current, card._tones())
+            self.assertEqual(ids, card.find_all())
+
+    def test_home_mouse_to_keyboard_and_small_reveal_does_not_scroll_past_controls(self):
+        app = self.app
+        app.select_page(5)
+        home = app.home.surface
+        home.paint(round(418*home.scale), 670)
+        def target(k):
+            a,b,c,d = home.hits[k]
+            return SimpleNamespace(x=(a+c)*home.scale/2, y=(b+d)*home.scale/2)
+        initial = home.expanded
+        with patch.object(home, "focus_set"):
+            home._press(target("details"))
+            home._release(target("details"))
+            self.assertNotEqual(home.expanded, initial)
+            self.assertEqual(home.focus_key, "details")
+            home._key(SimpleNamespace(keysym="Return", state=0))
+            self.assertEqual(home.expanded, initial)
+        home.expanded = True
+        home.tools = True
+        home.paint(round(418*home.scale), 670)
+        view = Mock()
+        view.canvasy.return_value = 0.
+        view.winfo_height.return_value = round(185*home.scale)
+        with patch.object(home, "view", view), patch.object(home, "winfo_ismapped", return_value=True):
+            home._reveal = "controls"
+            home._reveal_details()
+            pos = view.yview_moveto.call_args.args[0]*int(home.cget("height"))/home.scale
+            top, bottom = home._sections["controls"]
+            self.assertGreaterEqual(top, pos)
+            self.assertLessEqual(bottom, pos+185)
+            view.canvasy.return_value = pos*home.scale
+            home._reveal = "controls"
+            home._reveal_details()
+            view.yview_moveto.assert_called_once()
+        home.focus_key = tuple(home.hits)[-1]
+        self.assertIsNone(home._key(SimpleNamespace(keysym="Tab", state=0)))
+        home.focus_key = tuple(home.hits)[0]
+        self.assertIsNone(home._key(SimpleNamespace(keysym="Tab", state=1)))
+
+    def test_press_after_model_change_before_paint_never_locks_a_new_exit(self):
+        app = self.app
+        app.select_page(5)
+        home = app.home.surface
+        home.activate("controls")
+        home.paint(round(870*home.scale), 800)
+        x,y,r,b = home.hits["lock"]
+        event = SimpleNamespace(x=(x+r)*home.scale/2, y=(y+b)*home.scale/2)
+        with patch.object(home, "focus_set"), patch.object(app, "toggle_route_node_lock") as lock:
+            newer = deepcopy(app.data)
+            newer["Claude 出站"] = selector("日本 4", "日本 2")
+            app.apply_node_snapshot(newer)
+            home._press(event)
+            home._release(event)
+            lock.assert_not_called()
+            home.paint(round(870*home.scale), 800)
+            home._press(event)
+            app._refresh_home()
+            home._release(event)
+            lock.assert_called_once_with("claude")
+
+    def test_home_retest_event_remembers_its_original_group_after_view_changes(self):
+        app = self.app
+        app.select_page(5)
+        group = app.s.route_bindings["codex"]
+        sample = monitor.GroupCheckResult(group, "日本 1", {"日本 1": 71}, None, "")
+        app.home.surface.activate("pick/muse")
+        app.accept(("multi_result", app.generation, app.data, {group: sample}, "", False, 0, 0, "codex"))
+        self.assertIn("Codex", app.status.get())
+        self.assertIn("71 ms", app.status.get())
+        self.assertNotIn("Muse", app.status.get())
+        self.assertEqual(app.home.surface.slot, "muse")
+
     def test_rejected_toggle_does_not_animate_to_an_uncommitted_state(self):
         value = tk.BooleanVar(master=self.root)
         toggle = ui_kit.ToggleSwitch(self.root, value, command=lambda: value.set(False))
@@ -2348,7 +2784,11 @@ class PanelIntegrationTest(unittest.TestCase):
             app.select_page(2)
             query.assert_called_once()
             app._github_checked_at = 0.0
-            app.select_page(2)
+            app.select_page(2, settings_section="connect")
+            app.settings_tabs._select("routes")
+            self.drain_events()
+            query.assert_called_once()
+            app.settings_tabs._select("update")
             self.drain_events()
             self.assertEqual(query.call_count, 2)
             app.github_switch._toggle()
@@ -3054,7 +3494,7 @@ class PanelIntegrationTest(unittest.TestCase):
         with patch("main.find_root") as root, patch("main.stop_flclash") as stop:
             app.configure_override()
             self.assertIn("其他流量", app.status.get())
-            self.assertIn("连接与设置", app.status.get())
+            self.assertIn("设置 → 分流", app.status.get())
             main.messagebox.askyesno.assert_not_called()
             self.assertIsNone(app.override_cancel)
             root.assert_not_called()
@@ -3074,6 +3514,72 @@ class PanelIntegrationTest(unittest.TestCase):
             app.configure_override()
             self.assertEqual(main.messagebox.askyesno.call_count, 2)
             stop.assert_not_called()
+
+    def test_restore_field_failure_clears_old_endpoint_and_blocks_partial_autosave(self):
+        app = self.app
+        app.runtime = {"mode": "rule"}
+        app.leak_fingerprint = "previous"
+        app.diagnostic_report = Mock()
+        app.egress_last["claude"] = "old"
+        app.route_results[app.s.group] = monitor.GroupCheckResult(app.s.group, "日本 1", {}, None, "")
+        app.route_evidence["claude"] = "stale"
+        candidate = replace(app.s, api="http://127.0.0.1:14671", secret="temporary", paused=True)
+        config_store.write_config_json(self.file, candidate)
+        previous = self.file.read_bytes()
+        with patch.object(app.fields["secret"], "set", side_effect=tk.TclError("private@example.invalid")):
+            self.assertFalse(app._activate_preferences(candidate))
+        self.assertTrue(app.config_read_failed)
+        self.assertTrue(app.connection_stale)
+        self.assertFalse(app.runtime or app.data or app.route_results or app.route_evidence)
+        self.assertFalse(app.egress_last or app.diagnostic_report or app.leak_fingerprint)
+        self.assertIn("重新读取配置", app.status.get())
+        self.assertIn("恢复", app.status.get())
+        self.assertNotIn("private@", str(app.logs))
+        self.assertFalse(app.save(paused=False))
+        self.assertEqual(self.file.read_bytes(), previous)
+        with patch("main.write_config_json") as writer:
+            app.quick_action()
+            self.assertFalse(app.config_read_failed)
+            self.assertEqual(app.fields["api"].get(), candidate.api)
+            self.assertEqual(app.fields["secret"].get(), candidate.secret)
+            writer.assert_not_called()
+
+    def test_visual_settings_reuse_quality_summary_but_policy_change_recomputes(self):
+        app = self.app
+        summary = app.quality_summary()
+        with patch.object(app, "_quality_groups", wraps=app._quality_groups) as compute:
+            self.assertTrue(app.save(reduce_motion=not app.s.reduce_motion))
+            self.assertIs(app.quality_summary(), summary)
+            compute.assert_not_called()
+            self.assertTrue(app.save(threshold=app.s.threshold + 100))
+            self.assertIsNot(app.quality_summary(), summary)
+            self.assertTrue(compute.called)
+
+    def test_single_home_retest_preserves_only_display_siblings(self):
+        app = self.app
+        g, a, b = "Codex 出站", "日本 1", "日本 2"
+        data = deepcopy(app.data)
+        data[g] = selector(a, b)
+        prior = monitor.GroupCheckResult(g, a, {a: 50, b: 160}, None, "")
+        app.apply_node_snapshot(data, {g: prior})
+        app._home_measuring = "codex"
+        partial = monitor.GroupCheckResult(g, a, {a: 81}, None, "")
+        try:
+            with patch.object(app.watch, "observe", wraps=app.watch.observe) as obs:
+                app.accept(("multi_result", app.generation, data, {g: partial}, "", False))
+            self.assertEqual(app.route_results[g].values, {a: 81, b: 160})
+            self.assertEqual(obs.call_args.args[3][g].values, {a: 81})
+            self.assertIn("上次测速", app.status.get())
+            self.assertEqual(app.values, {a: 81, b: 160})
+            app.apply_node_snapshot(data, {g: partial}, manual=True, current_only=True, degraded=True)
+            self.assertEqual(app.route_results[g].values, {a: 81})
+            app.apply_node_snapshot(data, {g: prior})
+            changed = deepcopy(data)
+            changed[b]["server"] = "replacement.invalid"
+            app.apply_node_snapshot(changed, {g: partial}, manual=True, current_only=True)
+            self.assertEqual(app.route_results[g].values, {a: 81})
+        finally:
+            app._home_measuring = ""
 
     def test_settings_recovery_retry_current_without_reverting_to_older_backup(self):
         app = self.app
@@ -3132,14 +3638,14 @@ class PanelIntegrationTest(unittest.TestCase):
             self.assertTrue(app.save(paused=True))
         self.assertTrue(token.is_set())
         self.assertTrue(app.s.paused)
-        self.assertEqual(app.pause_button.label.cget("text"), "恢复自动切换")
+        self.assertEqual(app.pause_button.label.cget("text"), "恢复各组自动切换")
         self.assertTrue(config_store.decode_config(self.file.read_bytes()).paused)
         self.assertIn("已保存", app.status.get())
         self.assertNotIn("hidden@", str(app.logs))
         with patch.object(app, "_refresh_mode_desc", side_effect=ValueError("private@example.invalid")):
             app.toggle_pause()
         self.assertFalse(app.s.paused)
-        self.assertEqual(app.pause_button.label.cget("text"), "暂停自动切换")
+        self.assertEqual(app.pause_button.label.cget("text"), "暂停各组自动切换")
         self.assertFalse(config_store.decode_config(self.file.read_bytes()).paused)
         self.assertNotIn("private@", str(app.logs))
         with patch.object(app, "update_live_route_conflicts", side_effect=tk.TclError("stale")):
@@ -3184,7 +3690,7 @@ class PanelIntegrationTest(unittest.TestCase):
                 write.assert_not_called()
             card = app.route_cards[slot]
             self.assertEqual(card._node, fresh)
-            self.assertIn("监控关闭", card._badges)
+            self.assertIn("仅手动测速", card._badges)
             app.focus_route(slot)
             self.assertEqual(app.active_page, 0)
             self.assertTrue(card._selected)
@@ -3213,14 +3719,87 @@ class PanelIntegrationTest(unittest.TestCase):
         self.assertEqual(app.values, {})
         self.assertNotIn(group, app.route_results)
         self.assertEqual(app.route_cards["codex"]._delay, "—")
-        self.assertIn("监控关闭", app.route_cards["codex"]._badges)
+        self.assertIn("仅手动测速", app.route_cards["codex"]._badges)
         self.assertNotEqual(app.route_cards["codex"]._status, "巡检异常")
+
+    def test_hidden_scroll_content_has_explicit_width_before_and_after_first_resize(self):
+        area = ui_kit.ScrollArea(self.root)
+        self.addCleanup(area.destroy)
+        def width():
+            return int(float(area.canvas.itemcget(area._win_id, "width")))
+        self.assertGreater(width(), 0)
+        area._schedule_width(SimpleNamespace(width=0))
+        self.assertIsNone(area._width_job)
+        area._schedule_width(SimpleNamespace(width=358))
+        self.assertEqual(width(), 358)
+        area._schedule_width(SimpleNamespace(width=598))
+        handle = area._width_job
+        area._schedule_width(SimpleNamespace(width=812))
+        self.assertIsNotNone(handle)
+        self.assertEqual(handle, area._width_job)
+        area.after_cancel(handle)
+        area._apply_width()
+        self.assertEqual(width(), 812)
+        self.assertEqual(self.root.state(), "withdrawn")
+
+    def test_settings_sections_do_not_change_policies_and_hidden_forms_keep_drafts(self):
+        app = self.app
+        original = self.file.read_bytes()
+        settings = deepcopy(app.s)
+        app.select_page(2, settings_section="connect")
+        app._show_connection_form(False)
+        self.assertFalse(app._connection_form.winfo_manager())
+        app._connection_toggle._command()
+        self.assertTrue(app._connection_form.winfo_manager())
+        app.reveal_btn._command()
+        self.assertFalse(app.secret_entry.cget("show"))
+        app.settings_tabs._select("routes")
+        self.assertTrue(app.secret_entry.cget("show"))
+        self.assertFalse(app.reveal.get())
+        app._show_domains(False)
+        self.assertFalse(app._domain_buttons.winfo_manager())
+        app._domain_toggle._command()
+        self.assertTrue(app._domain_buttons.winfo_manager())
+        old = app.codex_domains_var.get()
+        try:
+            app.codex_domains_var.set(old + ", placeholder.invalid")
+            self.assertTrue(app._has_domain_draft())
+            app._show_domains(False)
+            for key, cards in app._settings_cards.items():
+                app.settings_tabs._select(key)
+                self.assertEqual(tuple(app.settings_scroll.inner.pack_slaves()), cards)
+                self.assertEqual(app.settings_tabs.get(), key)
+                self.assertEqual(app._settings_key, key)
+            app._home_action("group-settings", "muse")
+            self.assertEqual(app._settings_key, "routes")
+            self.assertTrue(app._domain_buttons.winfo_manager())
+            self.assertIn("placeholder.invalid", app.codex_domains_var.get())
+            self.assertIn("待保存", app.domain_status_var.get())
+            self.assertEqual(app.s, settings)
+            self.assertEqual(self.file.read_bytes(), original)
+            main.Controller.assert_not_called()
+        finally:
+            app.codex_domains_var.set(old)
+            app._show_domains(False)
+            app._show_connection_form(False)
+            app._show_settings_section("connect")
+
+    def test_diagnostic_action_targets_only_the_relevant_settings_section(self):
+        app = self.app
+        for code, section in (("route.mismatch", "routes"), ("storage.cooldown", "backup"),
+                              ("runtime.mode_global", "connect")):
+            report = diagnostics.DiagnosticReport(datetime.now(), (
+                diagnostics.Finding("示例", "error", "检查", "settings", code),))
+            app.show_diagnostics(report)
+            app.diagnostic_next()
+            self.assertEqual((app.active_page, app._settings_key), (2, section))
 
     def test_settings_recovery_has_inline_retry_in_backup_row_until_loaded(self):
         app = self.app
         app.config_read_failed = True
         self.file.write_bytes(b"{broken")
         app.select_page(2)
+        self.assertEqual(app._settings_key, "backup")
         self.assertEqual(app.backup_btn.label.cget("text"), "重新读取配置")
         app.backup_config()
         self.assertTrue(app.config_read_failed)
@@ -3230,7 +3809,7 @@ class PanelIntegrationTest(unittest.TestCase):
             picker.assert_not_called()
         self.assertFalse(app.config_read_failed)
         self.assertEqual(app.s.group, "current")
-        self.assertEqual(app.backup_btn.label.cget("text"), "备份配置到文件")
+        self.assertEqual(app.backup_btn.label.cget("text"), "导出设置备份")
 
     def test_settings_recovery_committed_restore_survives_widget_error(self):
         app = self.app
@@ -3239,7 +3818,7 @@ class PanelIntegrationTest(unittest.TestCase):
             app.restore_config(automatic=True)
         self.assertTrue(config_store.decode_config(self.file.read_bytes()).paused)
         self.assertEqual(app.s.group, "restored")
-        self.assertEqual(app.pause_button.label.cget("text"), "恢复自动切换")
+        self.assertEqual(app.pause_button.label.cget("text"), "恢复各组自动切换")
         self.assertIn("已保存", app.status.get())
         self.assertIn("刷新", app.status.get())
         self.assertTrue(list(self.file.parent.glob("config.pre-restore-*.json")))
@@ -3288,13 +3867,15 @@ class PanelIntegrationTest(unittest.TestCase):
             control.winfo_viewable = lambda: True
             control.set_animation_enabled(True)
             work = []
+            now = [0.]
 
             def next_frame(delay, callback, *args, pending=work):
                 self.assertGreater(delay, 0)
-                pending.append((callback, args))
+                pending.append((delay, callback, args))
                 return "test-after"
 
-            with patch.object(control, "after", side_effect=next_frame):
+            with patch.object(control, "after", side_effect=next_frame), \
+                    patch("ui_kit._clock", side_effect=lambda: now[0]):
                 if control is controls[0]:
                     control._toggle()
                 else:
@@ -3302,10 +3883,14 @@ class PanelIntegrationTest(unittest.TestCase):
                 self.assertTrue(work)
                 count = 0
                 while work:
-                    callback, args = work.pop(0)
+                    delay, callback, args = work.pop(0)
+                    now[0] += delay/1000
                     callback(*args)
                     count += 1
-                    self.assertLess(count, 8)
+                    self.assertLess(count, 16)
+                self.assertGreaterEqual(count, 8)
+                self.assertLessEqual(now[0], .20)
+                self.assertEqual(control._current, control._goal)
                 self.assertIsNone(control._animation_job)
             if control is controls[0]:
                 control._toggle()
@@ -3381,6 +3966,412 @@ class PanelIntegrationTest(unittest.TestCase):
         self.assertFalse(app.busy)
         self.assertEqual(app.route_cards["google"]._node, "日本 0")
 
+    def _fixture_repair_offer(self):
+        app = self.app
+        group = app.s.route_bindings["google"]
+        old, new = "日本 0", "日本 5"
+        data = example_data()
+        data[new] = {"type": "Vless", "port": 237}
+        data[group] = selector(old, new)
+        app.s = replace(app.s, group_policies={group: {"regions": ["日本"], "threshold": 300}})
+        app.apply_node_snapshot(deepcopy(data))
+        app.select_page(5)
+        app.home.surface.activate("pick/google")
+        api = main.Controller.return_value
+        api.s = monitor.settings_for_group(app.s, group)
+        api.configs.return_value = {"mode": "rule"}
+        api.rules.return_value = standard_rules(app.s)
+        api.proxies.side_effect = lambda: deepcopy(data)
+        api.switch.side_effect = lambda target: data[group].update(now=target)
+        def checks(s, groups, fresh, *args, **kwargs):
+            self.assertFalse(kwargs["allow_switch"])
+            self.assertEqual(tuple(groups), (group,))
+            node = fresh[group]["now"]
+            values = {old: None, new: 30} if node == old else {new: 42}
+            return {group: monitor.GroupCheckResult(group, node, values, None, "")}
+        return group, data, api, checks
+
+    def test_recovery_offer_targets_only_the_requested_card_and_rechecks_once(self):
+        app = self.app
+        group, data, api, checks = self._fixture_repair_offer()
+        before = app.s
+        main.messagebox.askyesno.return_value = True
+        with patch("main.threading.Thread", immediate_thread), patch("main.check_groups", side_effect=checks) as scan, \
+                patch.object(app, "launch", wraps=App.launch.__get__(app)):
+            app.recovery_button._command()
+            self.drain_events()
+        main.messagebox.askyesno.assert_called_once()
+        self.assertEqual(main.messagebox.askyesno.call_args.kwargs["default"], "no")
+        self.assertTrue(api.switch.called, (app.status.get(), api.proxies.call_count, api.configs.call_count,
+                                            api.rules.call_count, app._repair_blocked()))
+        api.switch.assert_called_once_with("日本 5")
+        self.assertEqual(scan.call_count, 2)
+        self.assertTrue(scan.call_args.kwargs["current_only"])
+        self.assertEqual(app.data[group]["now"], "日本 5")
+        self.assertEqual(app.data[before.group]["now"], "日本 1")
+        self.assertEqual(app.route_results[group].values["日本 5"], 42)
+        self.assertEqual(app.s, before)
+        self.assertFalse(app.busy or app._recovery_confirming)
+        self.assertEqual(data[group]["now"], "日本 5")
+
+    def test_recovery_offer_no_write_if_cancelled_provider_changed_or_rule_lost(self):
+        app = self.app
+        group, data, api, checks = self._fixture_repair_offer()
+        main.messagebox.askyesno.return_value = False
+        with patch("main.threading.Thread", immediate_thread), patch("main.check_groups", side_effect=checks), \
+                patch.object(app, "launch", wraps=App.launch.__get__(app)):
+            app.recover()
+            self.drain_events()
+            main.messagebox.askyesno.assert_called_once()
+            api.switch.assert_not_called()
+            main.messagebox.askyesno.side_effect = lambda *a, **kw: data["日本 5"].update(port=238) or True
+            app.recover()
+            self.drain_events()
+            api.switch.assert_not_called()
+            main.messagebox.askyesno.side_effect = None
+            main.messagebox.askyesno.return_value = True
+            api.configs.return_value = {"mode": "global"}
+            app.recover()
+            self.drain_events()
+            api.switch.assert_not_called()
+            self.assertEqual(main.messagebox.askyesno.call_count, 3)
+            self.assertEqual(app.data[group]["now"], "日本 0")
+
+    def test_recovery_sections_and_cooldown_keep_other_components_untouched(self):
+        app = self.app
+        app.select_page(5)
+        with patch.object(app, "launch_multi") as launch, patch.object(app, "check_updates") as update, \
+                patch.object(app, "restore_config") as backup, patch.object(app, "start_diagnostics") as inspect:
+            for slot in ("claude", "muse", "google", "codex", "other"):
+                app.home.surface.activate("pick/" + slot)
+                app.recovery_button._command()
+                launch.assert_called_with(probe_all=False, allow_switch=False, only_slot=slot, recovery=True)
+            app.open_observation("muse")
+            app.recovery_button._command()
+            launch.assert_called_with(probe_all=False, allow_switch=False, only_slot="muse", recovery=True)
+            app.select_page(2, settings_section="routes")
+            app.recovery_button._command()
+            inspect.assert_called_once_with(repair_scope="routes")
+            app._show_settings_section("update")
+            app.recovery_button._command()
+            update.assert_called_once_with(manual=True)
+            app._show_settings_section("backup")
+            app.recovery_button._command()
+            backup.assert_called_once()
+            app.select_page(1)
+            app.recovery_button._command()
+            inspect.assert_called_with(repair_scope="diagnostics")
+        main.messagebox.askyesno.assert_not_called()
+        with patch("main.threading.Thread") as worker:
+            app.group_retry_until[app.s.route_bindings["claude"]] = time.monotonic() + 91
+            app.recover("claude")
+            self.assertIn("冷却", app.status.get())
+            worker.assert_not_called()
+
+    def _fixture_minimax(self, selected=("minimax.chat",)):
+        app = self.app
+        domains = tuple(d for d in monitor.DEFAULT_DOMESTIC_DOMAINS if d != monitor.MINIMAX_API)
+        app.s = replace(app.s, domestic_domains=domains, applied_domestic_domains=domains,
+                        domestic_probe_domains=selected, probe_panel_expanded=True)
+        app.live_rules = standard_rules(app.s)
+        app.domestic_domains_var.set(", ".join(domains))
+        app._refresh_domestic_probe_vars()
+        app._set_probe_panel_visibility()
+        api = main.Controller.return_value
+        api.configs.return_value = app.runtime
+        api.rules.return_value = app.live_rules
+        api.proxies.return_value = app.data
+        issue = diagnostics.minimax_gap_finding(app.s, app.live_rules)
+        report = diagnostics.DiagnosticReport(datetime.now(), (issue,), diagnostics.current_evidence(api, app.s))
+        self.assertFalse(app._repair_draft())
+        return report, api
+
+    def test_recovery_partial_label_and_repeated_navigation_stay_in_sync(self):
+        app = self.app
+        report, _ = self._fixture_minimax()
+        chip = app.domestic_probe_chips["minimax"]
+        self.assertIn("1/2", chip.label.cget("text"))
+        app.s = monitor.with_minimax_rule(app.s)
+        app._refresh_domestic_probe_vars()
+        self.assertIn("1/3", chip.label.cget("text"))
+        app._home_action("manage", "domestic")
+        self.assertTrue(app.s.probe_panel_expanded)
+        self.assertEqual(app._recovery_target().scope, "domestic")
+        app.select_page(3)
+        app.show_diagnostics(report)
+        app.diagnostic_next()
+        self.assertEqual(app.active_page, 0)
+        self.assertTrue(app.s.probe_panel_expanded)
+        app.focus_route("domestic")
+        self.assertFalse(app.s.probe_panel_expanded)
+
+    def test_recovery_unsaved_group_navigation_keeps_original_action(self):
+        app = self.app
+        app.select_page(0)
+        app.open_probe_selector(True)
+        with patch.object(app, "save_group_timing", return_value=False):
+            app.focus_route("codex")
+        self.assertEqual(app._recovery_target().scope, "domestic")
+        app.activate_group("missing")
+        self.assertEqual(app._recovery_target().scope, "domestic")
+
+    def test_recovery_button_follows_last_saved_group_not_a_previous_card(self):
+        app = self.app
+        app.select_page(0)
+        app._recovery_focus = "google"
+        app.s = replace(app.s, group=app.s.route_bindings["codex"])
+        self.assertEqual(app._recovery_target().scope, "codex")
+        app.s = replace(app.s, group="google")
+        self.assertEqual(app._recovery_target().scope, "diagnostics")
+
+    def test_recovery_mode_recheck_keeps_domestic_cooldown(self):
+        app = self.app
+        report, api = self._fixture_minimax()
+        mode = diagnostics.Finding("规则", "warning", "等待", "settings", "runtime.mode_global")
+        report = replace(report, findings=(mode,))
+        app.select_page(3)
+        app.show_diagnostics(report)
+        app.domestic_retry_until = time.monotonic() + 88
+        main.messagebox.askyesno.return_value = True
+        with patch("main.threading", SimpleNamespace(Thread=immediate_thread, Event=threading.Event)), \
+                patch("main.require_current_evidence"), patch("main.run_diagnostics", return_value=report) as run:
+            app.repair_diagnostics()
+            self.drain_events()
+        api.set_mode.assert_called_once_with("rule")
+        self.assertGreater(run.call_args.kwargs["domestic_retry_after"], 85)
+        self.assertFalse(run.call_args.kwargs.get("routing_only"))
+
+    def test_recovery_footer_never_applies_optional_minimax_in_a_general_repair(self):
+        app = self.app
+        report, api = self._fixture_minimax()
+        app.select_page(3)
+        app.show_diagnostics(report)
+        app.domestic_health.clear()
+        api.delay.return_value = 75
+        with patch("main.threading", SimpleNamespace(Thread=immediate_thread, Event=threading.Event)), \
+                patch.object(app, "repair_diagnostics") as repair:
+            app.recover()
+            self.drain_events()
+            repair.assert_not_called()
+        main.messagebox.askyesno.assert_not_called()
+        api.delay.assert_called_once_with("DIRECT", url="https://api.minimax.chat/v1/models",
+                                         timeout_ms=15000, expected="200-499")
+
+    def test_recovery_diagnostic_pause_blocks_manual_direct_and_diagnostic_rechecks(self):
+        app = self.app
+        report, api = self._fixture_minimax()
+        pause = diagnostics.Finding("测试", "warning", "暂停", "domestic", "domestic.paused", retry_after=42)
+        report = replace(report, findings=(pause,))
+        app.show_diagnostics(report)
+        deadline = app.domestic_retry_until
+        self.assertGreater(deadline, time.monotonic() + 40)
+        app.show_diagnostics(report)
+        self.assertEqual(deadline, app.domestic_retry_until)
+        with patch("main.threading", SimpleNamespace(Thread=immediate_thread, Event=threading.Event)), \
+                patch("main.run_diagnostics", return_value=report) as run:
+            app.recover("domestic")
+            self.assertIn("秒后", app.status.get())
+            api.delay.assert_not_called()
+            app.start_diagnostics()
+            self.assertGreater(run.call_args.kwargs["domestic_retry_after"], 0)
+
+    def test_recovery_direct_retest_only_selected_never_opens_override(self):
+        app = self.app
+        report, api = self._fixture_minimax()
+        app.domestic_health = {"minimax.chat": {"ok": False, "detail": "旧结果"}}
+        app._direct_feedback()
+        self.assertIn("api.minimax.chat", app.direct_note.get())
+        self.assertEqual(app.repair_minimax_btn.winfo_manager(), "grid")
+        api.delay.return_value = 75
+        before = self.file.read_bytes()
+        with patch("main.threading", SimpleNamespace(Thread=immediate_thread, Event=threading.Event)), patch.object(app, "configure_override") as apply:
+            app.repair_direct_btn._command()
+            app.repair_direct_btn._command()
+            self.drain_events()
+            apply.assert_not_called()
+        api.delay.assert_called_once_with("DIRECT", url="https://api.minimax.chat/v1/models",
+                                         timeout_ms=15000, expected="200-499")
+        api.switch.assert_not_called()
+        self.assertEqual(app.domestic_health, {"minimax.chat": {"ok": True, "detail": "75 ms"}})
+        self.assertIn("1/1 可达", app.status.get())
+        self.assertIn("未含 api.minimax.cn", app.direct_note.get())
+        self.assertEqual(self.file.read_bytes(), before)
+        self.assertIsNotNone(diagnostics.diagnostic_repair_plan(report))
+
+    def test_recovery_domestic_timeouts_need_consent_and_respect_explicit_empty(self):
+        app = self.app
+        _, api = self._fixture_minimax()
+        app.domestic_health = {"minimax.chat": {"ok": False}}
+        before = app.s
+        api.delay.side_effect = [9900, 7800]
+        with patch("main.threading", SimpleNamespace(Thread=immediate_thread, Event=threading.Event)):
+            app.recover("domestic")
+            self.drain_events()
+            self.assertFalse(app.domestic_health["minimax.chat"]["ok"])
+            self.assertIn("15 秒", app.repair_direct_btn.label.cget("text"))
+            main.messagebox.askyesno.return_value = False
+            app.recover("domestic")
+            self.assertEqual(app.s, before)
+            self.assertEqual(api.delay.call_count, 1)
+            main.messagebox.askyesno.return_value = True
+            app.recover("domestic")
+            self.drain_events()
+            self.assertEqual(app.s, replace(before, domestic_timeout_ms=15000))
+            self.assertEqual(app.probe_timeout.get(), "15 秒")
+            self.assertTrue(app.domestic_health["minimax.chat"]["ok"])
+            app.domestic_retry_until = time.monotonic() + 60
+            app.recover("domestic")
+            self.assertIn("秒后", app.status.get())
+            app.domestic_retry_until = 0
+            app.s = replace(app.s, domestic_probe_domains=())
+            app.recover("domestic")
+            self.assertEqual(api.delay.call_count, 2)
+            self.assertEqual(app.s.domestic_probe_domains, ())
+            self.assertTrue(app.s.probe_panel_expanded)
+
+    def test_recovery_minimax_cancel_stale_and_unsaved_inputs_do_not_change_rules(self):
+        app = self.app
+        report, api = self._fixture_minimax()
+        before = self.file.read_bytes()
+        main.messagebox.askyesno.return_value = False
+        with patch("main.run_diagnostics", return_value=report) as scan, \
+                patch("main.threading.Thread", immediate_thread), patch.object(app, "configure_override") as apply:
+            app.repair_minimax_btn._command()
+            self.drain_events()
+            self.assertTrue(scan.call_args.kwargs["routing_only"])
+            main.messagebox.askyesno.assert_called_once()
+            self.assertIn("重启 FlClash", main.messagebox.askyesno.call_args.args[1])
+            self.assertEqual(main.messagebox.askyesno.call_args.kwargs["default"], "no")
+            self.assertFalse(app.diagnostic_repairing)
+            main.messagebox.askyesno.side_effect = lambda *a, **kw: setattr(app, "updating", True) or True
+            app.repair_diagnostics()
+            app.updating = False
+            app.fields["update_repo"].set("example/draft")
+            app.repair_diagnostics()
+            apply.assert_not_called()
+            api.set_mode.assert_not_called()
+            self.assertEqual(self.file.read_bytes(), before)
+            self.assertNotIn(monitor.MINIMAX_API, app.s.domestic_domains)
+
+    def test_recovery_minimax_no_confirmation_on_page_change_or_mismatched_repair_scope(self):
+        app = self.app
+        report, _ = self._fixture_minimax()
+        mismatch = diagnostics.Finding("其他分流", "error", "目标不符", "settings", "route.mismatch")
+        with patch("main.run_diagnostics", side_effect=[report, replace(report, findings=(mismatch,))]), \
+                patch("main.threading.Thread", immediate_thread), patch.object(app, "configure_override") as apply:
+            app.recover("minimax")
+            app.select_page(5)
+            self.drain_events()
+            app.recover("minimax")
+            self.drain_events()
+            main.messagebox.askyesno.assert_not_called()
+            apply.assert_not_called()
+            self.assertIsNone(app._repair_request)
+
+    def test_recovery_minimax_preserves_empty_choices_until_success_and_rechecks(self):
+        app = self.app
+        report, api = self._fixture_minimax(selected=())
+        original = app.s
+        new_settings = monitor.with_minimax_rule(original)
+        main.messagebox.askyesno.return_value = True
+        def validate(*args, **kwargs):
+            self.assertEqual(kwargs["settings"].domestic_domains, new_settings.domestic_domains)
+            self.assertEqual(app.s.domestic_domains, original.domestic_domains)
+            api.rules.return_value = standard_rules(new_settings)
+            return app.s.api, app.s.secret, app.data
+        with patch("main.find_root", return_value=self.directory), \
+                patch("main.check_current_profile", return_value=(1, "script", 11, 23)) as profile, \
+                patch("main.capture_selections", return_value=(None, "")), \
+                patch("main.find_executable", return_value="fixture"), \
+                patch("main.stop_flclash", return_value=True) as stop, patch("main.start_flclash") as start, \
+                patch("main.offline_lock", return_value=nullcontext()), patch("main.change_override", return_value=True) as change, \
+                patch("main.wait_verify", side_effect=validate), \
+                patch.object(app, "start_diagnostics") as check, patch("main.threading.Thread", immediate_thread):
+            app.show_diagnostics(report)
+            app.repair_diagnostics()
+            self.drain_events()
+            self.assertTrue(profile.call_args.kwargs["managed_only"])
+            self.assertTrue(change.call_args.kwargs["managed_only"])
+            self.assertIn(monitor.MINIMAX_API, change.call_args.args[1])
+            stop.assert_called_once()
+            start.assert_called_once()
+            check.assert_called_once_with(after_repair=True)
+        self.assertEqual(app.s.domestic_domains, new_settings.domestic_domains)
+        self.assertEqual(app.s.applied_domestic_domains, new_settings.domestic_domains)
+        self.assertEqual(app.s.domestic_probe_domains, ())
+        self.assertIsNone(app._pending_minimax)
+        self.assertFalse(app._has_domain_draft())
+        self.assertFalse(app.repair_minimax_btn.winfo_manager())
+        self.assertEqual(app.s.route_bindings, original.route_bindings)
+        self.assertEqual(app.s.group_policies, original.group_policies)
+
+    def test_recovery_minimax_rejects_foreign_template_without_persisting_anything(self):
+        app = self.app
+        report, _ = self._fixture_minimax()
+        before = self.file.read_bytes()
+        main.messagebox.askyesno.return_value = True
+        with patch("main.find_root", return_value=self.directory), \
+                patch("main.check_current_profile", side_effect=main.SetupError("未托管")), \
+                patch("main.stop_flclash") as stop, patch("main.start_flclash") as start, \
+                patch("main.change_override") as change, patch("main.threading.Thread", immediate_thread):
+            app.show_diagnostics(report)
+            app.repair_diagnostics()
+            self.drain_events()
+            stop.assert_not_called()
+            start.assert_not_called()
+            change.assert_not_called()
+        self.assertNotIn(monitor.MINIMAX_API, app.s.domestic_domains)
+        self.assertFalse(app.diagnostic_repairing or app.diagnostic_waiting)
+        self.assertIsNone(app._pending_minimax)
+        self.assertEqual(before, self.file.read_bytes())
+
+    def test_strict_tun_is_optional_confirmed_and_never_persists_through_settings(self):
+        app = self.app
+        original = self.file.read_bytes()
+        api = main.Controller.return_value
+        version = {"version": "v1.19.33", "meta": True}
+        tun = {"device": "fixture", "enable": True, "auto-route": True, "auto-detect-interface": True,
+               "dns-mode": "", "dns-hijack": ["any:53"], "stack": "mixed"}
+        runtime = {"mode": "rule", "tun": tun}
+        off = strict_route_state(runtime, version)
+        enabled = {"mode": "rule", "tun": {**tun, "strict-route": True}}
+        on = strict_route_state(enabled, version)
+        app.apply_runtime(runtime, {}, strict=off)
+        self.assertTrue(app.strict_tun_sw._enabled)
+        self.assertIn("推断", app.strict_tun_hint.get())
+        def click(value):
+            app.strict_tun.set(value)
+            app.set_strict_tun()
+        with patch("main.threading.Thread", immediate_thread), patch("main.messagebox.askyesno") as confirm:
+            confirm.return_value = False
+            click(True)
+            self.assertIn("整机网络可能短暂中断", confirm.call_args.args[1])
+            self.assertEqual(confirm.call_args.kwargs["default"], "no")
+            self.assertFalse(app.strict_tun.get())
+            main.Controller.assert_not_called()
+            def stale(*args, **kwargs):
+                app.apply_runtime(enabled, {}, strict=on)
+                return True
+            confirm.side_effect = stale
+            click(True)
+            main.Controller.assert_not_called()
+            confirm.side_effect = None
+            confirm.return_value = True
+            api.set_strict_route.return_value = (runtime, off)
+            click(False)
+            self.assertTrue(app.strict_tun.get())
+            self.drain_events()
+            self.assertFalse(app.strict_tun.get())
+            self.assertTrue(app.tun.get())
+            self.assertEqual(api.set_strict_route.call_args.args, (False, on))
+            app.apply_runtime({"tun": {"enable": False}}, {})
+            self.assertFalse(app.strict_tun_sw._enabled)
+            click(True)
+            api.set_strict_route.assert_called_once()
+            api.set_tun.assert_not_called()
+            api.set_mode.assert_not_called()
+        self.assertEqual(self.file.read_bytes(), original)
+
     def test_runtime_controls_confirm_once_and_read_back_instead_of_optimistic_changes(self):
         app = self.app
         api = main.Controller.return_value
@@ -3410,14 +4401,51 @@ class PanelIntegrationTest(unittest.TestCase):
             app.set_core_mode("direct")
             self.drain_events()
             self.assertIn("待核验", app.runtime_status_var.get())
-            self.assertEqual(app.runtime_mode_seg.get(), "rule")
+            self.assertEqual(app.runtime_mode_seg.get(), "")
+            self.assertIsNone(app._current_tun())
+            self.assertFalse(app.runtime_tun_sw._enabled)
+            self.assertFalse(app.strict_tun_sw._enabled)
             self.assertFalse(app.runtime_busy)
             api.configs.return_value = {"mode": "global", "tun": {"enable": False}}
             App.refresh_runtime(app, manual=True)
             self.drain_events()
             self.assertEqual(app.runtime_mode_seg.get(), "global")
+            self.assertFalse(app._home_failed_runtime)
+            self.assertTrue(app.runtime_tun_sw._enabled)
             self.assertFalse(app.tun.get())
             self.assertIsNone(app.live_rules)
+
+    def test_strict_route_readback_failure_marks_home_unconfirmed_and_never_retries(self):
+        app = self.app
+        api = main.Controller.return_value
+        runtime = {"mode": "rule", "tun": {"enable": True, "auto-route": True, "auto-detect-interface": True,
+                                          "device": "fixture", "stack": "mixed", "dns-mode": "",
+                                          "dns-hijack": ["any:53"]}}
+        status = strict_route_state(runtime, {"meta": True, "version": "v1.19.33"})
+        app.select_page(5)
+        app.apply_runtime(runtime, {}, strict=status)
+        app._refresh_home()
+        self.assertTrue(app.home.surface.model.connected)
+        api.set_strict_route.side_effect = TimeoutError("no readback")
+        with patch("main.threading.Thread", immediate_thread), patch("main.messagebox.askyesno", return_value=True):
+            app.strict_tun.set(True)
+            app.set_strict_tun()
+            self.drain_events()
+            self.assertTrue(app._home_failed_runtime)
+            self.assertFalse(app.home.surface.model.connected)
+            self.assertFalse(app.home.surface.model.line("codex").controls)
+            self.assertFalse(app.strict_tun_sw._enabled)
+            self.assertFalse(app.runtime_tun_sw._enabled)
+            self.assertIsNone(app.live_rules)
+            self.assertIsNone(app._current_tun())
+            app.strict_tun.set(True)
+            app.set_strict_tun()
+            self.drain_events()
+            api.set_strict_route.assert_called_once()
+        app.apply_runtime(runtime, {}, strict=status)
+        app._refresh_home()
+        self.assertTrue(app.home.surface.model.connected)
+        self.assertTrue(app.strict_tun_sw._enabled)
 
     def test_runtime_error_and_old_refresh_never_replace_newer_state(self):
         app = self.app
@@ -3461,6 +4489,42 @@ class PanelIntegrationTest(unittest.TestCase):
         self.assertEqual(app.s.group, group)
         self.assertIn("已取消", app.status.get())
         self.assertIsNone(app.override_cancel)
+
+    def test_legacy_confirmation_rechecks_files_before_stop_and_binds_the_transaction(self):
+        app = self.app
+        api = main.Controller.return_value
+        api.configs.return_value = {"mode": "rule"}
+        api.rules.return_value = standard_rules(app.s)
+        api.proxies.return_value = app.data
+        current = diagnostics.current_evidence(api, app.s)
+        issue = diagnostics.Finding("旧双出站", "error", "旧脚本", "settings", "route.legacy_pair")
+        report = diagnostics.DiagnosticReport(datetime.now(), (issue,), current, legacy_upgrade="proof")
+        main.messagebox.askyesno.return_value = True
+        with patch("main.find_root", return_value=self.directory), \
+                patch("main.check_current_profile", return_value=(1, "script", 11, 23)), \
+                patch("main.capture_selections", return_value=(None, "")), \
+                patch("main.pending_legacy_upgrade", side_effect=["changed", "proof"]) as pending, \
+                patch("main.find_executable", return_value="fixture"), \
+                patch("main.stop_flclash", return_value=True) as stop, patch("main.start_flclash") as start, \
+                patch("main.offline_lock", return_value=nullcontext()), patch("main.change_override") as change, \
+                patch("main.wait_verify", return_value=(app.s.api, app.s.secret, app.data)), \
+                patch.object(app, "start_diagnostics") as check, patch("main.threading.Thread", immediate_thread):
+            app.show_diagnostics(report)
+            app.repair_diagnostics()
+            self.drain_events()
+            pending.assert_called_once()
+            stop.assert_not_called()
+            change.assert_not_called()
+            self.assertIn("未重启", app.status.get())
+            app.show_diagnostics(report)
+            app.repair_diagnostics()
+            self.drain_events()
+            self.assertEqual(pending.call_count, 2)
+            stop.assert_called_once()
+            start.assert_called_once()
+            self.assertEqual(change.call_args.kwargs["expected_legacy"], "proof")
+            self.assertTrue(change.call_args.kwargs["managed_only"])
+            check.assert_called_once_with(after_repair=True)
 
     def test_stale_override_repair_cannot_stop_or_write_and_unchanged_recheck_is_blocked(self):
         app = self.app
@@ -3574,8 +4638,8 @@ class PanelIntegrationTest(unittest.TestCase):
         self.assertEqual(steps, ["capture", "stop", "write", "start"])
         self.assertEqual(app.s.group, group)  # Do not silently focus Google after applying.
         self.assertEqual(app.route_cards["codex"]._node, "香港 A")
-        self.assertIn("覆写后首次读取时出口在池外", app.initial_pools[("codex", codex)])
-        self.assertIn("池外", main.messagebox.showinfo.call_args.args[1])
+        self.assertIn("覆写后首次读取时节点不在候选范围内", app.initial_pools[("codex", codex)])
+        self.assertIn("不在候选范围内", main.messagebox.showinfo.call_args.args[1])
         self.assertFalse(group_policy(app.s, codex)["auto_switch_enabled"])
         api.switch.assert_not_called()
 
@@ -3591,7 +4655,7 @@ class PanelIntegrationTest(unittest.TestCase):
         app.accept(("result", app.generation, data, None, "连接成功", True, group))
         self.assertEqual(app.hero_node_var.get(), "香港 1")
         self.assertEqual(app.route_cards["codex"]._node, "香港 1")
-        self.assertIn("池外", app.stats.get())
+        self.assertIn("不在候选内", app.stats.get())
         self.assertEqual([row[0] for row in app.card_grid._items], ["日本 1"])
         self.assertFalse(any(row[5] for row in app.card_grid._items))
         self.assertEqual(self.file.read_bytes(), before)
@@ -3603,7 +4667,7 @@ class PanelIntegrationTest(unittest.TestCase):
         data[group]["now"] = "日本 1"
         app.accept(("node_snapshot", app.generation, data))
         self.assertTrue(app._table_rows["日本 1"][4])
-        self.assertNotIn("池外", app.stats.get())
+        self.assertNotIn("不在候选内", app.stats.get())
         self.assertEqual(app.hero_node_var.get(), "日本 1")
 
     def test_cards_and_table_receive_the_same_latest_manual_selection(self):
@@ -3803,12 +4867,31 @@ class PanelIntegrationTest(unittest.TestCase):
         self.assertIn("63 秒", app.countdown.get())
         self.assertIn("Codex", app.countdown.get())
 
+    def test_disabled_group_can_save_interval_without_claiming_scheduled_checks(self):
+        app = self.app
+        group = app.s.group
+        policy = {**group_policy(app.s, group), "monitor_enabled": False, "auto_switch_enabled": False}
+        app.s = replace(app.s, group_policies={**app.s.group_policies, group: policy})
+        app._refresh_group_timing()
+        app.group_timing_vars["interval"].set("94")
+        self.assertTrue(app.save_group_timing())
+        for update in (False, True):
+            if update:
+                app._show_timing_state()
+            status = app.group_timing_state.get()
+            self.assertIn("巡检间隔 94 秒", status)
+            self.assertIn("仅手动测速", status)
+            self.assertNotIn("每 94 秒", status)
+        self.assertFalse(group_policy(app.s, group)["monitor_enabled"])
+
     def test_legacy_partial_domestic_selections_survive_unrelated_click(self):
         app = self.app
         domains = ("deepseek.com", "kimi.com", "moonshot.cn", "a.test", "b.test")
         app.s = replace(app.s, domestic_domains=domains, domestic_probe_domains=("kimi.com", "a.test"))
         app._refresh_domestic_probe_vars()
         self.assertIn("◐", app.domestic_probe_chips["kimi"].key)
+        self.assertIn("1/2", app.domestic_probe_chips["kimi"].label.cget("text"))
+        self.assertIn("1/2", app.domestic_probe_chips["custom"].label.cget("text"))
         app.toggle_domestic_provider("deepseek")
         self.assertEqual(app.s.domestic_probe_domains, ("deepseek.com", "kimi.com", "a.test"))
         app.toggle_domestic_provider("custom")
@@ -4020,6 +5103,29 @@ class PanelIntegrationTest(unittest.TestCase):
             self.assertEqual(len(cells) % cols, 0)
             self.assertLessEqual(int(app.monitor_controls.canvas.cget("height")), 420 - 110)
 
+    def test_provider_grid_and_node_actions_reflow_on_narrow_displays(self):
+        app = self.app
+        app.select_page(0)
+        app.open_probe_selector(True)
+        self.root.update_idletasks()
+        chips = tuple(app.domestic_probe_chips.values())
+        grid = chips[0].master
+        selected = app.s.domestic_probe_domains
+        cell = max(c.winfo_reqwidth() for c in chips) + 6
+        for cols in (2, 5, 6, 3, 6):
+            with patch.object(grid, "winfo_width", return_value=cell * cols):
+                app._layout_probe_chips(grid)
+            self.assertEqual(app._probe_columns, cols)
+            for i, chip in enumerate(chips):
+                position = chip.grid_info()
+                self.assertEqual((position["row"], position["column"]), divmod(i, cols))
+        self.assertEqual(app.s.domestic_probe_domains, selected)
+        for width, row in ((280, 1), (2600, 0), (280, 1)):
+            app._layout_node_toolbar(SimpleNamespace(width=round(width * app.scale)))
+            self.assertEqual(app.view_seg.grid_info()["row"], row)
+            self.assertEqual(app._timeout_controls.grid_info()["row"], row)
+            self.assertEqual(app.sort_seg.grid_info()["row"], 0)
+
     def test_toolbar_reflows_and_the_keyboard_sorts_the_card_view(self):
         app = self.app
         self.root.update_idletasks()
@@ -4120,6 +5226,31 @@ class PanelIntegrationTest(unittest.TestCase):
         self.assertEqual(contents, self.file.read_bytes())
         main.Controller.assert_not_called()
 
+    def test_brand_icons_follow_the_selected_route_on_home_cards_and_trends(self):
+        app = self.app
+        home = app.home.surface
+        for slot in ("codex", "muse"):
+            with self.subTest(slot=slot):
+                app.select_page(5)
+                home.activate("pick/" + slot)
+                with patch("overview.stroke_icon", wraps=ui_kit.stroke_icon) as draw:
+                    for width in (358, 636, 940):
+                        draw.reset_mock()
+                        home.paint(round(width*home.scale), 770)
+                        sizes = [round(c.args[4]/home.scale) for c in draw.call_args_list if c.args[1] == slot]
+                        self.assertIn(18, sizes, (width, slot))
+                        if width >= 640:
+                            self.assertIn(28, sizes)
+                card = app.route_cards[slot]
+                with patch("ui_kit.stroke_icon", wraps=ui_kit.stroke_icon) as draw:
+                    card.paint(round(248*home.scale), round(96*home.scale))
+                    self.assertIn(slot, [c.args[1] for c in draw.call_args_list if c.args[0] == card])
+                with patch("route_insights.stroke_icon", wraps=ui_kit.stroke_icon) as draw:
+                    app.open_observation(slot)
+                    self.assertEqual(draw.call_args.args[1], slot)
+                    self.assertEqual(len(app.observation.route_mark.find_all()), 1)
+        main.Controller.assert_not_called()
+
     def test_home_retest_never_probes_a_sibling_or_switches_on_timeout(self):
         app = self.app
         app.select_page(5)
@@ -4182,6 +5313,59 @@ class PanelIntegrationTest(unittest.TestCase):
         self.assertFalse(app.s.paused)
         self.assertTrue(group_policy(app.s, "Codex 出站")["auto_switch_enabled"])
 
+    def test_home_pause_retains_local_preferences_and_reflects_changes_made_while_paused(self):
+        app = self.app
+        for slot in ("codex", "other"):
+            app.s.group_policies[app.s.route_bindings[slot]] = {
+                "monitor_enabled": True, "auto_switch_enabled": True, "regions": ["日本"]}
+        home = app.home.surface
+        app.select_page(5)
+        home.activate("pick/codex")
+        self.assertEqual(home.model.automatic, 2)
+        home.activate("pause")
+        app.select_page(2, settings_section="routes")
+        app.refresh_route_settings()
+        self.assertIn("首页总开关已暂停", app._policy_caption.cget("text"))
+        self.assertTrue(app.route_auto_vars["codex"].get())
+        self.assertTrue(app.route_auto_vars["other"].get())
+        app.route_auto_vars["other"].set(False)
+        app.update_route_policy("other", "auto_switch_enabled")
+        app.select_page(5)
+        self.assertTrue(home.model.paused)
+        self.assertEqual(home.model.automatic, 1)
+        self.assertEqual(home.model.line("other").controls.mode, "monitor")
+        self.assertEqual(home.model.line("codex").controls.mode, "auto")
+        home.paint(round(750*home.scale), 760)
+        labels = [home.itemcget(i, "text") for i in home.find_all() if home.type(i) == "text"]
+        self.assertIn("已暂停 · 设置", labels)
+        home.activate("pause")
+        self.assertFalse(home.model.paused)
+        self.assertNotIn("已暂停", app._policy_caption.cget("text"))
+        self.assertFalse(group_policy(app.s, app.s.route_bindings["other"])["auto_switch_enabled"])
+        self.assertTrue(group_policy(app.s, app.s.route_bindings["codex"])["auto_switch_enabled"])
+        main.Controller.assert_not_called()
+
+    def test_home_no_eligible_group_offers_setup_without_a_dead_toggle(self):
+        app = self.app
+        app.select_page(5)
+        home = app.home.surface
+        original = self.file.read_bytes()
+        for slot, label in (("codex", "设置本组"), ("domestic", "设置分流")):
+            home.activate("pick/" + slot)
+            home.paint(round(368*home.scale), 780)
+            self.assertNotIn("pause", home.hits)
+            self.assertIn("configure", home.hits)
+            self.assertIsNone(home._switch_position)
+            self.assertIn(label, [home.itemcget(i, "text") for i in home.find_all() if home.type(i) == "text"])
+            home.activate("configure")
+            if slot == "codex":
+                self.assertTrue(home.tools)
+            else:
+                self.assertEqual(app.active_page, 2)
+                self.assertEqual(app.settings_tabs.get(), "routes")
+        self.assertEqual(original, self.file.read_bytes())
+        main.Controller.assert_not_called()
+
     def test_home_reports_live_path_and_drops_previous_measurement(self):
         app = self.app
         app.select_page(5)
@@ -4197,13 +5381,221 @@ class PanelIntegrationTest(unittest.TestCase):
         self.assertFalse(app.home.surface.model.connected)
         self.assertFalse(app.home.surface.model.line("claude").node)
 
+    def test_home_subscriptions_expand_without_switching_paginate_and_collapse_on_disconnect(self):
+        app = self.app
+        app.select_page(5)
+        before = app.s
+        original = self.file.read_bytes()
+        surface = app.home.surface
+        active = Profile(32, "当前套餐", main.Subscription(1, 4, 1900000000))
+        others = tuple(Profile(i, f"候选 {i}", main.Subscription(i, 8, 2000000000+i)) for i in range(1, 7))
+        app._home_subscription = Subscriptions(active, others)
+        app._refresh_home()
+        slot = surface.slot
+        def draw(width=962):
+            surface.paint(round(width*surface.scale), 760)
+            return "\n".join(surface.itemcget(n, "text") for n in surface.find_all() if surface.type(n)=="text")
+        def click(key):
+            x,y,r,b = surface.hits[key]
+            event = SimpleNamespace(x=(x+r)*surface.scale/2, y=(y+b)*surface.scale/2)
+            surface._press(event)
+            surface._release(event)
+        with patch.object(surface, "focus_set"), patch.object(app, "_poll_subscriptions") as poll:
+            for width in (358, 590, 1260):
+                result = draw(width)
+                self.assertIn("当前套餐", result)
+                self.assertIn(surface.model.expiry[1][:10], result)
+                self.assertNotIn("候选 1", result)
+                self.assertIn("subscriptions", surface.hits)
+            click("subscriptions")
+            poll.assert_called_once()
+            for width in (358, 590, 1260):
+                result = draw(width)
+                self.assertIn("其他代理订阅", result)
+                self.assertIn("候选 1", result)
+                self.assertIn(surface.model.profiles[1].deadline, result)
+                self.assertNotIn("候选 5", result)
+                self.assertIn("profiles-next", surface.hits)
+                self.assertLessEqual(surface.hits["subscriptions"][3], surface._sections["subscriptions"][1])
+            click("profiles-next")
+            result = draw()
+            self.assertIn("候选 5", result)
+            self.assertNotIn("候选 1", result)
+            # Auto-scroll covers the whole list, but only its header is a toggle.
+            end = surface.hits["subscriptions"][3]
+            event = SimpleNamespace(x=46*surface.scale, y=(end+70)*surface.scale)
+            self.assertFalse(surface._hit(event))
+            surface._press(event)
+            surface._release(event)
+            self.assertTrue(surface._profiles_open)
+            self.assertEqual(surface._profile_page, 1)
+            self.assertEqual(surface.focus_key, "profiles-back")
+            surface._key(SimpleNamespace(keysym="Return", state=0))
+            self.assertIn("候选 1", draw())
+            surface._key(SimpleNamespace(keysym="Escape", state=0))
+            self.assertNotIn("候选 1", draw())
+            self.assertEqual(surface.focus_key, "subscriptions")
+            surface._key(SimpleNamespace(keysym="space", state=0))
+            self.assertIn("候选 1", draw())
+            app._home_subscription = Subscriptions(others[1], (active,))
+            app._refresh_home()
+            self.assertIn("代理订阅 · 候选 2", draw())
+            self.assertEqual(surface.slot, slot)
+            self.assertEqual(app.s, before)
+            self.assertEqual(self.file.read_bytes(), original)
+            main.Controller.assert_not_called()
+            app.connection_stale = True
+            app._refresh_home()
+            self.assertNotIn("当前套餐", draw())
+            self.assertNotIn("subscriptions", surface.hits)
+            self.assertFalse(surface._profiles_open)
+
+    def test_home_subscription_poll_isolated_from_controller_and_drops_stale_payload(self):
+        app = self.app
+        app.select_page(5)
+        app._reset_subscriptions()
+        first = Profile(20, "甲套餐", main.Subscription(1, 11, 1910000000))
+        second = Profile(21, "乙套餐", main.Subscription(4, 10, 1930000000))
+        with patch.object(app.root, "winfo_ismapped", return_value=False) as mapped, \
+                patch("main.read_subscriptions", return_value=Subscriptions(first, (second,))) as read, \
+                patch("main.threading.Thread", side_effect=immediate_thread):
+            app._poll_subscriptions(11)
+            read.assert_not_called()
+            mapped.return_value = True
+            app._poll_subscriptions(11)
+            app._poll_subscriptions(12)
+            read.assert_called_once()
+            old = app.events.get_nowait()
+            self.assertEqual(old[0], "subscriptions")
+            app._handle_event(old)
+            self.assertEqual(app.home.surface.model.profiles[0].name, "甲套餐")
+            app._poll_subscriptions(13)
+            read.assert_called_once()
+            version = app.evidence_revision
+            app.initial_pools[("google", "same group")] = "old"
+            read.return_value = Subscriptions(second, (first,))
+            app._poll_subscriptions(16.5)
+            app._handle_event(app.events.get_nowait())
+            self.assertEqual(app.home.surface.model.profiles[0].name, "乙套餐")
+            self.assertEqual(app.home.surface.model.fraction, .4)
+            self.assertGreater(app.evidence_revision, version)
+            self.assertFalse(app.initial_pools)
+            app._handle_event(old)
+            self.assertEqual(app.home.surface.model.profiles[0].name, "乙套餐")
+            read.return_value = Subscriptions(first, (second,))
+            app._poll_subscriptions(23)
+            event = app.events.get_nowait()
+            app.generation += 1
+            app._handle_event(event)
+            self.assertEqual(app.home.surface.model.profiles[0].name, "乙套餐")
+            app._poll_subscriptions(24)
+            stale = app.events.get_nowait()
+            app._reset_subscriptions()
+            app._handle_event(stale)
+            app._refresh_home()
+            self.assertFalse(app.home.surface.model.profiles)
+            main.Controller.assert_not_called()
+
+    def test_home_proxy_quota_is_independent_of_ai_tabs_and_unavailable_has_no_route_totals(self):
+        app = self.app
+        app.select_page(5)
+        surface = app.home.surface
+
+        def visible():
+            surface.paint(round(920*surface.scale), 720)
+            return " ".join(surface.itemcget(i, "text") for i in surface.find_all() if surface.type(i) == "text")
+
+        active = Profile(5, "套餐甲", main.Subscription(1000, 1200, 1910000000))
+        alternate = Profile(7, "套餐乙", main.Subscription(500, 4000, 1988000000))
+        app._home_subscription = Subscriptions(active, (alternate,))
+        app._refresh_home()
+        for slot in monitor.ROUTE_ORDER:
+            surface.activate("pick/" + slot)
+            text = visible()
+            self.assertIn("代理订阅 · 套餐甲", text)
+            self.assertIn(datetime.fromtimestamp(active.usage.expires).strftime("%Y-%m-%d"), text)
+            self.assertNotIn("套餐乙", text)
+            self.assertNotIn(datetime.fromtimestamp(alternate.usage.expires).strftime("%Y-%m-%d"), text)
+        app._home_subscription = Subscriptions()
+        app._refresh_home()
+        text = visible()
+        self.assertIn("代理订阅 · 暂未读取", text)
+        self.assertNotIn("套餐甲", text)
+        self.assertNotIn("已核对规则", text)
+        self.assertNotIn("已开启定时测速", text)
+        main.Controller.assert_not_called()
+
+    def test_home_missing_deadline_does_not_replace_a_known_subscription_with_rule_counts(self):
+        app = self.app
+        app.select_page(5)
+        app._home_subscription = Subscriptions(Profile(3, "无日期", main.Subscription()))
+        app._refresh_home()
+        surface = app.home.surface
+        surface.paint(round(860*surface.scale), 680)
+        text = " ".join(surface.itemcget(i, "text") for i in surface.find_all() if surface.type(i) == "text")
+        self.assertIn("无日期", text)
+        self.assertIn("未提供", text)
+        self.assertIn("到期时间", text)
+        self.assertNotIn("已核对规则", text)
+        self.assertNotIn("subscriptions", surface.hits)
+
+    def test_diagnostics_expansion_and_route_shortcuts_are_local_and_keep_deadlines(self):
+        app = self.app
+        app.select_page(3)
+        report = diagnostics.DiagnosticReport(datetime.now(), (
+            diagnostics.Finding("运行模式", "ok", "模拟运行状态"),
+            diagnostics.Finding("TUN 严格路由", "warning", "未确认", "", "leak.tun_strict_route"),
+            diagnostics.Finding("Claude 出口", "warning", "节点复用", "claude", "leak.claude_reused_google"),
+            diagnostics.Finding("Muse Model API", "warning", "控制器 HTTP 503", "muse", "probe.unverified"),
+            diagnostics.Finding("Muse", "warning", "当前池外", "muse", "pool.outside",
+                                history="覆写后首次读取时出口在池内（候选 4 个）"),
+            diagnostics.Finding("说明", "info", "只读提示"),
+            diagnostics.Finding("Claude", "info", "冷却尚未结束", "claude", "service.cooldown",
+                                retry_after=9, cooldown_kind="rate_limit")))
+        original = self.file.read_bytes()
+        app.show_diagnostics(report)
+        def text():
+            return app.diagnostic_text.get("1.0", "end")
+        compact = text()
+        self.assertNotIn("首次读取", compact)
+        self.assertNotIn("模拟运行状态", compact)
+        self.assertIn("冷却尚未结束", compact)
+        self.assertLess(compact.index("当前池外"), compact.index("控制器 HTTP 503"))
+        self.assertLess(compact.index("控制器 HTTP 503"), compact.index("严格路由"))
+        self.assertTrue(app.diagnostic_text.tag_ranges("home/muse"))
+        self.assertTrue(app.diagnostic_text.tag_ranges("route/muse"))
+        app.diagnostic_details_btn._command()
+        self.assertIn("历史对照", text())
+        self.assertIn("模拟运行状态", text())
+        self.assertIn("只读提示", text())
+        app._toggle_diagnostic_details()
+        self.assertEqual(text(), compact)
+        self.assertEqual(self.file.read_bytes(), original)
+        main.Controller.assert_not_called()
+        with patch.object(app, "focus_route") as focus:
+            app.diagnostic_next()
+            focus.assert_called_once_with("muse")
+            app._diagnostic_route("muse", home=True)
+            self.assertEqual(app.active_page, 5)
+            self.assertEqual(app.home.surface.slot, "muse")
+            app.show_diagnostics(None)
+            app._diagnostic_route("claude")
+            app.diagnostic_next()
+            self.assertEqual(focus.call_count, 1)
+        self.assertNotIn("当前池外", text())
+        self.assertFalse(app.diagnostic_details_btn.winfo_manager())
+
     def test_home_runtime_replies_are_versioned_clear_after_failure_and_compatible(self):
         app = self.app
         app.select_page(5)
         quota = main.Subscription(1, 4, 1900000000)
         data = ("runtime_loaded", app.generation, app.runtime_revision, False,
                 {"mode": "rule", "tun": {"enable": True}}, {"enabled": False}, app.live_rules, "")
+        ticket = app._subscription_request = object()
+        app._subscription_due = 1000.
+        context = (app.generation, app.runtime_revision, app.quality_signature)
         app._handle_event((*data, quota))
+        app._handle_event(("subscriptions", ticket, context, Subscriptions()))
         self.assertEqual(app.home.surface.model.fraction, .25)
         self.assertEqual(app.home.surface.model.system, "TUN 开  ·  系统代理 关")
         app._handle_event((data[0], app.generation-1, *data[2:], main.Subscription()))
@@ -4265,7 +5657,7 @@ class PanelIntegrationTest(unittest.TestCase):
                         self.assertTrue(r <= a or d <= x or b <= c or e <= y, (width, key, other))
                 text = [surface.itemcget(k, "text") for k in surface.find_all() if surface.type(k) == "text"]
                 self.assertIn("Claude", text)
-                self.assertIn("自动切换", text)
+                self.assertIn("自动切换总开关", text)
                 self.assertIn("复测本组", text)
 
     def test_home_inline_policy_uses_existing_settings_and_never_selects_a_node(self):
@@ -4460,12 +5852,16 @@ class PanelIntegrationTest(unittest.TestCase):
         app.home.surface.activate("configure")
         self.assertEqual(app.active_page, 2)
         app.root.update_idletasks()
-        for width, side in ((342, "top"), (1400, "left"), (390, "top")):
+        for width, side in ((281, "top"), (342, "top"), (1400, "left"), (390, "top")):
             app._fit_policy_rows(SimpleNamespace(width=round(width*app.scale)))
             for identity, actions in app._policy_rows:
                 self.assertEqual(identity.pack_info()["side"], side)
                 self.assertEqual(actions.pack_info()["side"], "right" if side=="left" else "top")
                 self.assertTrue(all(w.winfo_manager()=="pack" for w in actions.winfo_children()))
+            for switches, lock in app._policy_controls:
+                if width in (281, 1400):
+                    self.assertEqual(switches.pack_info()["side"], "top" if width == 281 else "left")
+                    self.assertEqual(lock.pack_info()["side"], "top" if width == 281 else "right")
             self.assertTrue(all(s.winfo_manager() for s in app.route_auto_switches.values()))
 
     def _observe_sample(self, slot, delay, *, manual=False, error="", degraded=False):
@@ -4574,7 +5970,7 @@ class PanelIntegrationTest(unittest.TestCase):
         self.assertFalse(app.observation.chart.series.points)
         self._observe_sample("claude", 88, manual=True)
         self.assertEqual(app.observation.chart.series.values, (88,))
-        self.assertIn("监控已关闭", app.observation.reason.cget("text"))
+        self.assertIn("定时测速已关闭", app.observation.reason.cget("text"))
 
     def test_observer_external_change_and_return_never_revive_history(self):
         app = self.app

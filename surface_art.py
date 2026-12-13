@@ -1,0 +1,260 @@
+"""DPI-sized artwork for Tk. No network, font glyphs or platform-specific icon files."""
+
+from functools import lru_cache
+from math import cos, pi, sin
+from pathlib import Path
+
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageOps
+
+AA = 5
+LANCZOS = Image.Resampling.LANCZOS
+
+
+@lru_cache(maxsize=192)
+def _corner(radius, border, fill, outline):
+    # Sample the perimeter only. A 2000px-wide panel costs the same as a button.
+    size = (radius + 1) * 2
+    image = Image.new("RGBA", (size * AA, size * AA))
+    draw = ImageDraw.Draw(image)
+    draw.rounded_rectangle((0, 0, size * AA - 1, size * AA - 1), radius * AA,
+                           fill=fill or None, outline=outline or None, width=border * AA)
+    quarter = image.resize((size, size), LANCZOS).crop((0, 0, radius, radius))
+    return (quarter, ImageOps.mirror(quarter), ImageOps.flip(quarter),
+            quarter.transpose(Image.Transpose.ROTATE_180))
+
+
+def corner(radius, stroke, fill, outline, index):
+    return _corner(radius, stroke, fill, outline)[index]
+
+
+def round_rect(width, height, radius, fill, outline="", border=1):
+    """Rasterize at final device resolution and preserve a crisp one-pixel baseline."""
+    radius = max(0, min(radius, width // 2, height // 2))
+    image = Image.new("RGBA", (width, height), fill or (0, 0, 0, 0))
+    if outline and border:
+        ImageDraw.Draw(image).rectangle((0, 0, width - 1, height - 1), outline=outline, width=border)
+    if radius:
+        corners = _corner(radius, border, fill, outline)
+        for tile, (x, y) in zip(corners, ((0, 0), (width-radius, 0),
+                                         (0, height-radius), (width-radius, height-radius)), strict=True):
+            image.paste(tile, (x, y))
+    return image
+
+
+# Product marks from @lobehub/icons-static-png. See assets/brands
+# for MIT terms and REFERENCES.md for exact version, source and integrity.
+@lru_cache(maxsize=2)
+def _brand_source(style):
+    filename = {"codex": "openai.png", "muse": "muse.png"}[style]
+    with Image.open(Path(__file__).resolve().parent / "assets" / "brands" / filename, formats=("PNG",)) as source:
+        if source.size != (640, 640):
+            raise ValueError("Unexpected service icon dimensions")
+        return source.convert("RGBA")
+
+
+def icon(style, size, ink):
+    """Consistent round stroke caps, geometric arcs and optical margins on a 24-unit grid."""
+    if style in ("codex", "muse"):
+        source = _brand_source(style)
+        if style == "codex":
+            # ChatGPT uses the same silhouette in both themes. Keep the route ID intact.
+            image = Image.new("RGBA", (size, size), ink)
+            image.putalpha(source.getchannel("A").resize((size, size), LANCZOS))
+            return image
+        return source.resize((size, size), LANCZOS)
+    n = size * 6
+    art = Image.new("RGBA", (n, n))
+    draw = ImageDraw.Draw(art)
+    k = n / 24
+    weight = max(1, round(1.93 * k))
+
+    def xy(*points):
+        return tuple(round(i * k) for i in points)
+
+    def path(*points, thick=weight):
+        coords = xy(*points)
+        draw.line(coords, fill=ink, width=thick, joint="curve")
+        r = thick * .46
+        for x, y in zip(coords[::2], coords[1::2], strict=True):
+            draw.ellipse((x-r, y-r, x+r, y+r), fill=ink)
+
+    def ring(x, y, r, fill=None, thick=weight):
+        draw.ellipse(xy(x-r, y-r, x+r, y+r), fill=fill, outline=ink, width=thick)
+
+    if style == "home":
+        path(3, 10.4, 11.2, 3.5, 12.8, 3.5, 21, 10.4, 21, 19, 19.5, 20.5,
+             15, 20.5, 15, 14, 9, 14, 9, 20.5, 4.5, 20.5, 3, 19, 3, 10.4)
+    elif style == "power":
+        draw.arc(xy(2.4, 2.6, 21.6, 21.8), -54, 234, fill=ink, width=round(2.3*k))
+        path(12, 2.1, 12, 11.8, thick=round(2.3*k))
+    elif style == "calendar":
+        draw.rounded_rectangle(xy(2.5, 4.5, 21.5, 21.5), round(k*4), outline=ink, width=weight)
+        path(3.7, 10, 20.3, 10)
+        path(7.8, 2.6, 7.8, 6.1)
+        path(16.2, 2.6, 16.2, 6.1)
+        ring(8, 15, .8, ink)
+        ring(12, 15, .8, ink)
+    elif style in ("info", "check", "history"):
+        ring(12, 12, 10.3)
+        if style == "info":
+            path(12, 7, 12, 12.3, thick=round(2.2*k))
+            ring(12, 16.5, 1.2, ink)
+        elif style == "check":
+            path(7.2, 12, 10.5, 15.3, 17.1, 8.9, thick=round(2.1*k))
+        else:
+            path(12, 6.8, 12, 12.1, 15.8, 14.2)
+    elif style == "next":
+        path(2.5, 12, 20.5, 12)
+        path(14.8, 6.3, 20.5, 12, 14.8, 17.7)
+    elif style in ("up", "down"):
+        y, v = (15, 9) if style == "up" else (9, 15)
+        path(5.5, y, 12, v, 18.5, y)
+    elif style == "google":
+        # A four-point glint with concave shoulders.
+        draw.polygon([(k*(12+11*cos(i*pi/48)**3), k*(12+11*sin(i*pi/48)**3))
+                      for i in range(96)], fill=ink)
+    elif style == "claude":
+        for i in range(12):
+            theta = pi * (i+.35) / 6
+            dx, dy = cos(theta), sin(theta)
+            extent = 10.2 if i % 3 else 9.2
+            path(12+dx*2.8, 12+dy*2.8, 12+dx*extent, 12+dy*extent, thick=round(k*2.15))
+    elif style == "domestic":
+        path(2, 10.6, 12, 3, 22, 10.6)
+        path(4.4, 9, 4.4, 19.2, 5.7, 20.6, 18.3, 20.6, 19.6, 19.2, 19.6, 9)
+        path(9, 14.7, 11.5, 16.9, 15.4, 12.2)
+    elif style == "other":
+        ring(12, 12, 10.35)
+        draw.ellipse(xy(7.4, 2, 16.6, 22), outline=ink, width=round(k*1.66))
+        path(3, 12, 21, 12, thick=round(k*1.66))
+    elif style == "screen":
+        draw.rounded_rectangle(xy(2, 4, 22, 17), round(k*2.7), outline=ink, width=weight)
+        path(12, 17, 12, 20)
+        path(8, 20, 16, 20)
+    elif style == "terminal":
+        draw.rounded_rectangle(xy(2, 3, 22, 21), round(k*4.5), outline=ink, width=weight)
+        path(6, 8, 10, 12, 6, 16)
+        path(13, 16, 17, 16)
+    elif style == "quality":
+        for x, top in ((5, 14), (12, 9), (19, 4)):
+            path(x, top, x, 19.5, thick=round(k*3.7))
+    elif style == "routes":
+        path(3.5, 7.5, 20.5, 7.5, 16, 3)
+        path(20.5, 16.5, 3.5, 16.5, 8, 21)
+    elif style == "watch":
+        path(1.5, 12, 5.5, 12, 9, 4.7, 14, 19.3, 17.3, 12, 22.5, 12)
+    elif style == "settings":
+        for y, x in ((7, 8), (17, 16)):
+            path(2.5, y, x-2.7, y)
+            path(x+2.7, y, 21.5, y)
+            ring(x, y, 3.5)
+    else:
+        path(4, 12, 9, 17, 20, 6)
+    return art.resize((size, size), LANCZOS)
+
+
+def _glow(layer, color, x, y, sx, sy, strength):
+    width, height = layer.size
+    mask = Image.radial_gradient("L").point([round(strength*255*(1-i/255)**1.7) for i in range(256)])
+    mask = mask.resize((round(2*sx*width), round(2*sy*height)), Image.Resampling.BILINEAR)
+    left, top = round((x-sx)*width), round((y-sy)*height)
+    layer.paste(color, (left, top, left+mask.width, top+mask.height), mask)
+
+
+@lru_cache(maxsize=2)
+def _silk(dark):
+    """A static, wide tonal field. The left third stays quiet for status text."""
+    w, h = 1120, 210
+    base = "#1c202a" if dark else "#ffffff"
+    layer = Image.new("RGB", (w, h), base)
+    blue, lilac, blush, foam = (("#22447b", "#67489b", "#895571", "#317778") if dark else
+                                ("#93c6ff", "#b6acff", "#ffbbaf", "#90eddc"))
+    _glow(layer, foam, .96, .03, .43, 1.18, .9)
+    _glow(layer, lilac, .72, .18, .38, 1.48, .9)
+    _glow(layer, blue, .61, .88, .37, 1.37, .86)
+    _glow(layer, blush, .89, .95, .29, 1.1, .83)
+    # Broad translucent folds with a light rim, independent of network readings.
+    for offset, lean, amp, phase, tint, alpha in (
+            (.57, -.52, .30, .35, blue, .37),
+            (.62, -.19, .245, .48, lilac, .28),
+            (.76, .21, .245, .34, blush, .28),
+            (.81, .27, .19, .47, foam, .19)):
+        curve = [(i, round(h*(offset + lean*(i/w-.68) + amp*cos(13.5*(i/w-phase)))))
+                 for i in range(-4, w+7, 4)]
+        mask = Image.new("L", (w, h))
+        ImageDraw.Draw(mask).polygon(curve + [(w+8, h*2), (-5, h*2)], fill=255)
+        broad = mask.filter(ImageFilter.GaussianBlur(23))
+        side = ImageChops.subtract(broad, mask).point(lambda i: min(255, int(i*alpha*2.8)))
+        layer.paste(tint, (0, 0, w, h), side)
+        inside = ImageChops.subtract(mask, broad).point(lambda i: int(i*(.45 if dark else 1.25)))
+        layer.paste("#c1deff" if dark else "#ffffff", (0, 0, w, h), inside)
+        edge = Image.new("L", (w, h))
+        ImageDraw.Draw(edge).line(curve, fill=87 if dark else 192, width=1)
+        layer.paste("#d6ecff" if dark else "#ffffff", (0, 0, w, h), edge.filter(ImageFilter.GaussianBlur(.55)))
+    ramp = Image.linear_gradient("L")
+    right = ramp.transpose(Image.Transpose.ROTATE_90).point(
+        lambda x: round(255 * min(1, max(0, (x/255-.25)*3.15)) ** 1.7)).resize((w, h))
+    bottom = ramp.point(lambda y: round(255 * min(1, (1-y/255)*4.4))).resize((w, h))
+    return Image.composite(layer, Image.new("RGB", (w, h), base), ImageChops.multiply(right, bottom))
+
+
+def header(width, height, radius, dark):
+    # Keep the quiet quarter transparent to layout: the card supplies that
+    # solid fill. Only the right illustration and its top corner are rasterized.
+    base = _silk(dark)
+    area = (base.width//4-2, 0, base.width, base.height)
+    image = base.resize((width, height), Image.Resampling.BILINEAR, box=area).convert("RGBA")
+    radius = min(radius, height//2, width//2)
+    if radius:
+        mask = _corner(radius, 0, "#ffffff", "")[1]
+        tile = image.crop((width-radius, 0, width, radius))
+        tile.putalpha(mask.getchannel("A"))
+        image.paste(tile, (width-radius, 0))
+    return image
+
+
+def usage_ring(size, ticks, track, ink):
+    """Only for measured subscription usage. One thousand ticks equal the full allowance."""
+    dim = size * AA
+    surface = Image.new("RGBA", (dim, dim))
+    pen = ImageDraw.Draw(surface)
+    edge = max(AA*2, round(dim*.085))
+    box = (AA, AA, dim-AA-1, dim-AA-1)
+    pen.ellipse(box, outline=track, width=edge)
+    if ticks > 0:
+        angle = min(1., ticks/1000.)*2*pi
+        pen.arc(box, -90, -90+360*min(1., ticks/1000.), fill=ink, width=edge)
+        for x in (0., angle):
+            radius = (dim-edge)/2 - AA
+            a, b = dim/2+sin(x)*radius, dim/2-cos(x)*radius
+            pen.ellipse((a-edge/2, b-edge/2, a+edge/2, b+edge/2), fill=ink)
+    return surface.resize((size, size), LANCZOS)
+
+
+def sparkline(width, height, samples, scale, peak, total, small, ink, warn, failure):
+    """A single antialiased layer. Missing probes split paths, never interpolate them."""
+    aa = 3 if not small else AA
+    image = Image.new("RGBA", (width*aa, height*aa))
+    draw = ImageDraw.Draw(image)
+    pad = round((3 if small else 5)*scale)
+    prev = None
+    for i, value in enumerate(samples):
+        x = pad + (width-2*pad) * (i/(len(samples)-1) if len(samples) > 1 else .5)
+        x, y = round(x*aa), round((height-pad-(height-2*pad)*(value or 0)/peak)*aa)
+        weight = max(1, round(aa*scale*(1.65 if small else 2.2)))
+        if value is None:
+            d = round((2 if small else 3.4)*scale*aa)
+            for dx in (d, -d):
+                draw.line((x-dx, y-d, x+dx, y+d), fill=failure, width=weight)
+            prev = None
+            continue
+        if prev:
+            draw.line((*prev, x, y), fill=ink, width=weight)
+        dot = not small or not prev or i == len(samples)-1
+        r = (1.7 if small else 3.4)*scale*aa if dot else weight/2
+        if dot and not small:
+            halo = r + 1.8*scale*aa
+            draw.ellipse((x-halo, y-halo, x+halo, y+halo), fill=ink+"30")
+        draw.ellipse((x-r, y-r, x+r, y+r), fill=warn if total and value < total else ink)
+        prev = x, y
+    return image.resize((width, height), LANCZOS)

@@ -83,3 +83,37 @@ Windows 动画偏好读取按 [Microsoft SystemParametersInfoW](https://learn.mi
 
 - [gh api](https://cli.github.com/manual/gh_api)、[环境变量](https://cli.github.com/manual/gh_help_environment) 与 [gh auth login](https://cli.github.com/manual/gh_auth_login) 用于核实固定主机的只读查询、禁用交互提示和手动浏览器授权。程序只调用本机已安装的 CLI 查询账号额度及发布信息，不随安装包分发 CLI。
 - [GitHub REST 额度查询](https://docs.github.com/en/rest/rate-limit/rate-limit) 与[请求限额](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api) 用于核实核心请求计数、响应头与重置时间。下载阶段独立校验仓库、标签、安装方式和文件摘要，不向下载地址附带登录凭据。
+
+## 2026-12-13 · v3.3.2 旧双出站兼容与连接核对
+
+- 复核项目历史脚本 `d6f21d8`、`add5fe6`、`72161b6`、`2def61f`、`43071c2`、`454e3ed`、`df0dd02` 和早期双端口模板。只按规范换行后的完整内容摘要识别，保留原脚本用于回退。用匿名节点重建两端口、无子规则的失败场景，验证迁移与重复应用。
+- [Mihomo 自定义入站](https://wiki.metacubex.one/config/inbound/listeners/)与 [v1.19.33 官方发行版](https://github.com/MetaCubeX/mihomo/releases/tag/v1.19.33)用于独立配置解析与回环请求测试。测试覆盖混合端口、四个入口、国内直连与国际组兜底。未将核心打入监控器。
+- [Mihomo 连接接口](https://github.com/MetaCubeX/mihomo/blob/v1.19.33/hub/route/connections.go)与[连接结构](https://github.com/MetaCubeX/mihomo/blob/v1.19.33/tunnel/statistic/tracker.go)用于核对本机单次快照的域名、路径字段。仅统计可识别的路径，未接入持续监听或关闭连接的操作。
+- [FlClash v0.9.3 配置合并](https://github.com/concord-net/FlClash/blob/v0.9.3/lib/common/task.dart)用于核对客户端对进程模式和监听器的处理。以运行配置为准，不改动 TUN、系统代理或安全模式。
+
+## 2026-12-13 · v3.4.0 界面与交互
+
+- 核对 v3.3.2 本地基线与本项目的 `overview.py`、`ui_kit.py`、`route_insights.py`。以用户提出的苹果式留白与柔和配色为设计方向，沿用项目本身的导航与六路语义。图标、背景、圆角与趋势线由 `surface_art.py` 程序生成，复用已有 Pillow 依赖。没有引入第三方 UI 源码、字体或图片。
+- `verify.py` 的 WindowLayoutTest 覆盖轮廓采样、文字对比、趋势断点和拉伸刷新。`test_regressions.py` 覆盖过渡中反向操作、局部刷新、窗口隐藏和主题变更、旧结果隔离及配置恢复中断。后续变更先复跑这些用例。
+- 沿用上一节的 Mihomo 版本与隔离回环场景验证 HTTP、CONNECT 和实际路径计数。回环验证不涉及外部服务账号。
+
+## 2026-12-13 · v3.4.1 订阅与图标
+
+- 多订阅读取仅依赖本机 FlClash 当前配置标识和 profiles 表的只读快照。使用同一事务分别读取各行的用量与到期时间，按 id 关联。旧库缺少标签和排序字段时仍按 id 区分。测试使用合成记录，不在项目中保存用户订阅地址或账号。
+- [OpenAI / ChatGPT](https://lobehub.com/icons/openai) 与 [Muse](https://lobehub.com/icons/muse) 来自 [Lobe Icons](https://github.com/lobehub/lobe-icons/tree/141ca93e765a089fe445164614751e507d9b27b2)，使用 [@lobehub/icons-static-png 2.13.0](https://www.npmjs.com/package/@lobehub/icons-static-png/v/2.13.0)。已核对 npm 发布包的 SHA-512 完整性。MIT 许可和版权声明随程序分发，见 [许可文本](assets/brands/LICENSE-lobe-icons.txt)。各品牌标识仍归原权利人所有。
+- 按用户选择，Codex 使用包内 `light/openai.png` 的透明轮廓，前景色跟随主题文字。Muse 使用 `light/muse-color.png`，与 [Muse 官网](https://muse.ai/) 的公开产品标志核对。图标仅作线路标识，不改变规则和检测地址。使用相同的本地资源绘制首页、线路卡与趋势页，安装包核对文件内容，离线自检实际解码两个图标。
+
+## 2026-12-13 · v3.4.1 · TUN 严格路由
+
+- [FlClash v0.9.3 的核心依赖](https://github.com/concord-net/FlClash/blob/v0.9.3/core/go.mod#L5-L11) 将 Mihomo 指向项目内的 Clash.Meta。监控器读取 FlClash 已提供的本机控制接口，无需下载或另起一个核心。[配置合并](https://github.com/concord-net/FlClash/blob/v0.9.3/lib/common/task.dart#L209-L220) 和 [桌面端 TUN 配置](https://github.com/concord-net/FlClash/blob/v0.9.3/lib/models/clash_config.dart#L1192-L1198) 说明保存值与当前生效值可能不同。自查以运行接口为准。
+- [Windows 严格路由说明](https://wiki.metacubex.one/config/inbound/tun/#strict-route)、[sing-tun v0.4.28 DNS 模式默认值](https://github.com/MetaCubeX/sing-tun/blob/v0.4.28/tun.go#L141-L148) 和 [Windows 实现](https://github.com/MetaCubeX/sing-tun/blob/v0.4.28/tun_windows.go#L362-L397) 描述自动路由下对其他网卡普通 DNS 查询的限制。虚拟机可能受影响。配置开关不能证明 Windows 过滤规则已安装或实际 DNS、浏览器加密 DNS、IPv6 和应用出口均符合预期。
+- 本机只读核对 FlClash 0.9.3，`GET /version` 返回 `meta=true`、`v1.19.33`。`GET /configs` 返回 TUN 与自动路由开启，DNS 模式为空，含 53 端口通配规则，未返回严格路由字段。[对应的读回结构](https://github.com/chen08209/Clash.Meta/blob/024245dc72bc/listener/config/tun.go#L12-L33) 将 `strict-route` 定义为 `bool` 且标记 `omitempty`。只在已核对版本、结构符合且前提成立时，缺字段才推断为关。显式空值、字符串或错误类型不能作为关闭证据。
+- [更新请求结构](https://github.com/chen08209/Clash.Meta/blob/024245dc72bc/hub/route/configs.go#L62-L83)、[更新逻辑](https://github.com/chen08209/Clash.Meta/blob/024245dc72bc/hub/route/configs.go#L146-L205) 和 [重建 TUN](https://github.com/chen08209/Clash.Meta/blob/024245dc72bc/listener/listener.go#L498-L532) 解释为何更改严格路由要重读当前 TUN 配置。更新体内的 `enable` 是非指针布尔量，遗漏会导致误关 TUN。仅在用户确认且重新核实 TUN 仍启用时，保留 `enable=true` 并发送选定的 `strict-route` 值。未做真实网络写入。
+- 回归入口包括 `verify.FailoverTest` 的严格路由读写、`test_regressions.StrictRouteTest` 的字段边界和 `PanelIntegrationTest` 的确认、取消、读回失败与状态恢复。网络写入由隔离模拟控制器和桩接收。升级其他核心前应重新核对结构、DNS 模式和更新逻辑。
+
+## 2026-12-13 · v3.4.1 · 国产模型直连与分区修复
+
+- [MiniMax 国内接入指南](https://platform.minimax.cn/docs/guides/quickstart) 列出 `api.minimax.cn` 的 OpenAI 与 Anthropic 兼容路径。推荐规则只加入该 API 主机，保留用户原有的域名、自选测速项和排除项。
+- [MiniMax CLI 中文文档](https://github.com/MiniMax-AI/cli/blob/main/README_CN.md) 与 [旧版对话接口](https://platform.minimaxi.com/document/%E5%AF%B9%E8%AF%9D?key=36954880539f4e2ab8b13067) 用于核对 `api.minimaxi.com`、`api.minimax.chat` 的历史接入方式。国际站 `api.minimax.io` 没有加入国产直连。上述来源只用于核实主机名，未假定旧新主机支持相同的业务功能。
+- 本机只读复测中，控制器对 `https://minimax.chat/` 的延迟请求返回 HTTP 503。三个 API 主机的 `/v1/models` 路径均获得正延迟。此路径用作无密钥的连通性探针，允许 HTTP 200–499；不读取模型列表，不证明接口授权或推理可用。通过 DIRECT 指定出口的测速与运行规则核对分开显示。
+- 回归入口为 `test_recovery.DomesticApiTest`、`test_recovery.RecoveryDecisionTest` 和 `test_regressions.PanelIntegrationTest` 的 `test_recovery_*`。用本地替身验证取消、等待上限、规则变化、候选过期、订阅归属与复查，不对运行中的 FlClash 执行写入。

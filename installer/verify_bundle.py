@@ -11,8 +11,8 @@ from PyInstaller.archive.readers import CArchiveReader
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULES = ("main", "monitor", "diagnostics", "egress_probe", "leakguard", "quality",
-           "flclash_setup", "config_store", "update_guard", "ui_kit", "file_ops",
-           "observations", "route_insights", "overview", "overview_state", "subscription_summary", "github_cli")
+           "flclash_setup", "config_store", "update_guard", "ui_kit", "surface_art", "file_ops",
+           "observations", "route_insights", "overview", "overview_state", "subscription_summary", "github_cli", "tun_policy", "recovery")
 SCRIPT = "installer/FlClash双出站覆写脚本.js"
 
 
@@ -26,6 +26,10 @@ def verify_binary(binary):
         raise ValueError(f"Unexpected data files in executable: {len(unexpected)}")
     if archive.extract(members[SCRIPT]) != (ROOT / SCRIPT).read_bytes():
         raise ValueError("Bundled override differs from installer source")
+    for filename in ("openai.png", "muse.png", "LICENSE-lobe-icons.txt"):
+        asset = "assets/brands/" + filename
+        if asset not in members or archive.extract(members[asset]) != (ROOT / asset).read_bytes():
+            raise ValueError(f"Missing or stale service artwork: {filename}")
     pyz = archive.open_embedded_archive("PYZ.pyz")
     for name in MODULES:
         # Only local, just-built PyInstaller archives from our build pipeline are trusted here.
@@ -36,7 +40,7 @@ def verify_binary(binary):
                            dont_inherit=True, optimize=0)
         if expected != actual:
             raise ValueError(f"Stale product module: {name}")
-    print(f"OK: {len(MODULES)} compiled product modules, exact override, no user data files")
+    print(f"OK: {len(MODULES)} compiled product modules, exact override and service icons, no user data files")
 
 
 def sha256(path):
