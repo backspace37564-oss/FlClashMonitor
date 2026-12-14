@@ -41,20 +41,27 @@ def round_rect(width, height, radius, fill, outline="", border=1):
     return image
 
 
-# Product marks from @lobehub/icons-static-png. See assets/brands
-# for MIT terms and REFERENCES.md for exact version, source and integrity.
-@lru_cache(maxsize=2)
+# The Google G comes directly from Google. Codex and Muse use Lobe Icons.
+# See REFERENCES.md for source URLs, versions, terms and integrity.
+BRAND_FILES = {
+    "google": ("google.png", 192),
+    "codex": ("openai.png", 640),
+    "muse": ("muse.png", 640),
+}
+
+
+@lru_cache(maxsize=len(BRAND_FILES))
 def _brand_source(style):
-    filename = {"codex": "openai.png", "muse": "muse.png"}[style]
+    filename, edge = BRAND_FILES[style]
     with Image.open(Path(__file__).resolve().parent / "assets" / "brands" / filename, formats=("PNG",)) as source:
-        if source.size != (640, 640):
+        if source.size != (edge, edge):
             raise ValueError("Unexpected service icon dimensions")
         return source.convert("RGBA")
 
 
 def icon(style, size, ink):
     """Consistent round stroke caps, geometric arcs and optical margins on a 24-unit grid."""
-    if style in ("codex", "muse"):
+    if style in BRAND_FILES:
         source = _brand_source(style)
         if style == "codex":
             # ChatGPT uses the same silhouette in both themes. Keep the route ID intact.
@@ -109,10 +116,6 @@ def icon(style, size, ink):
     elif style in ("up", "down"):
         y, v = (15, 9) if style == "up" else (9, 15)
         path(5.5, y, 12, v, 18.5, y)
-    elif style == "google":
-        # A four-point glint with concave shoulders.
-        draw.polygon([(k*(12+11*cos(i*pi/48)**3), k*(12+11*sin(i*pi/48)**3))
-                      for i in range(96)], fill=ink)
     elif style == "claude":
         for i in range(12):
             theta = pi * (i+.35) / 6

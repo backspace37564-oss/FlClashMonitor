@@ -47,6 +47,7 @@ const museDomains = /* MONITOR_MUSE_START */[
   "dev.meta.ai",
   "muse.ai"
 ]/* MONITOR_MUSE_END */;
+const monitorApps = /* MONITOR_APPS */null/* MONITOR_APPS_END */;
 const legacyManagedRules = /* MONITOR_LEGACY_RULES_START */[]/* MONITOR_LEGACY_RULES_END */;
 
 function main(config) {
@@ -126,13 +127,42 @@ function main(config) {
   // Keep the last owned list in an unused sub-rule so removed domains can be
   // cleaned on the next run without introducing non-Mihomo config keys.
   config["sub-rules"] = subRules;
+  const canBindOther = otherTarget === "DIRECT" || groups.some((group) =>
+    group.name === otherTarget && ["select", "url-test", "fallback", "load-balance"].includes(group.type));
+  // Only a local installation has a profile key. The clipboard template
+  // contains no application names or references to the user's files.
+  const firstApps = [], otherApps = [];
+  if (monitorApps && canBindOther) {
+    const current = config["rule-providers"] || {};
+    const targets = { google: googleTarget, codex: codexTarget, claude: claudeTarget,
+                      muse: museTarget, other: otherTarget, direct: "DIRECT" };
+    const additions = {};
+    let valid = typeof current === "object" && !Array.isArray(current);
+    for (const [priority, rules] of [["first", firstApps], ["rest", otherApps]]) {
+      for (const key of Object.keys(targets)) {
+        const name = ["FMApp", monitorApps.key, priority, key].join("-");
+        const rule = ["RULE-SET", name, targets[key]].join(",");
+        const path = monitorApps.paths[name];
+        const old = current[name];
+        if (!path || (old !== undefined && (!old || old.type !== "file" || old.format !== "text" ||
+            old.behavior !== "classical" || old.path !== path || Object.keys(old).length !== 4 ||
+            !previousManagedRules.includes(rule)))) valid = false;
+        additions[name] = { type: "file", format: "text", behavior: "classical", path };
+        rules.push(rule);
+      }
+    }
+    if (valid) config["rule-providers"] = { ...current, ...additions };
+    else firstApps.length = otherApps.length = 0;
+  }
   const managedRules = [
     ...domesticRules,
+    ...firstApps,
     ...namedCodexRules,
     ...namedClaudeRules,
     ...namedMuseRules,
     `GEOSITE,google,${googleTarget}`,
     `PROCESS-NAME,codex.exe,${codexTarget}`,
+    ...otherApps,
   ];
   subRules[domesticStateKey] = [...managedRules, "MATCH,DIRECT"];
   const loopback = [
@@ -146,8 +176,6 @@ function main(config) {
   );
   // A refreshed subscription can drop or rename its fallback group. Keep its
   // own fallback in that case. Never insert a dangling MATCH or assume DIRECT.
-  const canBindOther = otherTarget === "DIRECT" || groups.some((group) =>
-    group.name === otherTarget && ["select", "url-test", "fallback", "load-balance"].includes(group.type));
   if (canBindOther) {
     const fallback = existingRules.findIndex((rule) => /^MATCH,/i.test(String(rule)));
     if (fallback >= 0) existingRules[fallback] = `MATCH,${otherTarget}`;

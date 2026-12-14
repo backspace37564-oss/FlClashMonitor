@@ -1,6 +1,7 @@
 """Offline tests for subscription ownership, dashboard provenance and route actions."""
 
 import ctypes
+import hashlib
 import json
 import sqlite3
 import unittest
@@ -38,6 +39,21 @@ from test_regressions import example_data, selector, standard_rules
 
 
 class ProductIconTest(unittest.TestCase):
+    def test_google_uses_the_unchanged_official_gradient_g_in_all_themes(self):
+        asset = Path(__file__).parent / "assets" / "brands" / "google.png"
+        self.assertEqual(hashlib.sha256(asset.read_bytes()).hexdigest(),
+                         "7b6054b2e8919bf44722eec59413da74a8fc7d16fcb827da165d0b8c8217f8e9")
+        with Image.open(asset) as source:
+            self.assertEqual((source.size, source.mode), ((192, 192), "RGBA"))
+            for theme, palette in ui_kit.THEMES.items():
+                ink = ui_kit.service_icon_ink("google", palette)
+                for size in (14, 16, 18, 20, 28, 40, 56):
+                    with self.subTest(theme=theme, size=size):
+                        mark = surface_art.icon("google", size, ink)
+                        self.assertEqual(mark.tobytes(),
+                                         source.resize((size, size), Image.Resampling.LANCZOS).tobytes())
+
+
     def test_chatgpt_for_codex_and_color_muse_are_the_packaged_marks_at_each_size(self):
         assets = Path(__file__).parent / "assets" / "brands"
         with Image.open(assets / "openai.png") as source:

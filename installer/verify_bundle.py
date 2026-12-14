@@ -10,9 +10,10 @@ from PyInstaller.archive.readers import CArchiveReader
 
 
 ROOT = Path(__file__).resolve().parents[1]
-MODULES = ("main", "monitor", "diagnostics", "egress_probe", "leakguard", "quality",
+MODULES = ("main", "monitor", "app_rules", "app_routes", "app_routes_ui", "app_connections", "app_traffic", "traffic_watch",
+           "diagnostics", "egress_probe", "leakguard", "quality",
            "flclash_setup", "config_store", "update_guard", "ui_kit", "surface_art", "file_ops",
-           "observations", "route_insights", "overview", "overview_state", "subscription_summary", "github_cli", "tun_policy", "recovery")
+           "observations", "route_insights", "overview", "overview_state", "subscription_summary", "github_cli", "tun_policy", "network_care", "recovery")
 SCRIPT = "installer/FlClash双出站覆写脚本.js"
 
 
@@ -26,7 +27,7 @@ def verify_binary(binary):
         raise ValueError(f"Unexpected data files in executable: {len(unexpected)}")
     if archive.extract(members[SCRIPT]) != (ROOT / SCRIPT).read_bytes():
         raise ValueError("Bundled override differs from installer source")
-    for filename in ("openai.png", "muse.png", "LICENSE-lobe-icons.txt"):
+    for filename in ("google.png", "openai.png", "muse.png", "LICENSE-lobe-icons.txt"):
         asset = "assets/brands/" + filename
         if asset not in members or archive.extract(members[asset]) != (ROOT / asset).read_bytes():
             raise ValueError(f"Missing or stale service artwork: {filename}")

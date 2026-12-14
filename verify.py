@@ -2790,6 +2790,51 @@ class NodeOverrideTest(unittest.TestCase):
             "sub-rules": {},
         }
 
+    def test_application_override_precedence_repeatability_and_listener_isolation(self):
+        from app_rules import Registry
+        app = Registry.new(52)
+        template = override_script_text(Settings())
+        script = app.enable(template, "off")
+        config = self.base_config()
+        config["rule-providers"] = {"external": {"type": "inline", "behavior": "domain", "payload": ["a.com"]}}
+        regular = self.run_node(template, config)
+        result = self.run_node(script, config)
+        self.assertEqual(result, self.run_node(script, result))
+        self.assertEqual(result["listeners"], regular["listeners"])
+        self.assertEqual(result["sub-rules"]["codex-routing"], regular["sub-rules"]["codex-routing"])
+        self.assertEqual(result["proxy-groups"], regular["proxy-groups"])
+        self.assertEqual(len(result["rule-providers"]), 13)
+        self.assertEqual(result["rule-providers"]["external"], config["rule-providers"]["external"])
+        self.assertEqual(regular["rule-providers"], config["rule-providers"])
+        rules = result["rules"]
+        direct = rules.index("DOMAIN-SUFFIX,api.minimax.cn,DIRECT")
+        chat = rules.index("DOMAIN-SUFFIX,chatgpt.com,Codex 出站")
+        codex = rules.index("PROCESS-NAME,codex.exe,Codex 出站")
+        sub = rules.index("DOMAIN-SUFFIX,example.com,User Group")
+        targets = Settings().route_bindings
+        for name, first, slot in app.groups():
+            index = rules.index("RULE-SET," + name + "," + targets.get(slot, "DIRECT"))
+            self.assertTrue(direct < index < chat if first else codex < index < sub)
+            self.assertEqual(result["rule-providers"][name], {
+                "type": "file", "behavior": "classical", "format": "text", "path": app.paths()[name],
+            })
+
+    def test_application_rule_provider_collision_and_disappeared_target_never_replace_user_data(self):
+        from app_rules import Registry
+        app = Registry.new(15)
+        script = app.enable(override_script_text(Settings()), "missing")
+        config = self.base_config()
+        foreign = next(app.groups())[0]
+        config["rule-providers"] = {foreign: {"type": "http", "url": "https://proxy.invalid/"}}
+        result = self.run_node(script, config)
+        self.assertEqual(result["rule-providers"], config["rule-providers"])
+        self.assertFalse(any("FMApp-" in r for r in result["rules"]))
+        config = self.base_config()
+        config["proxy-groups"] = config["proxy-groups"][:1]
+        result = self.run_node(script, config)
+        self.assertFalse(any("FMApp-" in r for r in result["rules"]))
+        self.assertIn("MATCH,User Group", result["rules"])
+
     def test_existing_selector_options_and_filters_survive_repeated_application(self):
         config = self.base_config()
         saved = {"name": "Claude 出站", "type": "select", "use": ["provider"], "filter": "JP",
@@ -2971,12 +3016,15 @@ class DocumentationConsistencyTest(unittest.TestCase):
         for name in ("README.md", "installer/使用说明.md"):
             text = (Path(__file__).parent / name).read_text("utf-8-sig")
             for label in ("自动切换总开关", "本组自动切换", "定时测速", "稳定优先", "超限切换",
-                          "TUN 严格路由（可选）", "关（推断）", "代理订阅", "线路与节点", "测试连接",
-                          "一键修复", "修复并复测", "修复直连", "修复分流", "补齐 MiniMax 直连…",
+                          "TUN 严格路由（可选）", "关（推断）", "只查分流", "一键开启保护", "重新检测", "撤销",
+                          "代理订阅", "线路与节点", "测试连接", "应用分流", "核验 30 秒", "检查应用分流",
+                          "定位当前", "恢复筛选", "本组巡检", "完整自查", "自查与修复",
+                          "一键修复", "修复并复测", "修复直连", "修复分流", "核对直连规则…",
                           "api.minimax.cn", "api.minimax.io", "重评节点", "重试更新", "刷新显示",
-                          "修复连接", "恢复设置…", "重启 FlClash"):
+                          "修复连接", "恢复设置…", "重启 FlClash",
+                          "仅启动时选点", "只勾选美国", "日常换点", "最多发起一次", "地区按节点名称识别"):
                 self.assertIn(label, text, (name, label))
-            for obsolete in ("「连接与设置」", "「线路与托管」", "「自动执行」", "「测试并刷新」",
+            for obsolete in ("「补齐 MiniMax", "「连接与设置」", "「线路与托管」", "「自动执行」", "「测试并刷新」",
                              "「还原当前订阅覆写」", "「一键修复并复查」", "「稳住 IP」"):
                 self.assertNotIn(obsolete, text, (name, obsolete))
 
@@ -3374,14 +3422,22 @@ class EgressProbeTest(unittest.TestCase):
 
 
 def load_tests(loader, tests, pattern):
+    import test_app_routes
+    import test_app_traffic
+    import test_network_care
     import test_github_cli
     import test_observations
     import test_overview
     import test_regressions
     import test_recovery
+    import test_startup_regions
+    tests.addTests(loader.loadTestsFromModule(test_app_routes))
+    tests.addTests(loader.loadTestsFromModule(test_app_traffic))
+    tests.addTests(loader.loadTestsFromModule(test_network_care))
     tests.addTests(loader.loadTestsFromModule(test_github_cli))
     tests.addTests(loader.loadTestsFromModule(test_regressions))
     tests.addTests(loader.loadTestsFromModule(test_recovery))
+    tests.addTests(loader.loadTestsFromModule(test_startup_regions))
     tests.addTests(loader.loadTestsFromModule(test_observations))
     tests.addTests(loader.loadTestsFromModule(test_overview))
     return tests

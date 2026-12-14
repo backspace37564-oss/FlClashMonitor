@@ -518,6 +518,7 @@ class EvidenceTest(unittest.TestCase):
         api.service_probe.return_value = monitor.ServiceProbe(503, 0, {}, {}, "controller")
         def check():
             return diagnostics.run_diagnostics(s, initial_pools=initial, controller=lambda _: api,
+                        startup_status={("muse", group): "等待核实当前订阅和选点记录"},
                         windows_proxy=lambda: {}, port_open=lambda _: True, log_path=Path("missing.log"))
         report = check()
         current = next(f for f in report.findings if f.code == "pool.outside")
@@ -527,6 +528,8 @@ class EvidenceTest(unittest.TestCase):
         self.assertIn("双击", current.detail)
         self.assertNotIn("候选范围内（", current.detail)
         self.assertIn("节点在候选范围内", current.history)
+        self.assertIn("等待核实当前订阅和选点记录", current.detail)
+        self.assertNotIn("等待核实", current.history)
         self.assertEqual(report.action, "muse")
         summary = diagnostics.diagnostic_share_summary(report, s)
         self.assertNotIn("PRIVATE", summary)
@@ -1696,7 +1699,7 @@ class PanelIntegrationTest(unittest.TestCase):
                             ("startup_enabled", Mock(return_value=False)),
                             ("apply_win_titlebar", Mock()), ("read_windows_proxy_state", Mock(return_value={})),
                             ("pystray.Icon", Mock()), ("Controller", Mock()),
-                            ("messagebox", Mock())):
+                            ("read_startup_profile", Mock(return_value=None)), ("messagebox", Mock())):
             stack.enter_context(patch("main." + name, value))
         stack.enter_context(patch("monitor.Controller.request", side_effect=AssertionError("unexpected network")))
         cls.root = tk.Tk()
@@ -1809,6 +1812,186 @@ class PanelIntegrationTest(unittest.TestCase):
             count += 1
             self.assertLess(count, 100)
         return count
+
+    def _apps(self, *, installed=True, issue=""):
+        from app_rules import Registry
+        from app_routes import AppState, expected_rules
+        import app_routes_ui
+        app, pane = self.app, self.app.app_routes
+        pane.close()
+        pane.state = None
+        pane._clear()
+        self.addCleanup(pane.close)
+        saved = Registry.new(1).change("Browser.exe", "muse") if installed else None
+        state = AppState((1, "script", 2, 26), (), "fixture", "test",
+                         "strict" if installed else "off", saved,
+                         expected_rules(main.override_script_text(app.s), saved) if installed else ())
+        for name, value in (("threading", SimpleNamespace(Thread=immediate_thread)),
+                            ("find_root", Mock(return_value=self.directory)),
+                            ("running_apps", Mock(return_value=("Browser.exe", "Demo.exe"))),
+                            ("_read", Mock(return_value=(state, issue)))):
+            handle = patch.object(app_routes_ui, name, value)
+            handle.start()
+            self.addCleanup(handle.stop)
+        return app, pane, state
+
+    def test_apps_entry_stays_available_for_direct_and_auto_maintained_other_groups(self):
+        app, pane, _ = self._apps()
+        for target in ("DIRECT", "自动选择"):
+            app.data["自动选择"] = {**selector("日本 1"), "type": "URLTest"}
+            with patch.object(app, "active_other_target", return_value=target):
+                app.focus_route("other")
+            self.drain_events()
+            self.assertTrue(pane.expanded)
+            self.assertIn("1 个应用", pane.summary.cget("text"))
+            self.assertEqual(len(pane.table.get_children()), 1)
+            app.focus_route("google")
+            self.assertFalse(pane.expanded)
+            self.assertFalse(pane.names)
+
+    def test_apps_cancel_initial_setup_and_quick_file_choice_never_touch_real_flclash(self):
+        app, pane, _ = self._apps(installed=False)
+        pane.open()
+        self.drain_events()
+        with patch("app_routes_ui.filedialog.askopenfilename", return_value="C:/测试/Example.exe"):
+            pane.browse()
+        self.assertEqual(pane.name.get(), "Example.exe")
+        pane.channel.set("Codex 国际")
+        pane.priority.set("应用优先")
+        previous = self.file.read_bytes()
+        main.messagebox.askyesno.return_value = False
+        with patch("main.stop_flclash") as stop, patch("main.change_override") as override:
+            pane.submit()
+        self.assertEqual(main.messagebox.askyesno.call_count, 1, pane.summary.cget("text"))
+        self.assertIn("按需进程识别", main.messagebox.askyesno.call_args.args[1])
+        self.assertEqual(main.messagebox.askyesno.call_args.kwargs["default"], "no")
+        self.assertIsNone(app.override_cancel)
+        self.assertEqual(previous, self.file.read_bytes())
+        stop.assert_not_called()
+        override.assert_not_called()
+
+    def test_apps_online_submit_and_follow_update_the_visible_table_immediately(self):
+        app, pane, state = self._apps()
+        app.focus_route("other")
+        self.drain_events()
+        row = pane.table.get_children()[0]
+        pane.table.selection_set(row)
+        pane._choose()
+        self.assertEqual(pane.name.get(), "Browser.exe")
+        self.assertEqual(pane.channel.get(), "Muse / Meta")
+        pane.channel.set("Claude")
+        pane.priority.set("应用优先")
+        from app_routes import LiveResult
+
+        def apply(_root, _api, before, target, **_):
+            return LiveResult(replace(before, saved=target), None)
+
+        with patch("app_routes_ui.apply_live", side_effect=apply) as publish, patch.object(app, "configure_override") as bootstrap:
+            pane.submit()
+            pane.submit()
+            self.assertTrue(app.runtime_busy, pane.summary.cget("text"))
+            self.assertEqual(publish.call_count, 1)
+            self.drain_events()
+            self.assertFalse(app.runtime_busy)
+            self.assertEqual(pane.state.saved, state.saved.change("Browser.exe", "claude", True))
+            row = pane.table.get_children()[0]
+            self.assertEqual(pane.table.set(row, "channel"), "Claude")
+            self.assertEqual(pane.table.set(row, "priority"), "应用优先")
+            self.assertIn("新连接", pane.summary.cget("text"))
+            pane.channel.set("跟随原规则")
+            pane.describe()
+            pane.submit()
+            self.drain_events()
+            self.assertEqual(publish.call_count, 2)
+            self.assertFalse(pane.table.get_children())
+            self.assertIn("Browser.exe 已恢复跟随原规则", pane.summary.cget("text"))
+            bootstrap.assert_not_called()
+        main.messagebox.askyesno.assert_not_called()
+
+    def test_apps_unknown_or_late_state_does_not_overwrite_another_form(self):
+        app, pane, state = self._apps()
+        pane.open()
+        ticket = pane.ticket
+        pane.close()
+        self.drain_events()
+        self.assertIsNone(pane.state)
+        pane.open()
+        self.drain_events()
+        pane.accept(ticket, app.s, None, "过期响应", (), "")
+        self.assertEqual(pane.state, state)
+        pane.name.set("Demo.exe")
+        pane.pick()
+        pane.channel.set("直连")
+        with patch("app_routes_ui.apply_live", side_effect=ValueError("do-not-log.exe")):
+            pane.submit()
+            self.drain_events()
+        self.assertNotIn("do-not-log.exe", pane.summary.cget("text"))
+        self.assertEqual(pane.state.saved, state.saved)
+        self.assertFalse(pane.writing or app.runtime_busy)
+
+    def test_apps_sync_action_recovers_last_saved_state_instead_of_unsubmitted_selection(self):
+        from app_routes import REPAIR
+        app, pane, state = self._apps(issue=REPAIR)
+        pane.open()
+        self.drain_events()
+        pane.name.set("Example.exe")
+        pane.channel.set("直连")
+        from app_routes import LiveResult
+        with patch("app_routes_ui.apply_live", return_value=LiveResult(state, None)) as publish:
+            pane.submit()
+            self.drain_events()
+            self.assertEqual(publish.call_args.args[3], state.saved)
+            self.assertTrue(publish.call_args.kwargs["repair"])
+        self.assertFalse(app.runtime_busy)
+        self.assertEqual(pane.issue, "")
+
+    def test_apps_typed_name_does_not_discard_channel_or_priority_and_unconfirmed_disconnect_is_inert(self):
+        from app_routes import LiveResult
+        app, pane, state = self._apps()
+        pane.open()
+        self.drain_events()
+        pane.channel.set("Claude")
+        pane.priority.set("应用优先")
+        pane.edited_choice()
+        pane.name.set("Example.exe")
+        pane._match_typed()
+        self.assertEqual((pane.channel.get(), pane.priority.get()), ("Claude", "应用优先"))
+        after = replace(state, saved=state.saved.change("Example.exe", "claude", True))
+        previous = SimpleNamespace(identities=(("old", "test"),), name="Example.exe", valid=lambda _: True)
+        with patch("app_routes_ui.apply_live", return_value=LiveResult(after, previous)):
+            pane.submit()
+            self.drain_events()
+        self.assertTrue(pane.disconnect.winfo_manager())
+        with patch("app_routes_ui.disconnect_previous") as disconnect, patch("app_routes_ui.messagebox") as ask:
+            ask.askyesno.return_value = False
+            pane.confirm_disconnect()
+            self.assertEqual(ask.askyesno.call_args.kwargs["default"], "no")
+            disconnect.assert_not_called()
+            self.assertIs(pane.previous, previous)
+            ask.askyesno.return_value = True
+            disconnect.return_value = "只断开 1 条旧连接"
+            pane.confirm_disconnect()
+            self.drain_events()
+            self.assertEqual(disconnect.call_args.args[-1], previous)
+            self.assertIsNone(pane.previous)
+            self.assertFalse(app.runtime_busy)
+            self.assertIn("只断开", pane.summary.cget("text"))
+
+    def test_apps_confirmation_rechecks_state_and_ignores_stale_offers(self):
+        app, pane, state = self._apps()
+        pane.open()
+        self.drain_events()
+        pane.name.set("Browser.exe")
+        pane.previous = SimpleNamespace(identities=(("old", "test"),), name="Browser.exe", valid=lambda _: True)
+        def change(*args, **kwargs):
+            pane.close()
+            return True
+        with patch("app_routes_ui.disconnect_previous") as close, patch("app_routes_ui.messagebox") as ask:
+            ask.askyesno.side_effect = change
+            pane.confirm_disconnect()
+            close.assert_not_called()
+        self.assertFalse(app.runtime_busy)
+        self.assertIsNone(pane.previous)
 
     def test_reselect_timing_is_never_silently_discarded(self):
         app = self.app
@@ -4082,7 +4265,8 @@ class PanelIntegrationTest(unittest.TestCase):
         api.rules.return_value = app.live_rules
         api.proxies.return_value = app.data
         issue = diagnostics.minimax_gap_finding(app.s, app.live_rules)
-        report = diagnostics.DiagnosticReport(datetime.now(), (issue,), diagnostics.current_evidence(api, app.s))
+        report = diagnostics.DiagnosticReport(datetime.now(), (issue,) if issue else (),
+                                              diagnostics.current_evidence(api, app.s))
         self.assertFalse(app._repair_draft())
         return report, api
 
@@ -4194,7 +4378,7 @@ class PanelIntegrationTest(unittest.TestCase):
         api.switch.assert_not_called()
         self.assertEqual(app.domestic_health, {"minimax.chat": {"ok": True, "detail": "75 ms"}})
         self.assertIn("1/1 可达", app.status.get())
-        self.assertIn("未含 api.minimax.cn", app.direct_note.get())
+        self.assertIn("api.minimax.cn 暂无直连规则", app.direct_note.get())
         self.assertEqual(self.file.read_bytes(), before)
         self.assertIsNotNone(diagnostics.diagnostic_repair_plan(report))
 
@@ -4228,6 +4412,52 @@ class PanelIntegrationTest(unittest.TestCase):
             self.assertEqual(api.delay.call_count, 2)
             self.assertEqual(app.s.domestic_probe_domains, ())
             self.assertTrue(app.s.probe_panel_expanded)
+
+    def test_recovery_no_repair_button_for_healthy_or_unrelated_reports(self):
+        app = self.app
+        app.select_page(3)
+        report, _ = self._fixture_minimax()
+        app.show_diagnostics(report)
+        self.assertEqual(app.diagnostic_repair_btn.winfo_manager(), "pack")
+        self.assertEqual(app.diagnostic_repair_btn.label.cget("text"), "修复直连")
+        self.assertFalse(app.diagnostic_next_btn.winfo_manager())
+        self.assertEqual(app.repair_minimax_btn.label.cget("text"), "核对直连规则…")
+        older = replace(report.findings[0], level="info")
+        other = diagnostics.Finding("其他线路", "warning", "等待核对", "google", "pool.outside")
+        for findings in ((older,), (other, older), ()):
+            app.show_diagnostics(replace(report, findings=findings))
+            self.assertFalse(app.diagnostic_repair_btn.winfo_manager())
+            if len(findings) == 2:
+                self.assertEqual(app.diagnostic_next_btn.label.cget("text"), "查看 Google")
+            else:
+                self.assertIn("未发现异常", app.diagnostic_title.get())
+                self.assertFalse(app.diagnostic_next_btn.winfo_manager())
+        app.live_rules = standard_rules(Settings())
+        app._direct_feedback()
+        self.assertFalse(app.repair_minimax_btn.winfo_manager())
+        self.assertNotIn("暂无直连规则", app.direct_note.get())
+        main.messagebox.askyesno.assert_not_called()
+
+    def test_recovery_minimax_no_upgrade_when_not_selected_including_empty_probes(self):
+        app = self.app
+        before = self.file.read_bytes()
+        for selected in ((), ("deepseek.com",)):
+            report, api = self._fixture_minimax(selected=selected)
+            app.show_diagnostics(report)
+            saved = app.s
+            with patch.object(app, "configure_override") as apply, patch.object(app, "start_diagnostics") as run:
+                self.assertFalse(app.diagnostic_repair_btn.winfo_manager())
+                self.assertFalse(app.repair_minimax_btn.winfo_manager())
+                self.assertNotIn("minimax", app.direct_note.get().lower())
+                app.recover("minimax")
+                app.repair_diagnostics()
+                apply.assert_not_called()
+                run.assert_not_called()
+                api.switch.assert_not_called()
+                main.messagebox.askyesno.assert_not_called()
+            self.assertEqual(app.s, saved)
+            self.assertEqual(app.s.domestic_probe_domains, selected)
+            self.assertEqual(self.file.read_bytes(), before)
 
     def test_recovery_minimax_cancel_stale_and_unsaved_inputs_do_not_change_rules(self):
         app = self.app
@@ -4268,9 +4498,9 @@ class PanelIntegrationTest(unittest.TestCase):
             apply.assert_not_called()
             self.assertIsNone(app._repair_request)
 
-    def test_recovery_minimax_preserves_empty_choices_until_success_and_rechecks(self):
+    def test_recovery_minimax_preserves_selected_choices_until_success_and_rechecks(self):
         app = self.app
-        report, api = self._fixture_minimax(selected=())
+        report, api = self._fixture_minimax(selected=("minimaxi.com",))
         original = app.s
         new_settings = monitor.with_minimax_rule(original)
         main.messagebox.askyesno.return_value = True
@@ -4298,7 +4528,7 @@ class PanelIntegrationTest(unittest.TestCase):
             check.assert_called_once_with(after_repair=True)
         self.assertEqual(app.s.domestic_domains, new_settings.domestic_domains)
         self.assertEqual(app.s.applied_domestic_domains, new_settings.domestic_domains)
-        self.assertEqual(app.s.domestic_probe_domains, ())
+        self.assertEqual(app.s.domestic_probe_domains, original.domestic_probe_domains)
         self.assertIsNone(app._pending_minimax)
         self.assertFalse(app._has_domain_draft())
         self.assertFalse(app.repair_minimax_btn.winfo_manager())
@@ -4642,6 +4872,247 @@ class PanelIntegrationTest(unittest.TestCase):
         self.assertIn("不在候选范围内", main.messagebox.showinfo.call_args.args[1])
         self.assertFalse(group_policy(app.s, codex)["auto_switch_enabled"])
         api.switch.assert_not_called()
+
+    def _open_startup_fixture(self, **kwargs):
+        from test_startup_regions import ControllerFixture, fixture
+
+        app = self.app
+        app.s, data = fixture(**kwargs)
+        backend = ControllerFixture(app.s, data)
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.addCleanup(setattr, app, "_startup_regions", None)
+        stack.enter_context(patch("main.Controller", backend.connect))
+        stack.enter_context(patch("monitor.Controller", backend.connect))
+        stack.enter_context(patch("main.threading", SimpleNamespace(Thread=immediate_thread, Event=threading.Event)))
+        stack.enter_context(patch.object(app, "_poll_subscriptions"))
+        app._reset_connection()
+        app._startup_regions = main.StartupRegions(app.s, time.monotonic())
+        app.runtime = {"mode": "rule"}
+        app.live_rules = standard_rules(app.s)
+        app.live_other_target = app.s.route_bindings["other"]
+        app.update_live_route_conflicts()
+        app.runtime_next_due = app.quality_next_due = time.monotonic() + 120
+        app._refresh_group_timing()
+        App.launch(app, "refresh")
+        self.drain_events()
+        app.select_page(5)
+        return backend
+
+    def test_startup_returns_only_once_with_no_daily_automation_and_reads_back_every_panel(self):
+        app = self.app
+        before = self.file.read_bytes()
+        backend = self._open_startup_fixture()
+        group = app.s.group
+        home = app.home.surface
+        self.assertEqual(app.hero_node_var.get(), "英国 01")
+        self.assertEqual(home.model.automatic, 0)
+        self.assertEqual(home.model.startup_groups, 1)
+        home.paint(round(920 * home.scale), 720)
+        self.assertIn("pause", home.hits)
+        self.assertEqual(home._switch_labels[0], "仅启动时选点")
+        app._schedule_background()
+        self.drain_events()
+        self.assertEqual(backend.writes, [(group, "美国 01")])
+        self.assertEqual(app.hero_node_var.get(), "美国 01")
+        self.assertEqual(app.route_cards["codex"]._node, "美国 01")
+        self.assertEqual(home.model.line("codex").node, "美国 01")
+        self.assertIn("已回到所选地区", app.summary.get())
+        self.assertFalse(group_policy(app.s, group)["monitor_enabled"])
+        self.assertFalse(group_policy(app.s, group)["auto_switch_enabled"])
+        backend.data[group]["now"] = "英国 01"
+        App.launch(app, "sync")
+        self.drain_events()
+        app._schedule_background()
+        self.drain_events()
+        self.assertEqual(len(backend.writes), 1)
+        self.assertEqual(home.model.line("codex").node, "英国 01")
+        self.assertEqual(self.file.read_bytes(), before)
+
+    def test_startup_catches_delayed_core_restore_without_waiting_for_hourly_measurement(self):
+        app = self.app
+        backend = self._open_startup_fixture(now="美国 01", enabled=True, auto=True)
+        group = app.s.group
+        app._schedule_background()
+        self.drain_events()
+        self.assertFalse(backend.writes)
+        self.assertLess(app.next_node_sync - time.monotonic(), 2)
+        app.route_next_due[group] = time.monotonic() + 3600
+        backend.data[group]["now"] = "英国 01"
+        App.launch(app, "sync")
+        self.drain_events()
+        app._schedule_background()
+        self.drain_events()
+        self.assertEqual(backend.writes, [(group, "美国 01")])
+        self.assertEqual(app.route_cards["codex"]._node, "美国 01")
+        self.assertGreater(app._next_group_due(group) - time.monotonic(), 3500)
+
+    def test_startup_full_override_rechecks_original_areas_on_a_new_snapshot(self):
+        app = self.app
+        backend = self._open_startup_fixture()
+        group = app.s.group
+        app._startup_regions = None
+        # This is the verified result event, with no real override or restart.
+        app.accept(("bind_result", app.generation, deepcopy(backend.data), True, False))
+        self.assertEqual(set(app._startup_regions.remaining), {group})
+        self.assertFalse(app._startup_regions.pending)
+        self.assertEqual(app.next_node_sync, 0)
+        self.assertFalse(backend.writes)
+        app.runtime = {"mode": "rule"}
+        app.live_rules = standard_rules(app.s)
+        app.update_live_route_conflicts()
+        app.runtime_next_due = app.quality_next_due = time.monotonic() + 120
+        with patch.object(app, "launch", wraps=App.launch.__get__(app)):
+            for _ in range(3):
+                app._schedule_background()
+                self.drain_events()
+        self.assertEqual(backend.writes, [(group, "美国 01")])
+        self.assertEqual(app.home.surface.model.line("codex").node, "美国 01")
+        self.assertFalse(group_policy(app.s, group)["auto_switch_enabled"])
+
+    def test_startup_bind_or_single_rule_repair_is_not_a_new_area_request(self):
+        app = self.app
+        backend = self._open_startup_fixture()
+        for flags in ((), (True, True)):
+            app._startup_regions = None
+            app.accept(("bind_result", app.generation, deepcopy(backend.data), *flags))
+            self.assertIsNone(app._startup_regions)
+            self.assertFalse(backend.writes)
+
+    def test_startup_ambiguous_profile_is_visible_and_recovers_in_tray(self):
+        from subscription_summary import StartupProfile
+
+        app = self.app
+        backend = self._open_startup_fixture()
+        group = app.s.group
+        app.select_page(0)
+        initial = dict(app.initial_pools)
+        with patch("main.read_startup_profile", return_value=StartupProfile()):
+            App.launch(app, "sync")
+            self.drain_events()
+            app._schedule_background()
+            self.drain_events()
+            self.assertFalse(backend.writes)
+            status = app._diagnostic_options()["startup_status"][("codex", group)]
+            self.assertIn("核实当前订阅", status)
+            self.assertNotIn("英国 01", status)
+            self.assertEqual(app.initial_pools, initial)
+        with patch("main.read_startup_profile", return_value=StartupProfile(1, (1, 2, 3), {})):
+            App.launch(app, "sync")
+            self.drain_events()
+            app._schedule_background()
+            self.drain_events()
+        self.assertEqual(backend.writes, [(group, "美国 01")])
+        self.assertNotIn("startup_status", app._diagnostic_options())
+        self.assertEqual(app.initial_pools, initial)
+
+    def test_startup_late_native_manual_choice_in_tray_wins_over_existing_goal(self):
+        from subscription_summary import StartupProfile
+
+        app = self.app
+        backend = self._open_startup_fixture()
+        app.select_page(0)
+        for node in ("英国 01", "🇬🇧 London 02"):
+            backend.data[app.s.group]["now"] = node
+            source = StartupProfile(4, (1, 2, 3), {app.s.group: node})
+            with patch("main.read_startup_profile", return_value=source):
+                App.launch(app, "sync")
+                self.drain_events()
+        app._schedule_background()
+        self.drain_events()
+        self.assertFalse(backend.writes)
+        self.assertFalse(backend.queries)
+        self.assertEqual(app.route_cards["codex"]._node, "🇬🇧 London 02")
+
+    def test_startup_missed_dispatch_does_not_consume_a_group(self):
+        app = self.app
+        backend = self._open_startup_fixture()
+        with patch.object(app, "launch_multi") as refused:
+            app._schedule_background()
+            refused.assert_called_once()
+            self.assertEqual(app._startup_regions.pending, {app.s.group})
+            self.assertIsNone(app._startup_regions.batch)
+        app._schedule_background()
+        self.drain_events()
+        self.assertEqual(backend.writes, [(app.s.group, "美国 01")])
+
+    def test_startup_pause_even_with_no_daily_automation_cancels_this_launch(self):
+        app = self.app
+        backend = self._open_startup_fixture()
+        home = app.home.surface
+        home.activate("pause")
+        self.assertTrue(app.s.paused)
+        home.activate("pause")
+        self.assertFalse(app.s.paused)
+        app._schedule_background()
+        self.drain_events()
+        self.assertFalse(backend.writes)
+        self.assertFalse(backend.queries)
+
+    def test_startup_waits_for_verified_route_and_never_overwrites_manual_choice(self):
+        app = self.app
+        backend = self._open_startup_fixture()
+        app.live_rules = []
+        app.update_live_route_conflicts()
+        app._schedule_background()
+        self.drain_events()
+        self.assertFalse(backend.writes)
+        self.assertFalse(backend.queries)
+        with patch.object(app, "launch", wraps=App.launch.__get__(app)):
+            app.manual_node("🇺🇸 US 02")
+        self.drain_events()
+        self.assertEqual(backend.writes, [(app.s.group, "🇺🇸 US 02")])
+        app.live_rules = standard_rules(app.s)
+        app.update_live_route_conflicts()
+        backend.data[app.s.group]["now"] = "英国 01"
+        App.launch(app, "sync")
+        self.drain_events()
+        app._schedule_background()
+        self.drain_events()
+        self.assertEqual(len(backend.writes), 1)
+
+    def test_startup_manual_preemption_still_restores_the_other_group(self):
+        app = self.app
+        backend = self._open_startup_fixture()
+        g = app.s.group
+        google = app.s.route_bindings["google"]
+        app.s.group_policies[google] = dict(regions=["英国"], monitor_enabled=False, auto_switch_enabled=False)
+        backend.data[google] = selector("美国 01", "英国 01")
+        app._startup_regions = main.StartupRegions(app.s, time.monotonic())
+        app.apply_node_snapshot(deepcopy(backend.data))
+        scheduled = []
+        def postpone(target, **kwargs):
+            return SimpleNamespace(start=lambda: scheduled.append(target))
+        with patch("main.threading", SimpleNamespace(Thread=postpone, Event=threading.Event)):
+            app._schedule_background()
+        self.assertEqual(len(scheduled), 1)
+        self.assertTrue(app.busy)
+        with patch.object(app, "launch", wraps=App.launch.__get__(app)):
+            app.manual_node("🇺🇸 US 02")
+        scheduled.pop()()
+        self.drain_events()
+        app._schedule_background()
+        self.drain_events()
+        self.assertEqual(backend.writes, [(g, "🇺🇸 US 02"), (google, "英国 01")])
+        self.assertEqual(app.route_cards["google"]._node, "英国 01")
+        self.assertEqual(app.route_cards["codex"]._node, "🇺🇸 US 02")
+
+    def test_confirmed_manual_choice_supersedes_only_a_pending_startup_warning(self):
+        app = self.app
+        backend = self._open_startup_fixture()
+        group = app.s.group
+        backend.on_write = lambda *_: None
+        app._schedule_background()
+        self.drain_events()
+        self.assertTrue(app.route_results[group].pending)
+        self.assertEqual(app.route_cards["codex"]._node, "英国 01")
+        backend.on_write = None
+        with patch.object(app, "launch", wraps=App.launch.__get__(app)):
+            app.manual_node("🇺🇸 US 02")
+        self.drain_events()
+        self.assertEqual(backend.writes, [(group, "美国 01"), (group, "🇺🇸 US 02")])
+        self.assertEqual(app.route_cards["codex"]._node, "🇺🇸 US 02")
+        self.assertIsNone(getattr(app.route_results.get(group), "pending", None))
 
     def test_startup_keeps_real_exit_separate_from_candidates_in_both_views(self):
         app = self.app
@@ -5229,7 +5700,7 @@ class PanelIntegrationTest(unittest.TestCase):
     def test_brand_icons_follow_the_selected_route_on_home_cards_and_trends(self):
         app = self.app
         home = app.home.surface
-        for slot in ("codex", "muse"):
+        for slot in ("google", "codex", "muse"):
             with self.subTest(slot=slot):
                 app.select_page(5)
                 home.activate("pick/" + slot)

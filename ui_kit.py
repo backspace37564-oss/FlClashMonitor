@@ -571,6 +571,19 @@ class RoundPanel(SoftCanvas):
         self.bind("<FocusIn>", self._focus_in)
         self.bind("<FocusOut>", self._focus_out)
 
+    def configure(self, cnf=None, **kw):
+        result = super().configure(cnf, **kw)
+        # Tk resets a Canvas's geometry request to its width/height options
+        # even on a cursor, focus or background change. Re-run its existing
+        # pack layout at idle to avoid allocating a 1x1 control.
+        if kw or isinstance(cnf, dict) and cnf:
+            children = self.pack_slaves()
+            if children:
+                children[0].pack_configure()
+        return result
+
+    config = configure
+
     def _focus_in(self, _):
         self._panel_focus = True
         self._redraw_panel()
@@ -589,7 +602,7 @@ class RoundPanel(SoftCanvas):
         if self._panel_style == style:
             return
         if not self._panel_style or outside != self._panel_style[2]:
-            super().configure(bg=outside)
+            self.configure(bg=outside)
         self._panel_style = style
         self._redraw_panel()
 
@@ -699,7 +712,8 @@ class PillButton(Motion, RoundPanel):
         self._disabled = self._hovered = self._pressed = False
         self._palette = THEMES["dark"]
         self.label = tk.Label(self, text=text, font=font, bd=0, padx=0, pady=0, cursor="hand2")
-        self.label.pack(padx=padx+2, pady=pady+2, expand=True)
+        self._button_inset = padx + 2
+        self.label.pack(padx=self._button_inset, pady=pady+2, expand=True)
         self._init_motion()
         for widget in (self, self.label):
             widget.bind("<Enter>", self._on_enter)
@@ -729,6 +743,10 @@ class PillButton(Motion, RoundPanel):
         self._refresh(True)
         if not self._disabled and self._command and _release_inside(self, _):
             self._command()
+
+    def content_width(self):
+        """Width including padding even before Tk has packed a new caption."""
+        return self.label.winfo_reqwidth() + 2 * self._button_inset
 
     def set_text(self, text):
         if self.label.cget("text") != text:
@@ -1810,6 +1828,19 @@ class NodeCardGrid(tk.Frame):
         finally:
             self._menu.grab_release()
 
+    def reveal(self, name):
+        """Scroll this exact node into view without invoking the switch callback."""
+        index = next((i for i, row in enumerate(self._items) if row[0] == name), None)
+        if index is None:
+            return False
+        width, height, margin, _, _, card_h, stride, cols, _, total = self._geometry()
+        self._pressed_key = (None, None)
+        self._menu_node = None
+        self.canvas.configure(scrollregion=(0, 0, width, max(height, total)))
+        center = margin + (index // cols) * stride + card_h / 2
+        self._scroll("moveto", max(0, center - height / 2) / max(height, total))
+        return True
+
     def set_items(self, items, *, context=None):
         changed_context = context != self._item_context
         if changed_context:
@@ -1920,7 +1951,7 @@ class NodeCardGrid(tk.Frame):
         if not self._items:
             self.canvas.create_text(
                 width / 2, 48,
-                text="暂无匹配节点，请调整筛选条件或点击「仅测速」刷新",
+                text="暂无匹配节点，请核对候选地区与搜索条件",
                 fill=p["muted"], font=FONT, anchor="n",
             )
             return

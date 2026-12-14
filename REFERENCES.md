@@ -117,3 +117,42 @@ Windows 动画偏好读取按 [Microsoft SystemParametersInfoW](https://learn.mi
 - [MiniMax CLI 中文文档](https://github.com/MiniMax-AI/cli/blob/main/README_CN.md) 与 [旧版对话接口](https://platform.minimaxi.com/document/%E5%AF%B9%E8%AF%9D?key=36954880539f4e2ab8b13067) 用于核对 `api.minimaxi.com`、`api.minimax.chat` 的历史接入方式。国际站 `api.minimax.io` 没有加入国产直连。上述来源只用于核实主机名，未假定旧新主机支持相同的业务功能。
 - 本机只读复测中，控制器对 `https://minimax.chat/` 的延迟请求返回 HTTP 503。三个 API 主机的 `/v1/models` 路径均获得正延迟。此路径用作无密钥的连通性探针，允许 HTTP 200–499；不读取模型列表，不证明接口授权或推理可用。通过 DIRECT 指定出口的测速与运行规则核对分开显示。
 - 回归入口为 `test_recovery.DomesticApiTest`、`test_recovery.RecoveryDecisionTest` 和 `test_regressions.PanelIntegrationTest` 的 `test_recovery_*`。用本地替身验证取消、等待上限、规则变化、候选过期、订阅归属与复查，不对运行中的 FlClash 执行写入。
+
+## 2026-12-14 v3.4.2 启动地区核对
+
+- 依据用户对「只勾选美国，启动显示英国」的反馈和确认，区分启动时回到已选地区、日常自动换点与锁定具体节点。沿用本项目既有控制器接口、规则校验和候选计算，不新增外部服务。
+- 对照 v3.4.1 的普通启动和已有覆写选点保留逻辑。原有覆写处理不覆盖普通启动，关闭本组日常换点时，原有巡检也不会纠正晚到的选点。普通启动不直接写入订阅文件或数据库。
+- 回归入口为 test_startup_regions.py 和 test_regressions.PanelIntegrationTest 中的启动用例。覆盖延迟加载、跨组、手动优先、限流、回读、订阅变化和已有开关的保留。未使用真实用户订阅或公网位置作为测试依据。
+
+## 2026-12-14 v3.4.3 启动顺序与选点归属
+
+- 复用已归档的 [FlClash v0.9.5](https://github.com/concord-net/FlClash/tree/deba70d80d2af509171f9c6465de9d14719f0399) 源码，仅核对执行顺序和结构，未复制实现。许可按该版本仓库的 GPL-3.0 记录。
+- `core/config.go` 的配置应用先于 `patchSelectGroup`，`core/proxy.go` 可以再次选择已保存的节点。因此首次读取正确或调整节点列表顺序，都不足以证明最终选点。回归同步覆盖先美国后英国、分组延迟、读写中断和覆写后的新会话。
+- `lib/providers/actions/proxies.dart` 与 `lib/database/profiles.dart` 展示原生客户端保存和读取选点映射的方式。启动阶段只读控制器匹配的当前订阅身份、文件版本和本组相关记录，实际节点仍以控制器回读为准。正常启动不维护第二份节点清单，不改在线数据库。
+- 复查入口为 `test_startup_regions.py` 与 `test_regressions.PanelIntegrationTest`。启动时对单组授权，提交前复核，任务中断只能归还尚未发出的选点。完整覆写与仅补齐单项规则分开测试。
+
+## 2026-12-14 v3.4.3 Google 线路图标
+
+- [Google 官方渐变 G 原图](https://www.gstatic.com/images/branding/productlogos/googleg_gradient/v1/web-96dp/logo_googleg_gradient_color_2x_web_96dp.png) 为 192 × 192 透明 PNG。原样存入 `assets/brands/google.png`，SHA-256 为 `7b6054b2e8919bf44722eec59413da74a8fc7d16fcb827da165d0b8c8217f8e9`。仅在绘制时等比缩放，深浅色共用原色。
+- 图标归 Google 所有，参见 [Google 品牌指引](https://about.google/brand-resource-center/guidance/)。仅标识 Google / Antigravity 线路，与本项目或 Lobe Icons 的开源许可分开，不表示 Google 提供或背书本软件。应用本身的图标保持不变。
+
+## 2026-12-14 v3.5.0 应用分流
+
+- 核对 FlClash [0.9.3](https://github.com/concord-net/FlClash/blob/be84736605527034689c95bf27828ff27d912c5e/lib/common/task.dart)、[0.9.4](https://github.com/concord-net/FlClash/blob/89791d7c11978bf9b580ba71bffcb00506a17659/lib/common/task.dart) 和 [0.9.5](https://github.com/concord-net/FlClash/blob/deba70d80d2af509171f9c6465de9d14719f0399/lib/common/task.dart) 的 `confineProviders`、`getProvidersFilePathInner` 及 `realPatchConfig.findProcessMode`。无 URL 的本地规则文件按订阅隔离，键为 `rule-providers/名称` 的 [UTF-8 MD5](https://github.com/concord-net/FlClash/blob/deba70d80d2af509171f9c6465de9d14719f0399/lib/common/string.dart)。散列用于兼容文件命名，内容完整性另用 SHA-256。
+- 参考 [Mihomo 规则](https://wiki.metacubex.one/config/rules/)、[规则集](https://wiki.metacubex.one/config/rule-providers/)和 [API](https://wiki.metacubex.one/api/)。FlClash 所带内核的 [provider 接口](https://github.com/chen08209/Clash.Meta/blob/024245dc72bc92f48237f865119afe0cd53ac9e6/hub/route/provider.go)、[文件更新](https://github.com/chen08209/Clash.Meta/blob/024245dc72bc92f48237f865119afe0cd53ac9e6/component/resource/fetcher.go)与[进程匹配](https://github.com/chen08209/Clash.Meta/blob/024245dc72bc92f48237f865119afe0cd53ac9e6/rules/common/process.go)用于核对刷新确认、时间和大小写语义。每个通道在两个优先级各有一组本地规则，普通改动只刷新发生变化的组。未引入新服务或运行时依赖。
+- [连接跟踪字段](https://github.com/chen08209/Clash.Meta/blob/fea29264f541cba170bb8b7dda84697aa1dbcc3b/tunnel/statistic/tracker.go)和[按编号关闭连接](https://github.com/chen08209/Clash.Meta/blob/fea29264f541cba170bb8b7dda84697aa1dbcc3b/hub/route/connections.go)用于区分单条操作和全局操作。仅允许逐条关闭已确认的本机连接。Windows 应用列表参考 [Microsoft PROCESSENTRY32W](https://learn.microsoft.com/en-us/windows/win32/api/tlhelp32/ns-tlhelp32-processentry32w) 与 [CreateToolhelp32Snapshot](https://learn.microsoft.com/en-us/windows/win32/api/tlhelp32/nf-tlhelp32-createtoolhelp32snapshot)。
+- 以上两个开源项目以 GPL-3.0 发布，使用公开行为与协议作为兼容性参考，未随监控器打包内核。回归用例见 `test_app_routes.py`、`verify.py`、`test_regressions.py`。本地验证记录位于 `work/apps350/`。回环测试使用独立 Mihomo v1.19.33、合成订阅和本地 HTTP 服务。源码核对不代表逐版本运行过 FlClash 客户端。
+
+## 2026-12-14 · v3.6.0 · 严格路由、可逆接管与分流复查
+
+- 本轮核对了 [FlClash 0.9.3](https://github.com/concord-net/FlClash/blob/v0.9.3/build_config.yaml)、[0.9.4](https://github.com/concord-net/FlClash/blob/v0.9.4/build_config.yaml)、[0.9.5](https://github.com/concord-net/FlClash/blob/v0.9.5/build_config.yaml) 的构建版本及[链接参数](https://github.com/concord-net/FlClash/blob/v0.9.5/plugins/setup/setup_hooks/lib/src/go_builder.dart#L82-L90)。前者为 v1.19.33，后二者均为 v1.19.34。构建配置的 Git blob 前缀分别为 2d6f5ec2 和 4ee3796b。没有按相邻版本号扩展写入权限。
+- 三版 [Clash.Meta 子模块](https://github.com/chen08209/Clash.Meta) 对应 024245dc72bc、5b453f80dbce、fea29264f541。对照 [TUN 结构](https://github.com/chen08209/Clash.Meta/blob/fea29264f541/listener/config/tun.go)、[协议栈序列化](https://github.com/chen08209/Clash.Meta/blob/fea29264f541/constant/tun.go)、[局部更新](https://github.com/chen08209/Clash.Meta/blob/fea29264f541/hub/route/configs.go#L146-L205)、[监听器](https://github.com/chen08209/Clash.Meta/blob/fea29264f541/listener/listener.go#L498-L532) 三份对应文件逐字节一致。SHA-256 前缀依次为 4428cefc2、c77493fdfb、3883b84b7、2677c8916。实际协议栈名含 Mips、Mixed、System、gVisor。仅更改已确认的字段，始终显式提交网卡启用状态。[启动处理](https://github.com/chen08209/Clash.Meta/blob/fea29264f541/listener/sing_tun/server.go#L145-L155) 把默认 GSO 最大值从零规范为 65536，比较未改字段时考虑这一行为。
+- [Mihomo TUN 文档](https://wiki.metacubex.one/config/inbound/tun/#strict-route)、[接口说明](https://wiki.metacubex.one/api/)、[sing-tun v0.4.29](https://github.com/MetaCubeX/sing-tun/blob/v0.4.29/tun_windows.go#L362-L397) 解释自动路由、拦截模式及 Windows 普通 DNS 限制。v0.4.28、v0.4.29 的 tun.go 和 tun_windows.go 两两相同。严格路由是可选的系统级行为，状态核对只说明配置。FlClash、Clash.Meta 与 Mihomo 按各自仓库的 GPL-3.0 许可作兼容性参考，外部内核没有捆绑。
+- 回环验证使用 [Mihomo v1.19.33](https://github.com/MetaCubeX/mihomo/releases/tag/v1.19.33) 和 [v1.19.34](https://github.com/MetaCubeX/mihomo/releases/tag/v1.19.34) 官方 Windows amd64 compatible 压缩包。SHA-256 分别为 7aaf636a4f2172dcd8ec34ac4f52797b059195e5afd6409508c963e545f8864d 和 cd6738d4648cc1a5f48049a1343b697ab510889d648f045c5c780fc1ab443a79。每次向独立内核提交配置前核对回环监听 PID 与自建进程一致，TUN 全程关闭。两个版本各 6 个配置、48 次局部写入和回读。真实网卡开启路径只用模拟控制器测试。复用入口为 test_network_care.py，本机实验记录在 work/care360/。
+
+## 2026-12-14 · v3.7.0 · 按应用核验已建立的连接
+
+- 参考 [Mihomo 本机接口说明](https://wiki.metacubex.one/api/) 和 FlClash 0.9.5 对应核心的 [connections 路由](https://github.com/chen08209/Clash.Meta/blob/fea29264f541cba170bb8b7dda84697aa1dbcc3b/hub/route/connections.go)。核验短时读取连接快照。只有用户另行确认时，才会对仍符合条件的旧连接逐条请求断开。未使用全局清理接口。
+- 核对 [进程字段](https://github.com/chen08209/Clash.Meta/blob/fea29264f541cba170bb8b7dda84697aa1dbcc3b/constant/metadata.go#L191-L204)、[策略链](https://github.com/chen08209/Clash.Meta/blob/fea29264f541cba170bb8b7dda84697aa1dbcc3b/constant/adapters.go#L75-L93) 以及 [连接记录](https://github.com/chen08209/Clash.Meta/blob/fea29264f541cba170bb8b7dda84697aa1dbcc3b/tunnel/statistic/tracker.go)。按可核实的进程名、实际规则、入口、外层通道和连接时间综合判断。进程字段缺失或链路归属不明确时保留未知状态。多个应用可共享同一规则集，不能凭规则集名称认定一条连接属于某个进程。
+- 对照 [快照实现](https://github.com/chen08209/Clash.Meta/blob/fea29264f541cba170bb8b7dda84697aa1dbcc3b/tunnel/statistic/manager.go#L95-L106)，用上一节两版独立核心验证了空闲时带流量及内存计数的 \`connections: null\`。缺字段、无效列表、重复标识仍按异常处理。以上参考用于核对接口行为，没有引入第三方核心或复制其实现，源码许可见 [Clash.Meta LICENSE](https://github.com/chen08209/Clash.Meta/blob/fea29264f541cba170bb8b7dda84697aa1dbcc3b/LICENSE)。
+- 在独立临时目录关闭 TUN，仅通过回环和合成域名测试。每版核对 248 次 HTTP 路由及旧连接保留、仅断开指定连接、变更中断回滚。另对按需和总是识别各测 11 种情况。按需识别时提前命中的专用规则可能不返回进程信息。测试没有查询用户真实连接、外部服务状态、账号或真实公网出口。

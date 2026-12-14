@@ -12,6 +12,7 @@ from monitor import (
     group_policy,
     route_cooldown_remaining,
     route_policy_support,
+    startup_region,
 )
 from observations import binding, route_path
 from quality import probe_url_hash
@@ -27,6 +28,7 @@ class Controls:
     automatic: bool
     locked: bool
     can_lock: bool
+    startup: bool = False
 
 
 @dataclass(frozen=True)
@@ -98,6 +100,11 @@ class Overview:
     no_default_entry: bool = False
     profiles: tuple[ProfileLine, ...] = ()
     truncated: bool = False
+    startup_groups: int = 0
+
+    @property
+    def switch_enabled(self):
+        return bool(self.automatic or self.startup_groups)
 
     def line(self, slot):
         return self.lines[ROUTE_ORDER.index(slot)]
@@ -154,6 +161,7 @@ class Signals:
     def snapshot(self):
         lines = []
         count = set()
+        startup_groups = set()
         for slot in ROUTE_ORDER:
             line = self.describe(slot)
             group = binding(self.settings, slot)
@@ -164,12 +172,14 @@ class Signals:
                 monitorable, selector = route_policy_support(self.data, slot, group)
                 if selector and active and automatic:
                     count.add(group)
+                if selector and startup_region(self.settings, group):
+                    startup_groups.add(group)
                 if (monitorable and self.mode == "rule" and line.group == group and not self.unavailable
                         and getattr(self.findings.get(slot), "level", None) == "ok"):
                     mode = "auto" if selector and active and automatic else "monitor" if active else "manual"
                     pin = bool(p["pinned_node"])
                     can_lock = selector and bool(line.node) and resolve_terminal(group, self.data)[1] == "node"
-                    line = replace(line, controls=Controls(mode, selector, pin, can_lock))
+                    line = replace(line, controls=Controls(mode, selector, pin, can_lock, group in startup_groups))
             lines.append(line)
         minutes = max(0, int((self.tick - self.started) // 60))
         up = f"{minutes // 60} 小时 {minutes % 60} 分" if minutes >= 60 else (
@@ -193,7 +203,7 @@ class Signals:
                         system if connected else "等待读取", subscription.remaining(self.now),
                         subscription.usage(), subscription.fraction, quick, self.measuring,
                         self.temporary, self.mode if connected else "", self.exit_note if connected else "",
-                        no_default, profiles, truncated)
+                        no_default, profiles, truncated, len(startup_groups))
 
     def describe(self, slot):
         if self.unavailable:
@@ -287,7 +297,17 @@ class Signals:
                 sample = "上次结果已失效"
 
         if self.pools.get(slot) in ("outside", "unavailable"):
-            return line("warn", "不在候选内", "当前节点不在已选地区的候选列表中，请核对地区。")
+            if self.pools[slot] == "unavailable":
+                note = "已选地区没有可用节点，请更新订阅或调整选择。"
+            elif policy["pinned_node"]:
+                note = "当前节点已锁定，换点前请先解锁。"
+            elif s.paused:
+                note = "总开关已暂停，启动时也不换点。"
+            elif policy["auto_switch_enabled"]:
+                note = "实际出口不在已选地区，请核对节点是否可用。"
+            else:
+                note = "日常自动切换已关，可在「线路与节点」双击候选节点。"
+            return line("warn", "不在候选内", note)
         if not fresh:
             if not domestic and not policy["monitor_enabled"]:
                 return line("muted", "仅手动测速", "可单次测速，本组的定时测速设置不会改变。", "measure")

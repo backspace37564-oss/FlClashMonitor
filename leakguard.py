@@ -91,18 +91,18 @@ def audit_capture(runtime, strict=None):
                               "未读到 TUN 状态，无法判断系统流量是否经过代理。"))
     if tun_enabled:
         strict = strict or strict_route_state(runtime)
+        # Optional protection is never a connectivity requirement or an
+        # authorization for general recovery to enable it.
         if strict.value is not True or tun.get("auto-route") is False or tun.get("dns-mode") in ("native", "disabled"):
-            # Known disabled is an optional system protection, not a failed
-            # connectivity check. A malformed or incomplete response stays visible.
-            unknown = strict.value is None and tun.get("auto-route") is not False
+            unknown = strict.value is None and not strict.can_prepare and tun.get("auto-route") is not False
             detail = strict.detail
-            if strict.adjustable:
-                detail += "可在「设置 → 连接」手动切换，减少 DNS 查询经其他网卡发出的可能。"
-            elif strict.value is False and not strict.inferred:
+            if strict.value is False and not strict.inferred:
                 detail = "严格路由已关闭。" + detail
+            elif strict.value is True and not strict.adjustable:
+                detail = "读到开启值。" + detail
+            detail += "此项用于限制普通 DNS 查询从其他网卡发出。可在「设置 → 连接」核对，一般可保持关闭。"
             items.append(LeakItem("leak.tun_strict_route", "warning" if unknown else "info",
                                   "TUN 严格路由（可选）", detail, ""))
-
         items.extend(_dns_capture(tun))
     if runtime.get("ipv6") is True:
         items.append(LeakItem(

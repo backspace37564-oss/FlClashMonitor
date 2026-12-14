@@ -93,13 +93,13 @@ class Dashboard(PaintSurface):
             self.after_cancel(self._animation)
             self._animation = None
         if self.model:
-            self._knob = float(not self.model.paused and bool(self.model.automatic))
+            self._knob = float(not self.model.paused and self.model.switch_enabled)
             self._schedule_paint()
 
     def _move_knob(self, start, origin):
         self._animation = None
         elapsed = min(1., (time.monotonic() - start) / .19)
-        target = float(not self.model.paused and bool(self.model.automatic))
+        target = float(not self.model.paused and self.model.switch_enabled)
         self._knob = origin + (target - origin)*ease(elapsed)
         self._switch_frame()
         if elapsed < 1 and self.winfo_ismapped():
@@ -115,7 +115,7 @@ class Dashboard(PaintSurface):
         if not self._profiles_open or (old and old.profiles and old.profiles[0].name != model.profiles[0].name):
             self._profile_page = 0
         self._profile_page = min(self._profile_page, max(0, (len(model.profiles)-2)//PROFILE_PAGE_SIZE))
-        if not old or model.paused != old.paused or bool(model.automatic) != bool(old.automatic):
+        if not old or model.paused != old.paused or model.switch_enabled != old.switch_enabled:
             origin = self._knob
             self._stop_switch()
             if old and self._animate and self.winfo_ismapped():
@@ -182,12 +182,14 @@ class Dashboard(PaintSurface):
         if not self.model:
             return None
         row = self.model.line(self.slot)
+        if key == "applications":
+            return key, self.model.connected, self.model.line("other").group
         if key.startswith("pick/") or key in ("details", "attention", "pick-other"):
             return key
         if key in ("subscriptions", "profiles-back", "profiles-next"):
             return key, self._profiles_open, self._profile_page, self.model.profiles
         if key in ("pause", "configure"):
-            return (key, self.model.paused, self.model.automatic, self.model.connected,
+            return (key, self.model.paused, self.model.automatic, self.model.startup_groups, self.model.connected,
                     self.slot if key == "configure" else None)
         if key in ("quick", "connect"):
             return (key, self.model.quick)
@@ -323,6 +325,9 @@ class Dashboard(PaintSurface):
                 self._reveal = "controls" if self.tools else ""
         elif key == "pick-other":
             self.slot = "other"
+        elif key == "applications":
+            if self.model.connected and self.command:
+                self.command("manage", "other")
         elif self.command:
             self.command(key, self.slot)
         if previous != self.slot:
@@ -407,7 +412,7 @@ class Dashboard(PaintSurface):
         if not d.connected:
             self._button("connect", cx-49, 78, 98, d.quick, dark=True)
             return
-        configure = not d.automatic and not d.paused
+        configure = not d.switch_enabled and not d.paused
         half = 54 if compact else 69
         key = "configure" if configure else "pause"
         hot = bool(self._state(key))
@@ -423,7 +428,8 @@ class Dashboard(PaintSurface):
             return
         self._switch_position = (cx, 83, hot)
         self._switch_frame()
-        state = ("本次已暂停" if d.temporary else "已暂停") if d.paused else f"已允许 {d.automatic} 组"
+        state = ("本次已暂停" if d.temporary else "已暂停") if d.paused else (
+            f"日常开 {d.automatic} 组" if d.automatic else "仅启动时选点")
         self._switch_labels = (state, "恢复各组" if d.paused else "暂停各组")
         self._text(cx, 122, self._switch_labels[hot], 2*half-8, 9, "muted", anchor="center", tags="switch-label")
 
@@ -661,14 +667,25 @@ class Dashboard(PaintSurface):
         self._box(x+1, y+2, edge-1, bottom+2, 19, p["shade"])
         self._face("pick-other", x+1, y, edge-1, bottom, 19, p["card"], p["card_hover"])
         color = p[other.tone if other.tone != "muted" else "subtle"]
-        self._dot(left+4, y+(32 if compact else 24), 3.5, color)
-        self._text(left+14, y+(32 if compact else 24), "其他流量", 78, 10, "muted", True)
-        self._text(right, y+(32 if compact else 24), "›", 18, 14, "muted", anchor="e")
+        linked = self.model.connected
+        self._dot(left+4, y+(20 if compact else 24), 3.5, color)
+        self._text(left+14, y+(20 if compact else 24), "其他流量", 78, 10, "muted", True)
         if compact:
-            self._text(right-21, y+32, other.node or other.status, right-left-112, 11, "text", True, "e", True)
+            end = right-99 if linked else right-18
+            self._text(left, y+44, other.node or other.status, end-left, 11, "text", True, tail=True)
+            if linked:
+                self._hot("pick-other", x+1, y, right-94, bottom)
+                self._button("applications", right-90, y+32, 90, "应用分流 ›")
+            else:
+                self._text(right, y+32, "›", 18, 14, "muted", anchor="e")
         else:
-            self._text(left, y+59, other.node or other.status, right-left, 14, "text", True, tail=True)
-            self._text(left, y+89, other.group or "查看线路", right-left, 9, "muted", tail=True)
+            self._text(right, y+24, "›", 18, 14, "muted", anchor="e")
+            self._text(left, y+53, other.node or other.status, right-left, 14, "text", True, tail=True)
+            if linked:
+                self._hot("pick-other", x+1, y, edge-1, y+72)
+                self._button("applications", left, y+89, right-left, "应用分流 ›")
+            else:
+                self._text(left, y+89, other.group or "查看线路", right-left, 9, "muted", tail=True)
         return bottom
 
     def _profile_rows(self, w, y):
@@ -794,11 +811,16 @@ class Dashboard(PaintSurface):
         if controls.locked or controls.can_lock:
             self._button("lock", start if narrow else end-99, y+(68 if narrow else 27),
                          99, "解锁节点" if controls.locked else "锁定节点", dark=controls.locked)
-        if controls.mode == "auto":
-            note = ("总开关已关。本组保留设置，继续测速。" if d.paused else
-                    "节点已锁定，解锁后才能自动换点。" if controls.locked else "本组定时测速，按所选地区和策略换点。")
+        if controls.locked:
+            note = "节点已锁定，启动时也不换点。"
+        elif d.paused:
+            note = "总开关已暂停，启动时也不换点。"
+        elif controls.mode == "auto":
+            note = "启动按已选地区选点，平时按策略自动切换。" if controls.startup else "本组定时测速，按所选地区和策略换点。"
+        elif controls.startup:
+            note = "启动时回到所选地区，平时" + ("仅测速。" if controls.mode == "monitor" else "手动换点。")
         elif controls.mode == "monitor":
-            note = "本组只定时测速，监控器不会自动换点。"
+            note = "本组只定时测速，不自动换点。"
         else:
             note = "本组不定时测速，也不自动换点。"
         self._text(start+2, y+(105 if narrow else 66), note, end-start-2, 9, "muted")
@@ -806,7 +828,8 @@ class Dashboard(PaintSurface):
     def _detail(self, w, pad, y, row):
         p, d = self._palette, self.model
         narrow = w < 608
-        actions = [("manage", "选择测速项" if row.slot == "domestic" else "管理线路"),
+        manage = {"domestic": "选择测速项", "other": "应用分流"}.get(row.slot, "管理线路")
+        actions = [("manage", manage),
                    ("observe", "查看趋势")]
         if row.action in ("settings", "group-settings"):
             actions[0] = (row.action, "检查分流" if row.action == "group-settings" else "检查设置")

@@ -98,7 +98,7 @@ class DomesticApiTest(unittest.TestCase):
         rules = standard_rules(s)
         missing = minimax_gap_finding(s, rules)
         self.assertEqual((missing.code, missing.action, missing.level), ("domestic.minimax_missing", "domestic", "warning"))
-        self.assertEqual(minimax_gap_finding(replace(s, domestic_probe_domains=()), rules).level, "info")
+        self.assertIsNone(minimax_gap_finding(replace(s, domestic_probe_domains=()), rules))
         self.assertIsNone(minimax_gap_finding(s, standard_rules(Settings())))
         report = DiagnosticReport(datetime.now(), (missing,), "state")
         self.assertEqual(diagnostic_repair_plan(report).kind, "minimax")
@@ -110,6 +110,31 @@ class DomesticApiTest(unittest.TestCase):
         self.assertEqual(route_rule_findings(s, rules)["domestic"].level, "ok")
         rules.insert(0, {"type": "Domain", "payload": "api.minimax.chat", "proxy": "Codex 出站"})
         self.assertEqual(route_rule_findings(s, rules)["domestic"].code, "route.mismatch")
+
+    def test_only_actionable_findings_can_propose_a_change_even_with_unrelated_warnings(self):
+        unrelated = Finding("其他", "warning", "出口待核对", code="pool.outside")
+        for code in ("domestic.minimax_missing", "route.mismatch", "route.legacy_pair",
+                     "runtime.mode_global", "runtime.mode_direct"):
+            for level in ("ok", "info"):
+                with self.subTest(code=code, level=level):
+                    advisory = Finding("规则", level, "说明", "domestic", code)
+                    report = DiagnosticReport(datetime.now(), (advisory,), "current", legacy_upgrade="present")
+                    self.assertIsNone(diagnostic_repair_plan(report))
+                    self.assertIsNone(diagnostic_repair_plan(replace(report, findings=(unrelated, advisory))))
+
+    def test_no_minimax_action_for_unselected_already_direct_or_uncertain_routes(self):
+        s = Settings(domestic_domains=OLD, domestic_probe_domains=("minimax.chat",), domestic_rules_verified=True)
+        rules = standard_rules(s)
+        for selected in ((), ("deepseek.com",)):
+            self.assertIsNone(minimax_gap_finding(replace(s, domestic_probe_domains=selected), rules))
+        for extra in ({"type":"Domain","payload":MINIMAX_API,"proxy":"DIRECT"},
+                      {"type":"DomainSuffix","payload":"minimax.cn","proxy":"DIRECT"},
+                      {"type":"Match","payload":"","proxy":"DIRECT"}):
+            self.assertIsNone(minimax_gap_finding(s, [extra, *rules]))
+        self.assertIsNone(minimax_gap_finding(s, []))
+        uncertain = minimax_gap_finding(s, [{"type":"RuleSet", "payload":"custom", "proxy":"proxy"}, *rules])
+        self.assertEqual(uncertain.level, "info")
+        self.assertIsNone(diagnostic_repair_plan(DiagnosticReport(datetime.now(), (uncertain,), "ok")))
 
     def test_diagnostic_and_manual_probe_use_identical_urls_and_routing_only_has_no_delays(self):
         settings = Settings(domestic_domains=OLD, domestic_rules_verified=True,

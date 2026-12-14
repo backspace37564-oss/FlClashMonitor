@@ -7,6 +7,7 @@ a = Analysis(
     binaries=[],
     datas=[
         ('installer/FlClash双出站覆写脚本.js', 'installer'),
+        ('assets/brands/google.png', 'assets/brands'),
         ('assets/brands/openai.png', 'assets/brands'),
         ('assets/brands/muse.png', 'assets/brands'),
         ('assets/brands/LICENSE-lobe-icons.txt', 'assets/brands'),

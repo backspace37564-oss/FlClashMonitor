@@ -19,6 +19,7 @@ import time
 import requests
 import yaml
 
+from app_rules import FileBatch
 from file_ops import atomic_write, retry_if_busy
 from monitor import (
     PROTECTED_DEFAULT_GROUPS, ROUTE_SPECS, Controller, Settings, candidate_pool, group_policy,
@@ -753,8 +754,11 @@ def start_flclash(executable):
 
 
 def change_override(root, script, *, restore=False, expected_profile=None, managed_only=False,
-                    selections=None, expected_legacy=""):
+                    selections=None, expected_legacy="", apps=None):
     """Update only the current profile. Caller must hold FlClash's lock."""
+    from app_routes import bootstrap, detach_recognition
+    if restore and apps is not None:
+        raise SetupError("不能同时恢复原规则并启用应用分流。")
     prefs, config, patch = read_preferences(root)
     prefs_path = root / "shared_preferences.json"
     db_path = root / "database.sqlite"
@@ -782,7 +786,15 @@ def change_override(root, script, *, restore=False, expected_profile=None, manag
             db.execute("UPDATE profiles SET extend_type=?, script_id=? WHERE id=?", (*baseline, profile))
             removed = db.execute("DELETE FROM scripts WHERE id=? AND NOT EXISTS "
                                  "(SELECT 1 FROM profiles WHERE script_id=?)", (script_id, script_id))
-            db.commit()
+            if detach_recognition(root, db, profile, patch, current):
+                old_prefs = retry_if_busy(prefs_path.read_bytes)
+                write_atomic(prefs_path, encode_preferences(prefs, config))
+            try:
+                db.commit()
+            except Exception:
+                if old_prefs is not None:
+                    write_atomic(prefs_path, old_prefs)
+                raise
             _discard_backup(old_backup)
             if removed.rowcount == 1:
                 try:
@@ -841,10 +853,13 @@ def change_override(root, script, *, restore=False, expected_profile=None, manag
             selection_hash = _digest(backup)
             backup_path = _selection_backup(root, profile, new_id, selection_hash)
         original_mode, original_id = baseline if baseline is not None else (mode, script_id)
-        merged = merged_script(profile, original_mode, original_id, previous, script,
-                               selection_hash=selection_hash)
         staged = script_written = prefs_written = False
+        app_files = FileBatch()
         try:
+            script, recognition_changed = bootstrap(
+                root, db, state, patch, old_managed_text, script, apps, app_files)
+            merged = merged_script(profile, original_mode, original_id, previous, script,
+                                   selection_hash=selection_hash)
             if backup_path is not None and backup_path != old_backup:
                 # A crash before commit may have staged these identical bytes.
                 # Never replace or clean up an unrelated pre-existing file.
@@ -863,7 +878,7 @@ def change_override(root, script, *, restore=False, expected_profile=None, manag
             else:
                 db.execute("UPDATE scripts SET label=?, last_update_time=? WHERE id=?",
                            (LABEL, int(time.time()), new_id))
-            if not patch.get("external-controller") or not patch.get("secret"):
+            if recognition_changed or not patch.get("external-controller") or not patch.get("secret"):
                 old_prefs = retry_if_busy(prefs_path.read_bytes)
                 if not patch.get("external-controller"):
                     patch["external-controller"] = CONTROLLER
@@ -876,6 +891,8 @@ def change_override(root, script, *, restore=False, expected_profile=None, manag
             # Each file is replaced atomically. Only undo completed writes.
             # A locked preference file must not prevent a separate script rollback.
             incomplete = []
+            if not app_files.undo():
+                incomplete.append("应用分流文件")
             if prefs_written:
                 try:
                     write_atomic(prefs_path, old_prefs)

@@ -20,12 +20,12 @@ import requests
 from file_ops import replace_staged
 from github_cli import query_account
 from quality import ProbeResult, grade_for_score, node_fingerprint, quality_score as robust_quality_score
-from tun_policy import StrictRoute, compatible_shape, strict_route_state
+from tun_policy import StrictChange, StrictRoute, compatible_shape, strict_change, strict_route_state
 from update_guard import (MAX_UPDATE_BYTES, normalize_digest, release_kind, release_page_assets, releases_page,
                           validate_download_url, validate_release_asset, verify_file_digest)
 
 
-APP_VERSION = "3.4.1"
+APP_VERSION = "3.7.0"
 DEFAULT_UPDATE_REPO = "backspace37564-oss/FlClashMonitor"
 CORE_MODES = ("rule", "global", "direct")
 CORE_MODE_LABELS = {"rule": "规则", "global": "全局", "direct": "直连"}
@@ -630,7 +630,7 @@ def settings_for_group(settings, group):
         threshold=policy["threshold"],
         speed_delta=policy["speed_delta"],
         url=policy["probe_url"],
-        paused=settings.paused or not policy["auto_switch_enabled"] or bool(policy["pinned_node"]),
+        paused=settings.paused or bool(policy["pinned_node"]) or not policy["auto_switch_enabled"],
         group_modes={**settings.group_modes, group: policy["mode"]},
     )
 
@@ -789,12 +789,13 @@ def read_strict_route(controller, runtime):
     # refresh and self-check can still show explicit values on unknown cores.
     api = getattr(getattr(controller, "s", None), "api", None)
     version = None
-    if isinstance(api, str) and local_controller_port(api) and compatible_shape(runtime):
+    local = bool(isinstance(api, str) and local_controller_port(api))
+    if local and compatible_shape(runtime):
         try:
             version = controller.request("GET", "/version", timeout=1.5).json()
         except (OSError, ValueError, AttributeError, TypeError, requests.RequestException):
             pass
-    return strict_route_state(runtime, version)
+    return strict_route_state(runtime, version, local=local)
 
 
 def discover_controller(candidates=None):
@@ -835,11 +836,22 @@ class CheckResult(NamedTuple):
     switch: SwitchInfo | None
 
 
+@dataclass(frozen=True)
+class PendingSelection:
+    """A submitted selection is not a successful switch until the same member is observed."""
+    switch: SwitchInfo
+    identity: dict = field(repr=False)
+
+    def confirmed(self, proxies, group):
+        return _selection_confirmed(proxies, group, self.switch.new, self.identity)
+
+
 class SwitchVerificationError(ValueError):
-    def __init__(self, message, current, values):
+    def __init__(self, message, current, values, pending=None):
         super().__init__(message)
         self.current = current
         self.values = values
+        self.pending = pending
 
 
 class GroupCheckResult(NamedTuple):
@@ -849,6 +861,7 @@ class GroupCheckResult(NamedTuple):
     switch: SwitchInfo | None
     error: str
     retry_after: int = 0
+    pending: PendingSelection | None = None
 
 
 class UpdateInfo(NamedTuple):
@@ -1171,9 +1184,9 @@ def download_update(url, dest, progress=None, cancel=None, timeout=20, expected_
 # 匹配英文代码时允许紧邻数字、中文及分隔符。
 ALIASES = {
     "HK": "香港|Hong ?Kong|HKG", "JP": "日本|东京|大阪|Japan|Tokyo|Osaka|NRT|KIX",
-    "US": "美国|洛杉矶|圣何塞|USA|America|United States|Los ?Angeles|San ?Jose|LAX|SJC|纽约|西雅图|硅谷|达拉斯|芝加哥|弗吉尼亚|New ?York|Seattle|Silicon ?Valley|Dallas|Chicago|Virginia|NYC|SEA|DFW|ORD",
+    "US": r"美国|美國|洛杉矶|洛杉磯|圣何塞|USA|U\.S\.A\.?|U\.S\.|America|United ?States|Los ?Angeles|San ?Jose|LAX|SJC|纽约|西雅图|硅谷|达拉斯|芝加哥|弗吉尼亚|New ?York|Seattle|Silicon ?Valley|Dallas|Chicago|Virginia|NYC|SEA|DFW|ORD",
     "SG": "新加坡|狮城|Singapore|SIN", "TW": "台湾|台灣|Taiwan|Taipei|TPE",
-    "KR": "韩国|韓國|首尔|Korea|Seoul|ICN", "GB": "英国|英國|UK|Britain|London|LHR",
+    "KR": "韩国|韓國|首尔|Korea|Seoul|ICN", "GB": r"英国|英國|伦敦|倫敦|UK|U\.K\.|United ?Kingdom|Britain|London|LHR",
     "DE": "德国|德國|Germany|Frankfurt|FRA", "IN": "印度|India|Mumbai|BOM",
     "CA": "加拿大|Canada|Toronto|YYZ", "AU": "澳大利亚|澳洲|Australia|Sydney",
     "FR": "法国|France|Paris", "NL": "荷兰|Netherlands|Amsterdam",
@@ -1248,6 +1261,14 @@ class ProbeUnavailable(ValueError):
         self.partial_results = {}
 
 
+class ControllerHTTPError(ValueError):
+    """Expose a status code without reflecting any response or authentication data."""
+
+    def __init__(self, status_code):
+        self.status_code = status_code
+        super().__init__(f"控制器返回 HTTP {status_code}")
+
+
 class Controller:
     def __init__(self, settings):
         self.s = settings
@@ -1263,7 +1284,7 @@ class Controller:
         response = session.request(method, self.s.api.rstrip("/") + path,
                                    headers=headers, allow_redirects=False, **kwargs)
         if not allow_error and not 200 <= response.status_code < 300:
-            raise ValueError(f"控制器返回 HTTP {response.status_code}")
+            raise ControllerHTTPError(response.status_code)
         return response
 
     def proxies(self):
@@ -1293,6 +1314,24 @@ class Controller:
         return data
 
     def rules(self):
+        from app_routes import annotated_rules
+        return annotated_rules(self, self.raw_rules())
+
+    def rule_providers(self):
+        data = self.request("GET", "/providers/rules", timeout=3).json()
+        if not isinstance(data, dict) or not isinstance(data.get("providers"), dict):
+            raise ValueError("无法读取应用规则集")
+        return data["providers"]
+
+    def refresh_rule_provider(self, name):
+        if not local_controller_port(self.s.api) or not re.fullmatch(
+                r"FMApp-[0-9a-f]{24}-(first|rest)-(google|codex|claude|muse|other|direct)", name):
+            raise ValueError("只能刷新本机的应用规则集")
+        response = self.request("PUT", "/providers/rules/" + name, timeout=4)
+        if response.status_code != 204:
+            raise ValueError("控制器未确认应用规则刷新")
+
+    def raw_rules(self):
         payload = self.request("GET", "/rules", timeout=3).json()
         rules = payload.get("rules") if isinstance(payload, dict) else None
         if not isinstance(rules, list) or any(
@@ -1303,20 +1342,44 @@ class Controller:
             raise ValueError("控制器返回的分流规则格式无效")
         return rules
 
-    def active_route_counts(self, targets):
-        """Read one bounded local snapshot. Return only counts by public route slot."""
-        if not targets or not local_controller_port(self.s.api):
-            return {}
+    def connection_snapshot(self):
+        """Bounded local data for transient matching. Never save the response."""
+        if not local_controller_port(self.s.api):
+            return None
         started = time.monotonic()
         body = bytearray()
         with self.request("GET", "/connections", timeout=1.5, stream=True) as response:
             for chunk in response.iter_content(65536):
                 if len(body) + len(chunk) > 2 * 1024 * 1024 or time.monotonic() - started > 2:
-                    return {}
+                    return None
                 body.extend(chunk)
         payload = json.loads(body)
+        # An idle Mihomo serializes its nil Go slice as JSON null. Keep a
+        # truncated or non-controller reply distinct from a verified empty list.
+        if (isinstance(payload, dict) and "connections" in payload and payload["connections"] is None
+                and all(type(payload.get(k)) is int and payload[k] >= 0
+                        for k in ("uploadTotal", "downloadTotal", "memory"))):
+            return []
         items = payload.get("connections") if isinstance(payload, dict) else None
-        if not isinstance(items, list) or len(items) > 4096:
+        return items if isinstance(items, list) and len(items) <= 4096 else None
+
+    def close_application_connection(self, connection_id):
+        # Empty or malformed IDs must never reach the controller's bulk endpoint.
+        if (not local_controller_port(self.s.api) or not self.s.secret
+                or not isinstance(connection_id, str)
+                or not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
+                                    connection_id)):
+            raise ValueError("无法安全确认连接编号")
+        response = self.request("DELETE", "/connections/" + connection_id, timeout=2)
+        if response.status_code != 204:
+            raise ValueError("未收到单条连接断开确认")
+
+    def active_route_counts(self, targets):
+        """Read one bounded local snapshot. Return only counts by public route slot."""
+        if not targets or not local_controller_port(self.s.api):
+            return {}
+        items = self.connection_snapshot()
+        if items is None:
             return {}
         bindings = self.s.route_bindings
         counts = {}
@@ -1380,20 +1443,24 @@ class Controller:
         if (type(enabled) is not bool or not isinstance(expected, StrictRoute) or not expected.adjustable
                 or expected.value is enabled or not local_controller_port(self.s.api)):
             raise ValueError("严格路由状态无法核实，未修改。请刷新状态后再试。")
+        return self.apply_protection(strict_change(expected), cancelled=cancelled)
+
+    def apply_protection(self, change, *, cancelled):
+        """Re-read before the sole PATCH. Never retry or compensate an ambiguous write."""
+        if not isinstance(change, StrictChange) or not local_controller_port(self.s.api):
+            raise ValueError("仅允许对已核实的本机连接修改保护设置。")
         if cancelled():
             raise ValueError("操作已取消。")
         before = self.configs()
-        if read_strict_route(self, before) != expected or cancelled():
-            raise ValueError("确认期间 TUN 配置发生变化或操作已取消，未修改。请刷新后重试。")
-        # In this core tunSchema.Enable is a plain bool. Omitting it disables
-        # the adapter. All other pointer fields retain their previous values.
-        after = self.patch_configs({"tun": {"enable": True, "strict-route": enabled}})
-        tun = after.get("tun")
-        if not isinstance(tun, dict) or tun.get("enable") is not True:
-            raise ValueError("未能确认 TUN 仍开启。请立即在 FlClash 核对虚拟网卡和网络连接。")
+        if read_strict_route(self, before) != change.before or cancelled():
+            raise ValueError("确认期间运行配置发生变化或操作已取消，未修改。请刷新后重试。")
+        after = self.patch_configs(change.payload())
         status = read_strict_route(self, after)
-        if not status.adjustable or status.value is not enabled:
-            raise ValueError("严格路由的实际状态未能确认，请刷新查看。不会自动重复修改。")
+        if not change.confirmed(status):
+            if change.target.enabled and (not isinstance(after.get("tun"), dict)
+                                          or after["tun"].get("enable") is not True):
+                raise ValueError("未能确认 TUN 开启。请核对 FlClash 服务权限和虚拟网卡状态。")
+            raise ValueError("未能确认保护设置与预期一致。请复查，不会自动重复修改。")
         return after, status
 
     def delay(self, name, *, url=None, timeout_ms=None, expected=None):
@@ -1476,8 +1543,8 @@ class ProbeCoordinator:
         self.cache = {}
         self.inflight = {}
 
-    def delay(self, api, name, *, fresh=False, identity=None):
-        key = (api.s.api, api.s.secret, api.s.url, api.s.threshold, name, identity)
+    def delay(self, api, name, *, fresh=False, identity=None, timeout_ms=None):
+        key = (api.s.api, api.s.secret, api.s.url, api.s.threshold, name, identity, timeout_ms)
         now = time.monotonic()
         with self.lock:
             cached = self.cache.get(key)
@@ -1499,7 +1566,7 @@ class ProbeCoordinator:
             # independent attempt. check() owns the explicit confirmation probe.
             return pending["value"]
         try:
-            value = api.delay(name)
+            value = api.delay(name, timeout_ms=timeout_ms) if timeout_ms is not None else api.delay(name)
             with self.lock:
                 if value is not None:
                     self.cache[key] = (time.monotonic(), value)
@@ -1585,6 +1652,124 @@ def _pool_areas(policy):
     return areas[:1] if policy["mode"] == "稳住 IP" else areas
 
 
+class StartupCheck:
+    """One batch of selected groups. A manual action can reclaim only unissued writes."""
+
+    def __init__(self, observed, deadline, groups, current_settings, *, profile=None, read_profile=None,
+                 group_seconds=None):
+        self.observed = observed
+        self._profile = profile
+        self._read_profile = read_profile
+        self.deadline = deadline
+        self._group_seconds = group_seconds
+        self._deadlines = {}
+        self._failed_reads = set()
+        self._current_settings = current_settings
+        settings = current_settings()
+        self._pending = {group: startup_region(settings, group) for group in groups}
+        self._lock = threading.Lock()
+        self._interrupted = threading.Event()
+
+    @staticmethod
+    def can_retry_read(exc):
+        return isinstance(exc, OSError) and not isinstance(exc, requests.HTTPError)
+
+    def start_group(self, group):
+        # A selector waiting for a free worker is not running its own probes yet.
+        with self._lock:
+            if group in self._pending and self._group_seconds is not None:
+                self._deadlines.setdefault(group, time.monotonic() + self._group_seconds)
+
+    def remaining_time(self, group):
+        with self._lock:
+            deadline = self._deadlines.get(group, self.deadline)
+        return deadline - time.monotonic()
+
+    def failed_read(self, group=None):
+        with self._lock:
+            if group is None:
+                self._failed_reads.update(self._pending)
+            else:
+                self._failed_reads.add(group)
+
+    def wait_for_retry(self, group):
+        # Only a completely unsuccessful, read-only sweep may retry. Leave
+        # enough time for a batch and wake immediately on a manual selection.
+        return self.remaining_time(group) > 5 and not self._interrupted.wait(1.5)
+
+    def interrupt(self):
+        self._interrupted.set()
+        with self._lock:
+            pending = {g: (goal, g in self._failed_reads) for g, goal in self._pending.items()}
+            self._pending.clear()
+        return pending
+
+    def finish(self, group):
+        with self._lock:
+            return self._pending.pop(group, None)
+
+    def check_policy(self, group, *, commit=False):
+        self.check_time(group)
+        if self._profile is not None or self._read_profile is not None:
+            live = self._read_profile() if self._read_profile is not None else None
+            if self._profile is None and live is None:
+                pass  # a standalone controller, confirmed both times
+            elif live is None or live.identity is None:
+                raise OSError("订阅暂时无法核实，等待下一次同步。")
+            elif self._profile is None or not self._profile.matches(live, group):
+                raise ProbeUnavailable("订阅或 FlClash 选点已变化，未使用旧的启动选点。")
+            self.check_time(group)
+        current = startup_region(self._current_settings(), group)
+        with self._lock:
+            goal = self._pending.pop(group, None) if commit else self._pending.get(group)
+        if not goal or current != goal:
+            raise ProbeUnavailable("本组设置或冷却状态已变化，启动选点已取消。")
+
+    def check_time(self, group):
+        if self.remaining_time(group) <= 0:
+            raise ProbeUnavailable("已超过启动核对时间，保留当前出口。")
+
+    def verify(self, proxies, group, candidates):
+        self.check_policy(group)
+        old = self.observed.get(group, {})
+        new = proxies.get(group, {})
+        path = effective_group_chain(self.observed, group)
+        if (old.get("type") != new.get("type") or old.get("all") != new.get("all")
+                or path != effective_group_chain(proxies, group)
+                or any(node_fingerprint(self.observed.get(n, {})) != node_fingerprint(proxies.get(n, {}))
+                       for n in (*path[1:], *candidates))):
+            raise ProbeUnavailable("启动核对期间当前节点或订阅发生变化，已停止换点。")
+
+
+def startup_region(settings, group):
+    """The persisted, unambiguous region choice for one independently bound group."""
+    if not group or group in ("DIRECT", "GLOBAL", "REJECT") or settings.paused:
+        return None
+    slots = [slot for slot, name in settings.known_bindings.items() if name == group]
+    if len(slots) != 1 or slots[0] == "domestic" or route_cooldown_remaining(settings, slots[0]):
+        return None
+    policy = group_policy(settings, group)
+    areas = _pool_areas(policy)
+    if (not areas or policy["pinned_node"] or policy.get("awaiting_initial_regions")
+            or slots[0] in route_domain_conflicts(settings)):
+        return None
+    return slots[0], areas
+
+
+def startup_pool_state(proxies, group, selection, slot):
+    """Resolve an indirect Other exit without ever granting writes to the child."""
+    if not route_policy_support(proxies, slot, group)[1]:
+        return "pending"
+    if slot != "other" or selection.state != "indirect":
+        return selection.state
+    chain = effective_group_chain(proxies, group)
+    if (len(chain) > 2 and _proxy_node(proxies, chain[-1])
+            and all(proxies.get(a, {}).get("now") == b and b in proxies[a].get("all", ())
+                    for a, b in zip(chain, chain[1:]))):
+        return "inside" if region(chain[-1]) in selection.regions else "outside"
+    return "indirect"
+
+
 def pool_state(proxies, group, policy):
     """For a status badge, a matching direct exit proves membership on its own."""
     current = proxies.get(group, {}).get("now")
@@ -1606,7 +1791,8 @@ def candidate_pool(proxies, group, policy):
 
 
 def check(api, proxies, valid, progress, probe_all: bool = True, delay=None, *, allow_switch=True,
-          remeasure=None, before_switch=None, write_lock=None, current_only=False, probe_workers=10):
+          remeasure=None, before_switch=None, write_lock=None, current_only=False, probe_workers=10,
+          startup: StartupCheck | None = None):
     s = api.s
     policy = group_policy(s, s.group)
     selection = candidate_pool(proxies, s.group, policy)
@@ -1621,19 +1807,35 @@ def check(api, proxies, valid, progress, probe_all: bool = True, delay=None, *, 
     if dedicated and current not in selection.members:
         raise ProbeUnavailable("当前出口不是独立代理节点，已跳过探测。请先选择组内节点。")
     probe_delay = delay or api.delay
-    values = {current: probe_delay(current)}
+    goal = startup_region(s, s.group) if startup else None
+    if startup:
+        if (not allow_switch or current_only or not goal or before_switch is None
+                or startup_pool_state(proxies, s.group, selection, goal[0]) != "outside"):
+            return CheckResult(current, {}, None)
+        # Verify the routing owner before probing. Do not send a startup
+        # probe through an out-of-region service exit.
+        startup.verify(proxies, s.group, pool)
+        before_switch(api)
+        if not valid():
+            return CheckResult(current, {}, None)
+        values = {}
+    else:
+        values = {current: probe_delay(current)}
     # A dashboard retest is one sample. Do not expand the pool or attempt a switch.
     if current_only:
         return CheckResult(current, values, None)
 
     def healthy(n):
         value = values.get(n)
+        if startup:
+            # A reachable selected region outranks the normal latency preference.
+            return type(value) is int and value > 0
         return value is not None and (mode != "阈值切换" or value <= s.threshold)
 
     if healthy(current) and current in pool and not probe_all and mode != "速度优先":
         return CheckResult(current, values, None)
 
-    if not healthy(current) and valid():
+    if not startup and not healthy(current) and valid():
         progress("当前节点复测中")
         values[current] = (remeasure or probe_delay)(current)
         if healthy(current) and current in pool and not probe_all and mode != "速度优先":
@@ -1648,6 +1850,8 @@ def check(api, proxies, valid, progress, probe_all: bool = True, delay=None, *, 
         if stop.is_set() or not valid():
             return None
         try:
+            if startup:
+                startup.check_time(s.group)
             return probe_delay(node)
         except ProbeUnavailable:
             stop.set()
@@ -1655,13 +1859,36 @@ def check(api, proxies, valid, progress, probe_all: bool = True, delay=None, *, 
 
     others = [n for n in pool if n != current]
     if others and valid():
-        with ThreadPoolExecutor(max_workers=min(len(others), max(1, probe_workers))) as executor:
-            values.update(zip(others, executor.map(probe, others), strict=True))
+        workers = min(len(others), max(1, probe_workers))
+        # Startup needs one reachable exit, not a benchmark of the whole subscription.
+        batch_size = workers if startup else len(others)
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            for offset in range(0, len(others), batch_size):
+                batch = others[offset:offset + batch_size]
+                values.update(zip(batch, executor.map(probe, batch), strict=True))
+                if not valid() or (startup and any(healthy(n) for n in batch)):
+                    break
+            if startup and valid() and not any(healthy(n) for n in others):
+                # Providers can be listed before they accept traffic. Authentication,
+                # rate limits and rule failures raise earlier and never reach this retry.
+                if startup.wait_for_retry(s.group) and valid():
+                    startup.check_policy(s.group)
+                    before_switch(api)
+                    startup.verify(api.proxies(), s.group, pool)
+                    progress("启动时首轮未测通，正在复测所选地区")
+                    batch = others[:workers]
+                    values.update(zip(batch, executor.map(probe, batch), strict=True))
     choices = sorted((n for n in pool if healthy(n)), key=lambda n: (values[n], n != current))
+    if startup and not choices and valid():
+        raise ProbeUnavailable("启动时所选地区的节点均未测通，保留当前出口。请检查订阅或稍后复测。")
     if not choices or choices[0] == current or s.paused or not allow_switch or not valid():
         return CheckResult(current, values, None)
     target = choices[0]
-    if current not in pool:
+    if startup:
+        reason = f"启动时回到所选地区 · {region(target)}"
+        if mode == "阈值切换" and values[target] > s.threshold:
+            reason += "（延迟超过日常切换阈值）"
+    elif current not in pool:
         # Hysteresis compares two allowed nodes. A fast fallback after a
         # subscription reload is never an alternative to the selected pool.
         reason = "当前节点不在候选地区内"
@@ -1687,6 +1914,11 @@ def check(api, proxies, valid, progress, probe_all: bool = True, delay=None, *, 
         actual = live_group.get("now", "")
         live_policy = group_policy(api.s, s.group)
         live_pool = candidate_pool(live, s.group, live_policy)
+        if startup:
+            startup.verify(live, s.group, pool)
+            if (startup_region(api.s, s.group) != goal
+                    or startup_pool_state(live, s.group, live_pool, goal[0]) != "outside"):
+                raise ProbeUnavailable("启动核对期间策略组或候选范围发生变化，未换点。")
         if (live_group.get("type", "").lower() != "selector" or actual != current
                 or api.s.group != s.group or api.s.paused or live_policy != policy
                 or target not in live_pool.nodes or (dedicated and current not in live_pool.members)
@@ -1698,20 +1930,24 @@ def check(api, proxies, valid, progress, probe_all: bool = True, delay=None, *, 
         progress("正在切换")
         if not valid():
             return CheckResult(current, values, None)
+        if startup:
+            # A switch sent within the deadline still needs an acknowledgement after it.
+            startup.check_policy(s.group, commit=True)
         api.switch(target)
         latest, confirmed = confirm_manual_selection(api, s.group, target, live, valid=valid)
     if not valid():
         return CheckResult(latest.get(s.group, {}).get("now", ""), values, None)
+    info = SwitchInfo(current, target, values.get(current), values[target], f"{mode} · {reason}")
     if not confirmed:
         actual = latest.get(s.group, {}).get("now", "")
-        raise SwitchVerificationError("切换请求已提交，暂未确认目标节点", actual or current, values)
-    info = SwitchInfo(current, target, values[current], values[target], f"{mode} · {reason}")
+        pending = PendingSelection(info, node_fingerprint(live[target]))
+        raise SwitchVerificationError("切换请求已提交，暂未确认目标节点", actual or current, values, pending)
     return CheckResult(target, values, info)
 
 
 def check_groups(settings, groups, proxies, valid, progress, probe_all=True,
                  coordinator=None, max_workers=4, *, allow_switch=True, before_switch=None, write_lock=None,
-                 current_only=False):
+                 current_only=False, startup: StartupCheck | None = None):
     """Probe and switch independently managed groups without sharing failures."""
     coordinator = coordinator or ProbeCoordinator()
     unique = tuple(dict.fromkeys(group for group in groups if group in proxies))
@@ -1726,12 +1962,32 @@ def check_groups(settings, groups, proxies, valid, progress, probe_all=True,
     def measure(api, node, *, fresh=False):
         item = proxies.get(node, {})
         identity = json.dumps(node_fingerprint(item), ensure_ascii=False, sort_keys=True)
+        # A user may allow minutes for routine checks. Startup cannot block on one such probe.
+        if startup and api.s.threshold > 5000:
+            return coordinator.delay(api, node, fresh=True, identity=identity, timeout_ms=5000)
         return coordinator.delay(api, node, fresh=fresh, identity=identity)
 
     def work(group):
+        release = startup
         try:
-            api = Controller(settings_for_group(settings, group))
             item = proxies[group]
+            if startup:
+                goal = startup_region(settings, group)
+                if not goal or item.get("type", "").lower() != "selector":
+                    return GroupCheckResult(group, item.get("now", ""), {}, None, "")
+                pool = candidate_pool(proxies, group, group_policy(settings, group))
+                if startup_pool_state(proxies, group, pool, goal[0]) in ("inside", "pending", "unavailable"):
+                    # The provider can reload between UI dispatch and this GET.
+                    # Re-observe on the next sync without spending a failed-read retry.
+                    release = None
+                    return GroupCheckResult(group, pool.current, {}, None, "")
+                startup.start_group(group)
+            scoped = settings_for_group(settings, group)
+            if startup:
+                # Only this call can return a verified out-of-area selector when
+                # daily failover is off. Keep the persisted and regular policy intact.
+                scoped = replace(scoped, paused=settings.paused)
+            api = Controller(scoped)
             if item.get("type", "").lower() != "selector":
                 current = item.get("now") or ""
                 # An automatic group's underlying terminal can change between ticks.
@@ -1749,17 +2005,25 @@ def check_groups(settings, groups, proxies, valid, progress, probe_all=True,
                     (node == item.get("now") and api.s.interval <= coordinator.ttl)),
                 remeasure=lambda node: measure(api, node, fresh=True),
                 allow_switch=allow_switch, before_switch=before_switch, write_lock=write_lock,
-                current_only=current_only, probe_workers=probe_workers,
+                current_only=current_only, probe_workers=probe_workers, startup=startup,
             )
             return GroupCheckResult(group, result.current, result.values, result.switch, "")
         except SwitchVerificationError as exc:
-            return GroupCheckResult(group, exc.current, exc.values, None, str(exc))
+            return GroupCheckResult(group, exc.current, exc.values, None, str(exc), pending=exc.pending)
         except ProbeUnavailable as exc:
             return GroupCheckResult(group, proxies[group].get("now", ""), {}, None,
                                     str(exc), exc.retry_after)
         except Exception as exc:
+            if startup and startup.can_retry_read(exc):
+                # A transport error after commit cannot re-open the group. Before
+                # commit, the batch owner can resume it after a fresh observation.
+                startup.failed_read(group)
+                release = None
             error = str(exc).replace(settings.secret, "•••") if settings.secret else str(exc)
             return GroupCheckResult(group, "", {}, None, error)
+        finally:
+            if release:
+                release.finish(group)
 
     with ThreadPoolExecutor(max_workers=workers) as executor:
         results = list(executor.map(work, unique))
@@ -1789,6 +2053,12 @@ def reconcile_group_snapshot(proxies, results, reread):
     return latest, ""
 
 
+def _selection_confirmed(proxies, group, target, identity):
+    item = proxies.get(group, {})
+    return (item.get("type", "").lower() == "selector" and item.get("now") == target
+            and target in members(proxies, group) and node_fingerprint(proxies[target]) == identity)
+
+
 def confirm_manual_selection(api, group, target, previous, retry_wait=time.sleep, *, valid=None):
     """Read back the same selector member after one write. Never repeat the write."""
     latest = previous
@@ -1807,9 +2077,7 @@ def confirm_manual_selection(api, group, target, previous, retry_wait=time.sleep
         if not isinstance(snapshot, dict):
             continue
         latest = snapshot
-        item = latest.get(group, {})
-        if (item.get("type", "").lower() == "selector" and item.get("now") == target
-                and target in members(latest, group) and node_fingerprint(latest[target]) == identity):
+        if _selection_confirmed(latest, group, target, identity):
             return latest, True
     return latest, False
 
@@ -1825,8 +2093,11 @@ def checked_group_results(before, after, results):
                           for node in result.values))
         superseded = result.switch and latest.get("now") != result.switch.new
         if changed or superseded:
-            result = result._replace(current=latest.get("now", ""), values={}, switch=None,
+            result = result._replace(current=latest.get("now", ""), values={}, switch=None, pending=None,
                                      error=result.error or "测速期间分组或节点发生变化，旧结果已丢弃，请稍后重测。")
+        elif result.pending and result.pending.confirmed(after, group):
+            # The final snapshot of the same operation can be the first positive acknowledgement.
+            result = result._replace(current=latest["now"], switch=result.pending.switch, pending=None, error="")
         checked[group] = result
     return checked
 
@@ -1842,6 +2113,10 @@ def reconcile_group_measurements(proxies, previous, updates, *, current_only=Fal
         if item.get("type", "").lower() in AUTO_GROUP_TYPES and result.current != current:
             continue
         available = set(item.get("all", ())) | {current, group}
+        if group not in updates and result.pending and result.pending.confirmed(proxies, group):
+            # A later sync proves the actual exit. Clear just this stale warning;
+            # don't replay an old switch notification or overwrite another error.
+            result = result._replace(error="", pending=None)
         samples = result.values
         prior = previous.get(group)
         # A dashboard retest touches one exit. Preserve its siblings for display

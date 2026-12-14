@@ -24,11 +24,14 @@ from tkinter import ttk, messagebox, filedialog
 
 import pystray
 from PIL import ImageTk
+from app_rules import AppRuleError
+from app_routes import inspect_live, read_state
+from app_routes_ui import AppRoutesPane
 from config_store import (
     decode_config, export_settings, install_backup, restore_candidate, write_config_json, write_user_export,
 )
 from diagnostics import (
-    LEVELS, Finding, diagnostic_repair_plan, error_report, first_pool_readings, match_target,
+    LEVELS, NETWORK_CODES, Finding, RepairComparison, diagnostic_next_action, diagnostic_repair_plan, error_report, first_pool_readings, match_target, minimax_gap_finding,
     diagnostic_export_payload, diagnostic_share_summary, redact_text, require_current_evidence,
     route_rule_findings, run_diagnostics,
 )
@@ -45,7 +48,7 @@ from monitor import (
     DEFAULT_DOMESTIC_DOMAINS, DOMESTIC_PROVIDERS, ProbeCoordinator, ProbeUnavailable, Settings,
     DOMESTIC_DEFAULTS_VERSION, DOMESTIC_HEALTH_DOMAINS,
     SwitchInfo, active_mode, candidate_pool, check_github_update, check_groups, checked_group_results,
-    direct_member, pool_state,
+    direct_member, pool_state, startup_region,
     Controller, core_mode, detect_system_theme, discover_controller, download_update, effective_group_chain, github_account, group_policy,
     confirm_manual_selection, settings_for_group, initial_regions, members, normalize_group_policy, probe_domains,
     normalize_cooldowns, reconcile_group_measurements, reconcile_group_snapshot,
@@ -55,11 +58,12 @@ from monitor import (
     quality_grade,
 )
 from observations import RouteWatch, path_identity, recent_series
-from recovery import can_offer, choose_offer, offer_current, target_for
+from recovery import StartupRegions, can_offer, choose_offer, offer_current, target_for
 from overview import HomePage
 from overview_state import NAMES as HOME_NAMES, Signals
-from subscription_summary import Subscription, Subscriptions, read_subscriptions
-from tun_policy import StrictRoute, strict_route_state
+from subscription_summary import Subscription, Subscriptions, read_startup_profile, read_subscriptions
+from tun_policy import StrictChange, StrictRoute, capture_change, strict_change, strict_route_state
+from network_care import ProtectionPanel, protection_error
 from route_insights import ObservationPage
 from quality import (
     ProbeResult, QualitySnapshotChanged, QualityStore, node_fingerprint, probe_shard, subscription_signature,
@@ -310,6 +314,7 @@ class App:
         self._home_exit_note = ""
         self.route_results = {}
         self.initial_pools = {}
+        self._startup_regions = None
         self.probe_coordinator = ProbeCoordinator()
         self.route_next_due = {}
         self.group_retry_until = {}
@@ -450,12 +455,13 @@ class App:
             self.next_run = float("inf")
             self.status.set("首次使用：点击「一键连接」自动连接已启动的 FlClash。")
         if not self.config_read_failed and not rolled_back and self.s.auto_check_update and self.s.update_repo:
-            root.after(4500, lambda: self.check_updates(manual=False))
+            self._startup_update_job = root.after(4500, lambda: self.check_updates(manual=False))
         if not self.config_read_failed and CONFIG.exists() and self.s.api:
-            root.after_idle(self.refresh_runtime)
-            root.after_idle(lambda: self.launch("refresh"))
-        root.after(4000, self.sync_system_theme)
-        root.after(100, self.tick)
+            self._startup_regions = StartupRegions(self.s, time.monotonic(), require_profile=True)
+            self._startup_runtime_job = root.after_idle(self.refresh_runtime)
+            self._startup_read_job = root.after_idle(lambda: self.launch("refresh"))
+        self._theme_job = root.after(4000, self.sync_system_theme)
+        self._tick_job = root.after(100, self.tick)
 
     def _watch_value(self, variable, callback):
         token = variable.trace_add("write", callback)
@@ -464,6 +470,22 @@ class App:
     def _release_variable_traces(self, event=None):
         if event is not None and event.widget is not self.root:
             return
+        # Tcl owns deferred work separately from Python widget commands.
+        # Disarm this instance's timers before those commands are destroyed.
+        pane = getattr(self, "app_routes", None)
+        if pane:
+            pane.watch.cancel_pending()
+            if pane.expiry is not None:
+                self.root.after_cancel(pane.expiry)
+                pane.expiry = None
+        for attr in ("_hero_labels_job", "_status_wrap_job", "_search_job", "_controls_size_job",
+                     "_route_layout_job", "_region_wrap_job", "_reveal_protection_job", "_tick_job",
+                     "_theme_job", "_startup_update_job", "_startup_runtime_job", "_startup_read_job",
+                     "form_timer", "quality_save_job"):
+            job = getattr(self, attr, None)
+            if job is not None:
+                self.root.after_cancel(job)
+                setattr(self, attr, None)
         while self._variable_traces:
             variable, token = self._variable_traces.pop()
             try:
@@ -504,10 +526,8 @@ class App:
         self.nav_items = []
         for idx, (ico, title) in enumerate(
                 [("routes", "线路与节点"), ("history", "运行日志"), ("settings", "设置"),
-                 ("check", "一键自查"), ("watch", "测速趋势"), ("home", "首页")]):
-            if idx == 3:
-                command = self.quick_action
-            elif idx == 4:
+                 ("check", "自查与修复"), ("watch", "测速趋势"), ("home", "首页")]):
+            if idx == 4:
                 command = self._observe_focused
             else:
                 command = partial(self.select_page, idx)
@@ -714,17 +734,28 @@ class App:
         route_title.pack(side="left")
         self._text_labels.append(route_title)
         self.probe_selector_btn = PillButton(
-            route_head, text="国产测速项", command=self.open_probe_selector,
+            route_head, text="国产测速 ▸", command=self.open_probe_selector,
             variant="tonal", padx=10, pady=4,
         )
         self.probe_selector_btn.pack(side="right")
         self._themed_widgets.append(self.probe_selector_btn)
+        self.app_routes = AppRoutesPane(self, route_card.body, route_head)
         route_hint = tk.Label(
             route_head, text="单击查看节点   ·   右键看趋势", font=(FONT_FAMILY, 8), anchor="e"
         )
         route_hint.pack(side="right", padx=(0, 10))
         self._wrap_text(route_hint)
         self._muted_labels.append(route_hint)
+
+        def fit_route_hint(event):
+            needed = (route_title.winfo_reqwidth() + self.probe_selector_btn.winfo_reqwidth()
+                      + self.app_routes.toggle.winfo_reqwidth() + round(192 * self.scale))
+            if event.width < needed:
+                if route_hint.winfo_manager():
+                    route_hint.pack_forget()
+            elif not route_hint.winfo_manager():
+                route_hint.pack(side="right", padx=(0, 10))
+        route_head.bind("<Configure>", fit_route_hint, add="+")
         self.route_grid = route_grid = tk.Frame(route_card.body, bd=0)
         route_grid.pack(fill="x")
         self._card_frames.append(route_grid)
@@ -732,7 +763,8 @@ class App:
         for slot in ROUTE_ORDER:
             card = RouteStatusCard(
                 route_grid, slot, ROUTE_SPECS[slot]["title"],
-                command=lambda key=slot: self.focus_route(key),
+                command=(lambda: self.focus_route("other", open_apps=False)) if slot == "other"
+                else lambda key=slot: self.focus_route(key),
                 inspect=lambda key=slot: self.open_observation(key),
             )
             self.route_cards[slot] = card
@@ -849,7 +881,7 @@ class App:
         self._card_frames.append(repair_bar)
         self.repair_direct_btn = PillButton(repair_bar, text="修复并复测", variant="tonal", padx=9, pady=4,
                                             command=lambda: self.recover("domestic"))
-        self.repair_minimax_btn = PillButton(repair_bar, text="补齐 MiniMax 直连…", variant="tonal", padx=9,
+        self.repair_minimax_btn = PillButton(repair_bar, text="核对直连规则…", variant="tonal", padx=9,
                                              pady=4, command=lambda: self.recover("minimax"))
         self._themed_widgets.extend((self.repair_direct_btn, self.repair_minimax_btn))
         self.repair_direct_btn.grid(row=0, column=0, sticky="w")
@@ -864,10 +896,10 @@ class App:
         cb = ctrl_card.body
 
         # Row 1: 快捷对象 + 策略组选择
-        row1 = tk.Frame(cb, bd=0)
+        self.group_head = row1 = tk.Frame(cb, bd=0)
         row1.pack(fill="x", pady=(0, 8))
         self._card_frames.append(row1)
-        lbl_g = tk.Label(row1, text="当前策略组", font=FONT_BOLD, width=10, anchor="w")
+        lbl_g = tk.Label(row1, text="查看策略组", font=FONT_BOLD, width=10, anchor="w")
         lbl_g.pack(side="left")
         self._text_labels.append(lbl_g)
 
@@ -902,13 +934,13 @@ class App:
         timing_row = tk.Frame(cb, bd=0)
         timing_row.pack(fill="x", pady=(0, 5))
         self._card_frames.append(timing_row)
-        timing_label = tk.Label(timing_row, text="本组测速", font=FONT_BOLD, width=10, anchor="w")
+        timing_label = tk.Label(timing_row, text="本组巡检", font=FONT_BOLD, width=10, anchor="w")
         timing_parts = [(timing_label,)]
         self._text_labels.append(timing_label)
         for key, label, width in (
-            ("interval", "间隔(秒)", 6),
-            ("threshold", "上限(ms)", 7),
-            ("speed_delta", "最小降幅(ms)", 6),
+            ("interval", "间隔（秒）", 6),
+            ("threshold", "延迟上限（ms）", 7),
+            ("speed_delta", "最小降幅（ms）", 6),
         ):
             label_widget = tk.Label(timing_row, text=label, font=FONT_SM)
             self._text_labels.append(label_widget)
@@ -935,10 +967,10 @@ class App:
         self._refresh_group_timing()
 
         # Row 3: 候选国家 / 地区 FilterChips
-        row3_head = tk.Frame(cb, bd=0)
+        self.region_head = row3_head = tk.Frame(cb, bd=0)
         row3_head.pack(fill="x", pady=(2, 4))
         self._card_frames.append(row3_head)
-        lbl_r = tk.Label(row3_head, text="候选国家 / 地区", font=FONT_BOLD, anchor="w")
+        lbl_r = tk.Label(row3_head, text="候选地区", font=FONT_BOLD, anchor="w")
         self._text_labels.append(lbl_r)
         self.stats = tk.StringVar(value="等待连接")
         stats_lbl = tk.Label(row3_head, textvariable=self.stats, font=FONT_SM)
@@ -973,17 +1005,24 @@ class App:
         self._bg_frames.extend((self.search_box, actions))
         self._toolbar_compact = None
         self.search = tk.StringVar()
+        search_label = tk.Label(self.search_box, text="搜索节点", font=FONT_SM)
+        search_label.pack(side="left", padx=(0, 6))
+        self._bg_muted_labels.append(search_label)
         self.search_entry = ttk.Entry(self.search_box, textvariable=self.search, width=10)
         self.search_entry.pack(side="left", fill="x", expand=True)
-        self.search_entry.bind("<Escape>", lambda _: self.search.set(""))
+        self.search_entry.bind("<Escape>", self._clear_node_search)
         self._search_job = None
         self._watch_value(self.search, self._queue_search)
 
         self.clear_search_btn = PillButton(
-            self.search_box, text="✕", command=lambda: self.search.set(""), variant="tonal", padx=6, pady=4
+            self.search_box, text="清空", command=self._clear_node_search, variant="ghost", padx=5, pady=4
         )
-        self.clear_search_btn.pack(side="left", padx=(4, 10))
-        self._themed_widgets.append(self.clear_search_btn)
+        self.clear_search_btn.pack(side="left", padx=(4, 2))
+        self.clear_search_btn.configure(state="disabled")
+        self.locate_btn = PillButton(
+            self.search_box, text="定位当前", command=self.locate_current, variant="tonal", padx=8, pady=4)
+        self.locate_btn.pack(side="left", padx=(0, 7))
+        self._themed_widgets.extend((self.clear_search_btn, self.locate_btn))
 
         self.sort_seg = SegmentedControl(
             actions,
@@ -1024,6 +1063,21 @@ class App:
         self.node_host = tk.Frame(page, bd=0)
         self.node_host.pack(fill="both", expand=True)
         self._bg_frames.append(self.node_host)
+        empty = self.node_empty = tk.Frame(self.node_host, bd=0)
+        self._bg_frames.append(empty)
+        middle = tk.Frame(empty, bd=0)
+        middle.place(relx=.5, rely=.5, relwidth=.98, anchor="center")
+        self._bg_frames.append(middle)
+        self.empty_note = tk.Label(middle, font=FONT_SM, bd=0, anchor="center")
+        self.empty_note.pack(fill="x", pady=(0, 4))
+        self._wrap_text(self.empty_note)
+        self._bg_muted_labels.append(self.empty_note)
+        self.empty_action = PillButton(middle, text="", command=self._resolve_empty_nodes,
+                                       variant="tonal", padx=9, pady=3)
+        self.empty_action.pack()
+        self._themed_widgets.append(self.empty_action)
+        self._empty_reason = ""
+        self._reveal_current = None
 
         self.card_grid = NodeCardGrid(
             self.node_host,
@@ -1112,7 +1166,87 @@ class App:
         self.log_table.configure(yscrollcommand=scroll.set)
         self.log_table.pack(fill="both", expand=True)
 
+    def _clear_node_search(self, _event=None):
+        self.search.set("")
+        self.search_entry.focus_set()
+        return "break"
+
+    def _show_regions(self):
+        self._controls_focus = self.region_head
+        self._queue_controls_size()
+
+    def locate_current(self):
+        """Reveal only an eligible current node. Never add regions or change proxy settings."""
+        pool = candidate_pool(self.data, self.s.group, group_policy(self.s, self.s.group))
+        if self.connection_stale or not self.current or self.current != pool.current:
+            self.display("当前节点还未确认，请刷新连接后再定位。", "#deab22")
+            return
+        if self.current not in pool.nodes:
+            self._show_regions()
+            self.display("当前节点不在候选列表中，请核对已选地区。未更改选点范围。", "#deab22")
+            return
+        if self._search_job is not None:
+            self.root.after_cancel(self._search_job)
+            self._run_search()
+        if self._reveal_current is not None:
+            self._reveal_current = None
+            self.render()
+            self.display("已恢复原筛选，当前节点未变。", "gray")
+            return
+        query = self.search.get().strip().casefold()
+        hidden = self.s.hide_timeout and self.current in self.values and self.values[self.current] is None
+        filtered = query and query not in (self.current + " " + region(self.current)).casefold()
+        if hidden or filtered:
+            self._reveal_current = (self.s.group, self.current, query, self.s.hide_timeout)
+            self.render()
+        if self.s.view_mode == "cards":
+            if not self.card_grid.reveal(self.current):
+                self._node_list_changed()
+                return
+        elif self.table.exists(self.current):
+            self.table.selection_set(self.current)
+            self.table.focus(self.current)
+            self.table.see(self.current)
+        else:
+            self._node_list_changed()
+            return
+        if self._reveal_current:
+            reason = "搜索或超时筛选" if filtered and hidden else "搜索条件" if filtered else "隐藏超时"
+            self.display(f"已临时显示「{self.current}」，原{reason}保留。点「恢复筛选」可还原列表。", "gray")
+        else:
+            self.display(f"已定位当前节点「{self.current}」。双击其他节点可切换。", "gray")
+
+    def _empty_nodes(self, pool, query, contains_matches):
+        if self.connection_stale or self.s.group not in self.data:
+            return "connection", "暂时没有可查看的节点，请核对连接和策略组。", "查看连接"
+        if not pool.members:
+            return "group", "当前组没有可直接选择的节点。请换到包含节点的策略组。", "查看策略组"
+        if not pool.nodes:
+            text = "所选地区暂无节点，已保留原选择。" if pool.regions else "还没选候选地区。勾选后，这里会列出对应节点。"
+            return "regions", text, "选择地区"
+        if query and not contains_matches:
+            return "search", "候选地区内没有符合搜索条件的节点。", "清空搜索"
+        return "timeouts", "符合条件的节点都因测速超时被隐藏。", "显示超时节点"
+
+    def _resolve_empty_nodes(self):
+        if not self.node_empty.winfo_manager():
+            return
+        if self._empty_reason == "search":
+            self._clear_node_search()
+        elif self._empty_reason == "timeouts" and self.s.hide_timeout:
+            self.hide_timeout_var.set(False)
+            self.toggle_hide_timeout()
+        elif self._empty_reason == "regions":
+            self._show_regions()
+        elif self._empty_reason == "group":
+            self._controls_focus = self.group_head
+            self._queue_controls_size()
+        elif self._empty_reason == "connection":
+            self.select_page(2, settings_section="connect")
+
     def _queue_search(self, *_):
+        self._reveal_current = None
+        self.clear_search_btn.configure(state="normal" if self.search.get() else "disabled")
         if self._search_job is not None:
             self.root.after_cancel(self._search_job)
         self._search_job = self.root.after(70, self._run_search)
@@ -1203,7 +1337,10 @@ class App:
         if height < 50:
             return
         toolbar = self.node_toolbar.winfo_reqheight() + 8
-        reserved = min(round(205 * self.scale), max(110, round(height * 0.31)))
+        if self.app_routes.expanded:
+            reserved = round(72 * self.scale)
+        else:
+            reserved = min(round(205 * self.scale), max(110, round(height * 0.31)))
         available = max(90, height - toolbar - reserved)
         needed = area.inner.winfo_reqheight()
         target = min(needed, available)
@@ -1299,7 +1436,7 @@ class App:
         self._card_frames.append(form)
 
         labels = [
-            ("api", "控制器地址"), ("secret", "Secret"), ("url", "默认测速网址"),
+            ("api", "控制器地址"), ("secret", "控制器密钥"), ("url", "默认测速网址"),
         ]
         for row, (key, label) in enumerate(labels):
             lbl = tk.Label(form, text=label, font=FONT_SM, anchor="w")
@@ -1344,7 +1481,7 @@ class App:
         self._add_card_header(
             runtime_card.body,
             "代理模式与 TUN",
-            "规则模式按线路分流。全局代理和全部直连会暂停分流。系统代理仅显示状态。",
+            "全局代理和全部直连会暂停分流。「只查分流」检查连接、TUN 和规则，不测速。",
         )
 
         runtime_bar = tk.Frame(runtime_card.body, bd=0)
@@ -1363,8 +1500,10 @@ class App:
             runtime_bar, text="刷新状态", command=lambda: self.refresh_runtime(manual=True),
             variant="tonal", padx=12, pady=5,
         )
-        self._button_row(runtime_bar, self.runtime_mode_seg, runtime_refresh_btn)
-        self._themed_widgets.append(runtime_refresh_btn)
+        self.routing_check_btn = PillButton(
+            runtime_bar, text="只查分流", command=self.check_routing, variant="tonal", padx=12, pady=5)
+        self._button_row(runtime_bar, self.runtime_mode_seg, runtime_refresh_btn, self.routing_check_btn)
+        self._themed_widgets.extend((runtime_refresh_btn, self.routing_check_btn))
 
         self.runtime_status_var = tk.StringVar(value="尚未读取运行状态")
         runtime_status = tk.Label(
@@ -1380,18 +1519,7 @@ class App:
             runtime_card.body, "TUN 虚拟网卡（接管整机网络）", self.tun, self.set_tun
         )
         self.runtime_tun_sw.set_enabled(False)
-        self.strict_tun = tk.BooleanVar(value=False)
-        self.strict_tun_sw = self._add_switch_row(
-            runtime_card.body, "TUN 严格路由（可选）", self.strict_tun, self.set_strict_tun
-        )
-        self.strict_tun_hint = tk.StringVar()
-        runtime_hint = tk.Label(
-            runtime_card.body, textvariable=self.strict_tun_hint,
-            font=(FONT_FAMILY, 8), anchor="w", justify="left",
-        )
-        runtime_hint.pack(fill="x", pady=(3, 0))
-        self._wrap_text(runtime_hint)
-        self._muted_labels.append(runtime_hint)
+        self.protection = ProtectionPanel(self, runtime_card.body)
         self._show_strict_route(strict_route_state({}))
 
         # 卡片 3：策略组独立托管与域名分流
@@ -1759,13 +1887,33 @@ class App:
         card = CardFrame(page, padx=16, pady=14)
         card.pack(fill="both", expand=True)
         self._themed_widgets.append(card)
-        self._add_card_header(card.body, "一键自查", "检查连接和分流并测速。修复前会说明改动并请求确认。")
+        top = self.diagnostic_header = tk.Frame(card.body, bd=0)
+        top.pack(fill="x")
+        self._card_frames.append(top)
+        self.full_check_btn = PillButton(top, text="完整自查", command=self.quick_action,
+                                         variant="primary", padx=10, pady=5)
+        self.routes_check_btn = PillButton(top, text="只查分流", command=self.check_routing,
+                                           variant="tonal", padx=10, pady=5)
+        self._themed_widgets.extend((self.full_check_btn, self.routes_check_btn))
+        self.full_check_btn.pack(side="right")
+        self.routes_check_btn.pack(side="right", padx=(4, 6))
+        heading = tk.Label(top, text="自查与修复", font=FONT_BOLD, anchor="w")
+        heading.pack(side="left", fill="x", expand=True)
+        self._text_labels.append(heading)
+        self._wrap_text(heading)
+        self._set_quick(text=self.quick_button.label.cget("text"), state="normal")
+        note = tk.Label(card.body, font=FONT_SM, anchor="w",
+                        text="只查分流会跳过测速。完整自查还会测试服务连通性。修改前会请你确认。")
+        note.pack(fill="x", pady=(4, 0))
+        self._wrap_text(note)
+        self._muted_labels.append(note)
         headline = tk.Frame(card.body, bd=0)
         headline.pack(fill="x", pady=(6, 0))
-        self.diagnostic_title = tk.StringVar(value="准备自查")
+        self.diagnostic_title = tk.StringVar(value="尚未检查，请选择检查范围")
         self._diagnostic_expanded = False
+        self._repair_comparison = None
         self.diagnostic_details_btn = PillButton(
-            headline, text="全部项目", command=self._toggle_diagnostic_details, padx=9, pady=5)
+            headline, text="展开明细 ▸", command=self._toggle_diagnostic_details, padx=9, pady=5)
         self._themed_widgets.append(self.diagnostic_details_btn)
         title = self._diagnostic_title_label = tk.Label(
             headline, textvariable=self.diagnostic_title, font=FONT_BOLD, anchor="w",
@@ -1846,6 +1994,7 @@ class App:
         self.diagnostic_text.pack(side="left", fill="both", expand=True)
         self.diagnostic_text.tag_bind("route-link", "<Enter>", lambda _: self.diagnostic_text.configure(cursor="hand2"))
         self.diagnostic_text.tag_bind("route-link", "<Leave>", lambda _: self.diagnostic_text.configure(cursor="xterm"))
+        self.diagnostic_text.tag_bind("network-care", "<Button-1>", lambda _: self._open_network_care())
         for slot in ROUTE_ORDER:
             for prefix in ("home/", "route/"):
                 self.diagnostic_text.tag_bind(
@@ -1892,9 +2041,11 @@ class App:
             text.append("请先勾选要测的模型。修复不会替你更改勾选。")
         else:
             text.append("修复会重新测试已选 API，不切节点。")
-        self._offer_minimax = minimax_rule_missing(self.s)
+        gap = (minimax_gap_finding(self.s, self.live_rules)
+               if self.runtime.get("mode") == "rule" and self.live_rules and not self.connection_stale else None)
+        self._offer_minimax = bool(gap and gap.code == "domestic.minimax_missing" and gap.level == "warning")
         if self._offer_minimax:
-            text.append(f"本地规则未含 {MINIMAX_API}。使用新版国内接口时可单独补齐。")
+            text.append(f"已选模型的国内接口 {MINIMAX_API} 暂无直连规则。")
         elif any(d in MINIMAX_HOSTS for d in targets):
             text.append("MiniMax 测试 API 入口，不测官网。")
         detail = " ".join(text)
@@ -2038,7 +2189,7 @@ class App:
             self.probe_panel.pack_forget()
         self.probe_selector_btn.set_text(
             "收起国产测速 ▾" if expanded
-            else f"国产测速项（已选 {getattr(self, 'domestic_probe_selected_count', 0)}）▸"
+            else f"国产测速 · 已选 {getattr(self, 'domestic_probe_selected_count', 0)} ▸"
         )
         self.update_route_cards()
 
@@ -2050,6 +2201,7 @@ class App:
             group=next((key for key in ROUTE_ORDER if self.s.route_bindings.get(key) == self.s.group), ""),
             direct_open=self.s.probe_panel_expanded and focus in ("", "domestic"),
             quality_open=self.s.quality_panel_expanded and focus in ("", "quality"),
+            apps_open=focus == "apps" and self.app_routes.expanded,
             read_failed=self.config_read_failed,
         )
 
@@ -2083,6 +2235,9 @@ class App:
         if self._repair_draft():
             self.display("还有未保存的输入。请先保存或撤销，修复不会替你提交。", "#deab22")
             return
+        if scope == "apps":
+            self.check_routing()
+            return
         if scope == "update":
             self.check_updates(manual=True)
             return
@@ -2107,17 +2262,27 @@ class App:
             if plan and plan.kind != "minimax":
                 self.repair_diagnostics()
                 return
+            if not plan and diagnostic_next_action(report) == "network":
+                self._open_network_care()
+                return
             if report.action == "bind":
-                self.recover("connect")
+                if report.routing_only:
+                    self.bind_flclash(diagnose="routes")
+                else:
+                    self.recover("connect")
+                return
+            if report.routing_only and not plan and report.action not in ROUTE_ORDER:
+                self.check_routing()
                 return
             if report.action in ROUTE_ORDER:
                 scope = report.action
             elif plan and plan.kind == "minimax":
-                self.display("补齐 MiniMax 可单独点击「补齐 MiniMax」。未修改网络设置。", "gray")
+                self.display("如需修改直连规则，请点「修复直连」查看范围并确认。", "gray")
                 return
         if scope in ("minimax", "routes", "diagnostics"):
-            if scope == "minimax" and not minimax_rule_missing(self.s):
-                self.display("当前无需补齐 MiniMax 规则。可点「修复并复测」检查已选接口。", "gray")
+            if scope == "minimax" and (not minimax_rule_missing(self.s) or not any(
+                    domain in MINIMAX_HOSTS for domain in domestic_probe_targets(self.s))):
+                self.display("已选接口无需新增直连规则。可点「修复并复测」检查连通性。", "gray")
                 return
             self.start_diagnostics(repair_scope=scope)
             return
@@ -2186,9 +2351,14 @@ class App:
         plan = diagnostic_repair_plan(report)
         if ((scope == "minimax" and (not plan or plan.kind != "minimax"))
                 or (plan and plan.kind == "minimax" and scope != "minimax")):
-            self.display("请核对本次检查结果。补齐 MiniMax 需单独确认，不会修改其他设置。", "#deab22")
+            if plan and plan.kind == "minimax":
+                self.display("直连规则需要单独确认。请点「修复直连」查看具体变更。", "#deab22")
+            else:
+                self.display("已复查，未找到可单独修复的直连规则。没有更改设置。", "gray")
         elif plan:
             self.repair_diagnostics()
+        elif scope == "diagnostics" and diagnostic_next_action(report) == "network":
+            self._open_network_care()
         elif report.important_findings:
             self.display("已复查。没有可安全自动修改的规则，请按提示处理。", "#deab22")
         else:
@@ -2219,7 +2389,11 @@ class App:
         if scope in ("minimax", "routes"):
             return {"routing_only": True}
         remaining = getattr(self, "domestic_retry_until", 0) - time.monotonic()
-        return {"domestic_retry_after": math.ceil(remaining)} if remaining > 0 else {}
+        options = {"domestic_retry_after": math.ceil(remaining)} if remaining > 0 else {}
+        startup = getattr(self, "_startup_regions", None)
+        if startup and (status := startup.status()):
+            options["startup_status"] = status
+        return options
 
     def repair_diagnostics(self):
         if self.diagnostic_repairing or self.diagnostic_busy or self.override_cancel is not None:
@@ -2247,25 +2421,27 @@ class App:
             self.diagnostic_repairing = False
             self.display("确认期间状态已变化，本次未修改。请重新自查。", "#deab22")
             return
+        self._repair_comparison = RepairComparison.start(plan, report)
         if plan.kind in ("override", "minimax"):
             self.diagnostic_waiting = True
             self._set_diagnostic_selection_enabled(False)
             self.configure_override(confirmed=True, repair_evidence=expected)
             if self.override_cancel is None:
+                self._repair_comparison = None
                 self.diagnostic_waiting = False
                 self.diagnostic_repairing = False
                 self._set_diagnostic_selection_enabled(True)
             return
         self.diagnostic_busy = True
         self._diagnostic_revision = getattr(self, "evidence_revision", 0)
-        self.quick_button.configure(text="修复并复查…", state="disabled")
+        self._set_quick(text="修复并复查…", state="disabled")
         self._set_diagnostic_selection_enabled(False)
         self.show_diagnostics(None)
         initial_pools = dict(getattr(self, "initial_pools", {}))
         settings = self.s
         generation, revision = self.generation, self.runtime_revision
 
-        options = self._diagnostic_options()
+        options = self._diagnostic_options("routes" if report.routing_only else "")
 
         def worker():
             stage = "切换规则模式"
@@ -2306,6 +2482,23 @@ class App:
         if self._activate_preferences(settings, reread=True):
             self.display("已从磁盘重新读取监控器设置。" + warning, "#deab22" if warning else "#219b67")
 
+    def _set_quick(self, *, text, state=None):
+        """Keep the global shortcut and the self-check page in the same state."""
+        if state is None:
+            self.quick_button.set_text(text)
+        else:
+            self.quick_button.configure(text=text, state=state)
+        if not hasattr(self, "full_check_btn"):
+            return
+        disabled = self.quick_button._disabled
+        checking = text == "检查分流…"
+        self.full_check_btn.configure(
+            text="完整自查" if checking or text == "一键自查" else "连接并自查" if text == "一键连接" else text,
+            state="disabled" if disabled else "normal")
+        self.routes_check_btn.configure(
+            text=text if checking else "只查分流",
+            state="disabled" if disabled or text in ("一键连接", "重新读取配置") else "normal")
+
     def quick_action(self):
         if self.config_read_failed:
             self.retry_config_read()
@@ -2315,7 +2508,17 @@ class App:
         else:
             self.start_diagnostics()
 
-    def start_diagnostics(self, after_repair=False, *, repair_scope=""):
+    def check_routing(self):
+        """Inspect the active controller without service probes or queued repairs."""
+        if self.config_read_failed or not self.s.api or self._repair_draft():
+            self.display("请先确认连接并保存输入，再检查当前分流。", "#deab22")
+            return
+        if self.diagnostic_busy or self.diagnostic_waiting or self.override_cancel is not None or self.runtime_busy:
+            self.display("正在处理其他任务，请完成后再查分流。", "gray")
+            return
+        self.start_diagnostics(routing_only=True)
+
+    def start_diagnostics(self, after_repair=False, *, repair_scope="", routing_only=False):
         if getattr(self, "config_read_failed", False):
             self.quick_action()
             return
@@ -2328,7 +2531,7 @@ class App:
         # Open only on the user's initial request. A queued completion must
         # not bring a window back after the user has minimized it.
         if not self.diagnostic_waiting and not after_repair:
-            if not repair_scope:
+            if not repair_scope and not routing_only:
                 self.root.deiconify()
                 self.root.lift()
             self.select_page(3)
@@ -2336,7 +2539,7 @@ class App:
             return
         if self.override_cancel is not None or self.runtime_busy:
             self.diagnostic_waiting = False
-            self.quick_button.configure(text="一键自查", state="normal")
+            self._set_quick(text="一键自查", state="normal")
             self.show_diagnostics(error_report("FlClash 正在应用设置，完成后请重新自查。"))
             return
         if self.busy and self.last_launch_kind == "quality" and not self.pending:
@@ -2344,13 +2547,24 @@ class App:
             self.invalidate()
             self.busy = False
             self.active_worker_generation = None
+        if self.diagnostic_waiting:
+            routing_only = getattr(self, "_waiting_routes_only", False)
+        comparison = getattr(self, "_repair_comparison", None)
+        if after_repair and comparison:
+            routing_only = comparison.routing_only
         self.diagnostic_waiting = self.busy
+        self._waiting_routes_only = self.busy and (routing_only or repair_scope in ("minimax", "routes"))
+        if not after_repair:
+            self._repair_comparison = None
         self._repair_request = (repair_scope, self._repair_state(scanning=True)) if repair_scope and not self.busy else None
         self._diagnostic_revision = self.evidence_revision
-        self.quick_button.configure(text="自查中…", state="disabled")
+        narrow = routing_only or repair_scope in ("routes", "minimax")
+        self._set_quick(text="检查分流…" if narrow else "自查中…", state="disabled")
         self.show_diagnostics(None)
+        if narrow:
+            self.diagnostic_title.set("正在核对连接、TUN 和规则，跳过测速…")
         if self.diagnostic_waiting:
-            self.diagnostic_title.set("等待当前操作完成，随后自动自查…")
+            self.diagnostic_title.set("等待当前操作完成，随后只查分流…" if self._waiting_routes_only else "等待当前操作完成，随后自动自查…")
             return
         self.diagnostic_busy = True
         self._set_diagnostic_selection_enabled(False)
@@ -2358,13 +2572,14 @@ class App:
         settings = self.s
         generation, revision = self.generation, self.runtime_revision
 
-        options = self._diagnostic_options(repair_scope)
+        options = self._diagnostic_options("routes" if routing_only else repair_scope)
 
         def worker():
             try:
                 report = run_diagnostics(settings, initial_pools=initial_pools, **options)
             except Exception:
-                report = error_report("无法完成自查。请检查控制器是否仍然在线，再试一次。")
+                report = replace(error_report("无法完成自查。请检查控制器是否仍然在线，再试一次。"),
+                                 routing_only=bool(options.get("routing_only")))
             self.events.put(("diagnostics_done", generation, revision, report, settings))
 
         threading.Thread(target=worker, daemon=True).start()
@@ -2406,21 +2621,30 @@ class App:
         self.diagnostic_report = report
         if report is not previous or not report:
             self._diagnostic_expanded = False
-        self.diagnostic_title.set(report.headline if report else "正在读取并检测…")
+        self.diagnostic_title.set(f"{report.time:%m-%d %H:%M:%S} · {report.headline}" if report else "正在读取并检测…")
         share = "normal" if self._shareable_diagnostics() else "disabled"
         self.diagnostic_copy_btn.configure(state=share)
         self.diagnostic_export_btn.configure(state=share)
         self.diagnostic_next_btn.pack_forget()
         self.diagnostic_repair_btn.pack_forget()
         action_labels = {"bind": "重新连接", "settings": "打开设置", "recheck": "重新自查",
+                         "apps": "查看应用分流", "network": "检查接管",
                          "google": "查看 Google", "codex": "查看 Codex", "claude": "查看 Claude",
                          "muse": "查看 Muse", "other": "其他流量", "domestic": "国产直连"}
-        if report and report.action in action_labels:
-            self.diagnostic_next_btn.set_text(action_labels[report.action])
-            self.diagnostic_next_btn.pack(side="left", padx=(0, 6))
         plan = diagnostic_repair_plan(report)
+        self._capture_offer = None
+        action = diagnostic_next_action(report)
+        if (action in action_labels and not (plan and plan.kind == "minimax" and action == "domestic")):
+            label = action_labels[action]
+            self._capture_offer = self._network_offer() if action == "network" and not plan else None
+            if self._capture_offer:
+                label = "开启 TUN 接管"
+            elif action == "network" and all(item.code == "leak.tun_strict_route" for item in report.important_findings):
+                label = "复查保护"
+            self.diagnostic_next_btn.set_text(label)
+            self.diagnostic_next_btn.pack(side="left", padx=(0, 6))
         if plan and not self.diagnostic_busy and not self.diagnostic_repairing:
-            self.diagnostic_repair_btn.set_text({"override": "修复分流", "minimax": "补齐 MiniMax",
+            self.diagnostic_repair_btn.set_text({"override": "修复分流", "minimax": "修复直连",
                                                  "rule_mode": "切回规则模式"}[plan.kind])
             self.diagnostic_repair_btn.pack(side="left", padx=(0, 6))
         self._render_diagnostic_text()
@@ -2442,8 +2666,12 @@ class App:
             self._diagnostic_title_label.configure(wraplength=max(120, available-round(118*self.scale)))
             self._diagnostic_note.configure(wraplength=max(120, available-8))
         primary, tools = self._diagnostic_primary, self._diagnostic_tools
-        compact = bool(primary.pack_slaves()) and available < (
-            primary.winfo_reqwidth() + tools.winfo_reqwidth() + 6)
+        # The action may have just changed from a short navigation caption
+        # to a longer repair. Frame widths still describe the previous row.
+        buttons = primary.pack_slaves()
+        primary_width = sum(button.content_width() + 6 for button in buttons)
+        tools_width = sum(button.content_width() for button in tools.pack_slaves()) + 12
+        compact = bool(buttons) and available < primary_width + tools_width + 6
         if compact != self._diagnostic_compact:
             self._diagnostic_compact = compact
             primary.pack_configure(side="top" if compact else "left", anchor="w")
@@ -2465,6 +2693,8 @@ class App:
             self.home.surface.activate("pick/" + slot)
         elif slot == "domestic":
             self.open_probe_selector(True)
+        elif slot == "other":
+            self.focus_route(slot, open_apps=False)
         else:
             self.focus_route(slot)
 
@@ -2479,7 +2709,7 @@ class App:
             details.pack_forget()
             if report and (len(report.important_findings) < len(report.findings)
                            or any(item.history for item in report.findings)):
-                details.set_text("只看重点" if expanded else f"全部 {len(report.findings)} 项")
+                details.set_text("收起明细 ▾" if expanded else f"展开 {len(report.findings)} 项 ▸")
                 details.pack(side="right", before=self._diagnostic_title_label)
         view.configure(state="normal", cursor="xterm")
         view.delete("1.0", "end")
@@ -2487,14 +2717,20 @@ class App:
             passed = sum(item.level == "ok" for item in report.findings)
             info = sum(item.level == "info" for item in report.findings)
             view.insert("end", f"{report.time:%m-%d %H:%M:%S}   ·   {passed} 项正常   ·   {info} 项说明\n\n", "info")
+            if report.review:
+                view.insert("end", report.review + "\n\n", "info")
             rows = report.ordered_findings if expanded else report.important_findings
             if not rows:
                 view.insert("end", "当前没有需要处理的异常或提醒。\n", "ok")
                 if report.findings:
-                    view.insert("end", "点「全部」查看各线路测速和检查范围。")
+                    view.insert("end", "点「全部」查看规则和接管详情。" if report.routing_only else
+                                "点「全部」查看各线路测速和检查范围。")
             for item in rows:
                 view.insert("end", f"{LEVELS[item.level]}  {item.title}", item.level)
-                if item.level in ("error", "warning") and item.action in ROUTE_ORDER and self._shareable_diagnostics():
+                if item.code in NETWORK_CODES and self._shareable_diagnostics():
+                    label = "查看保护" if item.code == "leak.tun_strict_route" else "检查接管"
+                    view.insert("end", f"    {label} ›", ("route-link", "network-care"))
+                elif item.level in ("error", "warning") and item.action in ROUTE_ORDER and self._shareable_diagnostics():
                     probe = item.code == "probe.unverified"
                     tag = ("home/" if probe else "route/") + item.action
                     label = "首页复测" if probe else ("选择测速项" if item.action == "domestic" else "查看线路")
@@ -2632,14 +2868,57 @@ class App:
         color = "#219b67" if status in ("ok", "baseline") else "#deab22"
         self.display(f"出口检查 · {detail}", color)
 
+    def _network_offer(self):
+        """Only offer TUN after two matching, local, explicit snapshots."""
+        report = self.diagnostic_report
+        if (not self._shareable_diagnostics() or not report.evidence
+                or not any(item.code == "runtime.capture_disabled" and item.level == "warning"
+                           for item in report.findings)
+                or not local_controller_port(self.s.api) or self.connection_stale
+                or self._home_failed_runtime or self._home_proxy is not False
+                or self.runtime.get("mode") != "rule" or self._strict_route != report.protection):
+            return None
+        return capture_change(report.protection)
+
+    def _open_network_care(self, *, offer=False):
+        if not self._shareable_diagnostics():
+            return
+        report = self.diagnostic_report
+        change = self._network_offer() if offer else None
+        self.select_page(2, settings_section="connect")
+
+        def reveal():
+            if self.closing or self.active_page != 2 or self._settings_key != "connect":
+                return
+            area = self.settings_scroll
+            height = area.inner.winfo_height()
+            if height > 1:
+                y = self.runtime_tun_sw.master.winfo_rooty() - area.inner.winfo_rooty()
+                area.canvas.yview_moveto(max(0, y - 16) / height)
+
+        if getattr(self, "_reveal_protection_job", None) is not None:
+            self.root.after_cancel(self._reveal_protection_job)
+        self._reveal_protection_job = self.root.after_idle(reveal)
+        if change and self.diagnostic_report is report and change == self._network_offer():
+            self._request_runtime_change("protection", change)
+        else:
+            self.display("正在核对 TUN 和严格路由，仅查看不会改变网络。", "gray")
+
     def diagnostic_next(self):
         if not self._shareable_diagnostics():
             return
-        action = self.diagnostic_report.action
-        if action == "recheck":
-            self.start_diagnostics()
+        action = diagnostic_next_action(self.diagnostic_report)
+        if action == "network":
+            self._open_network_care(offer=bool(self._capture_offer and self._capture_offer == self._network_offer()))
+        elif action == "apps":
+            self.app_routes.open(show=True)
+        elif action == "recheck":
+            if self.diagnostic_report.routing_only:
+                self.check_routing()
+            else:
+                self.start_diagnostics()
         elif action == "bind":
-            self.bind_flclash(diagnose=True)
+            self.bind_flclash(diagnose="routes" if self.diagnostic_report.routing_only else True)
         elif action == "settings":
             item = next(x for x in self.diagnostic_report.important_findings if x.action == action)
             section = ("backup" if item.code.startswith("storage.") else
@@ -2766,8 +3045,11 @@ class App:
             self._subscription_identity = result.current.identity
             if previous is not None and previous != self._subscription_identity:
                 self.initial_pools.clear()
+                self._startup_regions = None
                 self.watch.reset()
                 self._invalidate_evidence("代理订阅已更换，请重新自查。")
+                if hasattr(self, "app_routes"):
+                    self.app_routes.reload(reset=True)
                 # Let the regular read-only node and rule refreshes catch up.
                 self.runtime_next_due = self.next_node_sync = 0
         self._refresh_home()
@@ -2819,6 +3101,8 @@ class App:
             self._poll_subscriptions(time.monotonic())
         elif key == "manage" and slot == "domestic":
             self.open_probe_selector(True)
+        elif key == "manage" and slot == "other":
+            self.app_routes.open(show=True)
         elif key == "manage":
             self.focus_route(slot)
         elif key == "observe":
@@ -2912,9 +3196,14 @@ class App:
     def select_page(self, idx, *, settings_section=None):
         if idx != 2:
             self._conceal_secret()
+        if idx != 0 and hasattr(self, "app_routes"):
+            self.app_routes.watch.clear()
+            if self._reveal_current:
+                self._reveal_current = None
+                self.render()
         self.active_page = idx
         self._sync_recovery_button()
-        if idx in (4, 5):
+        if idx in (3, 4, 5):
             self.hero_card.pack_forget()
         elif not self.hero_card.winfo_manager():
             self.hero_card.pack(fill="x", pady=(0, 12), before=self.status_bar)
@@ -2948,6 +3237,7 @@ class App:
         self.select_page(0)
         self.search_entry.focus_set()
         self.search_entry.select_range(0, "end")
+        return "break"
 
     def toggle_theme(self):
         order = ("system", "dark", "light")
@@ -3078,7 +3368,7 @@ class App:
         enabled = not self.s.reduce_motion and system_animations_enabled()
         if enabled != self.animations_enabled:
             self._apply_animation_preferences(enabled)
-        self.root.after(4000, self.sync_system_theme)
+        self._theme_job = self.root.after(4000, self.sync_system_theme)
 
     def _apply_status_colors(self, color):
         self.last_status_color = color
@@ -3112,17 +3402,29 @@ class App:
             hint = f"自动切换时，{hint}"
         if getattr(self, "data", None) and not self.connection_stale:
             pool = selection or candidate_pool(self.data, self.s.group, policy)
+            slot = self.route_for_group(self.s.group)
             if pool.state == "outside":
-                if state != "自动切换":
-                    hint = "不在候选内，双击候选节点可手动切换"
-                elif self.runtime.get("mode") != "rule" or self.route_for_group(self.s.group) in self.route_conflicts:
+                if policy["pinned_node"]:
+                    hint = "节点已锁定，启动时也不会换点"
+                elif self.s.paused:
+                    hint = "总开关已暂停，启动时也不会换点"
+                elif (route_cooldown_remaining(self.s, slot)
+                      or self.group_retry_until.get(self.s.group, 0) > time.monotonic()):
+                    hint = "正在冷却，启动时也不会换点"
+                elif (self.runtime.get("mode") != "rule"
+                      or getattr(self.route_evidence.get(slot), "level", None) != "ok"):
                     hint = "不在候选内，请先核对规则模式和分流绑定"
+                elif state != "自动切换":
+                    hint = "启动按所选地区选点，当前可双击候选节点切换"
                 else:
                     hint = "不在候选内，巡检后只改选合格的候选节点"
             elif pool.state == "empty" and pool.members:
                 hint = "请先点选候选地区，未选择时不会自动切换"
             elif pool.state == "unavailable":
                 hint = "所选地区暂无节点，请刷新订阅或更改地区"
+            elif (pool.state == "inside" and state in ("仅测速", "仅手动测速")
+                  and startup_region(self.s, self.s.group) and route_policy_support(self.data, slot, self.s.group)[1]):
+                hint = "启动按所选地区选点，平时不自动换点"
         self.mode_desc_var.set(f"{state} · {hint}")
 
     def _apply_view_mode_visibility(self):
@@ -3280,6 +3582,7 @@ class App:
         self._reset_github_account()
         self._show_connection_reset(cleared)
         self.config_read_failed = False
+        self.protection.render()
         self._set_update_notice()
         self.update_pause_label()
         self._refresh_mode_desc()
@@ -3288,7 +3591,7 @@ class App:
         self._apply_animation_preferences()
         self.apply_theme(resolved_theme(self.s))
         self._refresh_tray_menu()
-        self.quick_button.configure(text="一键自查", state="normal")
+        self._set_quick(text="一键自查", state="normal")
         self._sync_backup_action()
         self.refresh_runtime()
         self.launch("refresh")
@@ -3297,6 +3600,7 @@ class App:
         self._show_connection_reset(self._clear_connection_state())
 
     def _clear_connection_state(self):
+        self._startup_regions = None
         self._waiting_first_bind = False
         if hasattr(self, "watch"):
             self.watch.reset()
@@ -3335,12 +3639,16 @@ class App:
         return self._discard_evidence()
 
     def _show_connection_reset(self, cleared):
+        if hasattr(self, "app_routes"):
+            self.app_routes.watch.clear()
+            self.app_routes.forget_connections()
         self.group["values"] = ()
         self._show_evidence_reset("控制器或配置已切换，请重新自查。", cleared)
         self.runtime_mode_seg.set("")
         self.tun.set(False)
         self.runtime_tun_sw.set_enabled(False)
         self.runtime_status_var.set("等待读取运行状态")
+        self.protection.clear()
         self._show_strict_route(strict_route_state({}))
         self.sync_focused_node()
         self.update_domain_status()
@@ -3353,6 +3661,9 @@ class App:
                    if hasattr(self, key + "_var"))
 
     def exit_app(self):
+        if hasattr(self, "app_routes") and self.app_routes.writing:
+            self.display("正在核对应用分流，请完成后再退出。", "gray")
+            return
         if self.override_cancel is not None:
             self.override_cancel.set()
             self.display("正在结束六路分流设置，请稍候再退出。", "gray")
@@ -3371,6 +3682,8 @@ class App:
             self.display("已保留分流域名输入，确认后可点击「保存分流域名」。", "#deab22")
             return False
         self.closing = True
+        if hasattr(self, "app_routes"):
+            self.app_routes.watch.clear()
         self.invalidate()
         if self.quality_save_job is not None:
             self.root.after_cancel(self.quality_save_job)
@@ -3593,7 +3906,7 @@ class App:
             self.display("正在连接 FlClash，请稍候。", "gray")
             return
         self.display("正在自动连接 FlClash…", "gray")
-        self.quick_button.configure(text="连接中…", state="disabled")
+        self._set_quick(text="连接中…", state="disabled")
         self.launch("auto_bind", diagnose)
 
     def _policy_defaults(self, settings, selectors):
@@ -3808,9 +4121,11 @@ class App:
             self.render()
             enabled = policy[key]
             if key == "monitor_enabled":
-                feedback = "已按本组巡检间隔开启定时测速。" if enabled else "本组已关闭定时测速和自动切换。"
+                feedback = "已按本组巡检间隔开启定时测速。" if enabled else "本组已关闭定时测速和日常换点。"
             else:
-                feedback = "已允许按选点策略自动切节点。" if enabled else "已关闭本组自动切换，继续定时测速。"
+                feedback = "已允许按选点策略自动切节点。" if enabled else "已关闭日常换点，继续定时测速。"
+            if not enabled and startup_region(self.s, group) and route_policy_support(self.data, slot, group)[1]:
+                feedback += "下次启动仍会核对所选地区。"
             if key == "auto_switch_enabled" and enabled:
                 if self.s.paused:
                     feedback = "已保存本组设置。首页「自动切换总开关」已关闭，定时测速继续。"
@@ -4380,13 +4695,7 @@ class App:
 
     def _show_strict_route(self, status):
         self._strict_route = status
-        self.strict_tun.set(status.value is True)
-        self.strict_tun_sw.set_enabled(status.adjustable)
-        if status.adjustable:
-            hint = "减少 DNS 查询经其他网卡发出的可能。只改本次运行，重载配置后可能恢复。"
-        else:
-            hint = status.detail
-        self.strict_tun_hint.set(f"{status.label} · {hint}")
+        self.protection.render()
 
     def _unconfirmed_runtime(self, reason, status):
         # A timed-out write might have succeeded. The old state is no
@@ -4497,7 +4806,7 @@ class App:
             self._request_runtime_change("strict", target)
 
     def _request_runtime_change(self, kind, target):
-        if not self.runtime or self.config_read_failed:
+        if not self.runtime or self.config_read_failed or self._home_failed_runtime or self.connection_stale:
             self.display("请先刷新 FlClash 运行状态，再更改网络设置。", "#deab22")
             return
         if (self.runtime_busy or self.override_cancel is not None or self.egress_busy
@@ -4506,33 +4815,60 @@ class App:
             self.display("网络操作尚未完成，请稍后重试。", "#deab22")
             return
         strict_before = self._strict_route
-        if kind == "strict":
-            if (not strict_before.adjustable or strict_before.value is target
-                    or self._home_failed_runtime or self.connection_stale):
+        change = None
+        if kind in ("strict", "protection"):
+            if (self.protection.checking or self._repair_draft() or self.closing or self.updating or self._recovery_confirming):
+                self.display("请先确认已保存的输入和连接状态，等待当前任务完成后再试。", "#deab22")
+                return
+            if kind == "strict" and strict_before.adjustable and type(target) is bool and strict_before.value is not target:
+                change = strict_change(strict_before)
+            elif kind == "protection" and isinstance(target, StrictChange) and target.before == strict_before:
+                if (target.restoring and self.protection.undo is target) or (
+                        strict_before.can_prepare and not target.restoring):
+                    change = target
+            if not change:
                 self.display("请刷新状态后再修改严格路由。", "#deab22")
                 return
-            label = ("开启" if target else "关闭") + " TUN 严格路由"
-            effect = ("限制 Windows 通过其他网卡发送普通 DNS 查询，可能影响虚拟机网络。"
-                      if target else "移除这层限制后，普通 DNS 查询可能通过其他网卡发出。")
-            caution = (effect + "\n\nFlClash 将重新建立虚拟网卡，整机网络可能短暂中断。"
-                       "只改当前运行，重新加载配置后可能恢复。\n\n")
+            label, caution = change.title, change.confirmation()
         elif kind == "tun":
             label = "开启 TUN" if target else "关闭 TUN"
             caution = "此操作会改变整机网络接管范围，网络可能短暂中断。"
+            if target:
+                caution += "将沿用已有的自动路由和严格路由设置。"
+                if (self.runtime.get("tun") or {}).get("strict-route") is True:
+                    caution += "当前已保存严格路由开启值，可能限制普通 DNS 查询并影响虚拟机联网。"
+            caution += "\n\n"
         else:
             label = f"切换到{CORE_MODE_LABELS[target]}模式"
             caution = {"direct": "独立分流会暂停，应用请求可能直接使用本机网络。",
                        "global": "独立分流会暂停，所有流量受全局出口影响。"}.get(target, "")
         connection = (self.s.api, self.s.secret, self.runtime_revision, self.runtime.get("mode"), self._current_tun())
+        capture_report = self.diagnostic_report if change and change.capture_only and not change.restoring else None
+        if change and change.capture_only and not change.restoring and change != self._network_offer():
+            self.display("接管状态已变化，请重新自查。", "#deab22")
+            return
+        revision_before = self._repair_state() if change else None
         self.runtime_busy = True
-        if caution and not messagebox.askyesno(label, f"{caution}确认{label}？", parent=self.root, default="no"):
+        if change:
+            self.protection.render()
+        prompt = caution if change else f"{caution}确认{label}？"
+        if caution and not messagebox.askyesno(label, prompt, parent=self.root, default="no"):
             self.runtime_busy = False
+            if change:
+                self.protection.render()
+            self.display("已取消，未更改网络。", "gray")
             return
         if (connection != (self.s.api, self.s.secret, self.runtime_revision,
                            self.runtime.get("mode"), self._current_tun()) or self.closing
-                or (kind == "strict" and (self._strict_route != strict_before or self._home_failed_runtime
-                                          or self.connection_stale))):
+                or self._home_failed_runtime or self.connection_stale or self.config_read_failed
+                or (change and (self._strict_route != strict_before or self._repair_draft()
+                                or self._repair_state() != revision_before
+                                or (capture_report and (self.diagnostic_report is not capture_report
+                                                        or self._network_offer() != change))
+                                or (change.restoring and self.protection.undo is not change)))):
             self.runtime_busy = False
+            if change:
+                self.protection.render()
             self.display("确认期间连接或运行状态发生变化，请刷新后重试。", "#deab22")
             return
         self.invalidate()
@@ -4547,21 +4883,36 @@ class App:
                     if token.is_set():
                         raise ValueError("设置已变化，此次请求已取消。")
                     api = Controller(s)
-                    if kind == "strict":
-                        data, strict = api.set_strict_route(target, strict_before, cancelled=token.is_set)
-                        message = ("按当前核心的返回规则推断，严格路由已关闭。只对当前运行生效。"
-                                   if strict.inferred else f"已{label}，只对当前运行生效。")
+                    if change:
+                        if capture_report:
+                            require_current_evidence(api, s, capture_report.evidence)
+                            if read_windows_proxy_state().get("enabled") is not False:
+                                raise ValueError("确认期间运行配置发生变化，已停止修改。")
+                        if kind == "strict":
+                            data, strict = api.set_strict_route(target, strict_before, cancelled=token.is_set)
+                        else:
+                            data, strict = api.apply_protection(change, cancelled=token.is_set)
+                        if not change.confirmed(strict):
+                            raise ValueError("未能确认保护设置。请重新检测。")
+                        message = "运行设置已核对 · " + "，".join(change.changes)
                     else:
+                        if kind == "tun" and strict_before.guard:
+                            current = read_strict_route(api, api.configs())
+                            if current != strict_before or token.is_set():
+                                raise ValueError("确认期间网卡设置发生变化，未修改。请重新核对。")
                         data = api.set_tun(target) if kind == "tun" else api.set_mode(target)
                         strict = read_strict_route(api, data)
                         message = f"已{label}并确认"
-                self.events.put(("runtime_changed", generation, revision, data, message, "", strict))
+                self.events.put(("runtime_changed", generation, revision, data, message, "", strict, change))
             except Exception as exc:
-                self.events.put(("runtime_changed", generation, revision, None, "", redact_text(exc, s.secret)))
+                detail = protection_error(exc) if change else redact_text(exc, s.secret)
+                self.events.put(("runtime_changed", generation, revision, None, "", detail, None, change))
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def configure_override(self, restore=False, confirmed=False, *, repair_evidence=None):
+    def configure_override(self, restore=False, confirmed=False, *, repair_evidence=None, apps=None):
+        if apps is not None and (restore or confirmed or repair_evidence is not None or self.override_cancel is not None):
+            return
         if self.override_cancel is not None:
             self.override_cancel.set()
             return
@@ -4603,8 +4954,16 @@ class App:
             return
         original = self.s
         action = "恢复原规则" if restore else "应用六路分流"
-        note = ("仅还原本程序保存后未被更改的启动选点，后续手动选择会保留。" if restore else
-                "会把四个专用组当前已确认的候选节点记入本订阅，供 FlClash 重启时恢复。不会替你另选节点。")
+        note = ("仅还原本程序保存后未被更改的启动选点，后续手动选择会保留。"
+                "本订阅的应用分流也将停用，保留已保存的应用列表。" if restore else
+                "只把四个专用组已确认的池内选点记入本订阅。重启后会核对已选地区，"
+                "符合条件的组即使关闭日常换点也会尝试回到所选地区。")
+        if apps is not None:
+            action = "启用当前订阅的应用分流"
+            mode = ("并为 FlClash 开启按需进程识别（所有订阅共用）"
+                    if apps.before.process_mode == "off" else "，保留现有进程识别设置")
+            note = (f"将应用六路分流{mode}。本订阅将启用 {len(apps.after.rules)} 条应用规则。"
+                    "今后在这里换通道不需要重启。\n\n" + note)
         if not confirmed and not messagebox.askyesno(
             action, f"{note}\n\n此操作会保存设置并重启 FlClash，网络可能暂时中断。确认继续？",
             parent=self.root, default="no"
@@ -4632,6 +4991,7 @@ class App:
         self.pending_applied_domestic_domains = () if restore else settings.domestic_domains
         self.pending_domestic_rules_verified = not restore
         cancel = self.override_cancel = threading.Event()
+        self._startup_regions = None  # an override invalidates the previous controller session
         self.invalidate()
         self.pending = None
         self.setup_button.configure(text="取消等待")
@@ -4648,6 +5008,8 @@ class App:
             try:
                 root = find_root()
                 profile = check_current_profile(root, restore=restore, managed_only=bool(expected))
+                if apps is not None:
+                    apps.preflight(root)
                 if expected:
                     try:
                         require_current_evidence(Controller(settings), settings, expected)
@@ -4679,6 +5041,7 @@ class App:
                     history_verified = change_override(
                         root, script, restore=restore, expected_profile=profile,
                         managed_only=bool(expected), selections=selections, expected_legacy=migration,
+                        **({"apps": apps} if apps is not None else {}),
                     )
                     written = True
                 if restore:
@@ -4703,18 +5066,25 @@ class App:
                 progress("正在确认 FlClash 规则模式…")
                 controller = Controller(replace(settings, api=verified[0], secret=verified[1]))
                 verify_applied_routes(controller, settings)
+                if apps is not None:
+                    current_apps = read_state(root)
+                    if current_apps.saved != apps.after:
+                        raise AppRuleError("此订阅的应用规则未通过核对，请刷新应用分流。")
+                    inspect_live(root, controller, current_apps)
                 if cancel.is_set():
                     raise InterruptedError
                 latest = controller.proxies()
                 require_other_group(settings, latest)
                 summary = selection_feedback(settings, selections, latest)
                 note = "\n".join(part for part in (selection_note, summary) if part)
+                if apps is not None:
+                    note += "\n应用分流已核对，后续通道变更只影响新连接，无需重启。"
                 outcome = ("override_done", (*verified[:2], latest), note, history_verified)
             except InterruptedError:
                 message = ("已停止等待，覆写已写入。请重新核验或还原。" if written
                            else "已取消应用，本次未写入覆写。")
                 outcome = ("override_done", None, message, False)
-            except SetupError as exc:
+            except (SetupError, AppRuleError) as exc:
                 outcome = ("override_error", str(exc))
             except (OSError, ValueError, TypeError, KeyError):
                 outcome = ("override_error", "无法读取或更新 FlClash 数据，请核对当前订阅和数据目录权限。")
@@ -4812,8 +5182,8 @@ class App:
 
     def _policy_summary(self):
         if self.s.paused:
-            return "首页总开关已暂停自动切换，各组设置保留，定时测速继续。"
-        return "与首页的本组设置同步。首页总开关可暂停所有组自动换点。"
+            return "首页总开关已暂停启动选点和日常换点，定时测速继续。"
+        return "启动按已选地区选点。本组自动切换只管平时，总开关可暂停两者。"
 
     def update_pause_label(self):
         if hasattr(self, "_policy_caption"):
@@ -4847,7 +5217,7 @@ class App:
             return
         self.update_route_cards()
         self._show_timing_state()
-        self.display("已暂停各组自动切换，定时测速继续。" if paused else "已恢复自动切换，仅对允许换点的组生效。", "#219b67")
+        self.display("已暂停启动选点和日常自动切换，定时测速继续。" if paused else "已恢复按设置换点，下次启动会核对所选地区。", "#219b67")
 
     def schedule_save(self, *_):
         if getattr(self, "_loading_form", False):
@@ -4953,7 +5323,7 @@ class App:
         action = "请刷新节点核对。"
         if self.config_read_failed:
             action = "已暂停写入，请点「重新读取配置」。"
-            for repair in (lambda: self.quick_button.configure(text="重新读取配置", state="normal"),
+            for repair in (lambda: self._set_quick(text="重新读取配置", state="normal"),
                            self._sync_backup_action, self.render):
                 with suppress(*PREFERENCE_REFRESH_ERRORS):
                     repair()
@@ -4969,6 +5339,9 @@ class App:
     def _apply_saved_settings(self, old, updates, confirmed_pin):
         s = self.s
         endpoint_changed = (old.api, old.secret) != (s.api, s.secret)
+        startup = getattr(self, "_startup_regions", None)
+        if startup:
+            startup.keep_unchanged(s)
         if not endpoint_changed and hasattr(self, "watch"):
             self.watch.settings_changed(old, s)
         affected = (
@@ -5003,6 +5376,8 @@ class App:
             self._last_override_evidence = ""
             self.runtime_revision += 1
             self._reset_connection()
+            if hasattr(self, "app_routes"):
+                self.app_routes.reload(reset=True)
         elif (old.route_bindings != s.route_bindings or old.codex_domains != s.codex_domains
               or old.claude_domains != s.claude_domains or old.muse_domains != s.muse_domains
               or old.domestic_domains != s.domestic_domains):
@@ -5035,7 +5410,7 @@ class App:
                 if group == s.group:
                     self.sync_focused_node()
         if not self.diagnostic_busy and not self.diagnostic_waiting:
-            self.quick_button.set_text("一键自查")
+            self._set_quick(text="一键自查")
         if s.update_repo != old.update_repo:
             self._set_update_notice()
         if s.use_github_cli != old.use_github_cli or s.update_repo != old.update_repo:
@@ -5083,6 +5458,7 @@ class App:
                 self.root.after_cancel(self.form_timer)
                 self.form_timer = None
             self.dirty = False
+        self.app_routes.watch.clear()
         self.root.withdraw()
 
     def select_group(self, _):
@@ -5177,7 +5553,12 @@ class App:
             self.display(message, "#219b67")
         return True
 
-    def focus_route(self, slot):
+    def focus_route(self, slot, *, open_apps=True):
+        if hasattr(self, "app_routes"):
+            if slot == "other" and open_apps:
+                self.app_routes.open(show=True)
+            else:
+                self.app_routes.close()
         if slot == "domestic":
             self.open_probe_selector()
             return
@@ -5195,7 +5576,8 @@ class App:
         if str(self.data[target].get("type", "")).lower() != "selector":
             self.select_page(0)
             self.display(
-                f"「{target}」由 FlClash 自动维护；如需手动选择节点，请把其他流量改绑为可选策略组。",
+                f"「{target}」由 FlClash 自动维护。要手动选点，请在「设置 → 分流」为"
+                f"「{ROUTE_SPECS[slot]['title']}」绑定可选策略组。",
                 "#219b67",
             )
             return
@@ -5360,11 +5742,31 @@ class App:
         # The header and route card show the actual controller exit. Never
         # manufacture an eligible row or a selection outside this pool.
         pool = selection.nodes
-        query = self.search.get().casefold()
+        query = self.search.get().strip().casefold()
         shown = ([n for n in pool if query in (n + " " + region(n)).casefold()]
                  if query else list(pool))
+        contains_matches = bool(shown)
         if self.s.hide_timeout:
             shown = [n for n in shown if not (n in self.values and self.values[n] is None)]
+        if (self._reveal_current and not self.connection_stale and self.current == selection.current
+                and self.current in pool and self.current not in shown
+                and self._reveal_current == (self.s.group, self.current, query, self.s.hide_timeout)):
+            shown.insert(0, self.current)
+        else:
+            self._reveal_current = None
+        self.locate_btn.set_text("恢复筛选" if self._reveal_current else "定位当前")
+        if shown:
+            if self._empty_reason:
+                self.node_empty.place_forget()
+                self._empty_reason = ""
+        else:
+            reason, explanation, label = self._empty_nodes(selection, query, contains_matches)
+            if reason != self._empty_reason or self.empty_note.cget("text") != explanation:
+                self._empty_reason = reason
+                self.empty_note.configure(text=explanation)
+                self.empty_action.set_text(label)
+                self.node_empty.place(x=0, y=0, relwidth=1, relheight=1)
+            self.node_empty.lift()
 
         if self.quality_store.data:
             scores = {n: self.quality_for(self.s.group, n, route=route, policy=policy) for n in shown}
@@ -5396,6 +5798,8 @@ class App:
                 counts = f"当前并非本组节点 · 候选 {len(pool)}"
             elif pool and not shown:
                 counts = f"候选 {len(pool)} · 当前筛选无结果"
+        if self._reveal_current:
+            counts = f"临时显示当前节点 · 显示 {len(shown)}"
         self.stats.set(counts)
         self._refresh_mode_desc(selection)
 
@@ -5544,6 +5948,9 @@ class App:
             # not release the new worker. Writes still share the same lock.
             if self.pending:
                 notice = "已取消排队测速，" if self.pending[0] == "measure" else "已取消排队刷新，"
+            if self._startup_regions:
+                self._startup_regions.interrupt(self.s, time.monotonic())
+                self.next_node_sync = min(self.next_node_sync, self._startup_regions.next_read)
             self.invalidate()
             self.busy = False
             self.active_worker_generation = None
@@ -5562,7 +5969,10 @@ class App:
         finally:
             self.table_menu.grab_release()
 
-    def launch_multi(self, probe_all=True, groups=None, *, allow_switch=True, only_slot=None, recovery=False):
+    def launch_multi(self, probe_all=True, groups=None, *, allow_switch=True, only_slot=None, recovery=False,
+                     startup=False):
+        if startup and (not groups or only_slot or recovery or not allow_switch or not self._startup_regions):
+            return
         if only_slot is not None:
             # A local retest cannot become a queued all-route scan or a failover.
             if only_slot not in ROUTE_ORDER or self.busy:
@@ -5590,8 +6000,17 @@ class App:
         now = time.monotonic()
         blocked = {group for group, deadline in self.group_retry_until.items() if deadline > now}
         domestic_wait = max(0, math.ceil(self.domestic_retry_until - now)) if self.s.domestic_probe_domains else 0
-        domestic_due = (only_slot in (None, "domestic") and not domestic_wait
+        domestic_due = (not startup and only_slot in (None, "domestic") and not domestic_wait
                         and (not allow_switch or now >= self.domestic_next_due))
+        startup_window = self._startup_regions if startup else None
+        startup_check = None
+        if startup:
+            bound_settings = self.s
+            startup_check = startup_window.begin(self.data, requested_groups, lambda: self.s, now,
+                                                 read_profile=lambda: read_startup_profile(bound_settings))
+            if startup_check is None:
+                return
+            self.display(f"正在核对 {len(requested_groups)} 组的启动地区，只测速已选地区。", "gray")
         if only_slot:
             if ((only_slot == "domestic" and (domestic_wait or not domestic_probe_targets(self.s)))
                     or any(g in blocked for g in requested_groups)
@@ -5632,7 +6051,7 @@ class App:
                     self.events.put(("domestic_result", generation, health, only_slot or "", recovery))
 
         def valid():
-            return not token.is_set()
+            return not token.is_set() and (not startup or self._startup_regions is startup_window)
 
         def worker():
             offer = None
@@ -5651,7 +6070,7 @@ class App:
                 if active_group and (not expected or path_identity(data, active_group) != expected):
                     emit("retest_moved", only_slot, data)
                     return
-                available = self.managed_group_names(data, s, include_unmonitored=not allow_switch)
+                available = self.managed_group_names(data, s, include_unmonitored=startup or not allow_switch)
                 focused_slot = next((k for k, g in s.known_bindings.items() if g == s.group), "")
                 if (not allow_switch and route_policy_support(data, "google", s.group)[1]
                         and not route_cooldown_remaining(s, focused_slot)):
@@ -5662,6 +6081,8 @@ class App:
                 skipped = sum(group in blocked for group in selected)
                 selected = tuple(group for group in selected if group not in blocked)
                 options = {"current_only": True} if only_slot and not inspect_pool else {}
+                if startup:
+                    options["startup"] = startup_check
                 results = check_groups(
                     s, selected, data, valid,
                     lambda message: emit("progress", message),
@@ -5686,10 +6107,16 @@ class App:
                 if inspect_pool and not snapshot_error and valid():
                     offer = choose_offer(s, data, only_slot, results.get(active_group))
                 emit("multi_result", data, results, snapshot_error, allow_switch, skipped,
-                     domestic_wait if not only_slot else 0, only_slot or "", inspect_pool)
+                     domestic_wait if not only_slot else 0, only_slot or "", inspect_pool, startup)
                 if valid() and domestic_due:
                     probe_domestic(api)
             except Exception as exc:
+                if startup_check and startup_check.can_retry_read(exc):
+                    startup_check.failed_read()
+                elif startup_check:
+                    # Authentication, configuration and unknown errors do not authorize a retry.
+                    for group in requested_groups:
+                        startup_check.finish(group)
                 error = str(exc)
                 if s.secret:
                     error = error.replace(s.secret, "•••")
@@ -5727,6 +6154,9 @@ class App:
             return
         if self.override_cancel is not None:
             return
+        startup = getattr(self, "_startup_regions", None)
+        if mode == "manual" and startup:
+            startup.cancel(repair_offer.group if repair_offer else self.s.group)
         if self.busy:
             if mode in ("refresh", "sync") and (self.pending or self.last_launch_kind == "auto_bind"):
                 return
@@ -5769,6 +6199,8 @@ class App:
                     return
                 api = Controller(s)
                 data = api.proxies()
+                if startup and mode in ("sync", "refresh") and valid():
+                    emit("startup_profile", startup, read_startup_profile(s))
                 if mode == "sync":
                     emit("node_snapshot", data)
                     return
@@ -5920,9 +6352,20 @@ class App:
             self.probe_coordinator = ProbeCoordinator()
         if changed:
             self._observe_evidence()
+        was_stale = self.connection_stale
         self.connection_stale = False
+        if was_stale and hasattr(self, "protection"):
+            self.protection.render()
         self.monitor_retry_at = 0
-        self.next_node_sync = time.monotonic() + (25 if self.root.state() in ("withdrawn", "iconic") else 5)
+        now = time.monotonic()
+        self.next_node_sync = now + (25 if self.root.state() in ("withdrawn", "iconic") else 5)
+        startup = getattr(self, "_startup_regions", None)
+        if startup and not degraded and startup.active(now):
+            startup.observe(self.s, data, now, self.route_evidence)
+            self.next_node_sync = min(self.next_node_sync, startup.next_read)
+            if any(getattr(self.route_evidence.get(slot), "level", None) != "ok"
+                   for slot, _ in startup.remaining.values()):
+                self.runtime_next_due = min(self.runtime_next_due, startup.next_read)
         self.route_results = reconcile_group_measurements(
             data, self.route_results, results or {}, current_only=preserve_siblings)
         if hasattr(self, "watch"):
@@ -5946,6 +6389,10 @@ class App:
                 return
             self.active_worker_generation = None
             self.busy = False
+            startup = getattr(self, "_startup_regions", None)
+            if startup and startup.batch is not None:
+                startup.interrupt(self.s, time.monotonic(), preempted=False)
+                self.next_node_sync = min(self.next_node_sync, startup.next_read)
             if getattr(self, "_home_measuring", "") and generation != self.generation:
                 self.display(f"{HOME_NAMES[self._home_measuring]} 复测已取消，设置发生变化。", "#deab22")
             self._home_measuring = ""
@@ -5964,7 +6411,7 @@ class App:
                     else:
                         self.launch(mode, node)
                 elif mode == "auto_bind":
-                    self.quick_button.configure(text="一键自查" if CONFIG.exists() else "一键连接", state="normal")
+                    self._set_quick(text="一键自查" if CONFIG.exists() else "一键连接", state="normal")
                     self.display("设置已变化，已取消排队连接，请重新连接。", "#deab22")
                 elif mode == "measure":
                     self.display("设置已变化，已取消排队测速，请重新点击「各组测速」。", "#deab22")
@@ -5980,7 +6427,14 @@ class App:
             return
         if generation != self.generation:
             if kind in ("auto_bound", "auto_bind_failed"):
-                self.quick_button.configure(text="一键自查" if CONFIG.exists() else "一键连接", state="normal")
+                self._set_quick(text="一键自查" if CONFIG.exists() else "一键连接", state="normal")
+            return
+        if kind == "startup_profile":
+            startup, source = args
+            if startup is self._startup_regions:
+                note = startup.record_profile(source, time.monotonic())
+                if note:
+                    self.record("启动选点", note)
             return
         if kind == "audit":
             self.record(*args)
@@ -5988,6 +6442,8 @@ class App:
         if kind == "error":
             self.monitor_retry_at = time.monotonic() + 15
             self.connection_stale = True
+            if hasattr(self, "protection"):
+                self.protection.render()
             self._reset_subscriptions()
             self.runtime_next_due = 0
             if hasattr(self, "watch"):
@@ -6052,6 +6508,7 @@ class App:
             scheduled = args[3] if len(args) > 3 else True
             skipped = args[4] if len(args) > 4 else 0
             focus = args[6] if len(args) > 6 else getattr(self, "_home_measuring", "")
+            startup = bool(len(args) > 8 and args[8])
             self.apply_node_snapshot(data, results, manual=not scheduled, degraded=bool(snapshot_error),
                                      current_only=bool(focus) and not (len(args) > 7 and args[7]))
             now = time.monotonic()
@@ -6069,7 +6526,10 @@ class App:
             failures = [result for result in results.values() if result.error]
             switches = [result.switch for result in results.values() if result.switch]
             state = "已暂停切换" if self.s.paused else "多组监控中"
-            if not scheduled:
+            if startup:
+                pending_start = len(self._startup_regions.remaining) if self._startup_regions else 0
+                state = "逐组核对启动地区" if pending_start else "启动地区已核对"
+            elif not scheduled:
                 state = "手动测速完成"
             self.rail_state_var.set("同步降级" if snapshot_error else ("部分异常" if failures else state))
             self.summary.set(
@@ -6080,6 +6540,18 @@ class App:
             color = "#db4444" if failures else ("#deab22" if snapshot_error else "#219b67")
             summary = (f"巡检完成 · {len(results)} 组 · {len(switches)} 次切换"
                        if scheduled else f"手动测速完成 · {len(results)} 组")
+            if startup:
+                summary = "启动地区已核对，保留当前节点。" if results else "启动时策略组不可用，未换点。"
+                if switches:
+                    areas = "、".join(dict.fromkeys(region(item.new) for item in switches))
+                    summary = f"启动核对 · {len(switches)} 组已回到所选地区（{areas}）"
+                if failures:
+                    summary = (summary + " · " if switches else "启动核对 · ") + failures[0].error
+                if pending_start:
+                    summary += f" · 另有 {pending_start} 组待核对"
+                self.summary.set(summary)
+                if not snapshot_error:
+                    self.next_node_sync = min(self.next_node_sync, now + 2)
             if skipped:
                 summary += f" · 已跳过 {skipped} 个等待重试的组"
             if not scheduled and len(args) > 5 and args[5]:
@@ -6114,16 +6586,16 @@ class App:
                 first = switches[0]
                 self._notify_tray(
                     f"{first.old} → {first.new}",
-                    "FlClash 已完成独立策略组自动切换",
+                    "启动时已回到所选地区" if startup else "FlClash 已完成独立策略组自动切换",
                 )
         elif kind == "auto_bind_failed":
-            self.quick_button.configure(text="一键自查" if CONFIG.exists() else "一键连接", state="normal")
+            self._set_quick(text="一键自查" if CONFIG.exists() else "一键连接", state="normal")
             self.select_page(3)
             self.show_diagnostics(error_report(
                 "未能自动连接。请确认 FlClash 已启动，或在设置中手动测试控制器。", "settings"))
         elif kind == "auto_bound":
             address, secret, source, data, diagnose, *revision = args
-            self.quick_button.configure(text="一键自查" if CONFIG.exists() else "一键连接", state="normal")
+            self._set_quick(text="一键自查" if CONFIG.exists() else "一键连接", state="normal")
             if revision and revision[0] != self.form_revision:
                 self.display("连接期间已修改输入，已保留新内容。请重新连接。", "#deab22")
                 return
@@ -6142,11 +6614,18 @@ class App:
                 self.dirty = False
                 self.bind_source = source
                 self.accept(("bind_result", self.generation, data))
-                if diagnose:
+                if diagnose == "routes":
+                    self.start_diagnostics(routing_only=True)
+                elif diagnose:
                     self.start_diagnostics()
         elif kind == "bind_result":
             data = args[0]
             setup_dual = len(args) > 1 and args[1]
+            targeted = bool(len(args) > 2 and args[2])
+            # Only a verified full override has restarted FlClash. Take the
+            # original choices before first-bind inference can add any areas.
+            startup = (StartupRegions(self.s, time.monotonic(), require_profile=True)
+                       if setup_dual and not targeted else None)
             if setup_dual and self.data:
                 # Even if the address and subscription names are unchanged,
                 # cached measurements and route evidence predate this reload.
@@ -6156,10 +6635,12 @@ class App:
             self.group["values"] = selectors
             self._waiting_first_bind = not selectors and not self.s.group
             source = self.bind_source or "本地 FlClash"
-            targeted = bool(len(args) > 2 and args[2])
             if not targeted and not self.ensure_route_policies(selectors):
                 self.refresh_route_settings()
                 return
+            if setup_dual:
+                self._startup_regions = startup
+                self.next_node_sync = 0  # pair a fresh proxy list with its subscription identity
             self.initial_pools = first_pool_readings(self.s, data, "覆写后" if setup_dual else "连接后")
             self.refresh_route_settings()
             self.route_next_due = {
@@ -6241,11 +6722,16 @@ class App:
         elif kind == "result":
             data, switch, note, confirmed, *context = args
             origin = context[0] if context else self.s.group
-            self.apply_node_snapshot(data)
             selected = data.get(origin, {}).get("now", "")
             pin_failed = False
             requested = context[1] if len(context) > 1 else (switch.new if switch else None)
-            if confirmed and selected and requested == selected and self.last_launch_kind == "manual":
+            manual = confirmed and selected and requested == selected and self.last_launch_kind == "manual"
+            prior = self.route_results.get(origin)
+            if manual and getattr(prior, "pending", None):
+                # A confirmed user choice supersedes a previously unconfirmed automatic switch.
+                self.route_results.pop(origin)
+            self.apply_node_snapshot(data)
+            if manual:
                 policy = group_policy(self.s, origin)
                 if policy["pinned_node"] and policy["pinned_node"] != selected:
                     policy["pinned_node"] = selected
@@ -6348,21 +6834,27 @@ class App:
             self.display(message, "#db4444")
         finally:
             if not self.closing:
-                self.root.after(180, self.tick)
+                self._tick_job = self.root.after(180, self.tick)
 
     def _handle_event(self, event):
-        if event[0] == "diagnostics_done":
+        if event[0] == "app_traffic":
+            self.app_routes.watch.accept(*event[1:])
+        elif event[0] == "app_routes":
+            self.app_routes.accept(*event[1:])
+        elif event[0] == "diagnostics_done":
             _, generation, revision, report, *origin = event
             request = getattr(self, "_repair_request", None)
             self._repair_request = None
             self.diagnostic_busy = False
+            comparison = getattr(self, "_repair_comparison", None) if self.diagnostic_repairing else None
+            self._repair_comparison = None
             retry_repair = self.diagnostic_repairing and (
                 generation != self.generation or revision != self.runtime_revision
             )
             self.diagnostic_repairing = False
             self._set_diagnostic_selection_enabled(True)
             self.runtime_next_due = 0
-            self.quick_button.configure(text="一键自查" if CONFIG.exists() else "一键连接", state="normal")
+            self._set_quick(text="一键自查" if CONFIG.exists() else "一键连接", state="normal")
             if (generation != self.generation or revision != self.runtime_revision or
                     getattr(self, "_diagnostic_revision", self.evidence_revision) != self.evidence_revision):
                 # A form edit invalidates the route assessment, but does not
@@ -6381,6 +6873,8 @@ class App:
                 self.show_diagnostics(report)
                 self.start_diagnostics(after_repair=True)
                 return
+            if comparison and not any(item.code == "route.result_stale" for item in report.findings):
+                report = replace(report, review=comparison.result(report))
             if report.evidence:
                 if self.leak_fingerprint and report.evidence != self.leak_fingerprint:
                     self._invalidate_evidence("自查已读取新的节点或规则。")
@@ -6401,6 +6895,7 @@ class App:
             self.setup_button.configure(text="应用六路分流")
             self.restore_button.configure(state="normal")
             if event[0] == "override_error":
+                self._repair_comparison = None
                 self.pending_applied_domestic_domains = None
                 self.pending_domestic_rules_verified = False
                 self.runtime_next_due = self.next_node_sync = 0
@@ -6484,11 +6979,16 @@ class App:
                     f"其他流量：{bindings.get('other')}" + (f"\n\n{event[2]}" if event[2] else ""),
                     parent=self.root,
                 )
+            if hasattr(self, "app_routes"):
+                self.app_routes.reload()
         elif event[0] == "subscriptions":
             self._accept_subscriptions(*event[1:])
         elif event[0] == "runtime_loaded":
             _, generation, revision, manual, data, proxy, rules, err, *quota = event
             self.runtime_loading = False
+            if hasattr(self, "protection") and self.protection.checking:
+                self.protection.checking = False
+                self.protection.render()
             if generation != self.generation or revision != self.runtime_revision:
                 self.runtime_next_due = 0
                 return
@@ -6504,6 +7004,8 @@ class App:
                 self._home_subscription = quota[0]
             elif manual:
                 self._subscription_due = 0.
+            if hasattr(self, "app_routes"):
+                self.app_routes.check_runtime(data, rules)
             if err:
                 self._unconfirmed_runtime("运行状态读取失败，请重新自查。", f"运行状态读取失败：{err}")
                 if manual:
@@ -6513,8 +7015,14 @@ class App:
                 self.live_rules = rules
                 self.live_other_target = match_target(rules) if rules is not None else ""
                 self.apply_runtime(data, proxy, strict=quota[2] if len(quota) > 2 else None)
+                if self.protection.unconfirmed or manual:
+                    self.protection.rechecked(self._strict_route, manual=manual)
                 self._observe_evidence()
                 self.update_live_route_conflicts()
+                startup = getattr(self, "_startup_regions", None)
+                if startup:
+                    startup.rules_ready(time.monotonic(), self.route_evidence)
+                    self.next_node_sync = min(self.next_node_sync, startup.next_read)
                 if (previous_state != (self.runtime.get("mode"), self.active_other_target(), self.route_conflicts)
                         and self.busy and self.last_launch_kind == "multi"
                         and not (self.pending and self.pending[0] == "manual")):
@@ -6528,18 +7036,27 @@ class App:
         elif event[0] == "runtime_changed":
             _, generation, revision, data, message, err, *extra = event
             self.runtime_busy = False
+            change = extra[1] if len(extra) > 1 else None
             if generation != self.generation or revision != self.runtime_revision:
                 self.runtime_next_due = 0
+                if change:
+                    self.protection.clear()
+                    self._unconfirmed_runtime("连接或设置已变化，请重新核对。", "操作结果待确认 · 正在重新读取")
+                    self.refresh_runtime(manual=False)
                 return
             if err:
                 self.runtime_next_due = 0
                 self._unconfirmed_runtime("运行配置回读失败，请重新核对。", "运行设置待核验 · 正在重新读取，请以刷新结果为准")
+                if change:
+                    self.protection.failed(err, change)
                 self.display(f"运行设置未确认，正在重新读取。{err}", "#db4444")
                 self.refresh_runtime(manual=False)
             else:
                 self.live_rules = None
                 self.live_other_target = ""
                 self.apply_runtime(data, read_windows_proxy_state(), strict=extra[0] if extra else None)
+                if change:
+                    self.protection.complete(change, self._strict_route)
                 self._observe_evidence()
                 self.update_live_route_conflicts()
                 self.update_route_cards()
@@ -6663,6 +7180,19 @@ class App:
         connected = (not self.config_read_failed and not self.egress_busy
                      and not self.diagnostic_repairing and not getattr(self, "_recovery_confirming", False)
                      and CONFIG.exists())
+        startup = getattr(self, "_startup_regions", None)
+        if startup and not startup.active(now) and not self.busy:
+            self._startup_regions = startup = None
+        if (startup and startup.pending and connected and not self.closing and not self.pending
+                and not self.busy and not self.runtime_busy and not self.runtime_loading
+                and not self.diagnostic_busy and not self.diagnostic_waiting and not self.updating
+                and not self.connection_stale and not self._home_failed_runtime and not self.dirty
+                and now >= self.monitor_retry_at and self.override_cancel is None
+                and self.runtime.get("mode") == "rule" and self.live_rules is not None):
+            groups = startup.take(self.s, now, self.route_evidence, self.group_retry_until)
+            self.next_node_sync = min(self.next_node_sync, startup.next_read)
+            if groups:
+                self.launch_multi(probe_all=False, groups=groups, startup=True)
         if (connected and self.override_cancel is None and not self.busy
                 and not self.runtime_busy and not self.diagnostic_busy
                 and now >= max(self.quality_next_due, self.monitor_retry_at, self._quality_blocked_until)):
@@ -6676,7 +7206,15 @@ class App:
             domestic_due = (
                 now >= max(self.domestic_next_due, self.domestic_retry_until) and bool(domestic_probe_targets(self.s))
             )
-            if due or domestic_due:
+            if startup:
+                reserved = startup.reserved
+                due = tuple(group for group in due if group not in reserved)
+            if startup and now >= self.next_node_sync:
+                self.launch("sync")
+            elif startup and (startup.waiting_first_sync(now) or (startup.pending and self.runtime_loading)):
+                # Let FlClash restore its saved selection before a slow poll of all routes.
+                pass
+            elif due or domestic_due:
                 self.launch_multi(probe_all=False, groups=due)
             elif now >= self.next_node_sync:
                 self.launch("sync")
@@ -6818,11 +7356,42 @@ def offline_check():
         if release_kind(f"FlClashMonitor-Portable-v{APP_VERSION}.exe", APP_VERSION) != "portable":
             return stage
         stage = 18
-        from surface_art import icon
-        for slot in ("codex", "muse"):
+        from surface_art import BRAND_FILES, icon
+        for slot in BRAND_FILES:
             mark = icon(slot, 20, "#151619")
             if mark.size != (20, 20) or mark.getchannel("A").getbbox() is None:
                 return stage
+        stage = 19
+        from app_rules import Registry, spec_from_script
+        fixture = Registry.new(1).change("Example.exe", "other", True)
+        enabled = fixture.enable(script, "off")
+        if (len(fixture.paths()) != 12 or spec_from_script(enabled)["key"] != fixture.key
+                or "Example.exe" in enabled or spec_from_script(script) is not None):
+            return stage
+        stage = 20
+        version = {"meta": True, "version": "v1.19.34"}
+        tun = {"enable": False, "device": "Fixture", "stack": "Mips", "auto-route": False,
+               "dns-mode": "", "dns-hijack": ["any:53"], "auto-detect-interface": True}
+        before = strict_route_state({"tun": tun}, version)
+        change = strict_change(before)
+        expected = {"enable": True, "auto-route": True, "strict-route": True}
+        if change.payload() != {"tun": expected} or strict_route_state({"tun": tun}).can_prepare:
+            return stage
+        after = strict_route_state({"tun": {**tun, **expected}}, version)
+        undo = change.reverse(after)
+        if not undo or not undo.confirmed(before) or not after.adjustable:
+            return stage
+        stage = 21
+        from app_routes import AppState, expected_rules
+        from app_traffic import describe, summarize
+        state = AppState((1, "script", 1, 26), (), "", "", "strict", fixture, expected_rules(enabled, fixture))
+        item = {"id": "offline", "rule": "RuleSet", "rulePayload": "FMApp-" + fixture.key + "-first-other",
+                "chains": ["日本A", state.destination("other")],
+                "metadata": {"process": "Example.exe", "network": "tcp", "type": "HTTP",
+                             "inboundName": "DEFAULT-MIXED", "inboundPort": "7890"}}
+        reading = summarize([item], state, "Example.exe", cfg.route_bindings, None, started=1, now=2)
+        if reading.count("match") != 1 or "日本A" not in describe(reading, nodes, cfg.secret):
+            return stage
     except Exception:
         # A windowed build has no stdout. Return the failed stage without a popup.
         return stage

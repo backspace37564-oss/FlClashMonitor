@@ -6,11 +6,11 @@ import re
 import sqlite3
 import unicodedata
 from collections import Counter
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 
-from flclash_setup import CONTROLLER, find_root, read_preferences
+from flclash_setup import CONTROLLER, _profile_stamp, _read_selections, find_root, read_preferences
 from monitor import local_controller_port
 
 
@@ -163,6 +163,78 @@ def _read_profiles(db, active, *, all_profiles):
     return Subscriptions(current, tuple(others), truncated) if current else Subscriptions()
 
 
+def _profile_id(settings, root, port):
+    _, config, patch = read_preferences(root)
+    address = patch.get("external-controller") or CONTROLLER
+    if (local_controller_port("http://" + address) != port
+            or patch.get("secret", "") != settings.secret):
+        return None
+    value = config.get("currentProfileId")
+    return value if type(value) is int and -(2**63) <= value < 2**63 else None
+
+
+@contextmanager
+def _profile_reader(root):
+    uri = (root / "database.sqlite").as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, timeout=.08)) as db:
+        db.execute("PRAGMA query_only = ON")
+        db.execute("PRAGMA trusted_schema = OFF")
+        if hasattr(db, "setlimit"):
+            db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 1_048_576)
+        db.execute("BEGIN")
+        yield db
+
+
+@dataclass(frozen=True, repr=False)
+class StartupProfile:
+    """Local evidence only. A known but unreadable profile must never authorize a switch."""
+
+    identity: int | None = None
+    revision: tuple = ()
+    selected: dict = field(default_factory=dict)
+
+    def matches(self, other, group):
+        return (self.identity is not None and other is not None and self.identity == other.identity
+                and self.revision == other.revision and self.selected.get(group) == other.selected.get(group))
+
+
+def read_startup_profile(settings, root=None):
+    """Read only the active profile and its monitored selections, even in the tray.
+
+    None means no local FlClash data source. Once a source is present a lock,
+    ambiguous identity or concurrent profile change blocks this observation.
+    """
+    port = local_controller_port(settings.api)
+    if not port:
+        return None
+    if root is None:
+        try:
+            root = find_root()
+        except (OSError, ValueError):
+            return None
+    try:
+        root = root.resolve()
+        profile = _profile_id(settings, root, port)
+        if profile is None:
+            return StartupProfile()
+        stamp = _profile_stamp(root, profile)
+        with _profile_reader(root) as db:
+            if db.execute("SELECT count(*) FROM profiles WHERE id=?", (profile,)).fetchone()[0] != 1:
+                return StartupProfile()
+            selections = _read_selections(db, profile)
+            if selections is None:
+                return StartupProfile()
+        if _profile_id(settings, root, port) == profile and stamp == _profile_stamp(root, profile):
+            return StartupProfile(profile, stamp, {
+                g: selections[g] for slot, g in settings.known_bindings.items()
+                if slot != "domestic" and g in selections
+            })
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError,
+            RecursionError, sqlite3.Error):
+        pass
+    return StartupProfile()
+
+
 def read_subscriptions(settings, root=None, *, all_profiles=True):
     """One controller-matched, read-only local snapshot. Never fetch subscription URLs."""
     port = local_controller_port(settings.api)
@@ -171,27 +243,12 @@ def read_subscriptions(settings, root=None, *, all_profiles=True):
     try:
         root = (root or find_root()).resolve()
 
-        def profile_id():
-            _, config, patch = read_preferences(root)
-            address = patch.get("external-controller") or CONTROLLER
-            if (local_controller_port("http://" + address) != port
-                    or patch.get("secret", "") != settings.secret):
-                return None
-            value = config.get("currentProfileId")
-            return value if type(value) is int and -(2**63) <= value < 2**63 else None
-
-        profile = profile_id()
+        profile = _profile_id(settings, root, port)
         if profile is None:
             return Subscriptions()
-        uri = (root / "database.sqlite").as_uri() + "?mode=ro"
-        with closing(sqlite3.connect(uri, uri=True, timeout=.08)) as db:
-            db.execute("PRAGMA query_only = ON")
-            db.execute("PRAGMA trusted_schema = OFF")
-            if hasattr(db, "setlimit"):
-                db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 1_048_576)
-            db.execute("BEGIN")
+        with _profile_reader(root) as db:
             result = _read_profiles(db, profile, all_profiles=all_profiles)
-        if profile_id() == profile:
+        if _profile_id(settings, root, port) == profile:
             return result
     except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError,
             RecursionError, sqlite3.Error):
