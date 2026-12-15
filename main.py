@@ -290,6 +290,11 @@ def latency_color(values, name, threshold):
 
 
 class App:
+    independent = False
+
+    def _persisted(self, settings):
+        return settings
+
     def __init__(self, root):
         self.root = root
         self.s, self.config_read_failed, warning = read_startup_settings()
@@ -449,14 +454,16 @@ class App:
             ),
         )
         self._start_tray()
-        if self._tray_started and CONFIG.exists() and self.s.group and not warning:
+        if self.independent:
+            self.next_run = float("inf")
+        elif self._tray_started and CONFIG.exists() and self.s.group and not warning:
             root.withdraw()
         elif self._tray_started and not warning:
             self.next_run = float("inf")
             self.status.set("首次使用：点击「一键连接」自动连接已启动的 FlClash。")
-        if not self.config_read_failed and not rolled_back and self.s.auto_check_update and self.s.update_repo:
+        if not self.independent and not self.config_read_failed and not rolled_back and self.s.auto_check_update and self.s.update_repo:
             self._startup_update_job = root.after(4500, lambda: self.check_updates(manual=False))
-        if not self.config_read_failed and CONFIG.exists() and self.s.api:
+        if not self.independent and not self.config_read_failed and CONFIG.exists() and self.s.api:
             self._startup_regions = StartupRegions(self.s, time.monotonic(), require_profile=True)
             self._startup_runtime_job = root.after_idle(self.refresh_runtime)
             self._startup_read_job = root.after_idle(lambda: self.launch("refresh"))
@@ -1429,7 +1436,10 @@ class App:
         c1 = CardFrame(host, padx=16, pady=14)
         c1.pack(fill="x", pady=(0, 12), padx=(0, 6))
         self._themed_widgets.append(c1)
-        self._add_card_header(c1.body, "连接 FlClash", "自动查找本机 FlClash。连接失败时，可手动填写控制器地址和密钥。")
+        if self.independent:
+            self._add_card_header(c1.body, "本机代理", "订阅、内核和系统代理均在「连接与订阅」管理。")
+        else:
+            self._add_card_header(c1.body, "连接 FlClash", "自动查找本机 FlClash。连接失败时，可手动填写控制器地址和密钥。")
 
         form = self._connection_form = tk.Frame(c1.body, bd=0)
         form.columnconfigure(1, weight=1)
@@ -1473,6 +1483,9 @@ class App:
             command=lambda: self._show_connection_form(not self._connection_form.winfo_manager()))
         self._connection_toggle.pack(side="right")
         self._themed_widgets.extend((ref_btn, self._connection_toggle))
+        if self.independent:
+            self._connection_toggle.pack_forget()
+            bind_btn.configure(text="连接与订阅", command=lambda: self.select_page(6))
 
         # 卡片 2：FlClash 核心运行控制
         runtime_card = CardFrame(host, padx=16, pady=14)
@@ -1695,6 +1708,7 @@ class App:
         self._add_card_header(
             c2.body,
             "应用分流规则",
+            "本机内核连接时加载分流规则。修改后请断开再连接，原订阅不受影响。" if self.independent else
             "将规则写入当前代理订阅。应用和还原都会重启 FlClash，网络会短暂中断。",
         )
         s_btns = tk.Frame(c2.body, bd=0)
@@ -1708,7 +1722,11 @@ class App:
         )
         self._themed_widgets.append(self.restore_button)
         cp_btn = PillButton(s_btns, text="复制分流脚本", command=self.copy_override_script, variant="tonal", padx=14, pady=6)
-        self._button_row(s_btns, self.setup_button, self.restore_button, cp_btn)
+        if self.independent:
+            self._button_row(s_btns, self.setup_button)
+            self.setup_button.configure(text="前往连接与订阅", command=lambda: self.select_page(6))
+        else:
+            self._button_row(s_btns, self.setup_button, self.restore_button, cp_btn)
         self._themed_widgets.append(cp_btn)
 
         # 卡片 4：常规与外观
@@ -1842,6 +1860,8 @@ class App:
             "connect": (c1, runtime_card), "routes": (manage_card, c2),
             "appearance": (c3,), "update": (c4,), "backup": (backups,),
         }
+        if self.independent:
+            self._settings_cards["update"] = (self._preview_info(host),)
         self._settings_key = ""
         self._show_settings_section("backup" if self.config_read_failed else "connect")
 
@@ -3203,7 +3223,7 @@ class App:
                 self.render()
         self.active_page = idx
         self._sync_recovery_button()
-        if idx in (3, 4, 5):
+        if idx in (3, 4, 5, 6):
             self.hero_card.pack_forget()
         elif not self.hero_card.winfo_manager():
             self.hero_card.pack(fill="x", pady=(0, 12), before=self.status_bar)
@@ -3471,7 +3491,7 @@ class App:
         if not path:
             return
         try:
-            export_settings(path, CONFIG, self.s)
+            export_settings(path, CONFIG, self._persisted(self.s))
             self.display(f"配置已备份：{path}（含控制器 Secret，请妥善保管）", "#219b67")
         except (OSError, ValueError) as exc:
             self.display(f"配置备份失败：{exc}", "#db4444")
@@ -5296,7 +5316,7 @@ class App:
             if (s == old and not getattr(self, "_cooldown_dirty", False)
                     and not getattr(self, "_pause_dirty", False) and CONFIG.exists()):
                 return True
-            write_config_json(CONFIG, s)
+            write_config_json(CONFIG, self._persisted(s))
         except PermissionError:
             self.display("设置未保存。请检查文件是否被占用或缺少写入权限，解除后重试。", "#db4444")
             return False
@@ -7282,7 +7302,7 @@ class App:
             self.countdown.set(label)
 
 
-def run_single():
+def run_single(factory=None, event_name=None):
     # 同一登录会话共用一个自动复位事件。已有实例通过事件唤起设置窗口。
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.CreateEventW.argtypes = (wintypes.LPVOID, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR)
@@ -7290,7 +7310,7 @@ def run_single():
     kernel.SetEvent.argtypes = (wintypes.HANDLE,)
     kernel.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
     kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
-    handle = kernel.CreateEventW(None, False, False, r"Local\FlClashMonitor.Show.3E438C16")
+    handle = kernel.CreateEventW(None, False, False, event_name or r"Local\FlClashMonitor.Show.3E438C16")
     already_running = ctypes.get_last_error() == 183
     if not handle:
         raise ctypes.WinError(ctypes.get_last_error())
@@ -7300,7 +7320,7 @@ def run_single():
             return
         enable_dpi()
         root = tk.Tk()
-        root.monitor_app = App(root)
+        root.monitor_app = (factory or App)(root)
 
         def receive_activation():
             if kernel.WaitForSingleObject(handle, 0) == 0:

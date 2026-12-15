@@ -156,3 +156,15 @@ Windows 动画偏好读取按 [Microsoft SystemParametersInfoW](https://learn.mi
 - 核对 [进程字段](https://github.com/chen08209/Clash.Meta/blob/fea29264f541cba170bb8b7dda84697aa1dbcc3b/constant/metadata.go#L191-L204)、[策略链](https://github.com/chen08209/Clash.Meta/blob/fea29264f541cba170bb8b7dda84697aa1dbcc3b/constant/adapters.go#L75-L93) 以及 [连接记录](https://github.com/chen08209/Clash.Meta/blob/fea29264f541cba170bb8b7dda84697aa1dbcc3b/tunnel/statistic/tracker.go)。按可核实的进程名、实际规则、入口、外层通道和连接时间综合判断。进程字段缺失或链路归属不明确时保留未知状态。多个应用可共享同一规则集，不能凭规则集名称认定一条连接属于某个进程。
 - 对照 [快照实现](https://github.com/chen08209/Clash.Meta/blob/fea29264f541cba170bb8b7dda84697aa1dbcc3b/tunnel/statistic/manager.go#L95-L106)，用上一节两版独立核心验证了空闲时带流量及内存计数的 \`connections: null\`。缺字段、无效列表、重复标识仍按异常处理。以上参考用于核对接口行为，没有引入第三方核心或复制其实现，源码许可见 [Clash.Meta LICENSE](https://github.com/chen08209/Clash.Meta/blob/fea29264f541cba170bb8b7dda84697aa1dbcc3b/LICENSE)。
 - 在独立临时目录关闭 TUN，仅通过回环和合成域名测试。每版核对 248 次 HTTP 路由及旧连接保留、仅断开指定连接、变更中断回滚。另对按需和总是识别各测 11 种情况。按需识别时提前命中的专用规则可能不返回进程信息。测试没有查询用户真实连接、外部服务状态、账号或真实公网出口。
+
+## 2026-12-15 · 独立版 4.0 预览 · Windows 与 Android
+
+- 桌面端采用 [Mihomo v1.19.34 官方 Windows 兼容版](https://github.com/MetaCubeX/mihomo/releases/tag/v1.19.34)，根据发布资产的摘要校验。安卓通用二进制实际在 Android 15 遇到读取系统应用清单的权限错误。核查 [Android 分支](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/listener/sing_tun/server_android.go)、[客户端构建分支](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/listener/sing_tun/server_notandroid.go) 和 [嵌入模式限制](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/hub/route/patch_android.go)，改用同版本源码的 cmfa 和 with_gvisor 构建标签。
+- [Android VPN 开发文档](https://developer.android.com/develop/connectivity/vpn) 与 [VpnService.Builder](https://developer.android.com/reference/android/net/VpnService.Builder) 用于确认授权、VPN 接口、应用排除和撤销。通过只传递一个描述符的本地套接字连接独立进程。应用自身从 VPN 中排除以免流量回环。未申请读取其他应用清单的权限。
+- 参考 [前台服务类型](https://developer.android.com/develop/background-work/services/fgs/service-types)、[16 KB 页面适配](https://developer.android.com/guide/practices/page-sizes) 和 [NDK r28c 存档](https://github.com/android/ndk/wiki/Unsupported-Downloads)。三种架构的两个 ELF 装载段均校验了 16 KB 对齐。仅在 x86_64 模拟器上执行了实际运行测试。
+- 按 [文件代理集合](https://wiki.metacubex.one/config/proxy-providers/) 使用 file 类型读取订阅节点，应用维护控制器、监听端口和分流。Windows 与 Android 都校验候选订阅后再切换索引。构建与测试入口见 [独立版说明](standalone/README.md)。
+
+### 预发布复查
+
+- 按 [Android VpnService.Builder.allowFamily 官方说明](https://developer.android.com/reference/android/net/VpnService.Builder#allowFamily(int)) 核查未配置地址族的行为。应用未配置 IPv6 地址、路由或 DNS，也未调用 allowFamily 放行 IPv6。Android 15 隔离模拟器报告 VPN 路由 `::/0 unreachable`。此记录只覆盖该模拟器被 VPN 接管的应用，不代表所有设备都已实测。手机客户端和内核自身按设计排除在 VPN 外。
+- 安卓仪器测试增加授权被拒、工作线程阻塞时断连、订阅使用中禁止切换或删除、许可资源可读、断线原因显示优先级。Windows 回归增加守护进程就绪握手、旧会话失效、进程退出、异常残留及第三方代理接管。在回环测试中使用临时进程和模拟注册表，保留本机网络状态。

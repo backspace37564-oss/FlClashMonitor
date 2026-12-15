@@ -116,6 +116,8 @@ def _state(root, db, profile, patch):
 
 
 def read_state(root):
+    if fl.local_backend is not None:
+        return fl.local_backend.state(root)
     _, config, patch = fl.read_preferences(root)
     uri = (root / "database.sqlite").as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True, timeout=1)) as db:

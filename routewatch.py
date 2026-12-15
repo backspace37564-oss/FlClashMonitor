@@ -1,0 +1,53 @@
+"""Separate entry point. The classic monitor still uses main.py."""
+from pathlib import Path
+import os
+import re
+import sys
+import tempfile
+
+
+def check():
+    import main
+    from standalone.engine import Core, GROUPS, ROUTES, DEFAULT_ROUTE_BINDINGS, inspect
+    from standalone.desktop import Desktop
+    result=main.offline_check()
+    if result:
+        return result
+    if ROUTES['groups']!=DEFAULT_ROUTE_BINDINGS or not Desktop.independent:
+        return 22
+    raw=b'proxies:\n - {name: Sample1, type: http, server: 127.0.0.1, port: 1}\n - {name: Sample2, type: http, server: 127.0.0.1, port: 2}\n'
+    with tempfile.TemporaryDirectory() as home:
+        if inspect(raw,home)!=('Sample1','Sample2'):
+            return 23
+        core=Core(Path(home)/'local')
+        try:
+            core.start(raw,dedicated=False)
+            core.choose(GROUPS[1],'Sample2')
+            picks=core.picks()
+            if picks.get(GROUPS[0])!='Sample1' or picks.get(GROUPS[1])!='Sample2':
+                return 24
+        finally:
+            core.close()
+    return 0
+
+
+def entry(args):
+    if args==['--offline-check']:
+        try:
+            return check()
+        except Exception:
+            return 25
+    folder=Path(os.environ['LOCALAPPDATA'])/'RouteWatch'
+    if len(args)==3 and args[0]=='--proxy-guard' and args[1].isdigit() and re.fullmatch('[a-f0-9]{64}',args[2]):
+        from standalone.backend import guard
+        guard(folder,int(args[1]),args[2])
+        return 0
+    if args:
+        return 2
+    from standalone.desktop import run
+    run(folder)
+    return 0
+
+
+if __name__=='__main__':
+    raise SystemExit(entry(sys.argv[1:]))

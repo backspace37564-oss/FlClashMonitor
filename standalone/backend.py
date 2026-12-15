@@ -1,0 +1,202 @@
+"""One active local backend per desktop instance. No discovery or FlClash database."""
+from dataclasses import replace
+from pathlib import Path
+import ctypes
+from ctypes import wintypes as wt
+import hashlib
+import os
+import subprocess
+import sys
+
+from app_rules import AppRuleError
+from monitor import group_policy, region, DEFAULT_ROUTE_BINDINGS, route_cooldown_remaining
+from subscription_summary import StartupProfile
+from .engine import Core, GROUPS, inspect
+from .proxy import Lease
+from .sources import Problem, Sources, fetch, LIMIT
+
+DISCONNECTED = 'http://127.0.0.1:1'
+
+
+def detached(settings):
+    return replace(settings, api=DISCONNECTED, secret='', auto_check_update=False, use_github_cli=False)
+
+
+class Backend:
+    def __init__(self, root, registry=None):
+        self.root = Path(root)
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.lease = Lease(self.root, registry)
+        self.recovery_note = self.lease.release()
+        self.sources = Sources(self.root)
+        self.core = None
+        self.engine_root = self.root/'offline'
+        self.guard = registry is None
+        for directory in (self.root/'sessions').glob('*/engine'):
+            Core(directory).clear_runtime()
+        for directory in self.root.glob('inspect-*'):
+            if directory.is_dir():
+                Core(directory).clear_runtime()
+
+    def state(self, root):
+        core = self.core
+        if core is None or core.root != root:
+            raise AppRuleError("请先在「连接与订阅」启动本机代理。")
+        return core.state()
+
+    def listeners(self):
+        core = self.core
+        return list(core.listeners) if core and core.owned() else []
+
+    def profile(self, settings):
+        core = self.core
+        p = self.sources.active
+        if not core or not p or core.settings.api != settings.api or not core.owned():
+            return StartupProfile()
+        return StartupProfile(p['id'], (p['blob'],core.child.pid), p['picks'].copy())
+
+    def add(self, name='', link='', file=None, old=None):
+        if self.core:
+            raise Problem("请先断开连接再更换订阅。")
+        if old:
+            name, link = old['name'], self.sources.read(old)[0]
+        if file:
+            with Path(file).open('rb') as source:
+                raw, header = source.read(LIMIT+1), ''
+            link = ''
+        else:
+            raw,header = fetch(link)
+        return self.sources.save(name,link,raw,header,lambda data:inspect(data,self.root),old)
+
+    def connect(self, settings, *, dedicated=True):
+        item = self.sources.active
+        if self.core or not item:
+            raise Problem("请先选择一份订阅。")
+        self.engine_root = self.root/'sessions'/str(item['id'])/'engine'
+        core = Core(self.engine_root, settings)
+        if (any(settings.route_bindings.get(k) not in GROUPS for k in DEFAULT_ROUTE_BINDINGS
+                if k not in ('other','domestic')) or settings.route_bindings.get('other') not in (*GROUPS,'DIRECT')):
+            raise Problem("原策略组与本机通道不一致，请先在设置中选择内置策略组。")
+        try:
+            core.start(self.sources.read(item)[1],item['picks'],dedicated=dedicated)
+            picks = core.picks()
+            for group,node in picks.items():
+                policy = group_policy(settings, group)
+                pin = policy.get('pinned_node')
+                areas = policy.get('regions')
+                if pin:
+                    if pin not in core.nodes:
+                        raise Problem("订阅没有已锁定的节点，请使用原订阅解除锁定再切换。")
+                    core.choose(group,pin)
+                elif (areas and region(node) not in areas and not settings.paused
+                      and not any(route_cooldown_remaining(settings,slot) for slot,target
+                                  in settings.route_bindings.items() if target == group)):
+                    candidate = next((n for n in core.nodes if region(n) in areas),None)
+                    if candidate:
+                        core.choose(group,candidate)
+            self.sources.remember(core.picks())
+            data = core.api.proxies()
+            self.core = core
+            return core.settings, data
+        except BaseException:
+            core.close()
+            raise
+
+    def take_proxy(self):
+        if not self.core or not self.core.owned():
+            raise Problem("请先启动本机代理。")
+        self.lease.acquire(self.core.port, self._start_guard if self.guard else None)
+
+    def _start_guard(self, tag):
+        self._guard_process = _start_guard(tag)
+        if not self.core.owned():
+            raise Problem("内核已断开，未修改系统代理。")
+
+    def disconnect(self):
+        core = self.core
+        note = self.lease.release()
+        if core:
+            try:
+                if core.owned():
+                    self.sources.remember(core.picks())
+            except Exception:
+                note = (note+" 本次节点选择未能保存，已保留上一次选择。").strip()
+            finally:
+                self.core = None
+                core.close()
+        return note
+
+
+def _kernel():
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.OpenProcess.argtypes = (wt.DWORD, wt.BOOL, wt.DWORD)
+    kernel.OpenProcess.restype = wt.HANDLE
+    kernel.CreateEventW.argtypes = (wt.LPVOID, wt.BOOL, wt.BOOL, wt.LPCWSTR)
+    kernel.CreateEventW.restype = wt.HANDLE
+    kernel.OpenEventW.argtypes = (wt.DWORD, wt.BOOL, wt.LPCWSTR)
+    kernel.OpenEventW.restype = wt.HANDLE
+    kernel.SetEvent.argtypes = (wt.HANDLE,)
+    kernel.WaitForSingleObject.argtypes = (wt.HANDLE,wt.DWORD)
+    kernel.WaitForSingleObject.restype = wt.DWORD
+    kernel.CloseHandle.argtypes = (wt.HANDLE,)
+    return kernel
+
+
+def _ready_name(tag):
+    return 'Local\\RouteWatch.Ready.'+tag
+
+
+def _start_guard(tag, *, executable=None, env=None):
+    """No WinINet writes until the child holds a handle to this exact process."""
+    lib = _kernel()
+    event = lib.CreateEventW(None, True, False, _ready_name(tag))
+    if not event:
+        raise Problem("无法准备异常还原，未更改系统代理。")
+    try:
+        args = [executable or sys.executable]
+        if not executable and not getattr(sys, 'frozen', False):
+            args.append(str(Path(__file__).resolve().parent.parent/'routewatch.py'))
+        child = subprocess.Popen([*args,'--proxy-guard',str(os.getpid()),tag],stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+                                 creationflags=subprocess.CREATE_NO_WINDOW,
+                                 env=dict(env or os.environ,PYINSTALLER_RESET_ENVIRONMENT='1'))
+        for _ in range(150):
+            result = lib.WaitForSingleObject(event,100)
+            if child.poll() is not None or result not in (0,258):
+                break
+            if result == 0:
+                return child
+        raise Problem("异常还原未就绪，未更改系统代理。可使用本机端口。")
+    finally:
+        lib.CloseHandle(event)
+
+
+def guard(root, pid, tag):
+    """Watch only one generation. A failed OpenProcess is not evidence of exit."""
+    lib = _kernel()
+    handle = lib.OpenProcess(0x100000,False,pid)
+    if not handle:
+        return
+    lease = Lease(root)
+    try:
+        if hashlib.sha256(lease.path.read_bytes()).hexdigest() != tag:
+            return
+        event = lib.OpenEventW(0x0002,False,_ready_name(tag))
+        if not event:
+            return
+        try:
+            if lib.WaitForSingleObject(handle,0)!=258 or not lib.SetEvent(event):
+                return
+        finally:
+            lib.CloseHandle(event)
+        while hashlib.sha256(lease.path.read_bytes()).hexdigest()==tag:
+            result = lib.WaitForSingleObject(handle,1000)
+            if result == 0:
+                lease.release(expected_tag=tag)
+                break
+            if result != 258:
+                break
+    except FileNotFoundError:
+        pass
+    finally:
+        lib.CloseHandle(handle)

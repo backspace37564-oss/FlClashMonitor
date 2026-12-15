@@ -1,0 +1,6 @@
+节点监控 · 独立版 4.0 预览版
+本应用使用独立进程运行 MetaCubeX/mihomo v1.19.34。Windows 使用官方发布包，Android 从同版本上游源码构建 cmfa,with_gvisor。
+Mihomo © Dreamacro, MetaCubeX and contributors. GPL-3.0.
+许可证全文见 Mihomo-LICENSE.txt，随附对应源码包 mihomo-1.19.34-source.zip。
+https://github.com/MetaCubeX/mihomo/tree/v1.19.34
+https://github.com/MetaCubeX/mihomo/releases/tag/v1.19.34

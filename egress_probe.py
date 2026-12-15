@@ -69,6 +69,9 @@ def _loopback_owners(ports):
 def _read_listeners():
     """Extract only the listeners block from the generated YAML, never credentials."""
     block = []
+    import flclash_setup
+    if flclash_setup.local_backend is not None:
+        return flclash_setup.local_backend.listeners()
     with (find_root() / "config.yaml").open(encoding="utf-8-sig") as stream:
         for line in stream:
             if not block:

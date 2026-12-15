@@ -1,0 +1,195 @@
+"""Local-only Windows subscription storage. Never log source strings or response bodies."""
+import ctypes
+from ctypes import wintypes as wt
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import tempfile
+import time
+from urllib.parse import urljoin, urlsplit
+
+import requests
+
+from subscription_summary import Profile, Subscription, Subscriptions, _display_name
+
+LIMIT = 8 * 1024 * 1024
+
+
+class Problem(Exception):
+    """A safe explanation for the operator."""
+
+
+class Blob(ctypes.Structure):
+    _fields_ = [('size', wt.DWORD), ('data', ctypes.c_void_p)]
+
+
+def seal(data, *, decrypt=False):
+    library = ctypes.WinDLL('crypt32', use_last_error=True)
+    function = library.CryptUnprotectData if decrypt else library.CryptProtectData
+    function.argtypes = (ctypes.POINTER(Blob), wt.LPVOID, wt.LPVOID, wt.LPVOID, wt.LPVOID, wt.DWORD, ctypes.POINTER(Blob))
+    function.restype = wt.BOOL
+    buf = ctypes.create_string_buffer(data)
+    original = Blob(len(data), ctypes.addressof(buf))
+    result = Blob()
+    if not function(ctypes.byref(original), None, None, None, None, 1, ctypes.byref(result)):
+        raise Problem("无法用当前 Windows 账户读取或保存订阅，原数据已保留。")
+    free = ctypes.WinDLL("kernel32").LocalFree
+    free.argtypes = [ctypes.c_void_p]
+    free.restype = ctypes.c_void_p
+    try:
+        return ctypes.string_at(result.data, result.size)
+    finally:
+        free(result.data)
+
+
+def atomic(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix='.routewatch-', delete=False) as f:
+        tmp = Path(f.name)
+        try:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        except BaseException:
+            f.close()
+            tmp.unlink(missing_ok=True)
+            raise
+    try:
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def fetch(link):
+    try:
+        with requests.Session() as client:
+            client.trust_env = False
+            url = link.strip()
+            for _ in range(4):
+                parts = urlsplit(url)
+                if (parts.scheme != 'https' or not parts.hostname or parts.username is not None
+                        or parts.fragment or len(url) > 8192 or any(c.isspace() for c in url)):
+                    raise Problem("请输入完整的 HTTPS 订阅链接。")
+                with client.get(url, stream=True, timeout=(9, 15), allow_redirects=False,
+                                headers={'User-Agent': 'clash.meta/1.19.34', 'Accept-Encoding': 'identity'}) as res:
+                    if res.is_redirect:
+                        url = urljoin(url, res.headers['Location'])
+                        continue
+                    if res.status_code != 200:
+                        raise Problem(f"订阅服务器返回 {res.status_code}，请检查链接与有效期。")
+                    raw = bytearray()
+                    started = time.monotonic()
+                    for part in res.iter_content(32768):
+                        if time.monotonic() - started > 45:
+                            raise Problem("订阅下载超时，请稍后重试。")
+                        if len(raw) + len(part) > LIMIT:
+                            raise Problem("订阅不能超过 8 MB。")
+                        raw.extend(part)
+                    return bytes(raw), res.headers.get('Subscription-Userinfo', '')
+            raise Problem("重定向次数过多，请使用原始订阅链接。")
+    except (requests.RequestException, ValueError, UnicodeError):
+        raise Problem("订阅下载失败，请核对 HTTPS 链接和网络。也可以导入本地文件。") from None
+
+
+def usage(header):
+    tokens = {name: int(value) for name, value in re.findall(
+        r'(?:^|;)\s*(expire|total|upload|download)\s*=\s*(\d{1,15})(?=\s*(?:;|$))', header or '')}
+    used = sum(tokens.get(k, 0) for k in ('upload', 'download')) if tokens.keys() & {'upload', 'download'} else None
+    expires = tokens.get('expire') or None
+    if expires and expires > 253402300799:
+        expires = None
+    return dict(used=used, total=tokens.get('total') or None, expires=expires)
+
+
+class Sources:
+    def __init__(self, root):
+        self.folder = Path(root) / 'sources'
+        self.index = self.folder / 'index.bin'
+        self.data = dict(active=None, items=[])
+        if self.index.exists():
+            self.data = json.loads(seal(self.index.read_bytes(), decrypt=True))
+            if self.items and not self.active:
+                raise Problem('订阅目录损坏，原文件已保留。')
+        keep = {self.file(p) for p in self.items}
+        for path in self.folder.glob('*.source'):
+            if path not in keep:
+                path.unlink(missing_ok=True)
+
+    @property
+    def items(self):
+        return self.data['items']
+
+    @property
+    def active(self):
+        return next((p for p in self.items if p['id'] == self.data['active']), None)
+
+    def file(self, item):
+        key = item['blob']
+        if not re.fullmatch('[0-9a-f]{32}', key):
+            raise Problem("订阅文件索引异常。")
+        return self.folder / (key + '.source')
+
+    def read(self, item):
+        payload = seal(self.file(item).read_bytes(), decrypt=True)
+        link, raw = payload.split(b'\0', 1)
+        return link.decode('utf8'), raw
+
+    def commit(self, items, active):
+        data = dict(items=items, active=active)
+        atomic(self.index, seal(json.dumps(data, ensure_ascii=False).encode('utf8')))
+        self.data = data
+
+    def select(self, item):
+        if item not in self.items:
+            raise Problem("订阅已变动，请重新选择。")
+        self.commit(self.items, item['id'])
+
+    def delete(self, item):
+        items = [p for p in self.items if p != item]
+        active = self.active if item != self.active else (items or [None])[0]
+        self.commit(items, active and active['id'])
+        self.file(item).unlink(missing_ok=True)
+
+    def save(self, name, link, raw, header, inspect, old=None):
+        if not 8 <= len(raw) <= LIMIT or '\0' in link:
+            raise Problem("订阅为空或过大，请导入小于 8 MB 的节点列表。")
+        nodes = inspect(raw)
+        if not nodes:
+            raise Problem("找不到可用节点。请使用包含 proxies 的 Clash 订阅或节点链接列表。")
+        if old is not None and (old not in self.items or set(old.get('picks', {}).values()) - set(nodes)):
+            raise Problem("订阅已变化或移除了选中的节点。已保留原订阅，请作为新订阅导入后重新选择。")
+        number = old['id'] if old else secrets.randbelow(2_000_000_000) + 1
+        if old is None:
+            used_ids = {p['id'] for p in self.items}
+            while number in used_ids:
+                number = secrets.randbelow(2_000_000_000) + 1
+        item = dict(name=_display_name(name.strip(), len(self.items) + 1, not link), id=number,
+                    blob=secrets.token_hex(16), count=len(nodes), web=bool(link), usage=usage(header),
+                    picks=old['picks'] if old else {}, updated=int(time.time()))
+        if old is None:
+            items, active = [*self.items, item], number
+        else:
+            items, active = [item if p == old else p for p in self.items], self.data['active']
+        path = self.file(item)
+        atomic(path, seal(link.encode('utf8') + b'\0' + raw))
+        try:
+            self.commit(items, active)
+        except Exception:
+            path.unlink(missing_ok=True)
+            raise
+        if old is not None:
+            self.file(old).unlink(missing_ok=True)
+        return item
+
+    def remember(self, picks):
+        p = self.active
+        if p and picks != p['picks']:
+            self.commit([dict(item,picks=picks) if item == p else item for item in self.items], p['id'])
+
+    def summary(self):
+        snap = self.data
+        rows = [Profile(p['id'], p['name'], Subscription(**p['usage']), not p['web']) for p in snap['items']]
+        return Subscriptions(next((p for p in rows if p.identity == snap['active']), None),
+                             tuple(p for p in rows if p.identity != snap['active']))

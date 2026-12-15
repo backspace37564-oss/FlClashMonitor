@@ -204,6 +204,9 @@ def read_startup_profile(settings, root=None):
     None means no local FlClash data source. Once a source is present a lock,
     ambiguous identity or concurrent profile change blocks this observation.
     """
+    import flclash_setup
+    if flclash_setup.local_backend is not None:
+        return flclash_setup.local_backend.profile(settings)
     port = local_controller_port(settings.api)
     if not port:
         return None
@@ -240,6 +243,9 @@ def read_subscriptions(settings, root=None, *, all_profiles=True):
     port = local_controller_port(settings.api)
     if not port:
         return Subscriptions()
+    import flclash_setup
+    if flclash_setup.local_backend is not None:
+        return flclash_setup.local_backend.sources.summary()
     try:
         root = (root or find_root()).resolve()
 

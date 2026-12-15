@@ -1,4 +1,15 @@
-# FlClash 节点监控 v3.7.0
+# FlClash 节点监控
+
+## 选择版本
+
+| 使用方式 | 下载与说明 |
+| --- | --- |
+| Windows 和 Android 独立运行 | [4.0.0 预览版下载](https://github.com/backspace37564-oss/FlClashMonitor/releases/tag/v4.0.0-preview.1) · [独立版使用与构建](standalone/README.md) |
+| Windows 配合 FlClash | [v3.7.0 正式版下载](https://github.com/backspace37564-oss/FlClashMonitor/releases/tag/v3.7.0) · [正式版使用与排障](installer/使用说明.md) |
+
+独立版内含 Mihomo，电脑和手机分别导入 HTTPS 订阅或本地文件即可使用。Android 8 及以上选择 APK，Windows x64 选择 RouteWatch EXE。独立版仅提取节点，分流由应用管理。旧版设置和订阅不会自动迁移，手机端暂未移植桌面定时换点、按进程分流和完整自查。两套客户端同时接管网络可能互相影响。
+
+## 下文适用于 v3.7.0 正式版
 
 面向 Windows 的本地桌面工具，配合 FlClash 管理分流、测速与节点切换。关窗后仍在托盘运行，右键托盘图标可退出。
 

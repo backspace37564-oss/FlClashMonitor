@@ -71,7 +71,13 @@ def offline_lock(root):
             msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
 
 
+# Set only by the independent executable inside its single-instance lock.
+local_backend = None
+
+
 def find_root():
+    if local_backend is not None:
+        return local_backend.engine_root
     roots = [Path(os.environ[key]) / "com.follow" / "clash"
              for key in ("APPDATA", "LOCALAPPDATA") if os.environ.get(key)]
     for root in roots:
@@ -541,6 +547,8 @@ def pending_legacy_upgrade(root, settings):
 
 def legacy_upgrade_evidence(settings):
     """Unknown ownership or unreadable local data must not enable a repair."""
+    if local_backend is not None:
+        return ""
     if not local_controller_port(settings.api):
         return ""
     try:
