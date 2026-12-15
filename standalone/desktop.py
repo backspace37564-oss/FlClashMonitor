@@ -14,6 +14,7 @@ from monitor import DEFAULT_ROUTE_BINDINGS
 from recovery import StartupRegions
 from ui_kit import CardFrame, PillButton, NavRailItem, ScrollArea, FONT, FONT_SM, FONT_TITLE, FONT_HERO
 from .backend import Backend, detached
+from .flcache import choices
 from .sources import Problem
 
 
@@ -23,6 +24,10 @@ class Desktop(main.App):
     def __init__(self, root, backend):
         self.backend = backend
         self.local_task = ''
+        self.local_kind = ''
+        self.import_job = None
+        self.cache_options = []
+        self.feedback_color = 'muted'
         self.next_check = self.next_snapshot = 0
         self.ready = False
         super().__init__(root)
@@ -90,18 +95,95 @@ class Desktop(main.App):
                                                    ('删除订阅',self._delete,'tonal'))
         self._label(add.body,'添加订阅',FONT_TITLE)
         self._label(add.body,'使用可信的 HTTPS 链接或 Clash 文件。只导入节点，分流由本机管理。',FONT_SM,muted=True)
-        fields=tk.Frame(add.body,bd=0)
+        self.import_fields=fields=tk.Frame(add.body,bd=0)
         self._card_frames.append(fields)
         fields.pack(fill='x',pady=(8,0));fields.columnconfigure(1,weight=1)
         for i,(text,key) in enumerate((('名称（选填）','name_entry'),('订阅链接','link_entry'))):
             label=tk.Label(fields,text=text,font=FONT_SM,anchor='w')
             label.grid(row=i,column=0,sticky='w',padx=(0,9),pady=6)
             self._text_labels.append(label)
+            if i:
+                self.link_label=label
             entry=ttk.Entry(fields,show='●' if i else '',font=FONT)
             entry.grid(row=i,column=1,sticky='ew',pady=4)
             setattr(self,key,entry)
-        self.link_btn,self.file_btn=self._row(add.body,('导入链接',self._import_link,'primary'),
-                                              ('选择文件',self._import_file,'tonal'))
+        self.link_entry.bind('<Return>',lambda _: self._import_link())
+        self.cache_area=tk.Frame(add.body,bd=0)
+        self._card_frames.append(self.cache_area)
+        self._label(self.cache_area,'选择 FlClash 已下载的订阅',FONT_SM)
+        self.cache_choice=ttk.Combobox(self.cache_area,state='readonly',font=FONT)
+        self.cache_choice.pack(fill='x',pady=4)
+        self.cache_choice.bind('<<ComboboxSelected>>',self._cache_choice_changed)
+        self._label(self.cache_area,'只复制所选节点和订阅信息。有 HTTPS 地址时会加密保存，供以后更新。',FONT_SM,muted=True)
+        self.import_note=self._label(add.body,'',FONT_SM,muted=True)
+        self.import_note.bind('<Configure>',self._wrap_import_message)
+        self.link_btn,self.file_btn,self.cache_btn=self._row(
+            add.body,('导入链接',self._import_link,'primary'),('选择文件',self._import_file,'tonal'),
+            ('从 FlClash 导入',self._toggle_cache,'tonal'))
+
+    def apply_theme(self, theme_name):
+        super().apply_theme(theme_name)
+        if hasattr(self,'import_note'):
+            self.import_note.configure(fg=self.palette[self.feedback_color])
+
+    def _wrap_import_message(self, event):
+        width=max(200,event.width-6)
+        if int(float(self.import_note.cget('wraplength'))) != width:
+            self.import_note.configure(wraplength=width)
+
+    def _import_message(self, text, color='muted'):
+        self.feedback_color=color
+        self.import_note.configure(text=text,fg=self.palette[color])
+
+    def _import_progress(self, started):
+        elapsed=int(time.monotonic()-started)
+        self._import_message(f'{self.local_task}…  {elapsed} 秒' if elapsed else self.local_task+'…','text')
+        self.import_job=self.root.after(1000,self._import_progress,started)
+
+    def _toggle_cache(self):
+        if self.local_task or self.backend.core:
+            return
+        if self.cache_options:
+            self._close_cache()
+            self._import_message('')
+            self._local_view()
+            return
+        typed=self.link_entry.get().strip()
+        self._work('cache_list','正在读取本机订阅',lambda:choices(typed))
+
+    def _close_cache(self):
+        if self.cache_options:
+            self.cache_options=[]
+            self.cache_choice.set('')
+            self.cache_choice.configure(values=())
+            self.cache_area.pack_forget()
+            self.link_label.grid()
+            self.link_entry.grid()
+
+    def _show_cache(self, options):
+        self.cache_options=options
+        self.link_label.grid_remove()
+        self.link_entry.grid_remove()
+        self.cache_area.pack(fill='x',pady=(8,0),before=self.import_note)
+        self.cache_choice.configure(values=[f'{i}    {p.caption()}' for i,p in enumerate(options,1)])
+        matches=[i for i,p in enumerate(options) if p.matched]
+        if len(matches)==1:
+            self.cache_choice.current(matches[0])
+        elif len(options)==1 and not self.link_entry.get().strip():
+            self.cache_choice.current(0)
+        else:
+            self.cache_choice.set('请选择要导入的订阅')
+        self._cache_choice_changed()
+
+    def _cache_choice_changed(self, event=None):
+        idx=self.cache_choice.current()
+        if idx<0:
+            self._import_message('请先选择一份本机副本。不会修改 FlClash。')
+        elif self.cache_options[idx].matched:
+            self._import_message('已匹配所填链接。名称可在上方修改，确认后使用本机副本。','success')
+        else:
+            self._import_message('导入时使用上方名称，留空则沿用所选副本的名称。')
+        self._local_view()
 
     def _local_view(self, message=None):
         if not self.ready:
@@ -134,6 +216,12 @@ class Desktop(main.App):
             self.profiles.current(source.items.index(item))
             u=item['usage']
             line=f"{item['count']} 个节点    ·    "+('在线订阅' if item['web'] else '本地文件')
+            if item.get('cached_at'):
+                line+='    ·    FlClash 副本'
+                try:
+                    line+=' '+datetime.fromtimestamp(item['cached_at']).strftime('%m-%d %H:%M')
+                except (OSError, TypeError, ValueError, OverflowError):
+                    pass
             if u.get('expires'):
                 try:
                     line+='    ·    到期 '+datetime.fromtimestamp(u['expires']).strftime('%Y-%m-%d')
@@ -150,9 +238,16 @@ class Desktop(main.App):
         self.profiles.configure(state='readonly' if item and inactive and not self.local_task else 'disabled')
         self.connect_btn.configure(text='连接并启用系统代理' if inactive else '断开')
         self.proxy_btn.configure(text='仅开本机端口' if inactive else '还原系统代理' if self.backend.lease.path.exists() else '启用系统代理')
+        selected=not self.cache_options or self.cache_choice.current()>=0
+        self.cache_choice.configure(state='readonly' if inactive and not self.local_task else 'disabled')
+        self.cache_btn.set_text('返回链接' if self.cache_options else '从 FlClash 导入')
+        self.link_btn.set_text('导入中…' if self.local_kind in ('add','cached') else
+                               '导入所选副本' if self.cache_options else '导入链接')
+        self.refresh_btn.set_text('更新中…' if self.local_kind=='refresh' else '更新订阅')
         for btn,usable in ((self.connect_btn,item),(self.proxy_btn,item),(self.routes_btn,core),
                            (self.refresh_btn,inactive and item and item['web']),(self.delete_btn,inactive and item),
-                           (self.link_btn,inactive),(self.file_btn,inactive)):
+                           (self.link_btn,inactive and selected),(self.file_btn,inactive and not self.cache_options),
+                           (self.cache_btn,inactive)):
             btn.configure(state='normal' if usable and not self.local_task else 'disabled')
         for entry in (self.link_entry,self.name_entry):
             entry.configure(state='normal' if inactive and not self.local_task else 'disabled')
@@ -160,10 +255,15 @@ class Desktop(main.App):
     def _work(self,kind,title,action):
         if self.downloading_update and kind not in ('stop', 'release'):
             self._local_view('正在下载更新，请稍后再操作。')
+            if kind in ('add','cached','cache_list'):
+                self._import_message('正在下载软件更新，请稍后再操作。','warn')
             return
         if self.local_task:
             return
+        self.local_kind=kind
         self.local_task=title
+        if kind in ('add','cached','cache_list'):
+            self._import_progress(time.monotonic())
         self._local_view('')
         def run():
             try:
@@ -176,10 +276,21 @@ class Desktop(main.App):
         threading.Thread(target=run,name='independent-'+kind,daemon=True).start()
 
     def _import_link(self):
+        if self.local_task or self.backend.core:
+            return
+        if self.cache_options:
+            idx=self.cache_choice.current()
+            if not 0<=idx<len(self.cache_options):
+                self._import_message('请选择要导入的订阅。','warn')
+                return
+            choice=self.cache_options[idx]
+            name=self.name_entry.get().strip()
+            self._work('cached','正在校验本机副本',lambda:self.backend.import_snapshot(choice,name))
+            return
         url=self.link_entry.get().strip()
         name=self.name_entry.get().strip()
         if not url:
-            self._local_view('请粘贴 HTTPS 订阅链接，或选择本地文件。')
+            self._import_message('请粘贴 HTTPS 订阅链接，也可选择本地文件或从 FlClash 导入。','warn')
             self.link_entry.focus_set()
             return
         self._work('add','正在下载并校验',lambda:self.backend.add(name,link=url))
@@ -194,7 +305,7 @@ class Desktop(main.App):
     def _update(self):
         p=self.backend.sources.active
         if p and p['web']:
-            self._work('add','正在更新订阅',lambda:self.backend.add(old=p))
+            self._work('refresh','正在更新订阅',lambda:self.backend.add(old=p))
 
     def _delete(self):
         p=self.backend.sources.active
@@ -251,16 +362,34 @@ class Desktop(main.App):
         if event[0]!='independent':
             return super()._handle_event(event)
         _,kind,result,error=event
-        self.local_task=''
+        self.local_task=self.local_kind=''
+        if self.import_job is not None:
+            self.root.after_cancel(self.import_job)
+            self.import_job=None
         if error:
-            self._local_view(error)
+            if kind in ('add','cached','cache_list'):
+                self._import_message('导入失败 · '+error,'danger')
+                self._local_view()
+            else:
+                self._local_view(error)
+                if kind=='refresh':
+                    self.usage_label.configure(text=self.usage_label.cget('text')+'\n更新失败，已保留现有订阅。'+error)
             return
+        if kind=='cache_list':
+            self._show_cache(result)
+            return
+        if kind in ('add','cached'):
+            self._close_cache()
+            self._import_message(f"已导入 {result['count']} 个节点。可在上方选择连接方式。",'success')
         text={'take':'系统代理已启用。断开或退出时自动还原。','release':'系统代理已还原。',
               'select':'已切换订阅，点击连接即可使用。','delete':'已从本机删除订阅。',
-              'stop':'已断开，专用端口已释放。','add':'校验通过，点击连接即可使用。'}.get(kind,'')
+              'stop':'已断开，专用端口已释放。','add':'校验通过，点击连接即可使用。',
+              'cached':'已导入本机副本，点击连接即可使用。','refresh':'已更新订阅。'}.get(kind,'')
         if kind in ('stop','release') and result:
             text=result
         if kind=='start':
+            self._close_cache()
+            self._import_message('')
             settings,data,warning=result
             self.bind_source='本机独立内核'
             self._loading_form=True
@@ -293,7 +422,7 @@ class Desktop(main.App):
             self.next_run=float('inf')
             self.status.set(text)
         self._local_view(text)
-        if kind=='add':
+        if kind in ('add','cached'):
             for entry in (self.name_entry,self.link_entry):
                 entry.delete(0,'end')
 

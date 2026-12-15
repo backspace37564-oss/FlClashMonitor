@@ -78,6 +78,11 @@ local_backend = None
 def find_root():
     if local_backend is not None:
         return local_backend.engine_root
+    return find_client_root()
+
+
+def find_client_root():
+    """Actual FlClash location, also for an explicit, read-only snapshot import."""
     roots = [Path(os.environ[key]) / "com.follow" / "clash"
              for key in ("APPDATA", "LOCALAPPDATA") if os.environ.get(key)]
     for root in roots:

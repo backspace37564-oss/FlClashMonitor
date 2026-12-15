@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 import re
 import secrets
+import socket
+import ssl
 import tempfile
 import time
 from urllib.parse import urljoin, urlsplit
@@ -62,23 +64,58 @@ def atomic(path, data):
         tmp.unlink(missing_ok=True)
 
 
+def valid_link(url):
+    try:
+        parts = urlsplit(url)
+        return (len(url) <= 8192 and parts.scheme == 'https' and bool(parts.hostname)
+                and parts.username is None and not parts.fragment and parts.port != 0
+                and not any(c.isspace() or ord(c) < 32 or c == '\\' for c in url))
+    except (ValueError, TypeError, UnicodeError):
+        return False
+
+
+def download_problem(exc):
+    # requests errors can contain the full secret URL, redirect or response body.
+    cause = exc
+    for _ in range(8):
+        if isinstance(cause, ssl.SSLCertVerificationError):
+            return "订阅网站证书验证失败。请核对系统时间和订阅地址，或从 FlClash 导入本机副本。"
+        if isinstance(cause, socket.gaierror):
+            return "无法解析订阅域名。请检查网络和 DNS，或从 FlClash 导入本机副本。"
+        if isinstance(cause, ssl.SSLEOFError):
+            return "HTTPS 握手时连接中断。请稍后重试，或点「从 FlClash 导入」使用本机副本。"
+        if not isinstance(cause, BaseException):
+            break
+        cause = cause.__cause__ or cause.__context__
+    if isinstance(exc, requests.exceptions.SSLError):
+        return "无法建立安全的 HTTPS 连接。请核对订阅地址，或从 FlClash 导入本机副本。"
+    if isinstance(exc, requests.Timeout):
+        return "订阅服务器响应超时。请稍后重试，或从 FlClash 导入本机副本。"
+    if isinstance(exc, requests.ConnectionError):
+        return "无法连接订阅服务器。请检查网络，或从 FlClash 导入本机副本。"
+    return "订阅下载未完成。请检查链接格式，或从 FlClash 导入本机副本。"
+
+
 def fetch(link):
     try:
         with requests.Session() as client:
             client.trust_env = False
             url = link.strip()
             for _ in range(4):
-                parts = urlsplit(url)
-                if (parts.scheme != 'https' or not parts.hostname or parts.username is not None
-                        or parts.fragment or len(url) > 8192 or any(c.isspace() for c in url)):
-                    raise Problem("请输入完整的 HTTPS 订阅链接。")
+                if not valid_link(url):
+                    raise Problem("订阅跳转地址无效，已停止下载。" if _ else "请输入完整的 HTTPS 订阅链接。")
                 with client.get(url, stream=True, timeout=(9, 15), allow_redirects=False,
                                 headers={'User-Agent': 'clash.meta/1.19.34', 'Accept-Encoding': 'identity'}) as res:
                     if res.is_redirect:
                         url = urljoin(url, res.headers['Location'])
                         continue
                     if res.status_code != 200:
-                        raise Problem(f"订阅服务器返回 {res.status_code}，请检查链接与有效期。")
+                        status = res.status_code
+                        hint = ("请核对订阅权限或有效期。" if status in (401, 403) else
+                                "请确认订阅链接是否已更换。" if status in (404, 410) else
+                                "请求太频繁，请稍后重试。" if status == 429 else
+                                "服务暂时不可用，请稍后重试。" if status >= 500 else "请核对链接。")
+                        raise Problem(f"订阅服务器返回 HTTP {status}。{hint}")
                     raw = bytearray()
                     started = time.monotonic()
                     for part in res.iter_content(32768):
@@ -87,10 +124,14 @@ def fetch(link):
                         if len(raw) + len(part) > LIMIT:
                             raise Problem("订阅不能超过 8 MB。")
                         raw.extend(part)
+                    if not raw:
+                        raise Problem("服务器返回了空订阅，请核对链接和有效期。")
+                    if raw[:256].lstrip().lower().startswith((b'<!doctype html', b'<html')):
+                        raise Problem("收到的是网页。请复制订阅下载链接，或从 FlClash 导入。")
                     return bytes(raw), res.headers.get('Subscription-Userinfo', '')
             raise Problem("重定向次数过多，请使用原始订阅链接。")
-    except (requests.RequestException, ValueError, UnicodeError):
-        raise Problem("订阅下载失败，请核对 HTTPS 链接和网络。也可以导入本地文件。") from None
+    except (requests.RequestException, ValueError, UnicodeError, OSError) as exc:
+        raise Problem(download_problem(exc)) from None
 
 
 def usage(header):
@@ -152,7 +193,7 @@ class Sources:
         self.commit(items, active and active['id'])
         self.file(item).unlink(missing_ok=True)
 
-    def save(self, name, link, raw, header, inspect, old=None):
+    def save(self, name, link, raw, header, inspect, old=None, *, snapshot=None):
         if not 8 <= len(raw) <= LIMIT or '\0' in link:
             raise Problem("订阅为空或过大，请导入小于 8 MB 的节点列表。")
         nodes = inspect(raw)
@@ -168,6 +209,8 @@ class Sources:
         item = dict(name=_display_name(name.strip(), len(self.items) + 1, not link), id=number,
                     blob=secrets.token_hex(16), count=len(nodes), web=bool(link), usage=usage(header),
                     picks=old['picks'] if old else {}, updated=int(time.time()))
+        if snapshot is not None:
+            item.update(cached_at=snapshot.modified, usage=snapshot.usage)
         if old is None:
             items, active = [*self.items, item], number
         else:

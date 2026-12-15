@@ -2,7 +2,7 @@
 
 ## Windows 一键更新
 
-旧版打开「设置 → 更新 → 检查更新」，确认后自动选择安装版或便携版、核对 SHA-256，再重启监控器。v4.0.0 默认继续使用 FlClash 模式，原有配置和选点保留。
+旧版打开「设置 → 更新 → 检查更新」，确认后自动选择安装版或便携版、核对 SHA-256，再重启监控器。v4.0.1 默认继续使用 FlClash 模式，原有配置和选点保留。
 
 | 需求 | 操作 |
 | --- | --- |
@@ -11,6 +11,8 @@
 | 安卓手机 | [下载 Android 8 及以上预览版 APK](https://github.com/backspace37564-oss/FlClashMonitor/releases/download/v4.0.0-preview.1/RouteWatch-4.0.0-preview.1.apk)，手机单独导入订阅，无需电脑在线。 |
 
 两种 Windows 模式的配置分别保存，切换只重启监控器。独立模式使用本机 Mihomo，沿用 RouteWatch 预览版的订阅目录。首次使用需自行导入订阅，只提取节点，分流由应用管理。请避免两个客户端同时接管系统网络。独立模式连接时可以检查更新，安装更新和切回 FlClash 前请先断开。
+
+**订阅下载失败时**，在独立模式的「连接与订阅」点「从 FlClash 导入」，核对匹配的订阅和副本时间，点「导入所选副本」。无需重新配置 FlClash。
 
 ## FlClash 模式
 
@@ -180,7 +182,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\installer\build_installer.
 打包后可在 PowerShell 静默检查便携版。此命令不会唤起已有实例、访问控制器或读取用户配置。退出码 0 表示通过。运行检查仅适用于自己构建或已确认来源的文件。
 
 ```powershell
-$check = Start-Process -FilePath .\release\FlClashMonitor-Portable-v4.0.0.exe -ArgumentList '--offline-check' -WindowStyle Hidden -Wait -PassThru
+$check = Start-Process -FilePath .\release\FlClashMonitor-Portable-v4.0.1.exe -ArgumentList '--offline-check' -WindowStyle Hidden -Wait -PassThru
 $check.ExitCode
 ```
 

@@ -11,7 +11,7 @@ from PyInstaller.archive.readers import CArchiveReader
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULES = ("routewatch", "standalone.mode", "standalone.backend", "standalone.engine", "standalone.desktop",
-           "standalone.sources", "standalone.proxy", "main", "monitor", "app_rules", "app_routes", "app_routes_ui", "app_connections", "app_traffic", "traffic_watch",
+           "standalone.sources", "standalone.flcache", "standalone.proxy", "main", "monitor", "app_rules", "app_routes", "app_routes_ui", "app_connections", "app_traffic", "traffic_watch",
            "diagnostics", "egress_probe", "leakguard", "quality",
            "flclash_setup", "config_store", "update_guard", "ui_kit", "surface_art", "file_ops",
            "observations", "route_insights", "overview", "overview_state", "subscription_summary", "github_cli", "tun_policy", "network_care", "recovery")

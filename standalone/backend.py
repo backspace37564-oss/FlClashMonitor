@@ -68,6 +68,14 @@ class Backend:
             raw,header = fetch(link)
         return self.sources.save(name,link,raw,header,lambda data:inspect(data,self.root),old)
 
+    def import_snapshot(self, selection, name=""):
+        from .flcache import read
+        if self.core:
+            raise Problem("请先断开连接再导入订阅。")
+        current, link, raw = read(selection)
+        return self.sources.save(name.strip() or current.label, link, raw, "",
+                                 lambda data: inspect(data, self.root), snapshot=current)
+
     def connect(self, settings, *, dedicated=True):
         item = self.sources.active
         if self.core or not item:
