@@ -10,7 +10,6 @@ out = root/'release/independent'
 out.mkdir(parents=True, exist_ok=True)
 cache.mkdir(parents=True, exist_ok=True)
 hashes = json.loads((base/'hashes.json').read_text())
-from mobile_core import matrix as versions, verified
 
 def run(*args, **kwargs):
     result=subprocess.run([str(x) for x in args], stdout=subprocess.PIPE,stderr=subprocess.STDOUT,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0), **kwargs)
@@ -37,6 +36,7 @@ def core(arch):
     return target
 
 def android():
+    from mobile_core import matrix as versions, verified
     sdk=Path(os.environ.get('ANDROID_HOME') or os.environ['ANDROID_SDK_ROOT'])
     bt=sdk/'build-tools/35.0.0'
     jar=sdk/'platforms/android-35/android.jar'
@@ -90,6 +90,7 @@ def android():
 
 if __name__=='__main__':
     if sys.argv[1]=='android':android()
-    elif sys.argv[1]=='windows':
+    elif sys.argv[1]=='prepare-windows':
         core('windows-amd64-compatible')
-        run(sys.executable,'-m','PyInstaller','--noconfirm','--distpath',out,'--workpath',work/'winbuild',base/'RouteWatch.spec')
+    elif sys.argv[1]=='windows':
+        run(sys.executable,'-m','PyInstaller','--noconfirm','--distpath',out,'--workpath',work/'winbuild',root/'FlClashMonitor.spec')

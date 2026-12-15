@@ -124,8 +124,7 @@ class Core:
             raise Problem("本机无可用的控制端口。")
         secret = secrets.token_urlsafe(32)
         self.settings = replace(self.settings, api=f'http://127.0.0.1:{self.control}', secret=secret,
-                                group=self.settings.group if self.settings.group in GROUPS else GROUPS[0],
-                                auto_check_update=False)
+                                group=self.settings.group if self.settings.group in GROUPS else GROUPS[0])
         self.api = Controller(self.settings)
         config = {'mode':'rule','ipv6':True,'allow-lan':False,'bind-address':'127.0.0.1','log-level':'error',
                   'external-controller':f'127.0.0.1:{self.control}', 'secret':secret,

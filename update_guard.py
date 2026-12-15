@@ -33,6 +33,12 @@ def releases_page(repo):
     return f"https://github.com/{repo}/releases"
 
 
+def upgrade_event_name(executable):
+    """Match the local install target used by UpgradeWait.iss, including non-ASCII paths."""
+    key = os.path.abspath(executable).lower().encode("utf-16-le")
+    return "Local\\FlClashMonitor.Upgrade." + hashlib.sha256(key).hexdigest()
+
+
 def installed_build(executable):
     """Inno places an uninstaller and its companion data next to the installed EXE."""
     path = Path(executable)
@@ -198,7 +204,7 @@ function Test-MonitorBinary([string]$Path, [string]$Expected) {
     $Hash.Dispose()
   }
 }
-for ($i = 0; $i -lt 60; $i++) {
+for ($i = 0; $i -lt 240; $i++) {
   if (-not (Get-Process -Id $PidToWait -ErrorAction SilentlyContinue)) { break }
   Start-Sleep -Milliseconds 250
 }
@@ -211,9 +217,20 @@ $Directory = Split-Path -Parent $Target
 try {
   Copy-Item -LiteralPath $Installer -Destination $TempFile
   if (-not (Test-MonitorBinary $TempFile $ExpectedSha256)) { throw 'Digest mismatch' }
-  if (-not (Test-MonitorBinary $Target $OriginalSha256)) { throw 'Target changed' }
-  [System.IO.File]::Replace($TempFile, $Target, $Backup)
-  $Replaced = $true
+  # The one-file bootloader can outlive its Python child while cleaning up.
+  for ($attempt = 0; $attempt -lt 40; $attempt++) {
+    if (-not (Test-MonitorBinary $Target $OriginalSha256)) { throw 'Target changed' }
+    try {
+      [System.IO.File]::Replace($TempFile, $Target, $Backup)
+      $Replaced = $true
+      break
+    } catch {
+      $Code = $_.Exception.GetBaseException().HResult -band 65535
+      if ($attempt -ge 39 -or $Code -notin 5, 32, 33 -or [System.IO.File]::Exists($Backup)) { throw }
+      Start-Sleep -Milliseconds 250
+      if (-not (Test-MonitorBinary $TempFile $ExpectedSha256)) { throw 'Staged file changed' }
+    }
+  }
   if (-not (Test-MonitorBinary $Target $ExpectedSha256)) { throw 'Unexpected replacement' }
   $Process = Start-Process -FilePath $Target -WorkingDirectory $Directory -WindowStyle Hidden -PassThru
   if ($Process.WaitForExit(3500) -and $Process.ExitCode -ne 0) { throw 'Startup failed' }

@@ -76,7 +76,7 @@ from ui_kit import (
     fit_text, system_animations_enabled,
 )
 from update_guard import (download_dest, installed_build, normalize_digest, release_kind, releases_page,
-                          sha256_file, upgrade_script_text, validate_release_asset, verify_file_digest)
+                          sha256_file, upgrade_event_name, upgrade_script_text, validate_release_asset, verify_file_digest)
 from egress_probe import compare_egress, run_verified_check
 from leakguard import fingerprint_config, resolve_terminal
 
@@ -291,6 +291,7 @@ def latency_color(values, name, threshold):
 
 class App:
     independent = False
+    restart_in_other_mode = False
 
     def _persisted(self, settings):
         return settings
@@ -368,6 +369,7 @@ class App:
         self.pending_applied_domestic_domains = None
         self.pending_domestic_rules_verified = False
         self.updating = False
+        self.downloading_update = False
         self._github_seq = 0
         self.runtime = {}
         self.live_other_target = ""
@@ -457,11 +459,12 @@ class App:
         if self.independent:
             self.next_run = float("inf")
         elif self._tray_started and CONFIG.exists() and self.s.group and not warning:
-            root.withdraw()
+            if "--mode-changed" not in sys.argv[1:]:
+                root.withdraw()
         elif self._tray_started and not warning:
             self.next_run = float("inf")
             self.status.set("首次使用：点击「一键连接」自动连接已启动的 FlClash。")
-        if not self.independent and not self.config_read_failed and not rolled_back and self.s.auto_check_update and self.s.update_repo:
+        if not self.config_read_failed and not rolled_back and self.s.auto_check_update and self.s.update_repo:
             self._startup_update_job = root.after(4500, lambda: self.check_updates(manual=False))
         if not self.independent and not self.config_read_failed and CONFIG.exists() and self.s.api:
             self._startup_regions = StartupRegions(self.s, time.monotonic(), require_profile=True)
@@ -1432,6 +1435,20 @@ class App:
         self._themed_widgets.append(self.settings_scroll)
         host = self.settings_scroll.inner
 
+        mode_card = CardFrame(host, padx=16, pady=14)
+        self._themed_widgets.append(mode_card)
+        self._add_card_header(
+            mode_card.body, "独立模式 · 预览" if self.independent else "FlClash 模式",
+            "本机运行 Mihomo 内核，订阅和设置单独保存。切换前请先断开。" if self.independent else
+            "沿用 FlClash 的订阅和设置。也可切到独立模式，在监控器内导入订阅。",
+        )
+        self.mode_button = PillButton(
+            mode_card.body, text="切回 FlClash 模式" if self.independent else "切换到独立模式（预览）",
+            command=self.switch_client_mode, variant="tonal", padx=12, pady=6,
+        )
+        self.mode_button.pack(anchor="w", pady=(6, 0))
+        self._themed_widgets.append(self.mode_button)
+
         # 卡片 1：控制器与巡检参数
         c1 = CardFrame(host, padx=16, pady=14)
         c1.pack(fill="x", pady=(0, 12), padx=(0, 6))
@@ -1784,7 +1801,7 @@ class App:
         c4 = CardFrame(host, padx=16, pady=14)
         c4.pack(fill="x", pady=(0, 6), padx=(0, 6))
         self._themed_widgets.append(c4)
-        self._add_card_header(c4.body, "软件更新（GitHub）", f"当前版本 v{APP_VERSION} · 支持自动检测并覆盖升级（保留本地配置）")
+        self._add_card_header(c4.body, "软件更新（GitHub）", f"当前版本 v{APP_VERSION} · 两种模式共用正式版更新，升级保留订阅和设置。")
 
         upd_top = tk.Frame(c4.body, bd=0)
         upd_top.pack(fill="x", pady=(8, 8))
@@ -1857,11 +1874,9 @@ class App:
         self._themed_widgets.extend((self.backup_btn, restore_btn, self.auto_restore_btn))
         self._sync_backup_action()
         self._settings_cards = {
-            "connect": (c1, runtime_card), "routes": (manage_card, c2),
-            "appearance": (c3,), "update": (c4,), "backup": (backups,),
+            "connect": (mode_card, c1, runtime_card), "routes": (manage_card, c2),
+            "appearance": (c3,), "update": (c4, mode_card), "backup": (backups,),
         }
-        if self.independent:
-            self._settings_cards["update"] = (self._preview_info(host),)
         self._settings_key = ""
         self._show_settings_section("backup" if self.config_read_failed else "connect")
 
@@ -3680,7 +3695,63 @@ class App:
                    for key in ("domestic_domains", "codex_domains", "claude_domains", "muse_domains")
                    if hasattr(self, key + "_var"))
 
-    def exit_app(self):
+    def _change_blocked(self):
+        if self.override_cancel is not None or (hasattr(self, "app_routes") and self.app_routes.writing):
+            return "正在应用分流，请完成后重试。"
+        if self.independent:
+            if self.local_task:
+                return "请等待订阅或连接操作完成。"
+            if self.backend.core is not None:
+                return "请先在「连接与订阅」断开本机代理，避免正在使用的连接被中断。"
+            guard = getattr(self.backend, "_guard_process", None)
+            if guard and guard.poll() is None:
+                return "系统代理还原进程正在退出，请稍后重试。"
+        return ""
+
+    def request_installer_exit(self):
+        """A manual installer can ask this instance to quit, never authorize its own request."""
+        if self.closing:
+            return
+        self.root.deiconify()
+        problem = ("已在下载更新，请等待本次更新结束。" if self.downloading_update else
+                   self._change_blocked())
+        if problem:
+            self.display(problem, "#deab22")
+            messagebox.showinfo("暂时无法退出升级", problem + " 请完成后再运行安装包。", parent=self.root)
+            return
+        if not messagebox.askyesno("安装更新", "安装器请求退出此目录下的节点监控。\n\n"
+                                   "如果你正在安装新版，是否保存设置并退出？FlClash 会继续运行。",
+                                   parent=self.root, default="no"):
+            return
+        if self.downloading_update or self._change_blocked() or self._has_domain_draft() or (
+                self.config_read_failed and (self.dirty or self._timing_edited())):
+            self.display("请先处理未完成的操作或保存修改，再退出升级。", "#deab22")
+            return
+        if not self.config_read_failed and not self._commit_before_leaving():
+            self.display("设置尚未保存，本次升级已暂停。", "#deab22")
+            return
+        self.exit_app()
+
+    def switch_client_mode(self):
+        if self.closing:
+            return
+        problem = "正在下载更新，请稍后再切换。" if self.downloading_update else self._change_blocked()
+        if problem:
+            self.display(problem, "#deab22")
+            if self.independent and self.backend.core is not None:
+                self.select_page(6)
+                self._local_view(problem)
+            return
+        if self._has_domain_draft():
+            self.display("切换前请先保存或还原分流域名的修改。", "#deab22")
+            return
+        prompt = ("切回后将按原有设置监控 FlClash，独立订阅仍保留在本机。" if self.independent else
+                  "首次使用需导入订阅。不会关闭 FlClash 或自动接管系统代理。请避免两个客户端同时接管网络。")
+        if messagebox.askyesno("切换运行模式", prompt + "\n\n只重启节点监控，两种模式的设置分别保留。继续吗？",
+                               parent=self.root, default="no"):
+            self.exit_app(change_mode=True)
+
+    def exit_app(self, *, change_mode=False):
         if hasattr(self, "app_routes") and self.app_routes.writing:
             self.display("正在核对应用分流，请完成后再退出。", "gray")
             return
@@ -3692,6 +3763,9 @@ class App:
             unsaved = self.dirty or self._timing_edited()
         else:
             unsaved = not self._commit_before_leaving()
+        if change_mode and (unsaved or self._has_domain_draft()):
+            self.display("设置未保存，未切换模式。请先检查当前输入。", "#deab22")
+            return False
         if unsaved and not messagebox.askyesno(
                 "退出", "设置未能保存。退出后将丢失未保存的更改，仍要退出吗？",
                 parent=self.root, default="no"):
@@ -3701,6 +3775,18 @@ class App:
             self.select_page(2, settings_section="routes")
             self.display("已保留分流域名输入，确认后可点击「保存分流域名」。", "#deab22")
             return False
+        if change_mode:
+            from standalone.mode import select_independent
+            problem = self._change_blocked()
+            if self.downloading_update or problem:
+                self.display(problem or "更新进行中，请稍后再切换。", "#deab22")
+                return False
+            try:
+                select_independent(not self.independent)
+            except OSError:
+                self.display("无法保存运行模式。请检查本机存储空间和文件权限，当前模式已保留。", "#db4444")
+                return False
+            self.restart_in_other_mode = True
         self.closing = True
         if hasattr(self, "app_routes"):
             self.app_routes.watch.clear()
@@ -3822,7 +3908,7 @@ class App:
         return ""
 
     def start_upgrade(self, info):
-        problem = self._update_problem(info)
+        problem = self._update_problem(info) or self._change_blocked()
         if problem:
             self.display(problem, "#deab22")
             return
@@ -3834,6 +3920,7 @@ class App:
             return
         repo = self.s.update_repo.strip()
         self.updating = True
+        self.downloading_update = True
         self.update_btn.configure(state="disabled")
         self.update_bar.configure(value=0)
         self.update_bar.pack(fill="x", pady=(10, 0))
@@ -3869,8 +3956,9 @@ class App:
             if self._has_domain_draft():
                 self.display("分流域名有未保存的修改。请保存或还原输入后再安装更新。", "#deab22")
                 return
-            if self.override_cancel is not None:
-                self.display("正在应用分流，暂不安装更新。", "#deab22")
+            blocked = self._change_blocked()
+            if blocked:
+                self.display(blocked, "#deab22")
                 return
             validate_release_asset(self.s.update_repo.strip(), info.tag, info.asset_name, info.download_url)
             digest = verify_file_digest(installer_path, info.digest)
@@ -3887,7 +3975,7 @@ class App:
                 subprocess.Popen([
                     str(installer_path),
                     "/SP-", "/SILENT", "/NORESTART",
-                    "/CLOSEAPPLICATIONS",
+                    "/NOCLOSEAPPLICATIONS",
                     "/AUTORUN=1", f"/DIR={ROOT}",
                 ], env=restart_env)
                 self.exit_app()
@@ -7130,6 +7218,11 @@ class App:
                         parent=self.root,
                     )
                     return
+                blocked = self._change_blocked()
+                if blocked:
+                    self.display(blocked, "#deab22")
+                    messagebox.showinfo(f"{info.tag} 可用", blocked + " 完成后请重新检查更新。", parent=self.root)
+                    return
                 if not getattr(sys, "frozen", False):
                     question = "当前为源码模式，是否仅下载并校验新版本？"
                 else:
@@ -7164,6 +7257,7 @@ class App:
         elif event[0] == "update_downloaded":
             _, info, path_str, err, *origin = event
             self.updating = False
+            self.downloading_update = False
             self.update_btn.configure(state="normal")
             self.update_bar.pack_forget()
             if origin and origin[0] != self.s.update_repo.strip():
@@ -7314,15 +7408,22 @@ def run_single(factory=None, event_name=None):
     already_running = ctypes.get_last_error() == 183
     if not handle:
         raise ctypes.WinError(ctypes.get_last_error())
+    upgrade_request = None
     try:
         if already_running:
             kernel.SetEvent(handle)
             return
+        if getattr(sys, "frozen", False):
+            upgrade_request = kernel.CreateEventW(None, False, False, upgrade_event_name(sys.executable))
         enable_dpi()
         root = tk.Tk()
         root.monitor_app = (factory or App)(root)
 
         def receive_activation():
+            if upgrade_request and kernel.WaitForSingleObject(upgrade_request, 0) == 0:
+                root.monitor_app.request_installer_exit()
+                if root.monitor_app.closing:
+                    return
             if kernel.WaitForSingleObject(handle, 0) == 0:
                 root.deiconify()
                 root.lift()
@@ -7333,7 +7434,10 @@ def run_single(factory=None, event_name=None):
 
         root.after(150, receive_activation)
         root.mainloop()
+        return root.monitor_app.restart_in_other_mode
     finally:
+        if upgrade_request:
+            kernel.CloseHandle(upgrade_request)
         kernel.CloseHandle(handle)
 
 
@@ -7421,9 +7525,11 @@ def offline_check():
 def entry_point(argv):
     if "--offline-check" in argv:
         return offline_check() if argv == ["--offline-check"] else 2
-    run_single()
-    return 0
+    from routewatch import entry
+    return entry(argv)
 
 
 if __name__ == "__main__":
+    # Keep a single copy of the App class and CONFIG globals in source runs.
+    sys.modules["main"] = sys.modules[__name__]
     raise SystemExit(entry_point(sys.argv[1:]))

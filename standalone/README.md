@@ -1,10 +1,10 @@
-# 节点监控 4.0 预览版
+# 节点监控 · 独立模式与安卓预览版
 
-Windows x64 独立程序和 Android 应用各自运行 Mihomo。手机可以在电脑关机时独立使用，两台设备分别保存订阅。旧监控器及 FlClash 的文件不参与迁移。
+Windows x64 独立模式和 Android 应用各自运行 Mihomo。手机可以在电脑关机时独立使用，两台设备分别保存订阅。旧监控器及 FlClash 的文件不参与迁移。
 
 ## 第一次使用
 
-**Windows**　打开 `RouteWatch-4.0.0-preview.1-x64.exe`，在「连接与订阅」粘贴 HTTPS 地址或选择文件。核对订阅和节点数后，点「连接并启用系统代理」并确认。只想让部分程序使用代理时，点「仅开本机端口」，将对应应用的 HTTP 或 SOCKS5 地址设为页面显示的本机端口。
+**Windows**　在旧版「设置 → 更新 → 检查更新」升级到 v4.0.0，或从 [Windows 正式版](https://github.com/backspace37564-oss/FlClashMonitor/releases/latest) 选择安装版或便携版。打开「设置 → 连接 → 切换到独立模式（预览）」。确认后监控器会重启。在「连接与订阅」粘贴 HTTPS 地址或选择文件。核对订阅和节点数后，点「连接并启用系统代理」并确认。只想让部分程序使用代理时，点「仅开本机端口」，将对应应用的 HTTP 或 SOCKS5 地址设为页面显示的本机端口。
 
 - 已有系统代理或 PAC 时只开端口，不覆盖原设置。若其他 VPN 或 TUN 仍在运行，它也可能影响流量。确认新订阅可用后再自行决定何时切换旧客户端。
 - 点击「线路与节点」后可按组选择节点，保留原有的地区、巡检、自动切换、按应用分流和自查流程。修改自定义域名后需断开并重新连接。本机专用端口为 17890 至 17893，已被占用的端口会跳过。
@@ -27,11 +27,11 @@ Windows x64 独立程序和 Android 应用各自运行 Mihomo。手机可以在�
 
 请先断开再切换或更新订阅。更新失败或移除了正在使用的节点时保留原订阅。可以将新的链接另存为一份订阅，确认选点后再删旧的。网络运营商编写的节点名称可能含有地区提示，名称不等于真实出口保证。
 
-此版本供本地预览，更新需手动替换安装包。旧版的 GitHub 自动更新不会覆盖预览版。Windows 文件未使用商业代码签名。安卓 APK 用本地独立预览密钥签名，后续覆盖安装需沿用同一密钥。
+Windows 两种模式共用正式版更新。独立模式请先在「连接与订阅」断开，再去「设置 → 更新」安装新版。可从「设置 → 连接」切回 FlClash。早期 RouteWatch 预览程序没有内置更新，需单独退出后使用正式版并切到独立模式。安卓仍需手动安装 APK。Windows 文件未使用商业代码签名。安卓 APK 用本地独立预览密钥签名，后续覆盖安装需沿用同一密钥。
 
 ## 构建与校验
 
-代码入口为仓库根目录下的 `routewatch.py`、`standalone/` 和 `android/`。本地发布物放在 `release/independent/`。所有命令均从仓库根目录执行。
+代码入口为仓库根目录下的 `routewatch.py`、`standalone/` 和 `android/`。完整 Windows 发布物位于 `release/`，安卓包及单独构建的便携程序位于 `release/independent/`。所有命令均从仓库根目录执行。
 
 1. Windows 使用 Python 3.11、旧项目既有依赖与 PyInstaller。执行 `python standalone/build.py windows`。Windows 内核按 `standalone/hashes.json` 的 SHA-256 检查。
 2. Android 使用 JDK 17、Android SDK 35、build-tools 35.0.0、Android NDK r28c 和 Go 1.26.12。设置 `ANDROID_HOME`、`ANDROID_NDK_HOME`、`GO_EXE`，把随附的 `mihomo-1.19.34-source.zip` 放入 `release/independent/`。该归档由 GitHub API 的 `repos/MetaCubeX/mihomo/zipball/v1.19.34` 取得，指纹见 `mobile_core.py`。
@@ -39,4 +39,4 @@ Windows x64 独立程序和 Android 应用各自运行 Mihomo。手机可以在�
 4. 桌面回归可用 `python verify.py`、`python -m unittest standalone.test_independent standalone.test_layout`，可执行文件另有 `--offline-check` 模式。安卓仪器测试位于 `android/tests/`，只应在一次性模拟器内运行，会清空该测试实例的订阅。
 5. 安卓测试中的 `probe` 模式只用合成数据校验导入，`route` 和 `dns` 在授权的隔离模拟器中读取 VPN 实际转发的连接。测试目标为 `192.0.2.52` 和 `fixture.routewatch.invalid`，每次都由模拟器内的回环代理接收。
 
-Mihomo 许可及对应源码见本目录的 `assets/NOTICE.txt`、`assets/Mihomo-LICENSE.txt` 和随附源码包。GitHub 预发布页附有内核对应源码、许可证、两端安装包和 SHA-256 校验文件。
+Mihomo 许可及对应源码见本目录的 `assets/NOTICE.txt`、`assets/Mihomo-LICENSE.txt` 和随附源码包。GitHub 正式发布页和安卓预发布页分别附有对应源码、许可证及 SHA-256 校验文件。

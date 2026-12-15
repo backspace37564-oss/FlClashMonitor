@@ -4,7 +4,7 @@
 #define MyAppName "FlClash 节点监控"
 #define MyAppExeName "FlClashMonitor.exe"
 #ifndef MyAppVersion
-#define MyAppVersion "3.7.0"
+#define MyAppVersion "4.0.0"
 #endif
 #define MyAppPublisher "FlClashMonitor"
 #ifndef MyAppSourceDir
@@ -37,7 +37,7 @@ UninstallDisplayName={#MyAppName}
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
-CloseApplications=yes
+CloseApplications=no
 CloseApplicationsFilter={#MyAppExeName}
 RestartApplications=no
 
@@ -70,6 +70,8 @@ Filename: "{app}\使用说明.md"; Description: "{cm:ViewGuide}"; Flags: postins
 const
   RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
   RunName = 'FlClashMonitor';
+
+#include "UpgradeWait.iss"
 
 function SetProcessEnvironmentVariable(Name, Value: string): Integer;
   external 'SetEnvironmentVariableW@kernel32.dll stdcall';

@@ -27,9 +27,9 @@ class Desktop(main.App):
         self.ready = False
         super().__init__(root)
         self.s = detached(self.s)
-        self.root.title('节点监控  ·  独立版 4.0 预览')
+        self.root.title(f'节点监控  ·  独立模式（预览）  v{main.APP_VERSION}')
         self.brand_title.configure(text='节点监控')
-        self.brand_sub.configure(text='独立版  ·  4.0')
+        self.brand_sub.configure(text=f'独立模式  ·  v{main.APP_VERSION}')
         self.ready = True
         self.select_page(6)
         self._local_view(backend.recovery_note)
@@ -37,13 +37,6 @@ class Desktop(main.App):
 
     def _persisted(self, s):
         return detached(s)
-
-    def _preview_info(self, host):
-        card = self._new_card(host)
-        self._add_card_header(card.body,'节点监控  ·  独立版 4.0 预览',
-                              '此版本使用独立的数据目录和更新渠道。请保留原版本，避免用旧版安装程序覆盖独立版。')
-        self._label(card.body,'Mihomo v1.19.34  ·  GPL-3.0    /    许可证与源码见随附文件。', FONT_SM, muted=True)
-        return card
 
     def _new_card(self, parent):
         card = CardFrame(parent,padx=21,pady=17)
@@ -165,6 +158,9 @@ class Desktop(main.App):
             entry.configure(state='normal' if inactive and not self.local_task else 'disabled')
 
     def _work(self,kind,title,action):
+        if self.downloading_update and kind not in ('stop', 'release'):
+            self._local_view('正在下载更新，请稍后再操作。')
+            return
         if self.local_task:
             return
         self.local_task=title
@@ -273,7 +269,7 @@ class Desktop(main.App):
                 self.fields['secret'].set(settings.secret)
             finally:
                 self._loading_form=False
-            if not self.save(api=settings.api,secret=settings.secret,group=settings.group,auto_check_update=False):
+            if not self.save(api=settings.api,secret=settings.secret,group=settings.group):
                 self._work('stop','正在还原',self.backend.disconnect)
                 return
             self.accept(('bind_result',self.generation,data))
@@ -373,10 +369,6 @@ class Desktop(main.App):
         self.select_page(6)
         self._local_view('分流规则由独立内核加载。已保存的修改会在下次连接时生效。')
 
-    def check_updates(self,manual=True):
-        if manual:
-            self.select_page(2,settings_section='update')
-
     def restore_config(self,*,automatic=False):
         if self.backend.core or self.local_task:
             self.select_page(6)
@@ -387,24 +379,22 @@ class Desktop(main.App):
     def _activate_preferences(self,settings,*,reread=False):
         return super()._activate_preferences(detached(settings),reread=reread)
 
-    def exit_app(self):
+    def exit_app(self, *, change_mode=False):
         if self.local_task:
             self.display('请等待本机订阅或连接操作结束后退出。','#deab22')
             return
-        super().exit_app()
+        return super().exit_app(change_mode=change_mode)
 
 
 def run(folder):
     main.CONFIG_DIR=folder
     main.CONFIG=folder/'monitor.json'
-    main.RUN_NAME='RouteWatchIndependent'
-    main.APP_VERSION='4.0.0-preview.1'
     def create(root):
         backend=Backend(folder)
         flclash_setup.local_backend=backend
         return Desktop(root,backend)
     try:
-        main.run_single(factory=create,event_name=r"Local\RouteWatchDesktop.4.5ED8409")
+        return main.run_single(factory=create,event_name=r"Local\RouteWatchDesktop.4.5ED8409")
     finally:
         if flclash_setup.local_backend:
             flclash_setup.local_backend.disconnect()

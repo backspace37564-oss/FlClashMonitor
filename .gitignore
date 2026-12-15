@@ -10,7 +10,6 @@ dist/
 release/
 *.spec
 !FlClashMonitor.spec
-!standalone/RouteWatch.spec
 /work/standalone/
 *.p12
 *.jks

@@ -1,12 +1,21 @@
 # -*- mode: python ; coding: utf-8 -*-
 
 
+import sys
+sys.path.insert(0, str(SPECPATH))
+from standalone.build import core
+
+engine = core('windows-amd64-compatible')
 a = Analysis(
-    ['main.py'],
+    ['routewatch.py'],
     pathex=[],
     binaries=[],
     datas=[
         ('installer/FlClash双出站覆写脚本.js', 'installer'),
+        (str(engine), 'standalone/bin'),
+        ('standalone/assets/routes.json', 'standalone/assets'),
+        ('standalone/assets/NOTICE.txt', 'standalone/assets'),
+        ('standalone/assets/Mihomo-LICENSE.txt', 'standalone/assets'),
         ('assets/brands/google.png', 'assets/brands'),
         ('assets/brands/openai.png', 'assets/brands'),
         ('assets/brands/muse.png', 'assets/brands'),
@@ -32,7 +41,7 @@ exe = EXE(
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=True,
+    upx=False,
     upx_exclude=[],
     runtime_tmpdir=None,
     console=False,

@@ -1047,7 +1047,8 @@ class StorageQualityTest(unittest.TestCase):
                 self.assertEqual(main.entry_point(["--offline-check"]), 18)
             for call in guarded:
                 call.assert_not_called()
-        with patch("main.run_single") as run:
+        with patch("main.run_single", return_value=False) as run, \
+                patch("standalone.mode.independent_selected", return_value=False):
             self.assertEqual(main.entry_point([]), 0)
             run.assert_called_once_with()
 

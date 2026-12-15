@@ -57,6 +57,21 @@ class Layout(unittest.TestCase):
                 b.disconnect()
                 app._handle_event(('independent','stop',None,''))
                 self.assertFalse(app._live())
+                # Access to settings and the update controls must survive a disconnect.
+                for section in ('connect', 'update', 'connect', 'update'):
+                    app.select_page(2, settings_section=section)
+                    self.assertEqual(app.active_page, 2)
+                    self.assertEqual(app._settings_key, section)
+                    self.assertEqual(app.mode_button.winfo_manager(), 'pack')
+                self.assertEqual(app.update_btn.winfo_manager(), 'pack')
+                with patch('main.check_github_update', return_value=None) as lookup, \
+                        patch('main.threading.Thread') as thread:
+                    thread.side_effect = lambda **kw: type('Synchronous', (), {
+                        'start': staticmethod(kw['target'])})()
+                    app.check_updates()
+                    self.assertTrue(lookup.called)
+                    self.assertEqual(lookup.call_args.args[1], main.APP_VERSION)
+                self.assertNotIn(params[0].secret, main.CONFIG.read_text(encoding='utf8'))
                 app._release_variable_traces()
             finally:
                 b.disconnect()

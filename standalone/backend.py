@@ -19,7 +19,7 @@ DISCONNECTED = 'http://127.0.0.1:1'
 
 
 def detached(settings):
-    return replace(settings, api=DISCONNECTED, secret='', auto_check_update=False, use_github_cli=False)
+    return replace(settings, api=DISCONNECTED, secret='')
 
 
 class Backend:

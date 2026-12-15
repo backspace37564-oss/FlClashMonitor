@@ -1,6 +1,5 @@
-"""Separate entry point. The classic monitor still uses main.py."""
+"""Windows launcher for both modes and the independent proxy recovery worker."""
 from pathlib import Path
-import os
 import re
 import sys
 import tempfile
@@ -32,20 +31,29 @@ def check():
 
 
 def entry(args):
-    if args==['--offline-check']:
+    if args == ['--offline-check']:
+        import main
+        return main.offline_check()
+    if args == ['--independent-check']:
         try:
             return check()
         except Exception:
             return 25
-    folder=Path(os.environ['LOCALAPPDATA'])/'RouteWatch'
+    from standalone import mode
     if len(args)==3 and args[0]=='--proxy-guard' and args[1].isdigit() and re.fullmatch('[a-f0-9]{64}',args[2]):
         from standalone.backend import guard
-        guard(folder,int(args[1]),args[2])
+        guard(mode.data_dir(),int(args[1]),args[2])
         return 0
-    if args:
+    if args not in ([], ['--update-rolled-back'], ['--mode-changed']):
         return 2
-    from standalone.desktop import run
-    run(folder)
+    if mode.independent_selected():
+        from standalone.desktop import run
+        restart = run(mode.data_dir())
+    else:
+        import main
+        restart = main.run_single()
+    if restart is True:
+        mode.relaunch()
     return 0
 
 

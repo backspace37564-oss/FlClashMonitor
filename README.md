@@ -1,15 +1,18 @@
 # FlClash 节点监控
 
-## 选择版本
+## Windows 一键更新
 
-| 使用方式 | 下载与说明 |
+旧版打开「设置 → 更新 → 检查更新」，确认后自动选择安装版或便携版、核对 SHA-256，再重启监控器。v4.0.0 默认继续使用 FlClash 模式，原有配置和选点保留。
+
+| 需求 | 操作 |
 | --- | --- |
-| Windows 和 Android 独立运行 | [4.0.0 预览版下载](https://github.com/backspace37564-oss/FlClashMonitor/releases/tag/v4.0.0-preview.1) · [独立版使用与构建](standalone/README.md) |
-| Windows 配合 FlClash | [v3.7.0 正式版下载](https://github.com/backspace37564-oss/FlClashMonitor/releases/tag/v3.7.0) · [正式版使用与排障](installer/使用说明.md) |
+| 继续配合 FlClash | 保持默认模式。[Windows 正式版下载](https://github.com/backspace37564-oss/FlClashMonitor/releases/latest) · [使用与排障](installer/使用说明.md) |
+| Windows 独立运行 | 进入「设置 → 连接 → 切换到独立模式（预览）」，在「连接与订阅」导入订阅。两种模式共用一个 Windows 程序。[独立模式说明](standalone/README.md) |
+| 安卓手机 | [下载 Android 8 及以上预览版 APK](https://github.com/backspace37564-oss/FlClashMonitor/releases/download/v4.0.0-preview.1/RouteWatch-4.0.0-preview.1.apk)，手机单独导入订阅，无需电脑在线。 |
 
-独立版内含 Mihomo，电脑和手机分别导入 HTTPS 订阅或本地文件即可使用。Android 8 及以上选择 APK，Windows x64 选择 RouteWatch EXE。独立版仅提取节点，分流由应用管理。旧版设置和订阅不会自动迁移，手机端暂未移植桌面定时换点、按进程分流和完整自查。两套客户端同时接管网络可能互相影响。
+两种 Windows 模式的配置分别保存，切换只重启监控器。独立模式使用本机 Mihomo，沿用 RouteWatch 预览版的订阅目录。首次使用需自行导入订阅，只提取节点，分流由应用管理。请避免两个客户端同时接管系统网络。独立模式连接时可以检查更新，安装更新和切回 FlClash 前请先断开。
 
-## 下文适用于 v3.7.0 正式版
+## FlClash 模式
 
 面向 Windows 的本地桌面工具，配合 FlClash 管理分流、测速与节点切换。关窗后仍在托盘运行，右键托盘图标可退出。
 
@@ -168,7 +171,7 @@ python -m venv .venv
 .\.venv\Scripts\python -m PyInstaller --clean --noconfirm FlClashMonitor.spec
 ```
 
-产物位于 `dist\FlClashMonitor.exe`。完整构建还需 Node.js 与 Inno Setup 6，构建脚本会验证编译产物，并在 `release/` 下生成安装版、便携版和 `SHA256SUMS`。回归测试使用本地模拟控制器和临时 FlClash 配置。
+产物位于 `dist\FlClashMonitor.exe`。首次打包会下载并核验固定版本的 Windows Mihomo 内核。完整构建还需 Node.js 与 Inno Setup 6，构建脚本会验证编译产物，并在 `release/` 下生成安装版、便携版和 `SHA256SUMS`。回归测试使用本地模拟控制器和临时 FlClash 配置。
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\installer\build_installer.ps1
@@ -177,7 +180,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\installer\build_installer.
 打包后可在 PowerShell 静默检查便携版。此命令不会唤起已有实例、访问控制器或读取用户配置。退出码 0 表示通过。运行检查仅适用于自己构建或已确认来源的文件。
 
 ```powershell
-$check = Start-Process -FilePath .\release\FlClashMonitor-Portable-v3.7.0.exe -ArgumentList '--offline-check' -WindowStyle Hidden -Wait -PassThru
+$check = Start-Process -FilePath .\release\FlClashMonitor-Portable-v4.0.0.exe -ArgumentList '--offline-check' -WindowStyle Hidden -Wait -PassThru
 $check.ExitCode
 ```
 

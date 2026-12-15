@@ -10,7 +10,8 @@ from PyInstaller.archive.readers import CArchiveReader
 
 
 ROOT = Path(__file__).resolve().parents[1]
-MODULES = ("main", "monitor", "app_rules", "app_routes", "app_routes_ui", "app_connections", "app_traffic", "traffic_watch",
+MODULES = ("routewatch", "standalone.mode", "standalone.backend", "standalone.engine", "standalone.desktop",
+           "standalone.sources", "standalone.proxy", "main", "monitor", "app_rules", "app_routes", "app_routes_ui", "app_connections", "app_traffic", "traffic_watch",
            "diagnostics", "egress_probe", "leakguard", "quality",
            "flclash_setup", "config_store", "update_guard", "ui_kit", "surface_art", "file_ops",
            "observations", "route_insights", "overview", "overview_state", "subscription_summary", "github_cli", "tun_policy", "network_care", "recovery")
@@ -21,7 +22,7 @@ def verify_binary(binary):
     """Compare source and code objects in this build's interpreter, including nested functions."""
     archive = CArchiveReader(str(binary))
     members = {name.replace("\\", "/"): name for name in archive.toc}
-    unexpected = [name for name in members if Path(name).suffix.lower() in
+    unexpected = [name for name in members if name != "standalone/assets/routes.json" and Path(name).suffix.lower() in
                   {".sqlite", ".db", ".log", ".json", ".yaml", ".yml", ".env"}]
     if unexpected:
         raise ValueError(f"Unexpected data files in executable: {len(unexpected)}")
@@ -31,13 +32,20 @@ def verify_binary(binary):
         asset = "assets/brands/" + filename
         if asset not in members or archive.extract(members[asset]) != (ROOT / asset).read_bytes():
             raise ValueError(f"Missing or stale service artwork: {filename}")
+    for filename in ("routes.json", "Mihomo-LICENSE.txt", "NOTICE.txt"):
+        asset = "standalone/assets/" + filename
+        if archive.extract(members[asset]) != (ROOT / asset).read_bytes():
+            raise ValueError(f"Stale independent asset: {filename}")
+    if hashlib.sha256(archive.extract(members["standalone/bin/mihomo.exe"])).hexdigest() != sha256(
+            ROOT / "work/standalone/upstream/mihomo.exe"):
+        raise ValueError("Bundled engine differs from the verified Windows core")
     pyz = archive.open_embedded_archive("PYZ.pyz")
     for name in MODULES:
         # Only local, just-built PyInstaller archives from our build pipeline are trusted here.
-        actual = marshal.loads(archive.extract("main")) if name == "main" else pyz.extract(name)
+        actual = marshal.loads(archive.extract("routewatch")) if name == "routewatch" else pyz.extract(name)
         if actual is None:
             raise ValueError(f"Missing product module: {name}")
-        expected = compile((ROOT / f"{name}.py").read_bytes(), actual.co_filename, "exec",
+        expected = compile((ROOT / (name.replace(".", "/") + ".py")).read_bytes(), actual.co_filename, "exec",
                            dont_inherit=True, optimize=0)
         if expected != actual:
             raise ValueError(f"Stale product module: {name}")
