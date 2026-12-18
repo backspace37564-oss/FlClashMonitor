@@ -33,7 +33,27 @@ class Snapshot:
         return "  ·  ".join((self.label, date, kind))
 
 
-def _profiles(root, typed_link, selected=None):
+class CacheChoices(list):
+    """A normal list plus a safe count of rows skipped for local corruption."""
+
+    def __init__(self, values=(), *, skipped=0):
+        super().__init__(values)
+        self.skipped = int(skipped)
+
+
+def _field(value, name):
+    if value is None:
+        return None
+    if type(value) is not str:
+        raise Problem(f"FlClash 缓存中的{name}字段类型损坏，请刷新订阅列表或选择文件。")
+    try:
+        value.encode("utf-8", "strict")
+    except UnicodeError:
+        raise Problem(f"FlClash 缓存中的{name}字段编码损坏，请刷新订阅列表或选择文件。") from None
+    return value
+
+
+def _profiles(root, typed_link, selected=None, skipped=None):
     with _profile_reader(root) as db:
         cols = {row[1] for row in db.execute("PRAGMA table_info(profiles)")}
         if "id" not in cols:
@@ -41,29 +61,51 @@ def _profiles(root, typed_link, selected=None):
         # Read only the fields needed for this selection. Never send the URL to Tk.
         fields = ["id"]
         for name, limit in (("label", 41), ("url", 8193), ("subscription_info", 8192)):
-            fields.append(f'substr("{name}",1,{limit})' if name in cols else "NULL")
+            fields.append(f'CASE WHEN typeof("{name}")=\'text\' THEN substr("{name}",1,{limit}) ELSE "{name}" END'
+                          if name in cols else "NULL")
         order = '"order", id' if 'order' in cols else "id"
         rows = db.execute("SELECT " + ", ".join(fields) + f" FROM profiles ORDER BY {order} LIMIT ?",
                           (PROFILE_LIMIT,)).fetchall()
         for number, (identity, label, url, info) in enumerate(rows, 1):
-            if type(identity) is not int or (selected and identity != selected.identity):
+            if selected is not None and type(identity) is int and identity != selected.identity:
                 continue
-            path = root/"profiles"/f"{identity}.yaml"
             try:
-                if not path.is_file() or path.is_symlink() or path.resolve().parent != root.resolve()/"profiles":
+                if type(identity) is not int or not 0 <= identity <= 2**63 - 1:
+                    raise Problem("FlClash 缓存中的订阅编号损坏，请刷新订阅列表或选择文件。")
+                if selected is not None and identity != selected.identity:
                     continue
-                metadata = path.stat()
-            except (OSError, RuntimeError):
+                label = _field(label, "订阅名称")
+                url = _field(url, "订阅地址")
+                info = _field(info, "订阅信息")
+                path = root/"profiles"/f"{identity}.yaml"
+                try:
+                    if (not path.is_file() or path.is_symlink()
+                            or path.resolve().parent != root.resolve()/"profiles"):
+                        raise Problem("所选副本路径无效。请重新展开 FlClash 订阅列表。")
+                    metadata = path.stat()
+                except (OSError, RuntimeError):
+                    raise Problem("无法读取所选副本。请重新展开 FlClash 订阅列表。") from None
+                if not 8 <= metadata.st_size <= LIMIT:
+                    raise Problem("所选副本为空或过大。请重新展开 FlClash 订阅列表。")
+                link = url.strip() if isinstance(url, str) and len(url) <= 8192 and valid_link(url.strip()) else ""
+                name = _display_name(label, number, not link)
+                stamp = (identity, name, link, metadata.st_mtime_ns, metadata.st_size, metadata.st_ino)
+                key = hashlib.sha256(repr(stamp).encode("utf8")).digest()
+                item = Snapshot(identity, name, bool(link), metadata.st_mtime_ns, key,
+                                asdict(parse_subscription(info)), bool(link) and link == typed_link)
+                yield item, path, link, metadata.st_size
+            except (TypeError, UnicodeError, OverflowError, ValueError, OSError, RuntimeError):
+                if selected is not None:
+                    raise Problem("所选 FlClash 缓存记录已损坏。请刷新订阅列表或选择文件。") from None
+                if skipped is not None:
+                    skipped[0] += 1
                 continue
-            if not 8 <= metadata.st_size <= LIMIT:
+            except Problem:
+                if selected is not None:
+                    raise
+                if skipped is not None:
+                    skipped[0] += 1
                 continue
-            link = url.strip() if isinstance(url, str) and len(url) <= 8192 and valid_link(url.strip()) else ""
-            name = _display_name(label, number, not link)
-            stamp = (identity, name, link, metadata.st_mtime_ns, metadata.st_size, metadata.st_ino)
-            key = hashlib.sha256(repr(stamp).encode("utf8")).digest()
-            item = Snapshot(identity, name, bool(link), metadata.st_mtime_ns, key,
-                            asdict(parse_subscription(info)), bool(link) and link == typed_link)
-            yield item, path, link, metadata.st_size
 
 
 def _root():
@@ -74,11 +116,15 @@ def _root():
 
 
 def choices(typed_link=""):
+    skipped = [0]
     try:
-        items = [item for item, *_ in _profiles(_root(), typed_link.strip())]
-    except (sqlite3.Error, OSError, ValueError):
+        values = [item for item, *_ in _profiles(_root(), typed_link.strip(), skipped=skipped)]
+        items = CacheChoices(values, skipped=skipped[0])
+    except (sqlite3.Error, OSError, ValueError, TypeError, UnicodeError, OverflowError):
         raise Problem("暂时无法读取 FlClash 的订阅目录。请稍后重试或选择文件。") from None
     if not items:
+        if skipped[0]:
+            raise Problem(f"FlClash 缓存中有 {skipped[0]} 条损坏记录，暂无可导入项。请刷新订阅列表或选择文件。")
         raise Problem("未找到可用的 FlClash 本机副本。请先在 FlClash 更新订阅，或选择文件。")
     return items
 
@@ -94,6 +140,8 @@ def read(selected):
             if len(raw) != size or stat.st_size != size or stat.st_mtime_ns != current.modified_ns:
                 break
             return current, link, raw
-    except (sqlite3.Error, OSError, ValueError):
+    except Problem:
+        raise
+    except (sqlite3.Error, OSError, ValueError, TypeError, UnicodeError, OverflowError):
         raise Problem("无法读取所选副本。请重新展开 FlClash 订阅列表。") from None
     raise Problem("所选副本已经变化。请重新展开 FlClash 订阅列表再选择。")

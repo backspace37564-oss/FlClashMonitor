@@ -17,6 +17,8 @@ import java.util.concurrent.*;
 final class Engine implements Closeable {
     static final String[] KEYS={"google","codex","claude","muse","domestic","other"};
     static final String[] TITLES={"Google · 反重力","ChatGPT · Codex","Claude","Muse · Meta","国产模型","其他流量"};
+    private static final String PROBE="https://www.gstatic.com/generate_204";
+    private static final String INFO_NODE=".*(剩余流量|过期时间|到期时间|距离下次|重置时间|套餐到期|官网地址|订阅到期).*";
     static final class Problem extends IOException {
         Problem(String message) { super(message); }
     }
@@ -26,6 +28,7 @@ final class Engine implements Closeable {
     private volatile Process process;
     private volatile boolean cancelled;
     private volatile long startingUntil;
+    private int ruleTotal;
     private int budget(int requested) throws Problem {
         if(cancelled)throw new Problem("连接已取消");
         long limit=startingUntil;
@@ -85,6 +88,8 @@ final class Engine implements Closeable {
         endpoint="http://"+bind;
         JSONObject routes=new JSONObject(text(ctx.getAssets().open("routes.json"),1024*512));
         groups=routes.getJSONObject("groups");
+        JSONArray configuredRules=routes.getJSONArray("rules");
+        ruleTotal=configuredRules.length();
         JSONArray selectors=new JSONArray();
         for(String key:KEYS)if(!key.equals("domestic"))
             selectors.put(obj("name",groups.getString(key),"type","select","proxies",new JSONArray().put("REJECT"),"use",new JSONArray().put("nodes")));
@@ -93,7 +98,7 @@ final class Engine implements Closeable {
         JSONObject cfg=obj("mode","rule","ipv6",false,"allow-lan",false,"mixed-port",0,
             "external-controller",bind,"secret",secret,"find-process-mode","off","log-level","error",
             "profile",obj("store-selected",false),"proxy-providers",obj("nodes",provider),
-            "proxy-groups",selectors,"rules",routes.getJSONArray("rules"));
+            "proxy-groups",selectors,"rules",configuredRules);
         if(vpn!=null){
             JSONArray dns=new JSONArray().put("223.5.5.5").put("119.29.29.29");
             cfg.put("dns",obj("enable",true,"ipv6",false,"enhanced-mode","fake-ip",
@@ -188,6 +193,13 @@ final class Engine implements Closeable {
     String selected(String key) throws Exception {
         return get("/proxies/"+Uri.encode(groups.getString(key))).getString("now");
     }
+    static boolean infoNode(String name){
+        return name!=null&&name.matches(INFO_NODE);
+    }
+    static String firstUsableNode(List<String> names){
+        for(String name:names)if(!infoNode(name))return name;
+        return names.isEmpty()?"":names.get(0);
+    }
     void select(String key,String node) throws Exception {
         if("domestic".equals(key)||!names.contains(node)) throw new Problem("该节点已移除，请重新选择");
         api("/proxies/"+Uri.encode(groups.getString(key)),"PUT",obj("name",node),2500);
@@ -195,7 +207,78 @@ final class Engine implements Closeable {
     }
     int delay(String node) throws Exception {
         return api("/proxies/"+Uri.encode(node)+"/delay?timeout=4500&url="+
-                Uri.encode("https://www.gstatic.com/generate_204"),"GET",null,5500).getInt("delay");
+                Uri.encode(PROBE),"GET",null,5500).getInt("delay");
+    }
+    int delay(String node,int timeout) throws Exception {
+        int bounded=Math.max(1000,Math.min(8000,timeout));
+        return api("/proxies/"+Uri.encode(node)+"/delay?timeout="+bounded+"&url="+
+                Uri.encode(PROBE),"GET",null,bounded+1200).getInt("delay");
+    }
+    Map<String,Integer> groupDelays(String key,int timeout) throws Exception {
+        if("domestic".equals(key)||groups==null||groups.optString(key).isEmpty())
+            throw new Problem("分组不可用，请重新连接");
+        int bounded=Math.max(1000,Math.min(8000,timeout));
+        JSONObject data=api("/group/"+Uri.encode(groups.getString(key))+
+                "/delay?timeout="+bounded+"&url="+Uri.encode(PROBE),"GET",null,bounded+1500);
+        Map<String,Integer> result=new LinkedHashMap<>();
+        for(Iterator<String> it=data.keys();it.hasNext();){
+            String name=it.next(),raw=data.opt(name).toString();
+            try{
+                int ms=Integer.parseInt(raw);
+                if(ms>0&&names.contains(name))result.put(name,ms);
+            }catch(NumberFormatException ignored){}
+        }
+        return result;
+    }
+    static String bestReplacement(Map<String,Integer> delays,String current){
+        Integer present=delays.get(current);
+        if(present!=null&&present>0)return null;
+        String best=null;int score=Integer.MAX_VALUE;
+        for(Map.Entry<String,Integer> item:delays.entrySet()){
+            String name=item.getKey();int ms=item.getValue();
+            if(ms<=0||name.equals(current)||infoNode(name))continue;
+            if(ms<score){best=name;score=ms;}
+        }
+        return best;
+    }
+    JSONObject inspectRoutes() throws Exception {
+        JSONObject configs=get("/configs");
+        JSONObject all=get("/proxies").optJSONObject("proxies");
+        JSONArray ruleArray=get("/rules").optJSONArray("rules");
+        JSONObject selections=new JSONObject();
+        Set<String> targets=new HashSet<>();
+        boolean selectedOk=all!=null;
+        if(all!=null)for(String key:KEYS){
+            if("domestic".equals(key))continue;
+            String label=groups.getString(key);
+            JSONObject group=all.optJSONObject(label);
+            String now=group==null?"":group.optString("now");
+            selections.put(key,now);
+            boolean selector=group!=null&&"Selector".equalsIgnoreCase(group.optString("type"));
+            if(!selector||!names.contains(now))selectedOk=false;
+        }
+        int count=ruleArray==null?0:ruleArray.length();
+        String lastProxy="";
+        if(ruleArray!=null)for(int i=0;i<ruleArray.length();i++){
+            JSONObject rule=ruleArray.optJSONObject(i);
+            if(rule==null)continue;
+            String proxy=rule.optString("proxy");
+            if(!proxy.isEmpty())targets.add(proxy);
+            if(i==ruleArray.length()-1)lastProxy=proxy;
+        }
+        boolean targetsOk=true;
+        for(String key:KEYS)if(!targets.contains(groups.getString(key)))targetsOk=false;
+        boolean matchOk=lastProxy.equals(groups.getString("other"));
+        boolean rulesOk=count==ruleTotal&&targetsOk&&matchOk;
+        boolean modeOk="rule".equalsIgnoreCase(configs.optString("mode"));
+        JSONObject tun=configs.optJSONObject("tun");
+        boolean tunOk=tun!=null&&tun.optBoolean("enable",false);
+        JSONObject result=new JSONObject();
+        result.put("mode",modeOk);result.put("tun",tunOk);
+        result.put("rules",rulesOk);result.put("selected",selectedOk);
+        result.put("ruleCount",count);result.put("expectedRules",ruleTotal);
+        result.put("selections",selections);
+        return result;
     }
     static void erase(File f) {
         File[] files=f.listFiles();

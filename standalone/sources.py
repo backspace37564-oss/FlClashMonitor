@@ -1,7 +1,10 @@
 """Local-only Windows subscription storage. Never log source strings or response bodies."""
 import ctypes
 from ctypes import wintypes as wt
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -21,6 +24,12 @@ LIMIT = 8 * 1024 * 1024
 
 class Problem(Exception):
     """A safe explanation for the operator."""
+    def __init__(self, message, *, code=None, status=None, retry_after=None, retryable=False):
+        super().__init__(message)
+        self.code = code
+        self.status = status
+        self.retry_after = retry_after
+        self.retryable = bool(retryable)
 
 
 class Blob(ctypes.Structure):
@@ -74,26 +83,52 @@ def valid_link(url):
         return False
 
 
-def download_problem(exc):
+def _parse_retry_after(value, *, now=None):
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    if re.fullmatch(r'\d+', text):
+        seconds = int(text)
+        return min(seconds, 3600) if seconds > 0 else 0
+    try:
+        dt = parsedate_to_datetime(text)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    current = time.time() if now is None else now
+    delta = math.ceil(dt.timestamp() - current)
+    return min(delta, 3600) if delta > 0 else 0
+
+
+def download_problem_info(exc):
     # requests errors can contain the full secret URL, redirect or response body.
     cause = exc
     for _ in range(8):
         if isinstance(cause, ssl.SSLCertVerificationError):
-            return "订阅网站证书验证失败。请核对系统时间和订阅地址，或从 FlClash 导入本机副本。"
+            return ("订阅网站证书验证失败。请核对系统时间和订阅地址，或导入 FlClash 已有副本。", 'tls_cert', False)
         if isinstance(cause, socket.gaierror):
-            return "无法解析订阅域名。请检查网络和 DNS，或从 FlClash 导入本机副本。"
+            return ("无法解析订阅域名。请检查网络和 DNS，或导入 FlClash 已有副本。", 'dns_error', True)
         if isinstance(cause, ssl.SSLEOFError):
-            return "HTTPS 握手时连接中断。请稍后重试，或点「从 FlClash 导入」使用本机副本。"
+            return ("HTTPS 握手时连接中断。请稍后重试，或点「导入已有副本」使用本机缓存。", 'tls_eof', True)
         if not isinstance(cause, BaseException):
             break
         cause = cause.__cause__ or cause.__context__
     if isinstance(exc, requests.exceptions.SSLError):
-        return "无法建立安全的 HTTPS 连接。请核对订阅地址，或从 FlClash 导入本机副本。"
+        return ("无法建立安全的 HTTPS 连接。请核对订阅地址，或导入 FlClash 已有副本。", 'tls_error', False)
     if isinstance(exc, requests.Timeout):
-        return "订阅服务器响应超时。请稍后重试，或从 FlClash 导入本机副本。"
+        return ("订阅服务器响应超时。请稍后重试，或导入 FlClash 已有副本。", 'timeout', True)
     if isinstance(exc, requests.ConnectionError):
-        return "无法连接订阅服务器。请检查网络，或从 FlClash 导入本机副本。"
-    return "订阅下载未完成。请检查链接格式，或从 FlClash 导入本机副本。"
+        return ("无法连接订阅服务器。请检查网络，或导入 FlClash 已有副本。", 'connection_error', True)
+    return ("订阅下载未完成。请检查链接格式，或导入 FlClash 已有副本。", 'download_error', False)
+
+
+def download_problem(exc):
+    return download_problem_info(exc)[0]
 
 
 def fetch(link):
@@ -111,27 +146,36 @@ def fetch(link):
                         continue
                     if res.status_code != 200:
                         status = res.status_code
+                        retryable = status == 429 or status >= 500
+                        headers = getattr(res, 'headers', None) or {}
+                        raw_ra = headers.get('Retry-After') if hasattr(headers, 'get') else None
+                        retry_after = _parse_retry_after(raw_ra) if retryable else None
+                        code = ('rate_limited' if status == 429 else
+                                'server_error' if status >= 500 else f'http_{status}')
+                        wait_hint = f"请在 {retry_after} 秒后重试。" if retry_after else "请稍后重试。"
                         hint = ("请核对订阅权限或有效期。" if status in (401, 403) else
                                 "请确认订阅链接是否已更换。" if status in (404, 410) else
-                                "请求太频繁，请稍后重试。" if status == 429 else
-                                "服务暂时不可用，请稍后重试。" if status >= 500 else "请核对链接。")
-                        raise Problem(f"订阅服务器返回 HTTP {status}。{hint}")
+                                f"请求太频繁，{wait_hint}" if status == 429 else
+                                f"服务暂时不可用，{wait_hint}" if status >= 500 else "请核对链接。")
+                        raise Problem(f"订阅服务器返回 HTTP {status}。{hint}",
+                                      code=code, status=status, retry_after=retry_after, retryable=retryable)
                     raw = bytearray()
                     started = time.monotonic()
                     for part in res.iter_content(32768):
                         if time.monotonic() - started > 45:
-                            raise Problem("订阅下载超时，请稍后重试。")
+                            raise Problem("订阅下载超时，请稍后重试。", code='timeout', retryable=True)
                         if len(raw) + len(part) > LIMIT:
                             raise Problem("订阅不能超过 8 MB。")
                         raw.extend(part)
                     if not raw:
                         raise Problem("服务器返回了空订阅，请核对链接和有效期。")
                     if raw[:256].lstrip().lower().startswith((b'<!doctype html', b'<html')):
-                        raise Problem("收到的是网页。请复制订阅下载链接，或从 FlClash 导入。")
+                        raise Problem("收到的是网页。请复制订阅下载链接，或导入 FlClash 已有副本。")
                     return bytes(raw), res.headers.get('Subscription-Userinfo', '')
             raise Problem("重定向次数过多，请使用原始订阅链接。")
     except (requests.RequestException, ValueError, UnicodeError, OSError) as exc:
-        raise Problem(download_problem(exc)) from None
+        msg, code, retryable = download_problem_info(exc)
+        raise Problem(msg, code=code, retryable=retryable) from None
 
 
 def usage(header):
@@ -156,7 +200,11 @@ class Sources:
         keep = {self.file(p) for p in self.items}
         for path in self.folder.glob('*.source'):
             if path not in keep:
-                path.unlink(missing_ok=True)
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    # Orphan cleanup is recovery work, never a startup blocker.
+                    pass
 
     @property
     def items(self):
@@ -187,11 +235,21 @@ class Sources:
             raise Problem("订阅已变动，请重新选择。")
         self.commit(self.items, item['id'])
 
+    def _cleanup_blob(self, item):
+        try:
+            self.file(item).unlink(missing_ok=True)
+        except OSError:
+            # The index commit already succeeded. A locked cache file is an
+            # orphan that Sources.__init__ collects on the next start; it must
+            # never make a completed delete/refresh look like a failed action.
+            return False
+        return True
+
     def delete(self, item):
         items = [p for p in self.items if p != item]
         active = self.active if item != self.active else (items or [None])[0]
         self.commit(items, active and active['id'])
-        self.file(item).unlink(missing_ok=True)
+        self._cleanup_blob(item)
 
     def save(self, name, link, raw, header, inspect, old=None, *, snapshot=None):
         if not 8 <= len(raw) <= LIMIT or '\0' in link:
@@ -220,10 +278,13 @@ class Sources:
         try:
             self.commit(items, active)
         except Exception:
-            path.unlink(missing_ok=True)
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
             raise
         if old is not None:
-            self.file(old).unlink(missing_ok=True)
+            self._cleanup_blob(old)
         return item
 
     def remember(self, picks):

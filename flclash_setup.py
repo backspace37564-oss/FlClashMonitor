@@ -22,7 +22,7 @@ import yaml
 from app_rules import FileBatch
 from file_ops import atomic_write, retry_if_busy
 from monitor import (
-    PROTECTED_DEFAULT_GROUPS, ROUTE_SPECS, Controller, Settings, candidate_pool, group_policy,
+    NON_NODE_TYPES, PROTECTED_DEFAULT_GROUPS, ROUTE_SPECS, Controller, Settings, candidate_pool, group_policy,
     local_controller_port, members, parse_yaml_controller, route_group_options,
 )
 
@@ -250,6 +250,63 @@ def capture_selections(root, settings, expected_profile, *, controller=Controlle
         return None, "当前节点未能确认为候选节点，未改写启动选点。"
     return SelectionSnapshot(expected_profile, stamp, choices,
                              {group: before.get(group) for group in choices}), ""
+
+
+def current_selection_choices(settings, live):
+    """Concrete selector nodes currently in use by the monitored bindings."""
+    choices = {}
+    seen = set()
+    for slot, group in settings.known_bindings.items():
+        if slot == "domestic" or not group or group in seen or group in ("DIRECT", "GLOBAL"):
+            continue
+        seen.add(group)
+        item = live.get(group)
+        if not isinstance(item, dict) or str(item.get("type", "")).lower() != "selector":
+            continue
+        node = item.get("now")
+        node_info = live.get(node) if isinstance(node, str) else None
+        if (not isinstance(node_info, dict) or node not in (item.get("all") or ())
+                or str(node_info.get("type", "")).lower() in NON_NODE_TYPES):
+            continue
+        choices[group] = node
+    return choices
+
+
+def remember_current_selections(root, settings, live):
+    """Persist verified concrete picks into FlClash's native selected_map.
+
+    FlClash disables core-side selection persistence; selected_map is its normal
+    restart source. Best effort: a busy database never interrupts monitoring.
+    """
+    choices = current_selection_choices(settings, live)
+    if not choices:
+        return False
+    try:
+        _, config, _ = read_preferences(root)
+        db_path = root / "database.sqlite"
+        with closing(sqlite3.connect(str(db_path), timeout=1.5, isolation_level=None)) as db:
+            db.execute("PRAGMA busy_timeout=1500")
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                profile = open_profile(db, config)[0]
+                before = _read_selections(db, profile)
+                if before is None:
+                    db.rollback()
+                    return False
+                after = dict(before)
+                after.update(choices)
+                if after == before:
+                    db.rollback()
+                    return True
+                db.execute("UPDATE profiles SET selected_map=? WHERE id=?",
+                           (json.dumps(after, ensure_ascii=True, separators=(",", ":")), profile))
+                db.commit()
+                return True
+            except BaseException:
+                db.rollback()
+                raise
+    except (OSError, sqlite3.Error, SetupError, ValueError, TypeError, KeyError):
+        return False
 
 
 def selection_feedback(settings, snapshot, live):

@@ -2,8 +2,11 @@
 
 import hashlib
 import hmac
+import json
 import os
 import re
+import tempfile
+import time
 import uuid
 from html.parser import HTMLParser
 from pathlib import Path
@@ -24,6 +27,73 @@ GITHUB_DOWNLOAD_HOSTS = {
     "codeload.github.com",
 }
 MAX_UPDATE_BYTES = 256 * 1024 * 1024
+UPGRADE_STATES = frozenset({"waiting", "replaced", "rolled-back", "failed"})
+
+
+def upgrade_status_path(executable):
+    """Stable per-target status path outside the install directory."""
+    base = Path(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()) / "FlClashMonitor" / "updates"
+    key = hashlib.sha256(os.path.abspath(str(executable)).lower().encode("utf-16-le")).hexdigest()[:24]
+    return base / f"upgrade-{key}.json"
+
+
+def write_upgrade_status(path, state, generation, target, *, tag="", detail=""):
+    """Atomically persist a small, URL-free upgrade state record."""
+    if state not in UPGRADE_STATES:
+        raise ValueError("更新状态无效。")
+    if not re.fullmatch(r"[0-9a-f]{32}", str(generation or "")):
+        raise ValueError("更新批次无效。")
+    record = {"version": 1, "state": state, "generation": str(generation),
+              "target": str(target), "tag": str(tag or ""), "detail": str(detail or ""),
+              "updated": int(time.time())}
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".upgrade-status-", delete=False) as fh:
+        tmp = Path(fh.name)
+        try:
+            fh.write(json.dumps(record, ensure_ascii=False, sort_keys=True).encode("utf-8"))
+            fh.flush()
+            os.fsync(fh.fileno())
+        except BaseException:
+            fh.close()
+            tmp.unlink(missing_ok=True)
+            raise
+    try:
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return record
+
+
+def read_upgrade_status(path):
+    """Read only a valid status record; malformed state is treated as unknown."""
+    try:
+        data = json.loads(Path(path).read_bytes().decode("utf-8-sig"))
+        if (not isinstance(data, dict) or data.get("state") not in UPGRADE_STATES
+                or data.get("version") != 1 or not isinstance(data.get("generation"), str)):
+            return None
+        return data
+    except (OSError, ValueError, UnicodeError, TypeError):
+        return None
+
+
+def upgrade_status_message(status, current_version):
+    """Translate a persisted result without claiming success that was not observed."""
+    if not status:
+        return ""
+    state = status["state"]
+    version = str(current_version or "").lstrip("vV")
+    tag = str(status.get("tag") or "").lstrip("vV")
+    if state in {"waiting", "replaced"} and tag and tag == version:
+        # The running build matches the requested release.
+        return ""
+    if state == "waiting":
+        return "上次更新仍在等待或未能确认，原程序未被静默替换。请重新检查更新后再试。"
+    if state == "replaced":
+        return "上次更新已替换程序，但启动结果未能确认。若当前运行正常可继续使用。"
+    if state == "rolled-back":
+        return "上次便携版更新失败，已自动恢复原版本。可在「设置」中重新检查更新。"
+    return "上次更新失败，已保留原程序。请重新检查更新后再试。"
 
 
 def releases_page(repo):
@@ -189,8 +259,28 @@ def verify_file_digest(path, digest):
 
 def upgrade_script_text():
     """Run only after the old process exits. Arguments are never interpolated."""
-    return """param([int]$PidToWait, [string]$Installer, [string]$Target, [string]$ExpectedSha256, [string]$OriginalSha256)
+    return r"""param([int]$PidToWait, [string]$Installer, [string]$Target, [string]$ExpectedSha256, [string]$OriginalSha256, [string]$StatePath, [string]$Generation, [string]$Tag)
 $ErrorActionPreference = 'Stop'
+function Write-UpgradeState([string]$State) {
+  try {
+    $Record = [ordered]@{
+      version = 1
+      state = $State
+      generation = $Generation
+      target = $Target
+      tag = $Tag
+      detail = ''
+      updated = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    }
+    $Tmp = $StatePath + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+    try {
+      $Record | ConvertTo-Json -Compress | Set-Content -LiteralPath $Tmp -Encoding UTF8
+      Move-Item -LiteralPath $Tmp -Destination $StatePath -Force
+    } finally {
+      Remove-Item -LiteralPath $Tmp -Force -ErrorAction SilentlyContinue
+    }
+  } catch {}
+}
 function Test-MonitorBinary([string]$Path, [string]$Expected) {
   if (-not [System.IO.File]::Exists($Path)) { return $false }
   $Hash = [System.Security.Cryptography.SHA256]::Create()
@@ -204,12 +294,19 @@ function Test-MonitorBinary([string]$Path, [string]$Expected) {
     $Hash.Dispose()
   }
 }
+Write-UpgradeState 'waiting'
 for ($i = 0; $i -lt 240; $i++) {
   if (-not (Get-Process -Id $PidToWait -ErrorAction SilentlyContinue)) { break }
   Start-Sleep -Milliseconds 250
 }
-if (Get-Process -Id $PidToWait -ErrorAction SilentlyContinue) { exit 2 }
-if (-not (Test-MonitorBinary $Target $OriginalSha256)) { exit 4 }
+if (Get-Process -Id $PidToWait -ErrorAction SilentlyContinue) {
+  Write-UpgradeState 'failed'
+  exit 2
+}
+if (-not (Test-MonitorBinary $Target $OriginalSha256)) {
+  Write-UpgradeState 'failed'
+  exit 4
+}
 $TempFile = $Target + '.' + [guid]::NewGuid().ToString('N') + '.new'
 $Backup = $TempFile + '.backup'
 $Replaced = $false
@@ -234,14 +331,21 @@ try {
   if (-not (Test-MonitorBinary $Target $ExpectedSha256)) { throw 'Unexpected replacement' }
   $Process = Start-Process -FilePath $Target -WorkingDirectory $Directory -WindowStyle Hidden -PassThru
   if ($Process.WaitForExit(3500) -and $Process.ExitCode -ne 0) { throw 'Startup failed' }
+  Write-UpgradeState 'replaced'
   Remove-Item -LiteralPath $Backup -Force -ErrorAction SilentlyContinue
 } catch {
   if ($Replaced) {
-    if (-not (Test-MonitorBinary $Backup $OriginalSha256)) { exit 5 }
+    if (-not (Test-MonitorBinary $Backup $OriginalSha256)) {
+      Write-UpgradeState 'failed'
+      exit 5
+    }
     [System.IO.File]::Replace($Backup, $Target, $TempFile)
   }
   if (Test-MonitorBinary $Target $OriginalSha256) {
+    Write-UpgradeState 'rolled-back'
     Start-Process -FilePath $Target -ArgumentList '--update-rolled-back' -WorkingDirectory $Directory -WindowStyle Hidden
+  } else {
+    Write-UpgradeState 'failed'
   }
   exit 3
 } finally {

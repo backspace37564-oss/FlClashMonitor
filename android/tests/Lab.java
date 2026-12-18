@@ -4,6 +4,9 @@ import android.content.*;
 import android.os.Bundle;
 import java.net.*;
 import java.io.*;
+import java.lang.reflect.Field;
+import java.nio.file.Files;
+import java.util.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.json.*;
 import java.util.concurrent.CountDownLatch;
@@ -25,11 +28,25 @@ public class Lab extends Instrumentation {
             }
             require("VPN down".equals(MainActivity.feedback(0,"","","old speed","VPN down")),"masked disconnect");
             out.putString("UI","PASS notices and disconnect priority");
+            require("https://example.invalid/sub?token=fixture".equals(
+                Profiles.extractLink("复制这段文字 https://example.invalid/sub?token=fixture）。")),"share link extraction");
+            require(Profiles.extractLink("http://example.invalid/sub").isEmpty(),"cleartext link accepted");
+            Intent shared=new Intent(Intent.ACTION_SEND).setType("text/plain")
+                .putExtra(Intent.EXTRA_TEXT,"请看这个订阅 https://example.invalid/share");
+            require("https://example.invalid/share".equals(MainActivity.sharedLink(shared)),"send intent link");
+            Map<String,Integer> rank=new LinkedHashMap<>();
+            rank.put("Tokyo",90);rank.put("Portland",41);rank.put("剩余流量：10 GB",5);rank.put("Osaka",73);
+            require("Portland".equals(Engine.bestReplacement(rank,"Failed")),"replacement ranking");
+            require(Engine.bestReplacement(rank,"Tokyo")==null,"replaced healthy current unexpectedly");
+            out.putString("LINK","PASS share extraction and replacement ranking");
             step="import";
             while(db.active()!=null)db.remove(db.active().getString("id"));
             String sub="mixed-port: 8081\nexternal-controller: 0.0.0.0:9999\nrules: [MATCH,REJECT]\nproxies:\n  - {name: 东京, type: http, server: 127.0.0.1, port: 1}\n  - {name: Portland, type: http, server: 127.0.0.1, port: "+dest.getLocalPort()+"}\n";
             JSONObject p=db.add(app,"Sample","","expire=1876543210; total=12345",sub.getBytes("UTF-8"),null);
             require(p.getJSONArray("nodes").length()==2,"count");
+            JSONObject corrupt=new JSONObject(p.toString());
+            corrupt.getJSONObject("chosen").put("codex","missing-node");
+            require(db.invalidPicks(corrupt)==1,"invalid pick not detected");
             String id=p.getString("id");
             step="rollback";
             try{db.add(app,"Broken","","","proxies: []".getBytes(),p);throw new AssertionError("accepted empty");}catch(Engine.Problem expected){}
@@ -50,6 +67,12 @@ public class Lab extends Instrumentation {
                 require(e.get("/configs").getInt("mixed-port")==0,"unsafe configuration");
                 for(String k:Engine.KEYS)if(!k.equals("domestic"))e.select(k,"东京");
                 e.select("codex","Portland");require(e.selected("google").equals("东京"),"interference");
+                JSONObject inspected=e.inspectRoutes();
+                require(inspected.getBoolean("mode")&&inspected.getBoolean("rules")&&inspected.getBoolean("selected"),
+                    "route inspection failed");
+                require(inspected.getInt("ruleCount")==inspected.getInt("expectedRules")&&inspected.getInt("ruleCount")>40,
+                    "rule count mismatch");
+                require("Portland".equals(inspected.getJSONObject("selections").getString("codex")),"wrong inspected selection");
             }
             out.putString("IMPORT","PASS 2 nodes, refused empty, isolated configuration & selectors");
             if(args!=null&&"denied".equals(args.getString("mode"))){
@@ -69,6 +92,9 @@ public class Lab extends Instrumentation {
                 step="tun";
                 Engine e=Tunnel.running;
                 require(e.healthy()&&e.selected("other").equals("Portland"),"tun selection");
+                JSONObject live=e.inspectRoutes();
+                require(live.getBoolean("tun")&&live.getBoolean("rules")&&live.getBoolean("selected"),
+                    "live route inspection failed");
                 require(id.equals(Tunnel.runningId),"wrong active source");
                 try{db.use(other.getString("id"));throw new AssertionError("switched during VPN");}catch(Engine.Problem expected){}
                 try{db.remove(id);throw new AssertionError("deleted active source");}catch(Engine.Problem expected){}
@@ -79,6 +105,11 @@ public class Lab extends Instrumentation {
                 for(String k:Engine.KEYS)if(!"domestic".equals(k))require("Portland".equals(e.selected(k)),"missing "+k);
                 db.route(e,db.active(),"google","东京",()->{throw new AssertionError("rollback");});
                 require("Portland".equals(e.selected("codex"))&&"东京".equals(e.selected("google")),"individual selection");
+                try{
+                    db.route(e,db.active(),"google","Portland",()->{},"Portland");
+                    throw new AssertionError("stale automatic switch accepted");
+                }catch(Engine.Problem expected){}
+                require("东京".equals(e.selected("google")),"stale switch overwrote manual selection");
                 out.putString("PICK","PASS bulk switch and individual live selection");
                 String mode=args.getString("mode","");
                 if("route".equals(mode)||"dns".equals(mode)){
@@ -119,7 +150,20 @@ public class Lab extends Instrumentation {
                 require(!Tunnel.online()&&!Tunnel.message.isEmpty(),"death not detected");
                 out.putString("STOP","PASS disconnect, reconnect and crash");
             }
-            db.remove(other.getString("id"));db.remove(id);finish(Activity.RESULT_OK,out);
+            db.remove(other.getString("id"));db.remove(id);
+            step="corrupt-index";
+            File recoverable=new File(db.dir,"recoverable.nodes");
+            Files.write(recoverable.toPath(),sub.getBytes("UTF-8"));
+            File indexFile=new File(db.dir,"index.json");
+            if(indexFile.exists())require(indexFile.delete(),"cannot remove fixture index");
+            Field singleton=Profiles.class.getDeclaredField("singleton");
+            singleton.setAccessible(true);singleton.set(null,null);
+            Profiles reopened=Profiles.get(app);
+            require(recoverable.exists(),"missing index deleted recoverable blobs");
+            require(reopened.list().length()==0,"missing index hidden state");
+            recoverable.delete();
+            out.putString("RECOVERY","PASS missing index keeps recoverable blobs");
+            finish(Activity.RESULT_OK,out);
         }catch(Throwable err){
             out.putString("STEP",step);out.putString("ISSUE",err.toString());
             for(int i=0;i<Math.min(4,err.getStackTrace().length);i++)out.putString("AT_"+i,err.getStackTrace()[i].toString());

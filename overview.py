@@ -193,6 +193,8 @@ class Dashboard(PaintSurface):
                     self.slot if key == "configure" else None)
         if key in ("quick", "connect"):
             return (key, self.model.quick)
+        if key == "import-subscription":
+            return (key, self.model.offer_import)
         return (key, self.slot, row.group, row.node, row.controls)
 
     def _press(self, event):
@@ -410,7 +412,9 @@ class Dashboard(PaintSurface):
         self._switch_position = None
         self._switch_parts = (None, None, None)
         if not d.connected:
-            self._button("connect", cx-49, 78, 98, d.quick, dark=True)
+            self._button("connect", cx-49, 58 if d.offer_import else 78, 98, d.quick, dark=True)
+            if d.offer_import:
+                self._button("import-subscription", cx-49, 102, 98, "导入订阅")
             return
         configure = not d.switch_enabled and not d.paused
         half = 54 if compact else 69
@@ -553,7 +557,7 @@ class Dashboard(PaintSurface):
             elif not count and end-left >= 82:
                 self._text(left, 33, f"{d.ready} / 6 路通过", end-left, 9, "muted")
         elif end-left > 110:
-            self._text(left, 33, "FlClash 节点监控", end-left, 10, "muted")
+            self._text(left, 33, "独立模式" if d.independent else "FlClash 节点监控", end-left, 10, "muted")
         self._power(w, small)
         size = 25 if w >= 720 else (21 if w >= 490 else 17)
         heading = pad
@@ -572,7 +576,9 @@ class Dashboard(PaintSurface):
         if d.connected:
             self._chips(pad, 133+extra, w-pad if tiny else end, row)
         else:
-            self._text(pad, 126, "检查 FlClash 连接", end-pad, 10, "muted")
+            hint = ("无需 FlClash，可导入订阅" if d.offer_import else
+                    "检查本机代理" if d.independent else "检查 FlClash 连接")
+            self._text(pad, 126, hint, end-pad, 10, "muted")
         self._service_strip(w, pad, 189+extra, cols)
         return bottom
 

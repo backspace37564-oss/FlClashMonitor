@@ -1,5 +1,5 @@
 """Build without Gradle plugins. Run from the repository root with Python 3.11."""
-import gzip, hashlib, json, os, secrets, shutil, subprocess, sys, urllib.request, zipfile
+import gzip, hashlib, json, os, re, secrets, shutil, subprocess, sys, urllib.request, zipfile
 from pathlib import Path
 
 base = Path(__file__).resolve().parent
@@ -42,7 +42,7 @@ def android():
     jar=sdk/'platforms/android-35/android.jar'
     src=root/'android/app/src/main'
     staging=work/'apk'
-    # A dedicated preview key is generated once, outside the checkout. Keep it
+    # A dedicated sideload key is generated once, outside the checkout. Keep it
     # across local builds so new APKs can upgrade the first install in place.
     keys=Path.home()/'.routewatch-signing'
     keys.mkdir(parents=True,exist_ok=True)
@@ -85,7 +85,9 @@ def android():
         sign=['java','-jar',bt/'lib/apksigner.jar']
         run(*sign,'sign','--ks',vault,'--ks-pass','env:RW_PASS','--out',apk,slot/'aligned.apk',env=env)
         run(*sign,'verify','--verbose','--print-certs',apk)
-        if not testing and len(abis)>1:shutil.copy2(apk,out/'RouteWatch-4.0.0-preview.1.apk')
+        manifest=(src/'AndroidManifest.xml').read_text(encoding='utf-8')
+        version=re.search(r'android:versionName="([^"]+)"',manifest).group(1)
+        if not testing and len(abis)>1:shutil.copy2(apk,out/('RouteWatch-'+version+'.apk'))
         print(apk.name,apk.stat().st_size,flush=True)
 
 if __name__=='__main__':

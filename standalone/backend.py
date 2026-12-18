@@ -4,12 +4,14 @@ from pathlib import Path
 import ctypes
 from ctypes import wintypes as wt
 import hashlib
+import math
 import os
 import subprocess
 import sys
+import time
 
 from app_rules import AppRuleError
-from monitor import group_policy, region, DEFAULT_ROUTE_BINDINGS, route_cooldown_remaining
+from monitor import group_policy, region, DEFAULT_ROUTE_BINDINGS
 from subscription_summary import StartupProfile
 from .engine import Core, GROUPS, inspect
 from .proxy import Lease
@@ -32,6 +34,7 @@ class Backend:
         self.core = None
         self.engine_root = self.root/'offline'
         self.guard = registry is None
+        self._fetch_cooldowns = {}
         for directory in (self.root/'sessions').glob('*/engine'):
             Core(directory).clear_runtime()
         for directory in self.root.glob('inspect-*'):
@@ -65,7 +68,25 @@ class Backend:
                 raw, header = source.read(LIMIT+1), ''
             link = ''
         else:
-            raw,header = fetch(link)
+            key = hashlib.sha256(link.strip().encode('utf-8')).hexdigest()
+            now = time.monotonic()
+            for expired_key in [k for k, ts in self._fetch_cooldowns.items() if ts <= now]:
+                self._fetch_cooldowns.pop(expired_key, None)
+            until = self._fetch_cooldowns.get(key, 0.0)
+            if until > now:
+                wait = max(1, int(math.ceil(until - now)))
+                raise Problem(f"订阅服务器正在冷却，请在 {wait} 秒后重试。",
+                              code='cooldown', retry_after=wait, retryable=True)
+            try:
+                raw, header = fetch(link)
+            except Problem as exc:
+                delay = exc.retry_after
+                if exc.retryable and not delay and exc.code == 'rate_limited':
+                    delay = 30
+                if exc.retryable and delay and delay > 0:
+                    self._fetch_cooldowns[key] = time.monotonic() + delay
+                raise
+            self._fetch_cooldowns.pop(key, None)
         return self.sources.save(name,link,raw,header,lambda data:inspect(data,self.root),old)
 
     def import_snapshot(self, selection, name=""):
@@ -88,6 +109,16 @@ class Backend:
         try:
             core.start(self.sources.read(item)[1],item['picks'],dedicated=dedicated)
             picks = core.picks()
+            initial = not item['picks']
+            saved = dict(item['picks'])
+            probe = dedicated and any(
+                not group_policy(settings,group).get('pinned_node') for group in GROUPS)
+            delays = core.delay_map(settings.url) if probe else None
+            if delays is not None and not delays:
+                raise Problem("所有节点都未通过连通性检查，未启用代理。请更新订阅或检查网络。")
+            if delays is not None:
+                core.health_delays = dict(delays)
+            changed = []
             for group,node in picks.items():
                 policy = group_policy(settings, group)
                 pin = policy.get('pinned_node')
@@ -96,12 +127,26 @@ class Backend:
                     if pin not in core.nodes:
                         raise Problem("订阅没有已锁定的节点，请使用原订阅解除锁定再切换。")
                     core.choose(group,pin)
-                elif (areas and region(node) not in areas and not settings.paused
-                      and not any(route_cooldown_remaining(settings,slot) for slot,target
-                                  in settings.route_bindings.items() if target == group)):
+                elif delays is not None:
+                    healthy = [name for name in core.nodes
+                               if name in delays and (not areas or region(name) in areas)]
+                    if not healthy:
+                        if areas:
+                            raise Problem("已选地区没有可用节点："+'、'.join(areas)+"。未启用代理。")
+                        raise Problem("所有节点都未通过连通性检查，未启用代理。请更新订阅或检查网络。")
+                    chosen=(node if group in saved and node in healthy else
+                            min(healthy,key=lambda name:(delays[name],core.nodes.index(name))))
+                    core.choose(group,chosen)
+                    if chosen!=node:
+                        changed.append(group)
+                elif areas and region(node) not in areas:
                     candidate = next((n for n in core.nodes if region(n) in areas),None)
                     if candidate:
                         core.choose(group,candidate)
+            if delays is not None:
+                core.selection_note = (f"已从 {len(delays)} 个可用节点中自动选择" if initial else
+                                       f"上次选点失效或越界，已从 {len(delays)} 个可用节点中自动切换" if changed else
+                                       "上次选点已验证可用")
             self.sources.remember(core.picks())
             data = core.api.proxies()
             self.core = core

@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 
 import main
 import monitor
+import flclash_setup
 from recovery import StartupRegions
 from subscription_summary import StartupProfile, read_startup_profile
 from test_regressions import example_data, selector, standard_rules
@@ -891,6 +892,35 @@ class StartupProfileTest(unittest.TestCase):
                     self.assertEqual(read().identity, 41)
                     (files / "41.yaml").unlink()
                     self.assertEqual(read(), StartupProfile())
+            finally:
+                db.close()
+
+    def test_last_actual_selector_nodes_are_remembered_in_native_selected_map(self):
+        with TemporaryDirectory() as d:
+            root = Path(d)
+            db = sqlite3.connect(root / "database.sqlite")
+            try:
+                db.execute("PRAGMA user_version=23")
+                db.execute("CREATE TABLE profiles(id INTEGER PRIMARY KEY,type TEXT,extend_type TEXT,"
+                           "script_id INTEGER,selected_map TEXT)")
+                db.execute("INSERT INTO profiles VALUES (41,'url','standard',NULL,?)",
+                           (json.dumps({"unrelated": "keep-me"}),))
+                db.commit()
+                settings = self.s
+                data = deepcopy(self.data)
+                data[self.g]["now"] = US
+                prefs = ({}, {"currentProfileId": 41}, {})
+                with patch("flclash_setup.read_preferences", return_value=prefs):
+                    self.assertTrue(flclash_setup.remember_current_selections(root, settings, data))
+                    saved = json.loads(db.execute(
+                        "SELECT selected_map FROM profiles WHERE id=41").fetchone()[0])
+                    self.assertEqual(saved[self.g], US)
+                    self.assertEqual(saved["unrelated"], "keep-me")
+                    db.execute("UPDATE profiles SET selected_map=? WHERE id=41", ("{",))
+                    db.commit()
+                    self.assertFalse(flclash_setup.remember_current_selections(root, settings, data))
+                    self.assertEqual(db.execute(
+                        "SELECT selected_map FROM profiles WHERE id=41").fetchone()[0], "{")
             finally:
                 db.close()
 

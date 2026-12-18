@@ -10,18 +10,96 @@ import socket
 import subprocess
 import tempfile
 import time
+from urllib.parse import quote
 
 import requests
 import app_routes
 import app_rules
 from egress_probe import _loopback_owners
-from monitor import Controller, DEFAULT_ROUTE_BINDINGS, Settings
+from monitor import Controller, DEFAULT_ROUTE_BINDINGS, NON_NODE_TYPES, UNSAFE_SNAPSHOT_TEXT, Settings
 from .sources import Problem, atomic
 
 BASE = Path(__file__).resolve().parent
 ROUTES = json.loads((BASE/'assets/routes.json').read_text(encoding='utf8'))
 GROUPS = [name for slot, name in DEFAULT_ROUTE_BINDINGS.items() if slot != 'domestic']
 PORTS = {'google': 17890, 'codex': 17891, 'claude': 17892, 'muse': 17893}
+BIND_HINTS = ("only one usage of each socket address", "address already in use", "winerror 10048",
+              "通常每个套接字地址", "bind: permission denied")
+DNS_NAMESERVERS = ('https://doh.pub/dns-query', 'https://dns.alidns.com/dns-query')
+DNS_DEFAULT_NAMESERVERS = ('223.5.5.5', '223.6.6.6', '119.29.29.29', '1.0.0.1')
+DNS_FAKE_IP_FILTER = ('dns.msftncsi.com', 'www.msftncsi.com', 'www.msftconnecttest.com')
+
+
+def baseline_dns():
+    """FlClash-compatible DNS baseline for a profile that carries no DNS block."""
+    return {'enable':True,'listen':'','enhanced-mode':'fake-ip','ipv6':False,
+            'nameserver':list(DNS_NAMESERVERS),
+            'default-nameserver':list(DNS_DEFAULT_NAMESERVERS),
+            'fake-ip-filter':list(DNS_FAKE_IP_FILTER),
+            'fake-ip-filter-mode':'blacklist','cache-max-size':4096}
+
+
+class PortBindProblem(Problem):
+    """A local listener could not bind; safe to retry with new ports."""
+
+
+class LocalController(Controller):
+    """Controller snapshot for our private core whose nodes live in a provider."""
+
+    def proxies(self):
+        data = super().proxies()
+
+        def valid_name(value):
+            return isinstance(value, str) and bool(value.strip()) and not UNSAFE_SNAPSHOT_TEXT.search(value)
+
+        now = time.monotonic()
+        providers = None
+        if now >= getattr(self.local, 'provider_probe_after', 0.0):
+            try:
+                response = self.request('GET', '/providers/proxies', timeout=2, allow_error=True)
+                if 200 <= response.status_code < 300:
+                    providers = response.json().get('providers')
+                else:
+                    self.local.provider_probe_after = now + 30
+            except (requests.RequestException, ValueError, TypeError):
+                self.local.provider_probe_after = now + 30
+        if isinstance(providers, dict):
+            for provider in providers.values():
+                items = provider.get('proxies') if isinstance(provider, dict) else None
+                if not isinstance(items, list):
+                    continue
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    name, kind = item.get('name'), item.get('type')
+                    if (not valid_name(name) or not valid_name(kind) or name in data
+                            or 'all' in item):
+                        continue
+                    key = kind.lower()
+                    if (key == 'smart' or key in NON_NODE_TYPES
+                            or key.replace('-', '') in NON_NODE_TYPES):
+                        continue
+                    if item.get('provider-name') not in (None, '') and not valid_name(item['provider-name']):
+                        continue
+                    data[name] = dict(item)
+        return data
+
+
+def install_local_controller():
+    """Scope provider merging to the independent process, never classic mode."""
+    import main
+    import monitor
+    import egress_probe
+    import flclash_setup
+    for module in (monitor, main, egress_probe, flclash_setup):
+        if hasattr(module, 'Controller'):
+            module.Controller = LocalController
+
+
+def _bind_failure(log, ports):
+    text = (log or "").lower()
+    return any(hint in text for hint in BIND_HINTS) and any(
+        marker in text for marker in (*map(str, ports), "bind", "listen"))
 BINARY = BASE/'bin/mihomo.exe'
 if not BINARY.exists() and not getattr(__import__('sys'), 'frozen', False):
     BINARY = BASE.parent/'work/standalone/upstream/mihomo.exe'
@@ -107,6 +185,8 @@ class Core:
         self.listeners = []
         self.expected = ()
         self.nodes = ()
+        self.selection_note = ''
+        self.health_delays = {}
 
     def alive(self):
         return self.child is not None and self.child.poll() is None
@@ -119,13 +199,14 @@ class Core:
         return all(owners.get(p) == self.child.pid for p in ports)
 
     def configure(self, probe, dedicated):
+        self.listeners = []
         self.control = available()
         if not self.control:
             raise Problem("本机无可用的控制端口。")
         secret = secrets.token_urlsafe(32)
         self.settings = replace(self.settings, api=f'http://127.0.0.1:{self.control}', secret=secret,
                                 group=self.settings.group if self.settings.group in GROUPS else GROUPS[0])
-        self.api = Controller(self.settings)
+        self.api = LocalController(self.settings)
         config = {'mode':'rule','ipv6':True,'allow-lan':False,'bind-address':'127.0.0.1','log-level':'error',
                   'external-controller':f'127.0.0.1:{self.control}', 'secret':secret,
                   'profile':{'store-selected':False}, 'find-process-mode':'off',
@@ -142,9 +223,10 @@ class Core:
         app = prepare_registry(self.root)
         self.expected, config['rules'] = make_rules(self.settings,app)
         config['mixed-port'] = self.port
-        # Keep the DNS resolver internal. An explicitly enabled TUN needs a
-        # DNS handler even when no DNS service is bound to a LAN port.
-        config['dns'] = {'enable':True,'listen':'','enhanced-mode':'fake-ip','ipv6':False}
+        # Port FlClash's baseline: profiles without their own DNS still get
+        # resolvable public DoH servers, local bootstrap addresses and the
+        # Microsoft connectivity probes exempted from fake-IP.
+        config['dns'] = baseline_dns()
         config['tun'] = {'enable':False,'auto-route':True,'auto-detect-interface':True,
                          'dns-hijack':['any:53','tcp://any:53']}
         config['find-process-mode'] = 'strict'
@@ -169,56 +251,102 @@ class Core:
         config['listeners'] = self.listeners
         return config
 
+    def _start_once(self, raw, picks, *, probe, dedicated):
+        cfg = self.configure(probe, dedicated)
+        atomic(self.root / 'nodes.yaml', raw)
+        atomic(self.root / 'config.yaml', json.dumps(cfg, ensure_ascii=False).encode())
+        log_path = self.root / 'mihomo.log'
+        with log_path.open('ab') as log:
+            self.child = subprocess.Popen([BINARY, '-d', self.root, '-f', self.root/'config.yaml'],
+                    cwd=self.root, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                    creationflags=subprocess.CREATE_NO_WINDOW)
+        self.job = protect(self.child)
+        deadline = time.monotonic() + 9
+        waiting = 0
+        while self.alive() and time.monotonic() < deadline:
+            if self.owned():
+                try:
+                    groups = self.api.proxies()
+                    members = groups[GROUPS[0]]['all']
+                    acceptable = tuple(dict.fromkeys(n for n in members if n not in
+                        {'COMPATIBLE', 'DIRECT', 'GLOBAL', 'REJECT', 'REJECT-DROP', 'PASS', *GROUPS}))
+                    if acceptable and all(groups[k]['all'] == members for k in GROUPS):
+                        self.nodes = acceptable
+                        break
+                    waiting += 1
+                    if waiting >= 12:
+                        break
+                except (requests.RequestException, KeyError, ValueError):
+                    pass
+            time.sleep(.085)
+        if not self.nodes:
+            try:
+                detail = log_path.read_bytes()[-8192:].decode('utf-8', 'replace')
+            except OSError:
+                detail = ''
+            if _bind_failure(detail, (self.control, self.port)):
+                raise PortBindProblem("本机控制端口或代理端口被其他程序占用，已停止启动。")
+            raise Problem("未能加载有效节点。请选择带 proxies 的 Clash 订阅或节点列表。")
+        if not probe:
+            initial = next((node for node in self.nodes if not any(word in node for word in
+                ("剩余流量", "过期时间", "到期时间", "距离下次", "重置时间", "套餐到期", "官网地址", "订阅到期"))), self.nodes[0])
+            for group in GROUPS:
+                name = (picks or {}).get(group, initial)
+                self.choose(group, name)
+            app_routes._check_order(self.state(), self.api.raw_rules())
+            owners = _loopback_owners(set(PORTS.values()))
+            self.listeners = [i for i in self.listeners if owners.get(i['port']) == self.child.pid]
+
     def start(self, raw, picks=None, *, probe=False, dedicated=True):
         if self.child is not None:
             raise Problem("请先断开当前内核。")
         self.root.mkdir(parents=True, exist_ok=True)
-        cfg = self.configure(probe, dedicated)
+        last_bind = None
+        for attempt in range(3):
+            try:
+                self._start_once(raw, picks, probe=probe, dedicated=dedicated)
+                return self
+            except PortBindProblem as exc:
+                last_bind = exc
+                # Only a confirmed listener race earns a fresh port. Every
+                # other startup error stops here without touching other processes.
+                self.close()
+                self.listeners = []
+                if attempt < 2:
+                    time.sleep(.2 * (attempt + 1))
+            except BaseException:
+                self.close()
+                raise
+        raise last_bind
+
+    def delay_map(self, url, *, timeout_ms=3500):
+        """Return a positive latency map for provider nodes through this core."""
+        if not self.owned() or not self.nodes:
+            raise Problem("本机内核未就绪，无法检测节点。")
+        path = '/group/' + quote(GROUPS[0], safe='') + '/delay'
         try:
-            atomic(self.root / 'nodes.yaml',raw)
-            atomic(self.root / 'config.yaml',json.dumps(cfg,ensure_ascii=False).encode())
-            self.child = subprocess.Popen([BINARY,'-d',self.root,'-f',self.root/'config.yaml'],cwd=self.root,
-                    stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
-                    creationflags=subprocess.CREATE_NO_WINDOW)
-            self.job = protect(self.child)
-            deadline = time.monotonic()+9
-            waiting = 0
-            while self.alive() and time.monotonic() < deadline:
-                if self.owned():
-                    try:
-                        groups = self.api.proxies()
-                        members = groups[GROUPS[0]]['all']
-                        acceptable = tuple(dict.fromkeys(n for n in members if n not in
-                            {'COMPATIBLE','DIRECT','GLOBAL','REJECT','REJECT-DROP','PASS',*GROUPS}))
-                        if acceptable and all(groups[k]['all']==members for k in GROUPS):
-                            self.nodes = acceptable
-                            break
-                        waiting += 1
-                        if waiting >= 12:
-                            break
-                    except (requests.RequestException, KeyError, ValueError):
-                        pass
-                time.sleep(.085)
-            if not self.nodes:
-                raise Problem("未能加载有效节点。请选择带 proxies 的 Clash 订阅或节点列表。")
-            if not probe:
-                initial=next((node for node in self.nodes if not any(word in node for word in
-                    ("剩余流量","过期时间","到期时间","距离下次","重置时间","套餐到期","官网地址","订阅到期"))),self.nodes[0])
-                for group in GROUPS:
-                    name = (picks or {}).get(group, initial)
-                    self.choose(group,name)
-                app_routes._check_order(self.state(), self.api.raw_rules())
-                owners = _loopback_owners(set(PORTS.values()))
-                self.listeners = [i for i in self.listeners if owners.get(i['port']) == self.child.pid]
-            return self
-        except BaseException:
-            self.close()
-            raise
+            response = self.api.request('GET', path,
+                                        params={'timeout': timeout_ms, 'url': url},
+                                        timeout=(2, timeout_ms / 1000 + 2), allow_error=True)
+        except requests.RequestException:
+            raise Problem("节点健康检查未完成，未启用代理。请检查本机网络后重试。")
+        if response.status_code in (503, 504):
+            return {}
+        if response.status_code != 200:
+            raise Problem("节点健康检查暂不可用，未启用代理。请稍后重试。")
+        try:
+            body = response.json()
+        except ValueError:
+            raise Problem("节点健康检查返回了无效结果，未启用代理。")
+        if not isinstance(body, dict):
+            raise Problem("节点健康检查返回了无效结果，未启用代理。")
+        return {name:milliseconds for name,milliseconds in body.items()
+                if name in self.nodes and type(milliseconds) is int and milliseconds > 0}
 
     def choose(self, group, node):
         if node not in self.nodes or group not in GROUPS or not self.owned():
             raise Problem("所选节点或本机内核不可用，已停止切换。")
-        Controller(replace(self.settings,group=group)).switch(node)
+        LocalController(replace(self.settings,group=group)).switch(node)
         if self.api.proxies()[group].get('now') != node:
             raise Problem("控制器没有确认切换，请重试。")
 
@@ -243,7 +371,7 @@ class Core:
         for path in self.root.glob(".routewatch-*"):
             if path.is_file():
                 path.unlink(missing_ok=True)
-        for name in ('config.yaml','nodes.yaml','cache.db'):
+        for name in ('config.yaml','nodes.yaml','cache.db','mihomo.log'):
             (self.root/name).unlink(missing_ok=True)
 
     def close(self):

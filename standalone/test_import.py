@@ -105,14 +105,186 @@ class ImportChecks(unittest.TestCase):
         with patch('requests.Session.get') as get:
             response=get.return_value.__enter__.return_value
             response.is_redirect=False
-            for status in (401,403,404,429,503):
+            response.headers={}
+            for status in (401,403,404,410,429,503):
                 response.status_code=status
-                with self.assertRaisesRegex(Problem,str(status)):
+                with self.assertRaisesRegex(Problem,str(status)) as raised:
                     fetch(URL)
+                self.assertEqual(raised.exception.status, status)
+                self.assertEqual(raised.exception.retryable, status in (429, 503))
             response.status_code=200
             response.iter_content.return_value=[b'<html>fixture-secret']
             with self.assertRaisesRegex(Problem,'网页'):
                 fetch(URL)
+
+    def test_structured_fetch_retry_after_and_backend_cooldown(self):
+        from datetime import datetime, timedelta, timezone
+        from email.utils import format_datetime
+        existing = self.b.sources.save("Existing", URL, YAML, "", lambda raw: ["TestA"])
+        with patch('requests.Session.get') as get:
+            response = get.return_value.__enter__.return_value
+            response.is_redirect = False
+            response.status_code = 429
+            response.headers = {'Retry-After': '120'}
+            with self.assertRaises(Problem) as raised:
+                fetch(URL)
+            self.assertEqual(raised.exception.code, 'rate_limited')
+            self.assertEqual(raised.exception.status, 429)
+            self.assertEqual(raised.exception.retry_after, 120)
+            self.assertTrue(raised.exception.retryable)
+
+            future = datetime.now(timezone.utc) + timedelta(seconds=90)
+            response.status_code = 503
+            response.headers = {'Retry-After': format_datetime(future, usegmt=True)}
+            with self.assertRaises(Problem) as raised_date:
+                fetch(URL)
+            self.assertEqual(raised_date.exception.code, 'server_error')
+            self.assertEqual(raised_date.exception.status, 503)
+            self.assertTrue(raised_date.exception.retryable)
+            self.assertIsNotNone(raised_date.exception.retry_after)
+            self.assertGreaterEqual(raised_date.exception.retry_after, 1)
+
+            for bad_header in ({}, {'Retry-After': 'not-a-date'}, {'Retry-After': ''}):
+                response.status_code = 429
+                response.headers = bad_header
+                with self.assertRaises(Problem) as raised_bad:
+                    fetch(URL)
+                self.assertIsNone(raised_bad.exception.retry_after)
+                self.assertTrue(raised_bad.exception.retryable)
+
+        with patch('requests.Session.get', side_effect=requests.Timeout(URL)):
+            with self.assertRaises(Problem) as raised_to:
+                fetch(URL)
+            self.assertEqual(raised_to.exception.code, 'timeout')
+            self.assertTrue(raised_to.exception.retryable)
+
+        with patch('requests.Session.get', side_effect=requests.ConnectionError(URL)):
+            with self.assertRaises(Problem) as raised_conn:
+                fetch(URL)
+            self.assertEqual(raised_conn.exception.code, 'connection_error')
+            self.assertTrue(raised_conn.exception.retryable)
+
+        now = [1000.0]
+        rate_limited = Problem("订阅服务器返回 HTTP 429。请求太频繁，请在 120 秒后重试。",
+                               code='rate_limited', status=429, retry_after=120, retryable=True)
+        with patch('standalone.backend.time.monotonic', side_effect=lambda: now[0]), \
+             patch('standalone.backend.fetch', side_effect=rate_limited) as fetch_mock:
+            with self.assertRaises(Problem) as first:
+                self.b.add(old=existing)
+            self.assertEqual(first.exception.code, 'rate_limited')
+            self.assertEqual(fetch_mock.call_count, 1)
+            now[0] = 1010.0
+            with self.assertRaises(Problem) as second:
+                self.b.add(old=existing)
+            self.assertEqual(second.exception.code, 'cooldown')
+            self.assertEqual(second.exception.retry_after, 110)
+            self.assertEqual(fetch_mock.call_count, 1)
+            self.assertEqual(self.b.sources.active['id'], existing['id'])
+            self.assertEqual(self.b.sources.read(existing), (URL, YAML))
+            now[0] = 1125.0
+            fetch_mock.side_effect = None
+            fetch_mock.return_value = (YAML, '')
+            with patch('standalone.backend.inspect', return_value=['TestA']):
+                refreshed = self.b.add(old=existing)
+            self.assertEqual(fetch_mock.call_count, 2)
+            self.assertEqual(refreshed['id'], existing['id'])
+
+    def _fixture_source(self, name):
+        return self.b.sources.save(name, "", YAML, "", lambda raw: ["TestA"])
+
+    def test_delete_after_commit_cleanup_failure_never_touches_next_source(self):
+        first = self._fixture_source("One")
+        second = self._fixture_source("Two")
+        source = self.b.sources
+        source.select(first)
+        first_path, second_path = source.file(first), source.file(second)
+        real_unlink = Path.unlink
+
+        def locked(path, *args, **kwargs):
+            if path == first_path:
+                raise PermissionError("locked by scanner")
+            return real_unlink(path, *args, **kwargs)
+
+        with patch.object(Path, "unlink", locked):
+            source.delete(first)
+        self.assertEqual([p["id"] for p in source.items], [second["id"]])
+        self.assertEqual(source.active["id"], second["id"])
+        self.assertTrue(first_path.exists())
+        with patch.object(Path, "unlink", locked):
+            source.delete(second)
+        self.assertFalse(second_path.exists())
+        self.assertEqual([p["id"] for p in source.items], [])
+        # Recovery of the committed orphan happens only on the next startup.
+        Sources(self.root)
+        self.assertFalse(first_path.exists())
+
+    def test_refresh_cleanup_failure_preserves_new_blob_and_selection(self):
+        old = self._fixture_source("One")
+        source = self.b.sources
+        old_path = source.file(old)
+        real_unlink = Path.unlink
+
+        def locked(path, *args, **kwargs):
+            if path == old_path:
+                raise PermissionError("locked by scanner")
+            return real_unlink(path, *args, **kwargs)
+
+        with patch.object(Path, "unlink", locked):
+            fresh = source.save("One", "", YAML, "", lambda raw: ["TestA"], old=old)
+        self.assertEqual(source.active["id"], fresh["id"])
+        self.assertEqual(source.read(fresh), ("", YAML))
+        self.assertTrue(source.file(fresh).exists())
+        self.assertTrue(old_path.exists())
+        reopened = Sources(self.root)
+        self.assertTrue(reopened.file(fresh).exists())
+        self.assertFalse(old_path.exists())
+
+    def test_commit_failure_rolls_back_only_new_blob(self):
+        source = self.b.sources
+        with patch.object(source, "commit", side_effect=OSError("commit failed")):
+            with self.assertRaises(OSError):
+                source.save("Broken", "", YAML, "", lambda raw: ["TestA"])
+        self.assertEqual(source.items, [])
+        self.assertEqual(list(source.folder.glob("*.source")), [])
+        old = self._fixture_source("Stable")
+        old_blob = source.file(old).read_bytes()
+        with patch.object(source, "commit", side_effect=OSError("refresh failed")):
+            with self.assertRaises(OSError):
+                source.save("Stable", "", YAML, "", lambda raw: ["TestA"], old=old)
+        self.assertEqual(source.active["id"], old["id"])
+        self.assertEqual(source.file(old).read_bytes(), old_blob)
+        self.assertEqual(len(list(source.folder.glob("*.source"))), 1)
+
+    def test_flcache_malformed_field_types_are_skipped_without_url_leak(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        profiles = root / "profiles"
+        profiles.mkdir()
+        db_path = root / "database.sqlite"
+        secret = "https://broken.invalid/?token=never-print-this"
+        with closing(sqlite3.connect(db_path)) as db:
+            db.execute('CREATE TABLE profiles (id, label, url, subscription_info, "order")')
+            db.executemany('INSERT INTO profiles VALUES (?,?,?,?,?)', (
+                (20, b"bad-label", secret, None, 1),
+                (21, "ok", 42, None, 2),
+                (22, "ok", secret, b"bad-info", 3),
+                (23, "Good", secret, '{"total":10}', 4),
+            ))
+            db.commit()
+        for identity in range(20, 24):
+            (profiles / f"{identity}.yaml").write_bytes(YAML)
+        with patch("flclash_setup.find_client_root", return_value=root):
+            records = flcache.choices()
+            self.assertEqual([p.identity for p in records], [23])
+            self.assertEqual(records.skipped, 3)
+            self.assertNotIn("never-print-this", repr(records) + "".join(p.caption() for p in records))
+            chosen = records[0]
+            with closing(sqlite3.connect(db_path)) as db:
+                db.execute("UPDATE profiles SET label=? WHERE id=23", (b"broken",))
+                db.commit()
+            with self.assertRaises(Problem) as raised:
+                flcache.read(chosen)
+            self.assertIn("损坏", str(raised.exception))
+            self.assertNotIn("never-print-this", str(raised.exception))
 
     def test_import_flow_feedback_and_buttons(self):
         self.enterContext(patch.object(main, 'CONFIG_DIR',self.root))
@@ -179,4 +351,28 @@ class ImportChecks(unittest.TestCase):
             step()
         self.assertIn('已保留',app.usage_label.cget('text'))
         self.assertEqual(app.link_entry.get(),URL+'new')
+        with patch('standalone.desktop.filedialog.askopenfilename',return_value=str(self.folder/'7.yaml')):
+            app._import_file()
+            step()
+        self.assertEqual(app.profiles.current(),1)
+        self.assertFalse(app.backend.sources.active['web'])
+        self.assertTrue(app.refresh_btn._disabled)
+        self.assertIn('已导入',app.import_note.cget('text'))
+        app._use()
+        self.assertFalse(app.local_task)
+        app.profiles.current(0)
+        app._use()
+        step()
+        self.assertFalse(app.refresh_btn._disabled)
+        self.assertEqual(app.import_note.cget('text'),'')
+        self.assertEqual(app.backend.sources.active['name'],'Edited')
+        with patch('standalone.desktop.messagebox.askyesno',return_value=True):
+            for count in (1,0):
+                app._delete()
+                step()
+                self.assertEqual(len(app.backend.sources.items),count)
+                self.assertEqual(bool(app.source_card.winfo_manager()),bool(count))
+                self.assertEqual(bool(app.connect_btn.master.winfo_manager()),bool(count))
+        self.assertFalse(app.import_note.cget('text'))
+        self.assertEqual(app.local_title.cget('text'),'导入第一份订阅')
         self.assertEqual(win.state(),'withdrawn')

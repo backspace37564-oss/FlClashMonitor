@@ -1,5 +1,6 @@
 """Independent subscription page for the existing monitor, sharing its policy UI."""
 from dataclasses import replace
+import hashlib
 import os
 from pathlib import Path
 import threading
@@ -14,6 +15,7 @@ from monitor import DEFAULT_ROUTE_BINDINGS
 from recovery import StartupRegions
 from ui_kit import CardFrame, PillButton, NavRailItem, ScrollArea, FONT, FONT_SM, FONT_TITLE, FONT_HERO
 from .backend import Backend, detached
+from .engine import install_local_controller
 from .flcache import choices
 from .sources import Problem
 
@@ -22,9 +24,16 @@ class Desktop(main.App):
     independent = True
 
     def __init__(self, root, backend):
+        install_local_controller()
         self.backend = backend
         self.local_task = ''
         self.local_kind = ''
+        self.connection_loss = ''
+        self.recovery_terminal = ''
+        self._recovery_retries = 0
+        self._recovery_exhausted = False
+        self._recovery_auto = False
+        self._recovery_generation = None
         self.import_job = None
         self.cache_options = []
         self.feedback_color = 'muted'
@@ -32,13 +41,24 @@ class Desktop(main.App):
         self.ready = False
         super().__init__(root)
         self.s = detached(self.s)
-        self.root.title(f'节点监控  ·  独立模式（预览）  v{main.APP_VERSION}')
+        self.root.title(f'节点监控  ·  独立代理  v{main.APP_VERSION}')
         self.brand_title.configure(text='节点监控')
-        self.brand_sub.configure(text=f'独立模式  ·  v{main.APP_VERSION}')
+        self.brand_sub.configure(text=f'独立代理 · 无需 FlClash  ·  v{main.APP_VERSION}')
         self.ready = True
         self.select_page(6)
+        self._offline_controls()
         self._local_view(backend.recovery_note)
         self.status.set('订阅和规则保存在本机。关闭窗口会最小化到托盘，退出时断开。')
+
+    def _release_variable_traces(self, event=None):
+        if event is None or event.widget is self.root:
+            if self.import_job is not None:
+                try:
+                    self.root.after_cancel(self.import_job)
+                except tk.TclError:
+                    pass
+                self.import_job=None
+        return super()._release_variable_traces(event)
 
     def _persisted(self, s):
         return detached(s)
@@ -73,10 +93,11 @@ class Desktop(main.App):
         page = tk.Frame(self.page_host,bd=0)
         self._bg_frames.append(page)
         self.pages.append(page)
-        area = ScrollArea(page,bg_key='bg')
+        self.local_area = area = ScrollArea(page,bg_key='bg')
         self._themed_widgets.append(area)
         area.pack(fill='both',expand=True)
         top,source,add = [self._new_card(area.inner) for _ in range(3)]
+        self.source_card, self.add_card = source, add
         for card in (top,source,add):
             card.pack(fill='x',padx=(0,7),pady=(0,12))
         self._label(top.body,'本机代理    /    Windows',FONT_SM,muted=True)
@@ -86,9 +107,10 @@ class Desktop(main.App):
              ('连接',self._toggle,'primary'),('启用系统代理',self._proxy,'tonal'),
              ('线路与节点',lambda:self.select_page(0),'tonal'))
         self.local_feedback=self._label(top.body,'',FONT_SM)
-        self._label(source.body,'正在使用的订阅',FONT_TITLE)
+        self.source_title=self._label(source.body,'已选订阅',FONT_TITLE)
         self.profiles = ttk.Combobox(source.body,state='readonly',font=FONT)
         self.profiles.pack(fill='x',pady=(9,5))
+        area.protect_combobox(self.profiles)
         self.profiles.bind('<<ComboboxSelected>>',self._use)
         self.usage_label=self._label(source.body,'',FONT_SM,muted=True)
         self.refresh_btn,self.delete_btn=self._row(source.body,('更新订阅',self._update,'tonal'),
@@ -110,16 +132,17 @@ class Desktop(main.App):
         self.link_entry.bind('<Return>',lambda _: self._import_link())
         self.cache_area=tk.Frame(add.body,bd=0)
         self._card_frames.append(self.cache_area)
-        self._label(self.cache_area,'选择 FlClash 已下载的订阅',FONT_SM)
+        self._label(self.cache_area,'从 FlClash 复制已有订阅（可选）',FONT_SM)
         self.cache_choice=ttk.Combobox(self.cache_area,state='readonly',font=FONT)
         self.cache_choice.pack(fill='x',pady=4)
+        area.protect_combobox(self.cache_choice)
         self.cache_choice.bind('<<ComboboxSelected>>',self._cache_choice_changed)
         self._label(self.cache_area,'只复制所选节点和订阅信息。有 HTTPS 地址时会加密保存，供以后更新。',FONT_SM,muted=True)
         self.import_note=self._label(add.body,'',FONT_SM,muted=True)
         self.import_note.bind('<Configure>',self._wrap_import_message)
         self.link_btn,self.file_btn,self.cache_btn=self._row(
             add.body,('导入链接',self._import_link,'primary'),('选择文件',self._import_file,'tonal'),
-            ('从 FlClash 导入',self._toggle_cache,'tonal'))
+            ('导入已有副本',self._toggle_cache,'tonal'))
 
     def apply_theme(self, theme_name):
         super().apply_theme(theme_name)
@@ -162,6 +185,9 @@ class Desktop(main.App):
 
     def _show_cache(self, options):
         self.cache_options=options
+        skipped=getattr(options,'skipped',0)
+        if skipped:
+            self._import_message(f'已忽略 {skipped} 条损坏的 FlClash 缓存记录，其余可正常导入。','warn')
         self.link_label.grid_remove()
         self.link_entry.grid_remove()
         self.cache_area.pack(fill='x',pady=(8,0),before=self.import_note)
@@ -192,22 +218,42 @@ class Desktop(main.App):
         item=source.active
         core=self.backend.core
         inactive=core is None
-        owned=not inactive and self.backend.lease.owns(core.port)
+        interrupted=not inactive and (bool(self.connection_loss) or not core.alive())
+        owned=not inactive and not interrupted and self.backend.lease.owns(core.port)
+        # Keep the first import and its feedback in view, even on a small display.
+        if inactive and not self.add_card.winfo_manager():
+            self.add_card.pack(fill='x',padx=(0,7),pady=(0,12))
+        if item:
+            if not self.source_card.winfo_manager():
+                self.source_card.pack(fill='x',padx=(0,7),pady=(0,12),before=self.add_card)
+            if not self.connect_btn.master.winfo_manager():
+                self.connect_btn.master.pack(fill='x',pady=(10,0),before=self.local_feedback)
+            self.source_title.configure(text='已选订阅' if inactive or interrupted else '正在使用的订阅')
+        else:
+            self.source_card.pack_forget()
+            self.connect_btn.master.pack_forget()
+        if not inactive:
+            self.add_card.pack_forget()
         if not self.local_task:
             title='未连接' if item else '导入第一份订阅'
-            if core:
+            if interrupted:
+                title='本机连接已中断'
+            elif core:
                 title='系统代理已启用' if owned else '本机端口已就绪'
             self.local_title.configure(text=title)
         else:
             self.local_title.configure(text=self.local_task)
-        if core:
+        if interrupted:
+            detail='正在核对系统代理。' if self.local_task else (self.recovery_terminal or '稍后会自动重试，也可点击「重试断开」。')
+        elif core:
             detail=f"HTTP / SOCKS5    127.0.0.1:{core.port}   ·   {len(core.nodes)} 个节点"
             if not owned:
                 detail+='   ·   仅使用此端口的应用会走代理'
             if len(core.listeners)!=4:
                 detail+='\n部分专用端口未启用，请检查其他代理是否正在运行。'
         else:
-            detail='系统代理会接管遵循 Windows 设置的应用。也可只开端口，手动指定使用代理的应用。' if item else '下方导入订阅后即可选择线路。无需安装其他客户端。'
+            detail=('系统代理适用于遵循 Windows 设置的应用。仅开端口时，需在应用中指定代理。'
+                    if item else '可粘贴链接、选择文件，或从 FlClash 复制已下载的订阅。导入后再选择是否启用系统代理。')
         self.local_info.configure(text=detail)
         if message is not None:
             self.local_feedback.configure(text=message)
@@ -233,18 +279,19 @@ class Desktop(main.App):
             self.profiles.set('')
             line='暂时没有订阅'
         if core:
-            line+='\n断开后才能切换、更新或删除订阅。'
+            line+='\n断开后可添加、切换、更新或删除订阅。'
         self.usage_label.configure(text=line)
         self.profiles.configure(state='readonly' if item and inactive and not self.local_task else 'disabled')
-        self.connect_btn.configure(text='连接并启用系统代理' if inactive else '断开')
+        self.connect_btn.configure(text='连接并启用系统代理' if inactive else '重试断开' if interrupted else '断开')
         self.proxy_btn.configure(text='仅开本机端口' if inactive else '还原系统代理' if self.backend.lease.path.exists() else '启用系统代理')
         selected=not self.cache_options or self.cache_choice.current()>=0
         self.cache_choice.configure(state='readonly' if inactive and not self.local_task else 'disabled')
-        self.cache_btn.set_text('返回链接' if self.cache_options else '从 FlClash 导入')
+        self.cache_btn.set_text('返回链接' if self.cache_options else '导入已有副本')
         self.link_btn.set_text('导入中…' if self.local_kind in ('add','cached') else
                                '导入所选副本' if self.cache_options else '导入链接')
         self.refresh_btn.set_text('更新中…' if self.local_kind=='refresh' else '更新订阅')
-        for btn,usable in ((self.connect_btn,item),(self.proxy_btn,item),(self.routes_btn,core),
+        for btn,usable in ((self.connect_btn,item),(self.proxy_btn,item and not interrupted),
+                           (self.routes_btn,core and not interrupted),
                            (self.refresh_btn,inactive and item and item['web']),(self.delete_btn,inactive and item),
                            (self.link_btn,inactive and selected),(self.file_btn,inactive and not self.cache_options),
                            (self.cache_btn,inactive)):
@@ -252,7 +299,25 @@ class Desktop(main.App):
         for entry in (self.link_entry,self.name_entry):
             entry.configure(state='normal' if inactive and not self.local_task else 'disabled')
 
-    def _work(self,kind,title,action):
+    def _recovery_key(self):
+        core=self.backend.core
+        pid=getattr(getattr(core,'child',None),'pid',None)
+        try:
+            tag=hashlib.sha256(self.backend.lease.path.read_bytes()).hexdigest() if self.backend.lease.path.exists() else ''
+        except (OSError, ValueError):
+            tag='unreadable'
+        return pid,tag
+
+    def _reset_recovery(self, *, schedule=False):
+        self._recovery_generation=self._recovery_key()
+        self._recovery_retries=0
+        self._recovery_exhausted=False
+        self.recovery_terminal=''
+        if schedule:
+            self.next_check=time.monotonic()+15
+
+    def _work(self,kind,title,action,*,auto_recovery=False):
+        self._recovery_auto=bool(auto_recovery and kind=='stop')
         if self.downloading_update and kind not in ('stop', 'release'):
             self._local_view('正在下载更新，请稍后再操作。')
             if kind in ('add','cached','cache_list'):
@@ -290,12 +355,14 @@ class Desktop(main.App):
         url=self.link_entry.get().strip()
         name=self.name_entry.get().strip()
         if not url:
-            self._import_message('请粘贴 HTTPS 订阅链接，也可选择本地文件或从 FlClash 导入。','warn')
+            self._import_message('请粘贴 HTTPS 订阅链接，也可选择本地文件或导入 FlClash 已有副本。','warn')
             self.link_entry.focus_set()
             return
         self._work('add','正在下载并校验',lambda:self.backend.add(name,link=url))
 
     def _import_file(self):
+        if self.local_task or self.backend.core or self.cache_options:
+            return
         path=filedialog.askopenfilename(parent=self.root,title='选择本地订阅',
             filetypes=[('Clash 订阅','*.yaml *.yml *.txt *.json'),('所有文件','*.*')])
         if path:
@@ -315,11 +382,16 @@ class Desktop(main.App):
 
     def _use(self,event=None):
         idx=self.profiles.current()
-        if idx>=0 and not self.backend.core:
-            self._work('select','正在切换订阅',lambda:self.backend.sources.select(self.backend.sources.items[idx]))
+        source=self.backend.sources
+        if not self.local_task and not self.backend.core and 0<=idx<len(source.items):
+            item=source.items[idx]
+            if item != source.active:
+                self._work('select','正在切换订阅',lambda:source.select(item))
 
     def _proxy(self):
         core=self.backend.core
+        if self.local_task or (core and not self._live()):
+            return
         if not core:
             self._toggle(system=False)
             return
@@ -339,6 +411,7 @@ class Desktop(main.App):
                 self._local_view('正在保存分流或网络设置，请稍后断开。')
                 return
             self.invalidate()
+            self._reset_recovery()
             self._work('stop','正在断开',self.backend.disconnect)
         elif self.backend.sources.active and self._commit_before_leaving():
             options=self.s
@@ -356,24 +429,51 @@ class Desktop(main.App):
                     except Exception as error:
                         note=str(error) if isinstance(error,Problem) else '系统代理未启用，请核对 Windows 设置。'
                 return settings,data,note
-            self._work('start','正在连接',start)
+            self._work('start','正在连接并检测可用节点',start)
 
     def _handle_event(self, event):
         if event[0]!='independent':
             return super()._handle_event(event)
         _,kind,result,error=event
+        was_recovery_auto=self._recovery_auto
+        self._recovery_auto=False
         self.local_task=self.local_kind=''
         if self.import_job is not None:
             self.root.after_cancel(self.import_job)
             self.import_job=None
-        if error:
+        err_text=str(error) if error else ''
+        if err_text and kind=='stop' and self.backend.core is None:
+            # A cleanup error can occur after the backend has already detached.
+            # Do not keep the old controller active in the dashboard.
+            result='连接已断开，清理未完成。'+err_text
+            err_text=''
+        if err_text:
+            if kind=='stop' and self.connection_loss:
+                gen=self._recovery_key()
+                if self._recovery_generation!=gen:
+                    self._recovery_generation=gen
+                    self._recovery_retries=0
+                    self._recovery_exhausted=False
+                    self.recovery_terminal=''
+                if was_recovery_auto:
+                    self._recovery_retries+=1
+                delays=(15,30,60)
+                if self._recovery_retries>=len(delays):
+                    self._recovery_exhausted=True
+                    self.next_check=float('inf')
+                    self.recovery_terminal='自动还原未完成，原设置备份仍保留，请点击「重试断开」。'
+                    err_text=self.connection_loss+' '+self.recovery_terminal+' '+err_text
+                else:
+                    self.next_check=time.monotonic()+delays[self._recovery_retries]
+                    err_text=self.connection_loss+' 尚未确认系统代理已还原。'+err_text
+                self.status.set(err_text)
             if kind in ('add','cached','cache_list'):
-                self._import_message('导入失败 · '+error,'danger')
+                self._import_message('导入失败 · '+err_text,'danger')
                 self._local_view()
             else:
-                self._local_view(error)
+                self._local_view(err_text)
                 if kind=='refresh':
-                    self.usage_label.configure(text=self.usage_label.cget('text')+'\n更新失败，已保留现有订阅。'+error)
+                    self.usage_label.configure(text=self.usage_label.cget('text')+'\n更新失败，已保留现有订阅。'+err_text)
             return
         if kind=='cache_list':
             self._show_cache(result)
@@ -381,6 +481,8 @@ class Desktop(main.App):
         if kind in ('add','cached'):
             self._close_cache()
             self._import_message(f"已导入 {result['count']} 个节点。可在上方选择连接方式。",'success')
+        elif kind in ('select','delete','refresh') and not self.cache_options:
+            self._import_message('')
         text={'take':'系统代理已启用。断开或退出时自动还原。','release':'系统代理已还原。',
               'select':'已切换订阅，点击连接即可使用。','delete':'已从本机删除订阅。',
               'stop':'已断开，专用端口已释放。','add':'校验通过，点击连接即可使用。',
@@ -403,13 +505,21 @@ class Desktop(main.App):
                 return
             self.accept(('bind_result',self.generation,data))
             self._startup_regions=StartupRegions(self.s,time.monotonic(),require_profile=True)
+            self.probe_btn.configure(state='normal')
             self._set_quick(text='一键自查',state='normal')
             self._subscription_due=0.
             self.next_check=0
+            self._reset_recovery()
             self.select_page(6)
-            text=warning or ('已接入系统代理，可在「线路与节点」检查分流。' if self.backend.lease.owns(self.backend.core.port)
+            base=warning or ('已接入系统代理，可在「线路与节点」检查分流。' if self.backend.lease.owns(self.backend.core.port)
                              else '本机端口已就绪，可在「线路与节点」选点。')
+            selection_note=getattr(self.backend.core,'selection_note','')
+            text=(selection_note+'。'+base) if selection_note else base
         if kind=='stop':
+            if self.connection_loss:
+                text=self.connection_loss+' '+(result or '已断开，请重新连接。')
+                self.connection_loss=''
+            self._reset_recovery()
             self.s=detached(self.s)
             self._loading_form=True
             try:
@@ -418,17 +528,25 @@ class Desktop(main.App):
             finally:
                 self._loading_form=False
             self._reset_connection()
-            self._set_quick(text='一键连接',state='normal')
+            self._offline_controls()
             self.next_run=float('inf')
             self.status.set(text)
         self._local_view(text)
+        if kind in ('add','cached','delete','select','start','stop'):
+            self.local_area.canvas.yview_moveto(0)
         if kind in ('add','cached'):
             for entry in (self.name_entry,self.link_entry):
                 entry.delete(0,'end')
 
+    def _offline_controls(self):
+        self.hero_node_var.set('本机代理未连接')
+        self.summary.set('请先在「连接与订阅」启动本机代理。')
+        self.probe_btn.configure(state='disabled')
+        self._set_quick(text='重新读取配置' if self.config_read_failed else '连接与订阅',state='normal')
+
     def _live(self):
         core=self.backend.core
-        return (not self.local_task and core is not None and core.alive()
+        return (not self.local_task and not self.connection_loss and core is not None and core.alive()
                 and (self.s.api,self.s.secret)==(core.settings.api,core.settings.secret))
 
     def _schedule_background(self):
@@ -438,11 +556,21 @@ class Desktop(main.App):
         core=self.backend.core
         if core and now>=self.next_check:
             self.next_check=now+3
-            if not core.alive() or not core.owned():
+            if self.connection_loss:
+                if self._recovery_exhausted:
+                    self.next_check=float('inf')
+                    return
+                # Retry restoration without repeatedly taking the user away from settings.
+                self._work('stop','正在重试还原代理',self.backend.disconnect,auto_recovery=True)
+                return
+            if not core.owned():
+                self.connection_loss=('本机代理内核已停止。' if not core.alive()
+                                      else '本机端口已不属于当前内核。')
                 self.invalidate()
+                self._offline_controls()
                 self.select_page(6)
                 self._work('stop','正在还原代理',self.backend.disconnect)
-                self.status.set('本机内核中断，请重新连接。')
+                self.status.set(self.connection_loss+' 正在核对系统代理。')
                 return
             if self.active_page==6:
                 self._local_view()
@@ -456,11 +584,24 @@ class Desktop(main.App):
                     self.backend.sources.remember(picks)
 
     def select_page(self,idx,*,settings_section=None):
+        reason=None
         if self.ready and idx in (0,3,4,5) and not self._live():
+            target={0:'线路与节点',3:'自查与修复',4:'测速趋势',5:'首页'}[idx]
+            if self.local_task:
+                reason=f'{self.local_task}，完成后即可继续。'
+            elif self.connection_loss:
+                reason=self.connection_loss+' 请先重试断开。'
+            elif self.backend.core:
+                reason='本机连接已中断，正在检查代理状态。'
+            else:
+                need='请先连接' if self.backend.sources.active else '请先导入订阅并连接'
+                reason=f'查看「{target}」前，{need}。'
             idx=6
         super().select_page(idx,settings_section=settings_section)
         if idx==6 and self.ready:
-            self._local_view()
+            self._local_view(reason)
+            if reason:
+                self.local_area.canvas.yview_moveto(0)
 
     def refresh_runtime(self,manual=False):
         if self._live():
@@ -482,6 +623,8 @@ class Desktop(main.App):
             return super().launch_multi(*args,**kwargs)
 
     def quick_action(self):
+        if self.config_read_failed:
+            return self.retry_config_read()
         if self._live():
             return super().quick_action()
         self.select_page(6)
@@ -489,7 +632,7 @@ class Desktop(main.App):
     def start_diagnostics(self,*args,**kwargs):
         if self._live():
             return super().start_diagnostics(*args,**kwargs)
-        self.select_page(6)
+        self.select_page(3)
 
     def bind_flclash(self,diagnose=False):
         self.select_page(6)

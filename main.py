@@ -17,6 +17,7 @@ from functools import lru_cache, partial
 import sys
 import time
 import threading
+import uuid
 from dataclasses import asdict, replace
 from pathlib import Path
 import tkinter as tk
@@ -38,9 +39,9 @@ from diagnostics import (
 from file_ops import replace_staged, retry_if_busy
 from github_cli import AccountState
 from flclash_setup import (
-    SCRIPT_NAME, SetupError, capture_selections, change_override, check_current_profile, find_executable, find_root,
-    offline_lock, pending_legacy_upgrade, require_other_group, selection_feedback, start_flclash, stop_flclash,
-    wait_verify,
+    SCRIPT_NAME, SetupError, capture_selections, change_override, check_current_profile, current_selection_choices,
+    find_executable, find_root, offline_lock, pending_legacy_upgrade, remember_current_selections,
+    require_other_group, selection_feedback, start_flclash, stop_flclash, wait_verify,
 )
 from monitor import (
     APP_VERSION, AUTO_GROUP_TYPES, CORE_MODE_LABELS, CORE_MODES, MODES, MODE_LABELS, ROUTE_ORDER, ROUTE_SPECS,
@@ -75,8 +76,10 @@ from ui_kit import (
     THEMES, ToggleSwitch, apply_win_titlebar, configure_ttk_style, render_app_icon,
     fit_text, system_animations_enabled,
 )
-from update_guard import (download_dest, installed_build, normalize_digest, release_kind, releases_page,
-                          sha256_file, upgrade_event_name, upgrade_script_text, validate_release_asset, verify_file_digest)
+from update_guard import (download_dest, installed_build, normalize_digest, read_upgrade_status,
+                          release_kind, releases_page, sha256_file, upgrade_event_name,
+                          upgrade_script_text, upgrade_status_message, upgrade_status_path,
+                          validate_release_asset, verify_file_digest, write_upgrade_status)
 from egress_probe import compare_egress, run_verified_check
 from leakguard import fingerprint_config, resolve_terminal
 
@@ -321,6 +324,8 @@ class App:
         self.route_results = {}
         self.initial_pools = {}
         self._startup_regions = None
+        self._remembered_selection_signature = None
+        self._selection_memory_ready = not self.independent and CONFIG.exists()
         self.probe_coordinator = ProbeCoordinator()
         self.route_next_due = {}
         self.group_retry_until = {}
@@ -370,6 +375,8 @@ class App:
         self.pending_domestic_rules_verified = False
         self.updating = False
         self.downloading_update = False
+        self._pending_upgrade = None
+        self._upgrade_status_path = upgrade_status_path(sys.executable)
         self._github_seq = 0
         self.runtime = {}
         self.live_other_target = ""
@@ -414,7 +421,7 @@ class App:
 
         self.scale = root.winfo_fpixels("1i") / 96
         configure_ttk_style(root, self.effective_theme)
-        root.title(f"FlClash 节点监控 v{APP_VERSION}")
+        root.title(f"{'独立代理' if self.independent else 'FlClash 节点监控'} v{APP_VERSION}")
         w = min(int(1220 * self.scale), root.winfo_screenwidth() - 40)
         h = min(int(860 * self.scale), root.winfo_screenheight() - 90)
         root.geometry(f"{w}x{h}")
@@ -426,9 +433,9 @@ class App:
         root.iconphoto(True, self.window_icon)
 
         rolled_back = "--update-rolled-back" in sys.argv[1:]
-        if rolled_back:
-            note = "便携版更新未完成，已恢复原版本。可在「设置」中重新检查更新。"
-            warning = f"{warning}\n{note}" if warning else note
+        upgrade_note = self._consume_upgrade_warning(rolled_back)
+        if upgrade_note:
+            warning = f"{warning}\n{upgrade_note}" if warning else upgrade_note
         self._build_layout(warning)
         self.apply_theme(self.effective_theme)
         self.select_page(5)
@@ -1438,12 +1445,12 @@ class App:
         mode_card = CardFrame(host, padx=16, pady=14)
         self._themed_widgets.append(mode_card)
         self._add_card_header(
-            mode_card.body, "独立模式 · 预览" if self.independent else "FlClash 模式",
-            "本机运行 Mihomo 内核，订阅和设置单独保存。切换前请先断开。" if self.independent else
-            "沿用 FlClash 的订阅和设置。也可切到独立模式，在监控器内导入订阅。",
+            mode_card.body, "独立代理 · 无需 FlClash" if self.independent else "当前使用 FlClash",
+            "订阅、本机内核和系统代理都由监控器管理，可直接使用。" if self.independent else
+            "沿用 FlClash 的订阅与策略组；也可改用独立代理，在监控器内直接导入订阅，无需启动 FlClash。",
         )
         self.mode_button = PillButton(
-            mode_card.body, text="切回 FlClash 模式" if self.independent else "切换到独立模式（预览）",
+            mode_card.body, text="切回 FlClash 模式" if self.independent else "使用独立代理（无需 FlClash）",
             command=self.switch_client_mode, variant="tonal", padx=12, pady=6,
         )
         self.mode_button.pack(anchor="w", pady=(6, 0))
@@ -3119,12 +3126,18 @@ class App:
             checking=self.runtime_loading or self.busy or self.diagnostic_busy,
             system_proxy=self._home_proxy, tun=self._current_tun(), subscription=self._home_subscription,
             temporary=self._pause_dirty, measuring=self._home_measuring, exit_note=self._home_exit_note,
+            independent=self.independent,
         )
         self.home.surface.present(model.snapshot())
 
     def _home_action(self, key, slot):
         if key in ("quick", "connect"):
             self.quick_action()
+        elif key == "import-subscription":
+            self._refresh_home()
+            if self.active_page == 5 and self.home.surface.model.offer_import:
+                self.switch_client_mode()
+            return
         elif key in ("settings", "group-settings"):
             self.select_page(2, settings_section="routes" if key == "group-settings" else "connect")
         elif key == "pause":
@@ -3746,13 +3759,36 @@ class App:
             self.display("切换前请先保存或还原分流域名的修改。", "#deab22")
             return
         prompt = ("切回后将按原有设置监控 FlClash，独立订阅仍保留在本机。" if self.independent else
-                  "首次使用需导入订阅。不会关闭 FlClash 或自动接管系统代理。请避免两个客户端同时接管网络。")
+                  "切换到独立代理后，可直接导入订阅链接、本地文件或 FlClash 副本，"
+                  "无需再启动 FlClash。不会关闭 FlClash 或自动接管系统代理；请避免两个客户端同时接管网络。")
         if messagebox.askyesno("切换运行模式", prompt + "\n\n只重启节点监控，两种模式的设置分别保留。继续吗？",
                                parent=self.root, default="no"):
             self.exit_app(change_mode=True)
 
+    def _remember_node_choices(self, data):
+        if (not getattr(self, '_selection_memory_ready', False) or self.independent or self.config_read_failed
+                or not isinstance(data, dict) or not data or not self.s.api):
+            return False
+        startup = getattr(self, '_startup_regions', None)
+        if startup and startup.active(time.monotonic()):
+            return False
+        choices = current_selection_choices(self.s, data)
+        if not choices:
+            return False
+        signature = tuple(sorted(choices.items()))
+        if signature == self._remembered_selection_signature:
+            return True
+        try:
+            root = find_root()
+        except (OSError, ValueError):
+            return False
+        if not remember_current_selections(root, self.s, data):
+            return False
+        self._remembered_selection_signature = signature
+        return True
+
     def exit_app(self, *, change_mode=False):
-        if hasattr(self, "app_routes") and self.app_routes.writing:
+        if getattr(self, "app_routes", None) and self.app_routes.writing:
             self.display("正在核对应用分流，请完成后再退出。", "gray")
             return
         if self.override_cancel is not None:
@@ -3775,6 +3811,7 @@ class App:
             self.select_page(2, settings_section="routes")
             self.display("已保留分流域名输入，确认后可点击「保存分流域名」。", "#deab22")
             return False
+        self._remember_node_choices(self.data)
         if change_mode:
             from standalone.mode import select_independent
             problem = self._change_blocked()
@@ -3788,7 +3825,7 @@ class App:
                 return False
             self.restart_in_other_mode = True
         self.closing = True
-        if hasattr(self, "app_routes"):
+        if getattr(self, "app_routes", None):
             self.app_routes.watch.clear()
         self.invalidate()
         if self.quality_save_job is not None:
@@ -3799,6 +3836,10 @@ class App:
         except TRAY_ERRORS:
             pass  # Explorer may already have gone away during shutdown.
         self._release_variable_traces()
+        pending = getattr(self, "_pending_upgrade", None)
+        if pending is not None and not change_mode:
+            self._pending_upgrade = None
+            self._run_pending_upgrade(pending)
         self.root.destroy()
 
     def _size_github_status(self, event):
@@ -3947,6 +3988,41 @@ class App:
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def _consume_upgrade_warning(self, rolled_back=False):
+        status = read_upgrade_status(self._upgrade_status_path)
+        if status is not None:
+            try:
+                Path(self._upgrade_status_path).unlink(missing_ok=True)
+            except OSError:
+                pass
+        if rolled_back:
+            return "便携版更新未完成，已恢复原版本。可在「设置」中重新检查更新。"
+        return upgrade_status_message(status, APP_VERSION)
+
+    def _run_pending_upgrade(self, launcher):
+        """Single launch gate, called only after every exit guard passed."""
+        generation = uuid.uuid4().hex
+        status = self._upgrade_status_path
+        tag = getattr(self, "_pending_upgrade_tag", "")
+        target = Path(sys.executable)
+        try:
+            write_upgrade_status(status, "waiting", generation, target, tag=tag)
+            launcher(generation, status, target)
+        except BaseException:
+            try:
+                write_upgrade_status(status, "failed", generation, target, tag=tag)
+            except OSError:
+                pass
+            raise
+        return True
+
+    def _queue_upgrade(self, tag, launcher):
+        self._pending_upgrade_tag = tag
+        self._pending_upgrade = launcher
+        self.exit_app()
+        if self._pending_upgrade is launcher:
+            self._pending_upgrade = None
+
     def apply_upgrade(self, info, path_str):
         installer_path = Path(path_str)
         restart_env = {**os.environ, "PYINSTALLER_RESET_ENVIRONMENT": "1"}
@@ -3972,13 +4048,15 @@ class App:
                     or (release_kind(info.asset_name, info.tag) == "installer") != wants_installer):
                 raise ValueError("更新文件与当前安装方式不一致，请到发布页核对。")
             if wants_installer:
-                subprocess.Popen([
-                    str(installer_path),
-                    "/SP-", "/SILENT", "/NORESTART",
-                    "/NOCLOSEAPPLICATIONS",
-                    "/AUTORUN=1", f"/DIR={ROOT}",
-                ], env=restart_env)
-                self.exit_app()
+                def launch_installer(generation, status, target):
+                    del generation, status, target
+                    subprocess.Popen([
+                        str(installer_path),
+                        "/SP-", "/SILENT", "/NORESTART",
+                        "/NOCLOSEAPPLICATIONS",
+                        "/AUTORUN=1", f"/DIR={ROOT}",
+                    ], env=restart_env)
+                self._queue_upgrade(info.tag, launch_installer)
             else:
                 target_exe = Path(sys.executable).resolve()
                 updates_dir = (Path(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir())
@@ -3986,17 +4064,22 @@ class App:
                 updates_dir.mkdir(parents=True, exist_ok=True)
                 script = updates_dir / f"flclash_upgrade_{os.getpid()}.ps1"
                 script.write_text(upgrade_script_text(), encoding="utf-8-sig")
-                subprocess.Popen(
-                    ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass",
-                     "-File", str(script),
-                     "-PidToWait", str(os.getpid()),
-                     "-Installer", str(installer_path.resolve()),
-                     "-Target", str(target_exe),
-                     "-ExpectedSha256", digest, "-OriginalSha256", sha256_file(target_exe)],
-                    env=restart_env,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                )
-                self.exit_app()
+                original_digest = sha256_file(target_exe)
+
+                def launch_portable(generation, status, target):
+                    subprocess.Popen(
+                        ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass",
+                         "-File", str(script),
+                         "-PidToWait", str(os.getpid()),
+                         "-Installer", str(installer_path.resolve()),
+                         "-Target", str(target),
+                         "-ExpectedSha256", digest, "-OriginalSha256", original_digest,
+                         "-StatePath", str(status), "-Generation", generation,
+                         "-Tag", info.tag],
+                        env=restart_env,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                self._queue_upgrade(info.tag, launch_portable)
         except (OSError, ValueError) as exc:
             self.display(f"更新未安装：{exc}。监控将继续运行。", "#db4444")
             messagebox.showerror("启动升级失败", str(exc), parent=self.root)
@@ -6474,6 +6557,8 @@ class App:
             if any(getattr(self.route_evidence.get(slot), "level", None) != "ok"
                    for slot, _ in startup.remaining.values()):
                 self.runtime_next_due = min(self.runtime_next_due, startup.next_read)
+        if not degraded:
+            self._remember_node_choices(data)
         self.route_results = reconcile_group_measurements(
             data, self.route_results, results or {}, current_only=preserve_siblings)
         if hasattr(self, "watch"):
@@ -6738,6 +6823,9 @@ class App:
                 # Even if the address and subscription names are unchanged,
                 # cached measurements and route evidence predate this reload.
                 self._reset_connection()
+            if setup_dual:
+                # Observe startup reconciliation before remembering any provisional exit.
+                self._selection_memory_ready = False
             self.apply_node_snapshot(data)
             selectors = route_group_options(data, "google")
             self.group["values"] = selectors
@@ -6748,6 +6836,7 @@ class App:
                 return
             if setup_dual:
                 self._startup_regions = startup
+                self._selection_memory_ready = not self.independent and CONFIG.exists()
                 self.next_node_sync = 0  # pair a fresh proxy list with its subscription identity
             self.initial_pools = first_pool_readings(self.s, data, "覆写后" if setup_dual else "连接后")
             self.refresh_route_settings()
@@ -6815,6 +6904,7 @@ class App:
             self.sync_focused_node()
             self.render()
             self.refresh_runtime(manual=False)
+            self._selection_memory_ready = not self.independent and CONFIG.exists()
             if setup_dual or all(group in selectors for group in dual_groups):
                 if getattr(self, "active_page", None) != 5:
                     self.select_page(0)

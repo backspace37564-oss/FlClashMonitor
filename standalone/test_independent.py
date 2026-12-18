@@ -18,10 +18,10 @@ from unittest.mock import Mock, patch
 
 import app_routes
 import flclash_setup
-from monitor import Settings, DEFAULT_ROUTE_BINDINGS
+from monitor import Settings, DEFAULT_ROUTE_BINDINGS, members, direct_member
 from subscription_summary import read_subscriptions
 from .backend import Backend, guard, _kernel, _ready_name
-from .engine import Core, GROUPS, ROUTES, inspect
+from .engine import Core, GROUPS, ROUTES, LocalController, PortBindProblem, baseline_dns, inspect
 from .proxy import Lease
 from .sources import Problem, Sources, fetch, seal
 
@@ -112,6 +112,8 @@ class Cases(unittest.TestCase):
         self.assertEqual(read_subscriptions(settings).current.name,'样例')
         for group in GROUPS:
             self.assertEqual(data[group]['now'],'UK-test')
+            self.assertEqual(set(members(data,group)),{'UK-test','US-test'})
+            self.assertTrue(direct_member(data,group,data[group]['now']))
         core.choose(GROUPS[1],'US-test')
         for name,want in [('chatgpt.com',1),('api.openai.com',1),('claude.ai',0),('api.meta.ai',0),
                           ('googleapis.com',0),('no-real-dns.invalid',0)]:
@@ -131,6 +133,112 @@ class Cases(unittest.TestCase):
         self.assertEqual(self.reg.original,self.reg.values)
         self.b.connect(Settings(),dedicated=False)
         self.assertEqual(self.b.core.picks()[GROUPS[1]],'US-test')
+
+    def test_independent_core_uses_flclash_style_dns_baseline(self):
+        self.add()
+        self.b.connect(Settings(),dedicated=False)
+        raw=json.loads((self.b.core.root/'config.yaml').read_text(encoding='utf8'))
+        self.assertEqual(raw['dns'],baseline_dns())
+        self.assertEqual(raw['dns']['nameserver'],list(('https://doh.pub/dns-query','https://dns.alidns.com/dns-query')))
+        self.assertEqual(raw['dns']['default-nameserver'],list(('223.5.5.5','223.6.6.6','119.29.29.29','1.0.0.1')))
+        self.assertEqual(raw['dns']['fake-ip-filter'],list(('dns.msftncsi.com','www.msftncsi.com','www.msftconnecttest.com')))
+
+    def test_initial_connect_picks_fastest_healthy_node_then_preserves_choice(self):
+        self.add()
+        delays={'UK-test':240,'US-test':85}
+        with patch.object(Core,'delay_map',return_value=delays) as probe:
+            settings,data=self.b.connect(Settings(),dedicated=True)
+        probe.assert_called_once()
+        for group in GROUPS:
+            self.assertEqual(data[group]['now'],'US-test')
+        self.assertEqual(self.b.core.health_delays,delays)
+        self.assertIn('2 个可用节点',self.b.core.selection_note)
+        self.b.disconnect()
+        # A saved healthy node wins over a faster alternative: remember the last choice.
+        with patch.object(Core,'delay_map',return_value={'UK-test':20,'US-test':85}) as probe:
+            settings,data=self.b.connect(Settings(),dedicated=True)
+        probe.assert_called_once()
+        for group in GROUPS:
+            self.assertEqual(data[group]['now'],'US-test')
+        self.assertEqual(self.b.core.selection_note,'上次选点已验证可用')
+
+    def test_saved_node_that_became_unhealthy_is_replaced_on_restart(self):
+        self.add()
+        with patch.object(Core,'delay_map',return_value={'UK-test':240,'US-test':85}):
+            self.b.connect(Settings(),dedicated=True)
+        self.assertEqual(self.b.core.picks()[GROUPS[0]],'US-test')
+        self.b.disconnect()
+        with patch.object(Core,'delay_map',return_value={'UK-test':30}) as probe:
+            settings,data=self.b.connect(Settings(),dedicated=True)
+        probe.assert_called_once()
+        for group in GROUPS:
+            self.assertEqual(data[group]['now'],'UK-test')
+        self.assertIn('上次选点失效或越界',self.b.core.selection_note)
+
+    def test_initial_health_selection_respects_region_policy(self):
+        self.add()
+        policy={GROUPS[0]:{'regions':['英国'],'auto_switch_enabled':False}}
+        with patch.object(Core,'delay_map',return_value={'UK-test':260,'US-test':70}):
+            settings,data=self.b.connect(replace(Settings(),group_policies=policy),dedicated=True)
+        self.assertEqual(data[GROUPS[0]]['now'],'UK-test')
+        self.assertEqual(data[GROUPS[1]]['now'],'US-test')
+
+    def test_saved_out_of_region_pick_is_corrected_on_startup_even_when_paused(self):
+        self.add()
+        first=replace(Settings(),group_policies={GROUPS[0]:{'regions':['英国']}})
+        self.b.connect(first,dedicated=False)
+        self.assertEqual(self.b.core.picks()[GROUPS[0]],'UK-test')
+        self.b.disconnect()
+        second=replace(Settings(),paused=True,
+                       group_policies={GROUPS[0]:{'regions':['美国'],'auto_switch_enabled':False}})
+        with patch.object(Core,'delay_map',return_value={'UK-test':20,'US-test':90}) as probe:
+            settings,data=self.b.connect(second,dedicated=True)
+        probe.assert_called_once()
+        self.assertEqual(data[GROUPS[0]]['now'],'US-test')
+        self.assertEqual(data[GROUPS[1]]['now'],'UK-test')
+        self.assertIn('2 个可用节点',self.b.core.selection_note)
+
+    def test_initial_connect_fails_closed_when_no_node_is_healthy(self):
+        self.add()
+        with patch.object(Core,'delay_map',return_value={}):
+            with self.assertRaises(Problem) as caught:
+                self.b.connect(Settings(),dedicated=True)
+        self.assertIn('未通过连通性检查',str(caught.exception))
+        self.assertIsNone(self.b.core)
+        self.assertFalse(self.b.lease.path.exists())
+
+    def test_provider_merge_filters_synthetic_nodes_and_caches_missing_api(self):
+        class Response:
+            def __init__(self,status,payload):
+                self.status_code=status;self.payload=payload
+            def json(self):return self.payload
+        api=LocalController(Settings(api='http://127.0.0.1:9',secret=''))
+        calls=[]
+        def request(method,path,**kwargs):
+            calls.append(path)
+            if path=='/proxies':
+                return Response(200,{'proxies':{'选择':{'type':'Selector','now':'真实节点',
+                                                        'all':['真实节点','COMPATIBLE']}}})
+            return Response(200,{'providers':{'nodes':{'proxies':[
+                {'name':'真实节点','type':'Shadowsocks'},
+                {'name':'COMPATIBLE','type':'Direct'}]}}})
+        with patch.object(api,'request',side_effect=request):
+            once=api.proxies()
+        self.assertIn('真实节点',once)
+        self.assertNotIn('COMPATIBLE',once)
+        self.assertEqual(members(once,'选择'),['真实节点'])
+
+        missing=LocalController(Settings(api='http://127.0.0.1:9',secret=''))
+        calls=[]
+        def absent(method,path,**kwargs):
+            calls.append(path)
+            if path=='/proxies':
+                return Response(200,{'proxies':{'选择':{'type':'Selector','now':'N','all':['N']}}})
+            return Response(404,{})
+        with patch.object(missing,'request',side_effect=absent):
+            self.assertIn('选择',missing.proxies())
+            self.assertIn('选择',missing.proxies())
+        self.assertEqual(calls.count('/providers/proxies'),1)
 
     def test_live_app_route_and_reconnect(self):
         self.add()
@@ -154,6 +262,31 @@ class Cases(unittest.TestCase):
         self.b.connect(replace(Settings(),group_policies=policy),dedicated=False)
         self.assertEqual(self.b.core.picks()[GROUPS[0]],'US-test')
         self.assertEqual(self.b.core.picks()[GROUPS[1]],'UK-test')
+
+    def test_same_name_profiles_have_separate_selections_across_restart(self):
+        first = self.add()
+        self.b.connect(Settings(),dedicated=False)
+        self.b.core.choose(GROUPS[1], 'US-test')
+        self.b.disconnect()
+        second = self.add()
+        self.assertNotEqual(first['id'], second['id'])
+        self.b.connect(Settings(),dedicated=False)
+        self.assertEqual(self.b.core.picks()[GROUPS[1]], 'UK-test')
+        self.b.core.choose(GROUPS[2], 'US-test')
+        self.b.disconnect()
+        self.b.sources=Sources(self.home)
+        for index,selected in ((0,1),(1,2),(0,1)):
+            with self.subTest(index=index):
+                self.b.sources.select(self.b.sources.items[index])
+                self.b.connect(Settings(),dedicated=False)
+                self.assertEqual(self.b.core.picks(), {
+                    group: 'US-test' if i==selected else 'UK-test' for i,group in enumerate(GROUPS)
+                })
+                self.b.disconnect()
+        self.b.sources.delete(self.b.sources.active)
+        self.assertEqual(self.b.sources.active['id'],second['id'])
+        self.assertEqual(self.b.sources.active['picks'][GROUPS[2]],'US-test')
+        self.assertEqual(self.reg.values, self.reg.original)
 
     def test_import_atomicity_and_update(self):
         store=self.b.sources
@@ -273,6 +406,43 @@ class Cases(unittest.TestCase):
         Backend(self.home,self.reg)
         self.assertFalse(list(self.home.rglob('.routewatch-test')))
         self.assertEqual(len(list(self.home.rglob('unrelated.txt'))),2)
+
+    def _start_with_fake_kernel(self, message):
+        import standalone.engine as engine_module
+        attempts = []
+        class Child:
+            pid = 4242
+            def poll(self):
+                return 1
+        class FakePopen:
+            def __init__(self, command, **kwargs):
+                attempts.append(command)
+                kwargs["stdout"].write(message)
+                self.pid = 4242
+            def poll(self):
+                return 1
+        class Apps:
+            def paths(self):
+                return {}
+        ports = iter(range(21001, 21013))
+        with patch.object(engine_module, "BINARY", self.home / "fake-mihomo.exe"),                 patch.object(engine_module, "available", side_effect=lambda *a: next(ports)),                 patch.object(engine_module, "Popen", FakePopen, create=True),                 patch.object(engine_module.subprocess, "Popen", FakePopen),                 patch.object(engine_module, "protect", return_value=lambda: None),                 patch.object(engine_module, "prepare_registry", return_value=Apps()),                 patch.object(engine_module, "make_rules", return_value=((), [])),                 patch.object(engine_module.time, "sleep", return_value=None):
+            core = Core(self.home / "bind-fixture")
+            with self.assertRaises(Exception) as raised:
+                core.start(self.source, dedicated=False)
+        return attempts, raised.exception
+
+    def test_port_bind_conflict_retries_only_confirmed_bind_failure(self):
+        attempts, error = self._start_with_fake_kernel(
+            b"listen tcp 127.0.0.1:21002: bind: Only one usage of each socket address is normally permitted.\n")
+        self.assertIsInstance(error, PortBindProblem)
+        self.assertEqual(len(attempts), 3)
+
+    def test_bad_yaml_does_not_retry_ports(self):
+        attempts, error = self._start_with_fake_kernel(
+            b"yaml: unmarshal errors: line 2: cannot unmarshal !!str into proxies\n")
+        self.assertEqual(len(attempts), 1)
+        self.assertNotIsInstance(error, PortBindProblem)
+        self.assertIn("有效节点", str(error))
 
     def test_reject_cleartext_and_cross_scheme_redirect(self):
         for url in ('http://invalid/','file:///invalid','https://username:password@example.invalid/'):

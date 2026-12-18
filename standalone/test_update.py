@@ -14,7 +14,109 @@ import routewatch
 from standalone import mode
 from standalone.backend import detached, DISCONNECTED
 from standalone.desktop import Desktop
-from update_guard import installed_build, validate_release_asset
+from update_guard import (installed_build, read_upgrade_status, upgrade_status_message,
+                          upgrade_status_path, validate_release_asset, write_upgrade_status)
+
+
+class UpgradeGateTests(unittest.TestCase):
+    def test_atomic_status_records_cover_every_terminal_state(self):
+        path = upgrade_status_path(self.enterContext(tempfile.TemporaryDirectory()) + "\app.exe")
+        generation = "a" * 32
+        for state in ("waiting", "replaced", "rolled-back", "failed"):
+            write_upgrade_status(path, state, generation, "C:\fixture\app.exe", tag="v9.1.0")
+            record = read_upgrade_status(path)
+            self.assertEqual(record["state"], state)
+            self.assertEqual(record["generation"], generation)
+            self.assertNotIn("https://", repr(record))
+        self.assertIn("失败", upgrade_status_message(read_upgrade_status(path), "9.0.0"))
+        self.assertEqual(upgrade_status_message({"state": "waiting", "tag": "v9.1.0"}, "9.1.0"), "")
+
+    def test_refused_exit_never_starts_updater_or_changes_binary(self):
+        target = Path(self.enterContext(tempfile.TemporaryDirectory())) / "FlClashMonitor.exe"
+        target.write_bytes(b"original-binary")
+        app = object.__new__(main.App)
+        app.app_routes = None
+        app.root = Mock()
+        app.override_cancel = None
+        app.config_read_failed = True
+        app.dirty = True
+        app._timing_edited = Mock(return_value=False)
+        app.display = Mock()
+        ran = Mock()
+
+        def launcher():
+            ran()
+            target.write_bytes(b"replacement")
+            return True
+
+        app._pending_upgrade = launcher
+        app._pending_upgrade_tag = "v9.0.0"
+        app._upgrade_status_path = upgrade_status_path(target)
+        with patch("main.messagebox.askyesno", return_value=False):
+            self.assertFalse(app.exit_app())
+        ran.assert_not_called()
+        self.assertEqual(target.read_bytes(), b"original-binary")
+
+    def test_exit_guards_launch_updater_once_and_record_state(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        target = folder / "FlClashMonitor.exe"
+        target.write_bytes(b"original-binary")
+        app = object.__new__(main.App)
+        app.app_routes = None
+        app.root = Mock()
+        app.override_cancel = None
+        app.config_read_failed = False
+        app._commit_before_leaving = Mock(return_value=True)
+        app._has_domain_draft = Mock(return_value=False)
+        app.quality_save_job = None
+        app.closing = False
+        app.display = Mock()
+        app.invalidate = Mock()
+        app.save_quality_history = Mock()
+        app._release_variable_traces = Mock()
+        app.tray = Mock()
+        app.root = Mock()
+        ran = Mock()
+        app._pending_upgrade = ran
+        app._pending_upgrade_tag = "v9.2.0"
+        app._upgrade_status_path = upgrade_status_path(target)
+        with patch("main.messagebox", Mock()):
+            app.exit_app()
+        ran.assert_called_once()
+        self.assertEqual(ran.call_args.args[1], app._upgrade_status_path)
+        app.root.destroy.assert_called_once_with()
+        record = read_upgrade_status(app._upgrade_status_path)
+        self.assertEqual((record["state"], record["tag"]), ("waiting", "v9.2.0"))
+
+    def test_updater_launch_failure_records_failed_not_success(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        target = folder / "FlClashMonitor.exe"
+        target.write_bytes(b"original-binary")
+        app = object.__new__(main.App)
+        app._upgrade_status_path = upgrade_status_path(target)
+        app._pending_upgrade_tag = "v9.3.0"
+
+        def broken(generation, status, executable):
+            raise OSError("cannot start updater")
+
+        with self.assertRaises(OSError):
+            app._run_pending_upgrade(broken)
+        self.assertEqual(target.read_bytes(), b"original-binary")
+        self.assertEqual(read_upgrade_status(app._upgrade_status_path)["state"], "failed")
+
+    def test_startup_consumes_persisted_upgrade_status_and_reports_failure(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        target = folder / "FlClashMonitor.exe"
+        app = object.__new__(main.App)
+        app._upgrade_status_path = upgrade_status_path(target)
+        write_upgrade_status(app._upgrade_status_path, "failed", "b" * 32, str(target), tag="v9.9.0")
+        note = app._consume_upgrade_warning(False)
+        self.assertIn("失败", note)
+        self.assertFalse(app._upgrade_status_path.exists())
+        self.assertEqual(app._consume_upgrade_warning(False), "")
+        write_upgrade_status(app._upgrade_status_path, "waiting", "c" * 32, str(target), tag="v" + main.APP_VERSION)
+        self.assertEqual(app._consume_upgrade_warning(False), "")
+        self.assertFalse(app._upgrade_status_path.exists())
 
 
 class ChannelTests(unittest.TestCase):
@@ -131,6 +233,20 @@ class ChannelTests(unittest.TestCase):
             messages.showinfo.assert_called_once()
             messages.askyesno.assert_not_called()
             app.exit_app.assert_not_called()
+
+    def test_home_import_uses_existing_mode_confirmation_and_rechecks_state(self):
+        app = object.__new__(main.App)
+        app.active_page = 5
+        app.home = Mock()
+        app.home.surface.model.offer_import = True
+        app._refresh_home = Mock()
+        app.switch_client_mode = Mock()
+        app._home_action("import-subscription", "google")
+        app.switch_client_mode.assert_called_once_with()
+        # A pending click must not trigger a mode change once the controller is live.
+        app._refresh_home.side_effect = lambda: setattr(app.home.surface.model, 'offer_import', False)
+        app._home_action("import-subscription", "google")
+        app.switch_client_mode.assert_called_once_with()
 
     def test_mode_change_must_commit_and_be_confirmed(self):
         app = object.__new__(main.App)

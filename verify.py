@@ -3129,7 +3129,8 @@ class UpdateGuardTest(unittest.TestCase):
 
     def test_upgrade_script_parameterized(self):
         script = upgrade_script_text()
-        self.assertIn("param([int]$PidToWait, [string]$Installer, [string]$Target, [string]$ExpectedSha256, [string]$OriginalSha256)", script)
+        self.assertIn("param([int]$PidToWait, [string]$Installer, [string]$Target, [string]$ExpectedSha256, [string]$OriginalSha256, [string]$StatePath, [string]$Generation, [string]$Tag)", script)
+        self.assertIn("Write-UpgradeState", script)
         self.assertIn("Copy-Item -LiteralPath $Installer -Destination $TempFile", script)
         self.assertIn("Security.Cryptography.SHA256", script)
         self.assertLess(script.index("Test-MonitorBinary $TempFile $ExpectedSha256"),

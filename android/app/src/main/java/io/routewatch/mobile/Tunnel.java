@@ -10,17 +10,23 @@ import java.util.concurrent.*;
 
 public final class Tunnel extends VpnService {
     static final String STOP="io.routewatch.mobile.DISCONNECT";
+    static final String PREFS="routewatch";
+    static final String AUTO_SWITCH="auto_switch";
     static final ScheduledExecutorService worker=Executors.newSingleThreadScheduledExecutor();
     static volatile String state="未连接",message="";
+    static volatile String notice="";
     static volatile Engine running;
     static volatile String runningId="";
     static volatile boolean busy;
+    static volatile boolean maintaining;
+    static volatile long manualTouchAt;
     static volatile long since;
     private volatile boolean stopping;
     private volatile ParcelFileDescriptor tun;
     private volatile Engine owned;
     private ScheduledFuture<?> watch;
     private int misses;
+    private int healthyTicks;
     static boolean online(){Engine e=running;return e!=null&&e.alive();}
     static String explain(Exception e,String fallback){
         return e instanceof Engine.Problem?e.getMessage():fallback;
@@ -41,7 +47,7 @@ public final class Tunnel extends VpnService {
         }
         if(stopping||busy||online())return START_NOT_STICKY;
         if(running!=null){stop("内核已退出，清理完成后请重新连接");return START_NOT_STICKY;}
-        busy=true;message="";state="正在连接";
+        busy=true;message="";notice="";state="正在连接";
         try{startForeground(73,notice("正在连接"));}
         catch(Exception ex){stop("请允许前台服务后重试");return START_NOT_STICKY;}
         worker.execute(()->{
@@ -81,8 +87,10 @@ public final class Tunnel extends VpnService {
         if(stopping)return;
         startForeground(73,notice(p.optString("name")+" · 已连接"));
         since=android.os.SystemClock.elapsedRealtime();
+        manualTouchAt=since;
         runningId=p.optString("id");
         running=owned;state="已连接";busy=false;
+        healthyTicks=0;misses=0;
         watch=worker.scheduleWithFixedDelay(this::checkHealth,2,3,TimeUnit.SECONDS);
     }
 
@@ -90,11 +98,58 @@ public final class Tunnel extends VpnService {
         if(stopping)return;
         boolean healthy=false;
         try{healthy=owned.healthy();}catch(Exception ignored){}
+        boolean maintainNow=false;
         synchronized(this){
             if(stopping)return;
-            if(healthy){misses=0;state="已连接";}
+            if(healthy){
+                misses=0;state="已连接";
+                if(++healthyTicks>=20){
+                    healthyTicks=0;
+                    maintainNow=getSharedPreferences(PREFS,MODE_PRIVATE).getBoolean(AUTO_SWITCH,false);
+                }
+            }
             else if(!owned.alive()||++misses>=2)stop("内核连接中断，已释放 VPN，请重新连接");
             else state="正在核对";
+        }
+        if(maintainNow&&!stopping&&online()&&!busy)maintain();
+    }
+
+    // Opt-in guard: keep healthy selected nodes untouched and only replace a
+    // failed route after confirming a reachable in-pool candidate.
+    private void maintain(){
+        if(stopping||!online())return;
+        if(android.os.SystemClock.elapsedRealtime()-manualTouchAt<120000L)return;
+        maintaining=true;
+        try{
+            Profiles store=Profiles.get(this);
+            JSONObject profile=store.active();
+            if(profile==null)return;
+            Map<String,Integer> tested=new LinkedHashMap<>();
+            String changed="";
+            for(int i=0;i<Engine.KEYS.length;i++){
+                if(stopping||!online()||busy)return;
+                String key=Engine.KEYS[i];
+                if("domestic".equals(key))continue;
+                JSONObject currentProfile=store.active();
+                if(currentProfile==null)return;
+                String current=owned.selected(key);
+                if(!tested.containsKey(current)){
+                    try{tested.put(current,owned.delay(current,3200));}
+                    catch(Exception failed){tested.put(current,-1);}
+                }
+                if(tested.get(current)>0)continue;
+                Map<String,Integer> candidates=owned.groupDelays(key,3200);
+                String best=Engine.bestReplacement(candidates,current);
+                if(best==null||best.equals(current))continue;
+                store.route(owned,currentProfile,key,best,()->stop("自动切换失败，已断开以保护连接"),current);
+                manualTouchAt=android.os.SystemClock.elapsedRealtime();
+                changed=Engine.TITLES[i]+" → "+best;
+            }
+            if(!changed.isEmpty()&&!stopping)notice="节点失联，已自动切换到 "+changed;
+        }catch(Exception failure){
+            if(!stopping)notice="自动巡检未完成："+explain(failure,"请稍后重试");
+        }finally{
+            maintaining=false;
         }
     }
 
@@ -107,6 +162,7 @@ public final class Tunnel extends VpnService {
     private synchronized void stop(String reason){
         if(stopping)return;
         stopping=true;busy=true;state="正在断开";running=null;runningId="";
+        maintaining=false;notice="";
         if(watch!=null)watch.cancel(false);
         // Drop both copies of the VPN descriptor immediately. Cleanup is
         // serialized with the import and selection worker only afterwards.

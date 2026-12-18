@@ -168,3 +168,11 @@ Windows 动画偏好读取按 [Microsoft SystemParametersInfoW](https://learn.mi
 
 - 按 [Android VpnService.Builder.allowFamily 官方说明](https://developer.android.com/reference/android/net/VpnService.Builder#allowFamily(int)) 核查未配置地址族的行为。应用未配置 IPv6 地址、路由或 DNS，也未调用 allowFamily 放行 IPv6。Android 15 隔离模拟器报告 VPN 路由 `::/0 unreachable`。此记录只覆盖该模拟器被 VPN 接管的应用，不代表所有设备都已实测。手机客户端和内核自身按设计排除在 VPN 外。
 - 安卓仪器测试增加授权被拒、工作线程阻塞时断连、订阅使用中禁止切换或删除、许可资源可读、断线原因显示优先级。Windows 回归增加守护进程就绪握手、旧会话失效、进程退出、异常残留及第三方代理接管。在回环测试中使用临时进程和模拟注册表，保留本机网络状态。
+
+## 2026-12-18 · v4.1 Android 独立端与正式入口
+
+- 复用上节已核对的 [Mihomo v1.19.34](https://github.com/MetaCubeX/mihomo/releases/tag/v1.19.34)、`cmfa,with_gvisor` Android 构建和 [Android VpnService](https://developer.android.com/develop/connectivity/vpn) 边界；本轮没有新增第三方依赖、内核二进制或外部服务。
+- 本机实核 Mihomo v1.19.34 文件 `proxy-providers` 会把节点列在策略组 `all`/`now` 和 `/providers/proxies`，但不出现在 `/proxies` 顶层。独立模式通过 `standalone.engine.LocalController` 补全快照，并过滤 `DIRECT/REJECT/COMPATIBLE/PASS` 等非节点项；经典模式仍使用原 `Controller`。
+- 独立模式无自带 DNS 配置时，采用 FlClash v0.9.5 `baselineDns` 的同类基线：`enhanced-mode: fake-ip`，`nameserver` 为 `doh.pub` / `dns.alidns.com` 两个 DoH，并明确配置本地引导 DNS 与微软 fake-IP 豁免。首次导入订阅的自动选点只在首次连接执行，沿用现有地区与节点锁定语义，不改变已保存选点。
+- 继续使用应用自带的 `assets/routes.json` 六路分流，不导入服务商脚本、规则集、控制器或 TUN 参数。Android 新增分享文本链接入口、剪贴板读取、单份/全部订阅更新、可选失联自动换点和本机自查；Windows 仅调整独立入口文案与验证，不改变数据目录或原有模式隔离。
+- 验证使用 Windows 全量回归、Android 15 x86_64 隔离模拟器（VPN、DNS、切换、断连、重启与拒绝授权）和回环测试代理。未使用真实用户订阅或账号，未在 ARM 真机验证。

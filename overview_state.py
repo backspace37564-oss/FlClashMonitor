@@ -101,6 +101,8 @@ class Overview:
     profiles: tuple[ProfileLine, ...] = ()
     truncated: bool = False
     startup_groups: int = 0
+    independent: bool = False
+    offer_import: bool = False
 
     @property
     def switch_enabled(self):
@@ -145,6 +147,7 @@ class Signals:
     temporary: bool = False
     measuring: str = ""
     exit_note: str = ""
+    independent: bool = False
 
     @property
     def unavailable(self):
@@ -153,6 +156,8 @@ class Signals:
         if self.problem:
             return self.problem
         if not self.config:
+            if self.independent:
+                return "等待本机连接"
             return "正在连接 FlClash" if self.checking else "连接 FlClash"
         if not self.data or not self.mode:
             return "正在读取线路" if self.checking else "等待连接"
@@ -186,7 +191,8 @@ class Signals:
             f"{minutes} 分钟" if minutes else "不足 1 分钟")
         connected = not self.unavailable
         pending = self.problem == "状态待同步" or self.checking and not self.failed
-        connection = "已连 FlClash" if connected else ("同步中" if pending else "未连接")
+        online = "本机已连接" if self.independent else "已连 FlClash"
+        connection = online if connected else ("同步中" if pending else "未连接")
         no_default = connected and self.tun is False and self.system_proxy is False
         subscription = self.subscription if connected else Subscription()
         profiles, truncated = (), False
@@ -199,24 +205,28 @@ class Signals:
         labels = {True: "开", False: "关", None: "未知"}
         system = f"TUN {labels.get(self.tun, '未知')}  ·  系统代理 {labels.get(self.system_proxy, '未知')}"
         quick = "重新读取" if self.failed else ("一键连接" if not self.config else "一键自查")
+        offer_import = not (self.independent or connected or self.data or self.failed or pending)
         return Overview(tuple(lines), connected, self.settings.paused, up, len(count), connection,
                         system if connected else "等待读取", subscription.remaining(self.now),
                         subscription.usage(), subscription.fraction, quick, self.measuring,
                         self.temporary, self.mode if connected else "", self.exit_note if connected else "",
-                        no_default, profiles, truncated, len(startup_groups))
+                        no_default, profiles, truncated, len(startup_groups),
+                        independent=self.independent, offer_import=offer_import)
 
     def describe(self, slot):
         if self.unavailable:
             if self.problem == "状态待同步":
                 return Line(slot, "muted", "正在核对线路", "线路正在更新，暂不沿用上次结果。", action="connect")
             message = ("请检查配置文件，再重新读取。" if self.failed else
+                       "请在「连接与订阅」核对本机代理。" if self.independent else
                        "正在核对 FlClash 和策略组，请稍候。" if self.checking else
                        "请启动 FlClash，再检查连接。")
             return Line(slot, "danger" if self.failed or self.problem else "muted",
                         self.unavailable, message, action="connect")
         if self.mode != "rule":
             mode = {"global": "全局模式", "direct": "直连模式"}.get(self.mode, "模式待确认")
-            return Line(slot, "warn", "未按规则分流", f"FlClash 处于{mode}，请在设置中核对运行模式。",
+            client = "本机代理" if self.independent else "FlClash"
+            return Line(slot, "warn", "未按规则分流", f"{client}处于{mode}，请在设置中核对运行模式。",
                         rule=mode, action="settings")
 
         s = self.settings

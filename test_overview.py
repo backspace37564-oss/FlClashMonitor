@@ -443,6 +443,21 @@ class HomeStateTest(unittest.TestCase):
         self.assertFalse(state.ready)
         self.assertFalse(state.issues)
 
+    def test_home_import_only_while_classic_is_offline_and_idle(self):
+        fresh = replace(self.signals, data={}, config=False, mode="")
+        self.assertTrue(fresh.snapshot().offer_import)
+        self.assertFalse(self.signals.snapshot().offer_import)
+        for changes in (dict(independent=True), dict(checking=True), dict(failed=True),
+                        dict(problem="状态待同步"), dict(data=self.data)):
+            with self.subTest(changes=list(changes)):
+                self.assertFalse(replace(fresh, **changes).snapshot().offer_import)
+        local = replace(self.signals, independent=True)
+        self.assertEqual(local.snapshot().connection, "本机已连接")
+        self.assertEqual(self.signals.snapshot().connection, "已连 FlClash")
+        for changes in (dict(mode="direct"), dict(mode="global"), dict(data={}), dict(config=False)):
+            state = replace(local, **changes).snapshot()
+            self.assertTrue(all('FlClash' not in line.reason for line in state.lines))
+
     def test_unavailable_connection_hides_subscription_and_last_path(self):
         snapshot = replace(self.signals, problem="状态待同步",
                            subscription=Subscription(12, 43, 1950000000)).snapshot()
