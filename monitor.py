@@ -25,7 +25,7 @@ from update_guard import (MAX_UPDATE_BYTES, normalize_digest, release_kind, rele
                           validate_download_url, validate_release_asset, verify_file_digest)
 
 
-APP_VERSION = "4.1.0"
+APP_VERSION = "4.1.1"
 DEFAULT_UPDATE_REPO = "backspace37564-oss/FlClashMonitor"
 CORE_MODES = ("rule", "global", "direct")
 CORE_MODE_LABELS = {"rule": "规则", "global": "全局", "direct": "直连"}
@@ -2102,15 +2102,46 @@ def checked_group_results(before, after, results):
     return checked
 
 
-def reconcile_group_measurements(proxies, previous, updates, *, current_only=False):
-    """Associate measurements with their strategy group and use live selection for display."""
+def reconcile_group_measurements(proxies, previous, updates, *, current_only=False, settings=None):
+    """Associate measurements with their strategy group and share display samples by node identity.
+
+    Shared samples are for display only. Switching decisions are made inside
+    check_groups() from each group's own fresh probe.
+    """
+    shared={}
+    def identity_key(item):
+        return json.dumps(node_fingerprint(item),ensure_ascii=False,sort_keys=True)
+    def remember(results,priority):
+        for source,result in results.items():
+            for name,delay in result.values.items():
+                item=proxies.get(name)
+                if _proxy_node(proxies,name) and isinstance(item,dict):
+                    shared.setdefault(identity_key(item),{})[source]=(priority,delay)
+    def shared_delay(key,receiver):
+        best_priority=-1
+        found=False
+        value=None
+        for source,(priority,delay) in shared.get(key,{}).items():
+            if source!=receiver and priority>=best_priority:
+                best_priority,value,found=priority,delay,True
+        return found,value
+    remember(previous,0)
+    remember(updates,1)
+    combined={**previous,**updates}
+    if settings is not None:
+        for group in dict.fromkeys(settings.known_bindings.values()):
+            item=proxies.get(group)
+            if (group not in combined and isinstance(item,dict) and group not in ("DIRECT","GLOBAL","REJECT")
+                    and ("all" in item or str(item.get("type","")).lower() in AUTO_GROUP_TYPES)):
+                combined[group]=GroupCheckResult(group,proxies.get(group,{}).get("now","") or "",{},None,"")
     resolved = {}
-    for group, result in {**previous, **updates}.items():
+    for group, result in combined.items():
         if group not in proxies:
             continue
         item = proxies[group]
         current = item.get("now", "") or (group if group == "DIRECT" else "")
-        if item.get("type", "").lower() in AUTO_GROUP_TYPES and result.current != current:
+        group_type = item.get("type", "").lower()
+        if group_type in AUTO_GROUP_TYPES and result.current != current:
             continue
         available = set(item.get("all", ())) | {current, group}
         if group not in updates and result.pending and result.pending.confirmed(proxies, group):
@@ -2126,7 +2157,25 @@ def reconcile_group_measurements(proxies, previous, updates, *, current_only=Fal
                 and prior.current == current == result.current and set(samples) == {current}
                 and not (prior.error or result.error or result.switch)):
             samples = {**prior.values, **samples}
-        values = {name: delay for name, delay in samples.items() if name in available}
+        own = {name: delay for name, delay in samples.items() if name in available}
+        shared_values = {}
+        if group not in ("GLOBAL", "DIRECT", "REJECT") and group not in updates:
+            if group_type in AUTO_GROUP_TYPES:
+                node = proxies.get(current)
+                if isinstance(node, dict):
+                    key=identity_key(node)
+                    found,delay=shared_delay(key,group)
+                    if found:
+                        shared_values[group]=delay
+            else:
+                for name in available:
+                    node = proxies.get(name)
+                    if isinstance(node, dict) and _proxy_node(proxies, name):
+                        key = identity_key(node)
+                        found,delay=shared_delay(key,group)
+                        if found:
+                            shared_values[name]=delay
+        values = {**shared_values, **own}
         resolved[group] = result._replace(current=current, values=values)
     return resolved
 

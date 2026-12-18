@@ -182,7 +182,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\installer\build_installer.
 打包后可在 PowerShell 静默检查便携版。此命令不会唤起已有实例、访问控制器或读取用户配置。退出码 0 表示通过。运行检查仅适用于自己构建或已确认来源的文件。
 
 ```powershell
-$check = Start-Process -FilePath .\release\FlClashMonitor-Portable-v4.1.0.exe -ArgumentList '--offline-check' -WindowStyle Hidden -Wait -PassThru
+$check = Start-Process -FilePath .\release\FlClashMonitor-Portable-v4.1.1.exe -ArgumentList '--offline-check' -WindowStyle Hidden -Wait -PassThru
 $check.ExitCode
 ```
 

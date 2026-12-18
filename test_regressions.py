@@ -270,6 +270,24 @@ class MonitorFlowTest(unittest.TestCase):
         self.assertEqual(part.values, {a: None})
         self.assertEqual(old.values, {a: 42, b: 61, c: 90})
 
+    def test_measured_nodes_are_shared_across_groups_for_display_only(self):
+        g1, g2 = "组一", "组二"
+        data = {g1: selector("A", "B"), g2: selector("A", "B"),
+                "A": {"type": "Vless", "server": "a.example"},
+                "B": {"type": "Vless", "server": "b.example"}}
+        settings = Settings(group=g1, route_bindings={
+            **monitor.DEFAULT_ROUTE_BINDINGS, "google": g1, "other": g2})
+        update = monitor.GroupCheckResult(g1, "A", {"A": 42, "B": None}, None, "")
+        result = monitor.reconcile_group_measurements(data, {}, {g1: update}, settings=settings)
+        self.assertEqual(result[g2].current, "A")
+        self.assertEqual(result[g2].values, {"A": 42, "B": None})
+        self.assertIsNone(result[g2].switch)
+
+        own = monitor.GroupCheckResult(g2, "A", {"A": 99}, None, "")
+        result = monitor.reconcile_group_measurements(
+            data, {g1: update, g2: own}, {}, settings=settings)
+        self.assertEqual(result[g2].values, {"A": 99, "B": None})
+
     def test_probe_cache_identity_follows_changed_provider_not_only_node_label(self):
         data = example_data()
         s = Settings(group="Codex 出站")

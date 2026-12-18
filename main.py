@@ -6560,7 +6560,7 @@ class App:
         if not degraded:
             self._remember_node_choices(data)
         self.route_results = reconcile_group_measurements(
-            data, self.route_results, results or {}, current_only=preserve_siblings)
+            data, self.route_results, results or {}, current_only=preserve_siblings, settings=self.s)
         if hasattr(self, "watch"):
             if getattr(self, "_watch_degraded", False) != degraded:
                 changed = True
