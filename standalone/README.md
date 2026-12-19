@@ -1,4 +1,4 @@
-# 节点监控 · 独立代理与 Android 4.2 预览
+# 节点监控 · Windows 4.2 与 Android 4.2 预览
 
 Windows x64 独立代理和 Android 应用各自运行 Mihomo，不依赖 FlClash 运行。手机可以在电脑关机时独立使用，两台设备分别保存订阅；需要时可从 FlClash 复制已有缓存，但不会改动 FlClash。
 
