@@ -1,0 +1,105 @@
+name: Ship Windows 4.2.0
+on:
+  push:
+    branches: ['codex/ship-windows-4.2.0']
+permissions:
+  contents: read
+concurrency:
+  group: release-windows-4-2-0
+  cancel-in-progress: false
+env:
+  RELEASE_SHA: '17a184a7d5c7adfe1ab293e773ab0b12ea681fb7'
+  PYTHONUTF8: '1'
+jobs:
+  package:
+    if: github.repository == 'backspace37564-oss/FlClashMonitor'
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: '17a184a7d5c7adfe1ab293e773ab0b12ea681fb7'
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.11'
+          architecture: x64
+      - name: Prepare the Windows build tools
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((git rev-parse HEAD) -ne $env:RELEASE_SHA) { throw 'Wrong checkout' }
+          node --version
+          if ($LASTEXITCODE) { throw 'Node unavailable' }
+          python -m venv .venv
+          if ($LASTEXITCODE) { throw 'Virtual environment unavailable' }
+          .\.venv\Scripts\python.exe -m pip install --disable-pip-version-check --only-binary=:all: -r requirements.txt
+          if ($LASTEXITCODE) { throw 'Dependencies unavailable' }
+          $installer = Join-Path $env:RUNNER_TEMP 'inno-setup.exe'
+          Invoke-WebRequest -Uri 'https://github.com/jrsoftware/issrc/releases/download/is-6_4_3/innosetup-6.4.3.exe' -OutFile $installer
+          if ((Get-FileHash -LiteralPath $installer).Hash -ne 'F3C42116542C4CC57263C5BA6C4FEABFC49FE771F2F98A79D2F7628B8762723B') {throw 'Compiler integrity check failed'}
+          $p=Start-Process -FilePath $installer -ArgumentList '/CURRENTUSER /VERYSILENT /SP- /SUPPRESSMSGBOXES /NOICONS /NORESTART' -WindowStyle Hidden -PassThru -Wait
+          if ($p.ExitCode) {throw 'Inno Setup install failed'}
+      - name: Run regression tests, inspect compiled modules and build both packages
+        shell: powershell
+        run: |
+          & .\installer\build_installer.ps1 -Version '4.2.0'
+          if ($LASTEXITCODE) {throw 'Windows build failed'}
+          $exe = (Resolve-Path -LiteralPath 'release\FlClashMonitor-Portable-v4.2.0.exe').ProviderPath
+          foreach ($flag in @('--offline-check','--independent-check')) {
+            $p=Start-Process -FilePath $exe -ArgumentList $flag -WindowStyle Hidden -Wait -PassThru
+            if ($p.ExitCode) {throw ('Check failed '+$flag)}
+          }
+      - name: Assemble verified release files
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = New-Item -ItemType Directory -Path 'publication'
+          Copy-Item -LiteralPath 'release/FlClashMonitor-Portable-v4.2.0.exe','release/FlClashMonitor-Setup-v4.2.0.exe','release/FlClashMonitor-v4.2.0-SHA256SUMS.txt','standalone/assets/NOTICE.txt','standalone/assets/Mihomo-LICENSE.txt','assets/brands/LICENSE-lobe-icons.txt' -Destination $dir
+          $source = Join-Path $dir 'mihomo-1.19.34-source.zip'
+          Invoke-WebRequest -Uri 'https://github.com/backspace37564-oss/FlClashMonitor/releases/download/v4.1.1/mihomo-1.19.34-source.zip' -OutFile $source
+          if ((Get-FileHash -LiteralPath $source).Hash -ne 'C07DC2C320B5CCD4194D49DA71D10983A25DA44E5567EB5B7F5D220F67631C72') { throw 'Source mismatch' }
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: verified-windows-4.2.0
+          path: publication/
+          retention-days: 1
+          if-no-files-found: error
+  publish:
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: verified-windows-4.2.0
+          path: files
+      - name: Publish the verified pair together
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: backspace37564-oss/FlClashMonitor
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GH_REPO/commits/main" --jq .sha)" = "$RELEASE_SHA"
+          cd files
+          test "$(find . -type f | wc -l)" -eq 7
+          sha256sum --strict --check FlClashMonitor-v4.2.0-SHA256SUMS.txt
+          test "$(sha256sum mihomo-1.19.34-source.zip | cut -d' ' -f1)" = 'c07dc2c320b5ccd4194d49da71d10983a25da44e5567eb5b7f5d220f67631c72'
+          cat > ../notes.md <<'NOTES'
+          Windows v4.2.0 支持在独立代理连接期间切换和更新订阅。
+          
+          - 在「连接与订阅」选择一份订阅，点「切换到此订阅」。先核验各组节点，成功后新连接使用新线路。已建立的连接可以继续使用原线路。
+          - 规则模式下保存分流域名或通道后在线应用。内容相同的订阅只刷新套餐信息，保留原选点和测速。
+          - 修复启动时节点列表尚未就绪导致的误报、跨组测速残留和小屏窗口被任务栏遮挡的问题。
+          
+          旧版请在「设置 → 更新」检查更新。独立代理运行时请先在「连接与订阅」断开。首次安装选 Setup，免安装选 Portable。保留原工作模式和本地设置。
+          
+          本次正式更新面向 Windows x64。Android 4.2 仍在预览验证，已安装安卓版本无需卸载。[安卓原版 4.1.0](https://github.com/backspace37564-oss/FlClashMonitor/releases/download/v4.1.1/RouteWatch-4.1.0.apk)
+          
+          随附 SHA-256 校验清单、Mihomo v1.19.34 对应源码和许可。Windows 程序未使用商业代码签名。
+          NOTES
+          gh release create v4.2.0 FlClashMonitor-Setup-v4.2.0.exe FlClashMonitor-Portable-v4.2.0.exe FlClashMonitor-v4.2.0-SHA256SUMS.txt NOTICE.txt Mihomo-LICENSE.txt LICENSE-lobe-icons.txt mihomo-1.19.34-source.zip --target "$RELEASE_SHA" --latest --title 'FlClash 节点监控 v4.2.0 · Windows 在线切换订阅与分流' --notes-file ../notes.md
+          gh release view v4.2.0 --json url,tagName,isDraft,isPrerelease
