@@ -72,7 +72,21 @@ def android():
         if not testing:
             run(bt/'aapt2.exe','compile','--dir',src/'res','-o',slot/'res.zip')
             extra=['-A',base/'assets',slot/'res.zip']
-        run(bt/'aapt2.exe','link','-I',jar,'--manifest',package/'AndroidManifest.xml',
+        manifest_path=package/'AndroidManifest.xml'
+        preview='--preview' in sys.argv
+        if preview:
+            # Run a locally signed build beside the published app, in a separate sandbox.
+            data=manifest_path.read_text(encoding='utf-8')
+            if testing:
+                data=data.replace('package="io.routewatch.tests"', 'package="io.routewatch.tests.preview"')
+                data=data.replace('android:targetPackage="io.routewatch.mobile"', 'android:targetPackage="io.routewatch.mobile.preview"')
+            else:
+                data=data.replace('package="io.routewatch.mobile"', 'package="io.routewatch.mobile.preview"')
+                data=data.replace('android:name=".', 'android:name="io.routewatch.mobile.')
+                data=data.replace('android:label="节点监控"', 'android:label="节点监控 · 预览"')
+            manifest_path=slot/'AndroidManifest.xml'
+            manifest_path.write_text(data,encoding='utf-8')
+        run(bt/'aapt2.exe','link','-I',jar,'--manifest',manifest_path,
             '--min-sdk-version','26','--target-sdk-version','35','-o',slot/'base.apk',*extra)
         with zipfile.ZipFile(slot/'base.apk','a',compression=zipfile.ZIP_DEFLATED,compresslevel=5) as z:
             z.write(dex/'classes.dex','classes.dex')
@@ -87,7 +101,8 @@ def android():
         run(*sign,'verify','--verbose','--print-certs',apk)
         manifest=(src/'AndroidManifest.xml').read_text(encoding='utf-8')
         version=re.search(r'android:versionName="([^"]+)"',manifest).group(1)
-        if not testing and len(abis)>1:shutil.copy2(apk,out/('RouteWatch-'+version+'.apk'))
+        if not testing and len(abis)>1:
+            shutil.copy2(apk,out/('RouteWatch-'+version+('-preview' if preview else '')+'.apk'))
         print(apk.name,apk.stat().st_size,flush=True)
 
 if __name__=='__main__':

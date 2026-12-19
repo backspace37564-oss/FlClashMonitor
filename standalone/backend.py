@@ -13,7 +13,10 @@ import time
 from app_rules import AppRuleError
 from monitor import group_policy, region, DEFAULT_ROUTE_BINDINGS
 from subscription_summary import StartupProfile
-from .engine import Core, GROUPS, inspect
+from .engine import Core, GROUPS, inspect, prepare_registry
+from .live import PREFIX, select
+import app_routes
+import app_rules
 from .proxy import Lease
 from .sources import Problem, Sources, fetch, LIMIT
 
@@ -43,7 +46,7 @@ class Backend:
 
     def state(self, root):
         core = self.core
-        if core is None or core.root != root:
+        if core is None or not core.live or core.live.root != root or self.engine_root != root:
             raise AppRuleError("请先在「连接与订阅」启动本机代理。")
         return core.state()
 
@@ -54,15 +57,20 @@ class Backend:
     def profile(self, settings):
         core = self.core
         p = self.sources.active
-        if not core or not p or core.settings.api != settings.api or not core.owned():
+        if not core or not p or core.settings.api != settings.api or not core.owned() or core.live.failed:
             return StartupProfile()
         return StartupProfile(p['id'], (p['blob'],core.child.pid), p['picks'].copy())
 
-    def add(self, name='', link='', file=None, old=None):
-        if self.core:
-            raise Problem("请先断开连接再更换订阅。")
+    def add(self, name='', link='', file=None, old=None, *, settings=None):
+        active_update = self.core is not None and old is not None and old == self.sources.active
+        if active_update:
+            self._remember_current()
+            old = self.sources.active
         if old:
-            name, link = old['name'], self.sources.read(old)[0]
+            if old not in self.sources.items:
+                raise Problem("订阅已变化，请重新选择。")
+            name = old['name']
+            link, existing = self.sources.read(old)
         if file:
             with Path(file).open('rb') as source:
                 raw, header = source.read(LIMIT+1), ''
@@ -87,15 +95,121 @@ class Backend:
                     self._fetch_cooldowns[key] = time.monotonic() + delay
                 raise
             self._fetch_cooldowns.pop(key, None)
-        return self.sources.save(name,link,raw,header,lambda data:inspect(data,self.root),old)
+            if old and raw == existing:
+                return self.sources.refresh_metadata(old, header)
+        return self.sources.save(name,link,raw,header,lambda data:inspect(data,self.root),old,
+            activate=self.core is None,
+            install=(lambda item, data, commit: self._install(item, data, commit, settings))
+                    if active_update else None)
 
     def import_snapshot(self, selection, name=""):
         from .flcache import read
-        if self.core:
-            raise Problem("请先断开连接再导入订阅。")
         current, link, raw = read(selection)
         return self.sources.save(name.strip() or current.label, link, raw, "",
-                                 lambda data: inspect(data, self.root), snapshot=current)
+                                 lambda data: inspect(data, self.root), snapshot=current, activate=self.core is None)
+
+    def _remember_current(self):
+        core = self.core
+        if not core or not core.owned() or core.live.failed:
+            raise Problem("本机代理状态未确认，请重连后再试。")
+        picks = core.picks()
+        if set(picks) != set(GROUPS):
+            raise Problem("未读到所有分组的实际节点，已取消切换。")
+        self.sources.remember(picks)
+        return picks
+
+    def use(self, target, settings):
+        if target not in self.sources.items:
+            raise Problem("订阅已改变，请重新选择。")
+        if target == self.sources.active:
+            return
+        if not self.core:
+            self.sources.select(target)
+            return
+        self._remember_current()
+        def commit(picks):
+            rows = [dict(p, picks=dict(picks)) if p == target else p for p in self.sources.items]
+            self.sources.commit(rows, target['id'])
+        self._install(target, self.sources.read(target)[1], commit, settings)
+
+    def _install(self, target, raw, commit, settings):
+        core = self.core
+        live, pools = core.live, core.pools
+        settings = settings or core.settings
+        with live.lock, pools.staged():
+            if not core.owned() or live.failed or live.raw.configs().get('mode') != 'rule':
+                raise Problem("请先确认内核在线并切回规则分流。")
+            if (settings.api, settings.secret) != (core.settings.api, core.settings.secret):
+                raise Problem("连接已变化，已取消切换。")
+            if any(getattr(settings, key) != getattr(live.settings, key) for key in
+                   ('route_bindings','domestic_domains','codex_domains','claude_domains','muse_domains')):
+                raise Problem("分流尚未生效，请先在设置中点击「立即应用分流」。")
+            root = self.root/'sessions'/str(target['id'])/'engine'
+            registry = prepare_registry(root)
+            old_app = app_rules.load_registry(self.engine_root, 1)
+            app_routes.inspect_live(self.engine_root, core.api, core.state())
+            start = pools.raw_picks()
+            bank, names = pools.stage(raw, target['count'])
+            delays = core.delay_map(settings.url, bank=bank, names=names)
+            picks = {}
+            for group in GROUPS:
+                policy = group_policy(settings, group)
+                pin = policy.get('pinned_node')
+                areas = policy.get('regions')
+                healthy = [n for n in names if n in delays and (not areas or region(n) in areas)]
+                if pin:
+                    if pin not in names or pin not in delays:
+                        raise Problem(group+" 的锁定节点缺失或不可达，已保留原订阅。")
+                    picks[group] = pin
+                elif not healthy:
+                    raise Problem(group+" 在指定范围内暂无可用节点，已保留原订阅。")
+                else:
+                    saved = target['picks'].get(group)
+                    picks[group] = saved if saved in healthy else min(healthy, key=delays.get)
+            if (not core.owned() or start != pools.raw_picks() or live.raw.configs().get('mode') != 'rule'
+                    or app_rules.load_registry(self.engine_root,1) != old_app
+                    or app_rules.load_registry(root,1) != registry):
+                raise Problem("检查期间连接或规则已改变，已取消切换。")
+            previous = self.engine_root, core.expected, pools.bank, pools.revision, core.nodes
+            desired = {g:PREFIX[bank]+name for g,name in picks.items()}
+            def apply_apps(path, app):
+                live.activate(path, app)
+                for name in live.files:
+                    live.mirror(name)
+                self.engine_root = path
+                core.expected = live.make_rules(live.settings,app)[0]
+
+            try:
+                if root != self.engine_root:
+                    apply_apps(root, registry)
+                for group, name in desired.items():
+                    select(live.raw, group, name)
+                pools.bank, pools.revision, core.nodes = bank, target['blob'], names
+                if pools.raw_picks() != desired or core.picks() != picks:
+                    raise Problem("核心未确认所有选点。")
+                app_routes.inspect_live(root, core.api, core.state())
+                commit(picks)
+            except Exception as exc:
+                old_root, core.expected, pools.bank, pools.revision, core.nodes = previous
+                try:
+                    if root != old_root:
+                        apply_apps(old_root, old_app)
+                    for group, name in start.items():
+                        select(live.raw, group, name)
+                    if start != pools.raw_picks():
+                        raise Problem("未确认原节点。")
+                    app_routes.inspect_live(old_root, core.api, core.state())
+                except Exception:
+                    live.failed = True
+                    for group in GROUPS:
+                        try:
+                            select(live.raw, group, 'REJECT')
+                        except Exception:
+                            pass
+                    raise Problem("回退无法核验，已暂停切换。请断开后重新连接。") from exc
+                raise Problem("切换失败，已恢复并核对原订阅、应用规则和各组选点。") from exc
+            core.health_delays = delays
+            core.selection_note = "已切换并核验五组节点，原有连接继续使用原线路。"
 
     def connect(self, settings, *, dedicated=True):
         item = self.sources.active
@@ -108,6 +222,7 @@ class Backend:
             raise Problem("原策略组与本机通道不一致，请先在设置中选择内置策略组。")
         try:
             core.start(self.sources.read(item)[1],item['picks'],dedicated=dedicated)
+            core.pools.revision = item['blob']
             picks = core.picks()
             initial = not item['picks']
             saved = dict(item['picks'])
@@ -170,8 +285,10 @@ class Backend:
         note = self.lease.release()
         if core:
             try:
-                if core.owned():
-                    self.sources.remember(core.picks())
+                if core.owned() and core.live and not core.live.failed:
+                    picks = core.picks()
+                    if set(picks) == set(GROUPS):
+                        self.sources.remember(picks)
             except Exception:
                 note = (note+" 本次节点选择未能保存，已保留上一次选择。").strip()
             finally:

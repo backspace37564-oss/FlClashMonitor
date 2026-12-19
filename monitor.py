@@ -25,7 +25,7 @@ from update_guard import (MAX_UPDATE_BYTES, normalize_digest, release_kind, rele
                           validate_download_url, validate_release_asset, verify_file_digest)
 
 
-APP_VERSION = "4.1.1"
+APP_VERSION = "4.2.0"
 DEFAULT_UPDATE_REPO = "backspace37564-oss/FlClashMonitor"
 CORE_MODES = ("rule", "global", "direct")
 CORE_MODE_LABELS = {"rule": "规则", "global": "全局", "direct": "直连"}
@@ -1961,7 +1961,7 @@ def check_groups(settings, groups, proxies, valid, progress, probe_all=True,
 
     def measure(api, node, *, fresh=False):
         item = proxies.get(node, {})
-        identity = json.dumps(node_fingerprint(item), ensure_ascii=False, sort_keys=True)
+        identity = json.dumps((item.get("id"),node_fingerprint(item)), ensure_ascii=False, sort_keys=True)
         # A user may allow minutes for routine checks. Startup cannot block on one such probe.
         if startup and api.s.threshold > 5000:
             return coordinator.delay(api, node, fresh=True, identity=identity, timeout_ms=5000)
@@ -2102,31 +2102,43 @@ def checked_group_results(before, after, results):
     return checked
 
 
+def _display_identity(proxies, name):
+    # File providers often omit server/port. A live ID is valid for this
+    # snapshot only, so keep it out of the persisted quality history.
+    item = proxies.get(name, {})
+    return (name, json.dumps((item.get("id"), node_fingerprint(item)), sort_keys=True))
+
+
+class _DisplaySamples(dict):
+    """Borrowed values never become the receiving group's own measurements."""
+    def __init__(self, identity, own, borrowed):
+        super().__init__(borrowed)
+        self.update(own)
+        self.own = {n: identity(n) for n in own}
+
+    def measured(self, identity):
+        return {n: self[n] for n, key in self.own.items()
+                if n in self and key == identity(n)}
+
+
 def reconcile_group_measurements(proxies, previous, updates, *, current_only=False, settings=None):
     """Associate measurements with their strategy group and share display samples by node identity.
 
     Shared samples are for display only. Switching decisions are made inside
     check_groups() from each group's own fresh probe.
     """
-    shared={}
-    def identity_key(item):
-        return json.dumps(node_fingerprint(item),ensure_ascii=False,sort_keys=True)
-    def remember(results,priority):
-        for source,result in results.items():
-            for name,delay in result.values.items():
-                item=proxies.get(name)
-                if _proxy_node(proxies,name) and isinstance(item,dict):
-                    shared.setdefault(identity_key(item),{})[source]=(priority,delay)
-    def shared_delay(key,receiver):
-        best_priority=-1
-        found=False
-        value=None
-        for source,(priority,delay) in shared.get(key,{}).items():
-            if source!=receiver and priority>=best_priority:
-                best_priority,value,found=priority,delay,True
-        return found,value
-    remember(previous,0)
-    remember(updates,1)
+    identities = {}
+    def identity(name):
+        if name not in identities:
+            identities[name] = _display_identity(proxies, name)
+        return identities[name]
+
+    def measured(values):
+        return values.measured(identity) if isinstance(values, _DisplaySamples) else values
+
+    # First establish authoritative samples, then distribute them. An empty
+    # retest or a removed group must retire its old samples in the same frame.
+    shared, eligible = {}, {}
     combined={**previous,**updates}
     if settings is not None:
         for group in dict.fromkeys(settings.known_bindings.values()):
@@ -2148,7 +2160,7 @@ def reconcile_group_measurements(proxies, previous, updates, *, current_only=Fal
             # A later sync proves the actual exit. Clear just this stale warning;
             # don't replay an old switch notification or overwrite another error.
             result = result._replace(error="", pending=None)
-        samples = result.values
+        samples = measured(result.values)
         prior = previous.get(group)
         # A dashboard retest touches one exit. Preserve its siblings for display
         # only, never for switching, scoring or a different subscription/exit.
@@ -2156,26 +2168,22 @@ def reconcile_group_measurements(proxies, previous, updates, *, current_only=Fal
                 and item.get("type", "").lower() == "selector"
                 and prior.current == current == result.current and set(samples) == {current}
                 and not (prior.error or result.error or result.switch)):
-            samples = {**prior.values, **samples}
+            samples = {**measured(prior.values), **samples}
         own = {name: delay for name, delay in samples.items() if name in available}
-        shared_values = {}
+        eligible[group] = (result, current, own, (current,) if group_type in AUTO_GROUP_TYPES else available)
+        for name, delay in own.items():
+            if _proxy_node(proxies, name) and (group in updates or name not in shared):
+                shared[name] = (group, delay)
+
+    for group, (result, current, own, available) in eligible.items():
+        borrowed = {}
         if group not in ("GLOBAL", "DIRECT", "REJECT") and group not in updates:
-            if group_type in AUTO_GROUP_TYPES:
-                node = proxies.get(current)
-                if isinstance(node, dict):
-                    key=identity_key(node)
-                    found,delay=shared_delay(key,group)
-                    if found:
-                        shared_values[group]=delay
-            else:
-                for name in available:
-                    node = proxies.get(name)
-                    if isinstance(node, dict) and _proxy_node(proxies, name):
-                        key = identity_key(node)
-                        found,delay=shared_delay(key,group)
-                        if found:
-                            shared_values[name]=delay
-        values = {**shared_values, **own}
+            automatic = proxies[group].get("type", "").lower() in AUTO_GROUP_TYPES
+            for name in available:
+                sample = shared.get(name)
+                if sample and sample[0] != group:
+                    borrowed[group if automatic else name] = sample[1]
+        values = _DisplaySamples(identity, own, borrowed)
         resolved[group] = result._replace(current=current, values=values)
     return resolved
 

@@ -27,6 +27,7 @@ public class MainActivity extends Activity {
     private String last="",note="",fileLabel="";
     private final Map<String,Integer> times=new HashMap<>();
     private Engine measuredSession;
+    private String displayedBlob="";
     private SharedPreferences prefs;
     private boolean autoSwitch;
     private final List<String> checks=new ArrayList<>();
@@ -35,7 +36,6 @@ public class MainActivity extends Activity {
     static final String[] NOTICES={"NOTICE.txt","Mihomo-LICENSE.txt"};
     private static final String[] NOTICE_LABELS={"组件与源码","Mihomo 许可"};
     private static volatile String task="";
-    private static volatile boolean measuring;
     private static volatile String result="";
     private static final int VPN=51,FILE=52;
     private int dp(int n){return Math.round(n*getResources().getDisplayMetrics().density);}
@@ -123,6 +123,12 @@ public class MainActivity extends Activity {
         return note.isEmpty()?result:note;
     }
     private void render(){
+        JSONObject source=db==null?null:db.active();
+        String blob=source==null?"":source.optString("blob");
+        if(!displayedBlob.equals(blob)){
+            displayedBlob=blob;
+            checks.clear();hasRepairable=false;times.clear();
+        }
         if(measuredSession!=Tunnel.running){times.clear();measuredSession=null;}
         last=stamp();body.removeAllViews();bar.removeAllViews();clock=null;
         String[] pages={"连接","订阅","自查"};
@@ -174,7 +180,7 @@ public class MainActivity extends Activity {
                 if(ask!=null)startActivityForResult(ask,VPN);else connect();
             }catch(Exception error){warn("无法申请 VPN 权限，请检查系统设置");}
         });
-        if(online&&measuring)power.setOnClickListener(v->{
+        if(online&&!task.isEmpty())power.setOnClickListener(v->{
             if(Tunnel.online())startService(new Intent(this,Tunnel.class).setAction(Tunnel.STOP));
         });
         if(connecting){
@@ -244,14 +250,39 @@ public class MainActivity extends Activity {
     private String pick(JSONObject p,String k){
         return p.optJSONObject("chosen").optString(k,p.optJSONArray("nodes").optString(0));
     }
+    private void prepareNodes(JSONObject p){
+        List<String> labels=new ArrayList<>();
+        List<Integer> indexes=new ArrayList<>();
+        labels.add("统一预选五条代理线路");indexes.add(-1);
+        for(int i=0;i<Engine.KEYS.length;i++){
+            String key=Engine.KEYS[i];
+            if("domestic".equals(key))continue;
+            labels.add(Engine.TITLES[i]+"  ·  "+pick(p,key));indexes.add(i);
+        }
+        dialog().setTitle("预选节点 · 不影响当前连接")
+            .setItems(labels.toArray(new String[0]),(d,pos)->{
+                int index=indexes.get(pos);
+                choose(p,index<0?"all":Engine.KEYS[index],index,true);
+            }).setNegativeButton("取消",null).show();
+    }
     private void choose(JSONObject p,String key,int index){
+        choose(p,key,index,false);
+    }
+    private void choose(JSONObject p,String key,int index,boolean preview){
         JSONArray options=p.optJSONArray("nodes");
         List<String> names=new ArrayList<>();for(int i=0;i<options.length();i++)names.add(options.optString(i));
         ArrayAdapter<String> list=new ArrayAdapter<>(this,android.R.layout.simple_list_item_1,new ArrayList<>(names));
         EditText find=input("输入节点名筛选");
         String title=index<0?"五条代理线路统一选点":Engine.TITLES[index];
-        AlertDialog dlg=dialog().setTitle(title).setView(find).setAdapter(list,(d,pos)->{
+        AlertDialog dlg=dialog().setTitle(preview?"预选 · "+title:title).setView(find).setAdapter(list,(d,pos)->{
             String name=list.getItem(pos);
+            if(preview){
+                job("正在保存预选节点",()->{
+                    db.preselect(p,key,name);
+                    return "已预选 "+name+"，当前线路未变。点「切换」后生效";
+                });
+                return;
+            }
             Engine session=Tunnel.running;
             job("正在切换节点",()->{
                 if(session!=Tunnel.running||Tunnel.busy)throw new Engine.Problem("连接状态已改变，请重新选择");
@@ -288,7 +319,7 @@ public class MainActivity extends Activity {
             }
             if(e!=Tunnel.running)return "";
             main.post(()->{
-                if(e==Tunnel.running){
+                if(e==Tunnel.running&&db.active()!=null&&p.optString("blob").equals(db.active().optString("blob"))){
                     measuredSession=e;times.clear();times.putAll(measured);
                 }
             });
@@ -310,7 +341,7 @@ public class MainActivity extends Activity {
             gap(body,10);
             body.addView(button("重试上次导入",false,()->{if(idle())importLink(retryName,retryLink,null);}));
         }
-        small(Tunnel.online()?"请先断开 VPN，再添加、更新或切换订阅。":
+        small(Tunnel.online()?"添加只会保存。点「切换」后先验证所选节点，成功后新连接才使用新订阅。":
             "订阅只保存在本机。可从订阅网站复制链接、直接分享到本应用，或选择 Clash 文件。更新失败时保留原节点。");
         if(profiles.length()==0){
             gap(body,16);LinearLayout empty=layout(false);empty.setBackground(rounded(card,20));pad(empty,18,18);
@@ -336,11 +367,15 @@ public class MainActivity extends Activity {
             }
             gap(box,14);
             LinearLayout row=layout(true);
-            if(!active)fill(row,button("使用",true,()->{if(idle())job("正在切换订阅",()->{db.use(id);return "已切换至 "+name;});}));
+            if(!active){
+                box.addView(button("预选节点  ›",false,()->{if(idle())prepareNodes(p);}));
+                gap(box,8);
+            }
+            if(!active)fill(row,button("切换",true,()->{if(idle())job(Tunnel.online()?"正在验证新订阅的线路":"正在切换订阅",()->{db.switchTo(id);return "已切换至 "+name;});}));
             if(!p.optString("link").isEmpty())fill(row,button("更新",false,()->{
                 if(idle())importLink(name,p.optString("link"),p);
             }));
-            fill(row,button("删除",false,()->{
+            if(!active||!Tunnel.online())fill(row,button("删除",false,()->{
                 if(idle())dialog().setTitle("删除订阅？").setMessage("将从本机删除「"+name+"」及它的节点选择。")
                     .setNegativeButton("取消",null).setPositiveButton("删除",(d,n)->job("正在删除",()->{db.remove(id);return "已从本机删除";})).show();
             }));
@@ -357,7 +392,8 @@ public class MainActivity extends Activity {
             int ok=0,fail=0;String first="";
             for(String id:ids){
                 JSONObject current=db.find(id);
-                if(current==null||current.optString("link").isEmpty()||Tunnel.online()||Tunnel.busy)continue;
+                if(Tunnel.busy)throw new Engine.Problem("连接正在变化，已停止批量更新。已更新 "+ok+" 份");
+                if(current==null||current.optString("link").isEmpty())continue;
                 try{db.download(this,current.optString("name"),current.optString("link"),current);ok++;}
                 catch(Exception e){fail++;if(first.isEmpty())first=Tunnel.explain(e,"更新失败，原订阅已保留");}
             }
@@ -374,7 +410,8 @@ public class MainActivity extends Activity {
                     retryLink="";retryName="";
                     return added(p);
                 }
-                return "订阅已更新，原有线路选择已保留";
+                return p.optString("blob").equals(previous.optString("blob"))?
+                    "已核对订阅，节点未变化，原有选点和测速已保留":"订阅已更新，原有线路选择已保留";
             }catch(Exception error){
                 if(previous==null){retryName=name==null?"":name;retryLink=link==null?"":link;}
                 throw error;
@@ -382,7 +419,7 @@ public class MainActivity extends Activity {
         });
     }
     private boolean idle(){
-        if(Tunnel.running!=null||Tunnel.busy){warn("请先在连接页断开 VPN");return false;}return task.isEmpty();
+        if(Tunnel.busy){warn("连接状态正在变化，请稍后重试");return false;}return task.isEmpty();
     }
     private EditText input(String hint){
         EditText field=new EditText(this);field.setHint(hint);field.setTextColor(ink);field.setHintTextColor(dim);
@@ -445,6 +482,10 @@ public class MainActivity extends Activity {
         });
     }
     private String added(JSONObject p){
+        if(p!=db.active()){
+            main.post(()->{if(!isDestroyed()){tab=1;scroll.scrollTo(0,0);}});
+            return "已保存 "+p.optString("name")+"，当前连接不变。点「切换」即可使用";
+        }
         main.post(()->{if(!isDestroyed()){tab=0;times.clear();scroll.scrollTo(0,0);}});
         return "已导入 "+p.optJSONArray("nodes").length()+" 个节点，请确认线路后连接";
     }
@@ -605,11 +646,11 @@ public class MainActivity extends Activity {
     private void job(String description,Work action){job(description,false,action);}
     private void job(String description,boolean measurement,Work action){
         if(!task.isEmpty()||Tunnel.busy)return;
-        measuring=measurement;task=description;result="";note="";render();
+        task=description;result="";note="";render();
         Runnable perform=()->{
             try{result=action.run();}
             catch(Exception e){result="操作未完成  ·  "+Tunnel.explain(e,"请检查网络、订阅和可用空间后重试");}
-            finally{measuring=false;task="";main.post(()->{if(!isDestroyed())render();});}
+            finally{task="";main.post(()->{if(!isDestroyed())render();});}
         };
         if(measurement)new Thread(perform,"route-latency").start();
         else Tunnel.worker.execute(perform);

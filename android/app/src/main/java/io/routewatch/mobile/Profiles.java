@@ -80,8 +80,40 @@ final class Profiles {
         if(!blob.isFile()||blob.length()<8)throw new Engine.Problem("订阅文件缺失或已损坏，请更新订阅或重新导入");
         commit(new JSONObject(db.toString()).put("active",id));
     }
+    private static void stable()throws Engine.Problem{
+        if(Tunnel.busy)throw new Engine.Problem("连接状态正在变化，请稍后重试");
+    }
+
+    // Only the final local write takes the catalog lock. Controller round trips
+    // and candidate validation must never block the UI reading the source list.
+    private synchronized void publish(JSONObject before,JSONObject next,Engine session)throws Exception{
+        stable();
+        if(db!=before||session!=Tunnel.running||
+           (session!=null&&!Tunnel.runningId.equals(before.optString("active"))))
+            throw new Engine.Problem("订阅或连接已变化，请重试");
+        commit(next);
+    }
+
+    void switchTo(String id)throws Exception{
+        stable();
+        Engine session=Tunnel.running;
+        if(session==null){use(id);return;}
+        JSONObject before,item,next;
+        synchronized(this){
+            before=db;
+            item=find(id);
+            if(item==null)throw new Engine.Problem("找不到此订阅，请刷新后重试");
+            if(item==active())return;
+            next=new JSONObject(db.toString()).put("active",id);
+        }
+        session.swap(load(item),item,()->publish(before,next,session));
+        Tunnel.switched(session,item);
+    }
+
     synchronized void remove(String id)throws Exception{
-        editable();
+        stable();
+        if(Tunnel.running!=null&&id.equals(db.optString("active")))
+            throw new Engine.Problem("请先切换到其他订阅，或断开 VPN 再删除");
         JSONObject next=new JSONObject(db.toString()),old=find(id);
         if(old==null)return;
         JSONArray sources=next.getJSONArray("sources");
@@ -90,6 +122,14 @@ final class Profiles {
         commit(next);
         try{new File(dir,old.getString("blob")).delete();}catch(Exception ignored){}
     }
+    synchronized void preselect(JSONObject item,String key,String node)throws Exception{
+        stable();
+        String id=item.getString("id");
+        if(item!=find(id)||item==active()||id.equals(Tunnel.runningId))
+            throw new Engine.Problem("订阅状态已改变，请重新打开预选节点");
+        choose(id,key,node);
+    }
+
     synchronized void choose(String id,String key,String node)throws Exception{
         if("domestic".equals(key)||(!"all".equals(key)&&!Arrays.asList(Engine.KEYS).contains(key)))
             throw new Engine.Problem("分流线路无效，请重试");
@@ -264,7 +304,7 @@ final class Profiles {
         if(changed)saveCooldowns();
     }
     JSONObject download(Context c,String label,String link,JSONObject previous)throws Exception{
-        editable();
+        stable();
         String clean=checked(link.trim());checkCooldown(clean);
         URL url=new URL(clean);
         byte[] data=null;String info=null;
@@ -318,10 +358,22 @@ final class Profiles {
         return add(c,label,clean,info,data,previous);
     }
     JSONObject add(Context c,String label,String link,String info,byte[] raw,JSONObject previous)throws Exception{
-        editable();
+        stable();
+        final Engine session=Tunnel.running;
         if(raw.length<8||raw.length>LIMIT)throw new Engine.Problem("文件为空或超过 8 MB");
+        boolean unchanged=false;
+        if(previous!=null&&link.equals(previous.optString("link"))){
+            try{unchanged=Arrays.equals(raw,load(previous));}
+            catch(IOException missing){/* Rebuild a missing or damaged blob from a valid update. */}
+        }
         List<String> names;
-        try(Engine verify=new Engine(c)){verify.open(c,raw,null);names=verify.names;}
+        if(unchanged){
+            names=new ArrayList<>();
+            JSONArray saved=previous.getJSONArray("nodes");
+            for(int i=0;i<saved.length();i++)names.add(saved.getString(i));
+        }else{
+            try(Engine verify=new Engine(c)){verify.open(c,raw,null);names=verify.names;}
+        }
         String id=previous==null?uuid():previous.getString("id");
         JSONObject picks=previous==null?new JSONObject():previous.getJSONObject("chosen");
         for(Iterator<String> it=picks.keys();it.hasNext();){
@@ -343,29 +395,39 @@ final class Profiles {
             long value=previous.optLong(key,0);
             if(value>0)p.put(key,value);
         }
+        final JSONObject before,next;
         synchronized(this){
-            editable();
-            JSONObject next=new JSONObject(db.toString());
+            stable();
+            before=db;
+            next=new JSONObject(db.toString());
             JSONArray sources=next.getJSONArray("sources");
             if(previous==null&&sources.length()>=64)throw new Engine.Problem("请先删除不再使用的订阅");
-            if(previous==null){sources.put(p);next.put("active",id);}
+            if(previous==null){sources.put(p);if(session==null)next.put("active",id);}
             else{
                 if(previous!=find(id))throw new IOException();
                 for(int i=0;i<sources.length();i++)if(id.equals(sources.getJSONObject(i).getString("id")))sources.put(i,p);
             }
-            File blob=new File(dir,p.getString("blob"));
-            File stage=new File(dir,blob.getName()+".tmp-"+uuid());
-            try{
-                Files.write(stage.toPath(),raw);
-                try{Files.move(stage.toPath(),blob.toPath(),StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING);}
-                catch(java.nio.file.AtomicMoveNotSupportedException unsupported){
-                    Files.move(stage.toPath(),blob.toPath(),StandardCopyOption.REPLACE_EXISTING);
-                }
-                commit(next);
-            }
-            catch(Exception e){stage.delete();blob.delete();throw e;}
-            if(previous!=null)try{new File(dir,previous.getString("blob")).delete();}catch(Exception ignored){}
         }
+        if(unchanged){
+            p.put("blob",previous.getString("blob"));
+            publish(before,next,session);
+            return p;
+        }
+        File blob=new File(dir,p.getString("blob"));
+        File stage=new File(dir,blob.getName()+".tmp-"+uuid());
+        boolean live=session!=null&&id.equals(before.optString("active"));
+        try{
+            Files.write(stage.toPath(),raw);
+            try{Files.move(stage.toPath(),blob.toPath(),StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING);}
+            catch(java.nio.file.AtomicMoveNotSupportedException unsupported){
+                Files.move(stage.toPath(),blob.toPath(),StandardCopyOption.REPLACE_EXISTING);
+            }
+            if(live)session.swap(raw,p,()->publish(before,next,session));
+            else publish(before,next,session);
+        }
+        catch(Exception e){stage.delete();blob.delete();throw e;}
+        if(live)Tunnel.switched(session,p);
+        if(previous!=null)try{new File(dir,previous.getString("blob")).delete();}catch(Exception ignored){}
         return p;
     }
 }

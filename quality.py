@@ -46,6 +46,7 @@ def node_fingerprint(item):
         "port": item.get("port", ""),
         "type": item.get("type", ""),
         "provider": item.get("provider-name", item.get("provider", "")),
+        **({"revision": item["rw-revision"]} if item.get("rw-revision") else {}),
     }
 
 

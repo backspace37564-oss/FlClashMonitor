@@ -10,13 +10,14 @@ import socket
 import subprocess
 import tempfile
 import time
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 import requests
 import app_routes
 import app_rules
 from egress_probe import _loopback_owners
 from monitor import Controller, DEFAULT_ROUTE_BINDINGS, NON_NODE_TYPES, UNSAFE_SNAPSHOT_TEXT, Settings
+from .live import CONNECTIONS, LiveRules, Pools, PREFIX, HEALTH, ProviderPending
 from .sources import Problem, atomic
 
 BASE = Path(__file__).resolve().parent
@@ -46,13 +47,63 @@ class PortBindProblem(Problem):
 class LocalController(Controller):
     """Controller snapshot for our private core whose nodes live in a provider."""
 
+    @property
+    def owner(self):
+        return CONNECTIONS.get((self.s.api, self.s.secret))
+
+    def request(self, method, path, **kwargs):
+        core = self.owner
+        if core and method == 'GET' and path.startswith('/proxies/') and path.endswith('/delay'):
+            name = unquote(path[len('/proxies/'):-len('/delay')])
+            if name in core.nodes:
+                bank = core.pools.bank
+                path = '/providers/proxies/'+bank+'/'+quote(PREFIX[bank]+name,safe='')+'/healthcheck'
+        return super().request(method, path, **kwargs)
+
+    def group_delay(self, group, **kwargs):
+        core = self.owner
+        if not core or group not in GROUPS:
+            return super().group_delay(group, **kwargs)
+        bank = core.pools.bank
+        rows = super().group_delay(HEALTH[bank], **kwargs)
+        return {k[len(PREFIX[bank]):]:v for k,v in rows.items() if k.startswith(PREFIX[bank])}
+
+    def switch(self, name):
+        core = self.owner
+        if not core:
+            return super().switch(name)
+        with core.live.lock:
+            core.pools.choose(self.s.group, name)
+
+    def raw_rules(self):
+        return self.owner.live.rows() if self.owner else super().raw_rules()
+
+    def rule_providers(self):
+        return self.owner.live.providers() if self.owner else super().rule_providers()
+
+    def refresh_rule_provider(self, name):
+        if not self.owner:
+            return super().refresh_rule_provider(name)
+        live = self.owner.live
+        with live.lock:
+            if name not in live.files or not live.core.owned():
+                raise ValueError('当前订阅不包含该应用规则。')
+            live.mirror(name)
+
     def proxies(self):
-        data = super().proxies()
 
         def valid_name(value):
             return isinstance(value, str) and bool(value.strip()) and not UNSAFE_SNAPSHOT_TEXT.search(value)
 
+        core = self.owner
+        if core:
+            with core.live.lock:
+                data = super().proxies()
+                providers = self.request('GET','/providers/proxies',timeout=3).json()['providers']
+                return core.pools.present(data, providers, valid_name)
+
         now = time.monotonic()
+        data = super().proxies()
         providers = None
         if now >= getattr(self.local, 'provider_probe_after', 0.0):
             try:
@@ -187,6 +238,7 @@ class Core:
         self.nodes = ()
         self.selection_note = ''
         self.health_delays = {}
+        self.live = self.pools = None
 
     def alive(self):
         return self.child is not None and self.child.poll() is None
@@ -230,8 +282,7 @@ class Core:
         config['tun'] = {'enable':False,'auto-route':True,'auto-detect-interface':True,
                          'dns-hijack':['any:53','tcp://any:53']}
         config['find-process-mode'] = 'strict'
-        config['rule-providers'] = {name:{'type':'file','behavior':'classical','format':'text','path':'./'+path}
-                                    for name,path in app.paths().items()}
+        self.pools = Pools(self, config)
         slots = self.settings.route_bindings
         for slot,port in PORTS.items():
             if not dedicated or not available(port) or port in (self.control,self.port):
@@ -240,15 +291,12 @@ class Core:
                      'listen':'127.0.0.1','port':port,'allow-lan':False}
             if slot == 'codex':
                 entry['rule'] = 'codex-routing'
-                config['sub-rules'] = {'codex-routing':
-                    [f'DOMAIN-SUFFIX,{host},DIRECT' for host in self.settings.domestic_domains] +
-                    [f'DOMAIN-SUFFIX,{host},{slots["codex"]}' for host in self.settings.codex_domains] +
-                    [f'DOMAIN-SUFFIX,{host},{slots["google"]}' for host in ROUTES['domains']['google']] +
-                    ['MATCH,'+slots['codex']]}
             else:
                 entry['proxy'] = slots[slot]
             self.listeners.append(entry)
-        config['listeners'] = self.listeners
+        config['listeners'] = [dict(entry) for entry in self.listeners]
+        self.live = LiveRules(self, config, app, make_rules, ROUTES['domains']['google'])
+        CONNECTIONS[(self.settings.api, self.settings.secret)] = self
         return config
 
     def _start_once(self, raw, picks, *, probe, dedicated):
@@ -276,7 +324,9 @@ class Core:
                     waiting += 1
                     if waiting >= 12:
                         break
-                except (requests.RequestException, KeyError, ValueError):
+                except (requests.RequestException, KeyError, ValueError, ProviderPending):
+                    # /proxies may be ready before the file provider or one
+                    # of its selectors. Wait within the original startup budget.
                     pass
             time.sleep(.085)
         if not self.nodes:
@@ -319,11 +369,12 @@ class Core:
                 raise
         raise last_bind
 
-    def delay_map(self, url, *, timeout_ms=3500):
+    def delay_map(self, url, *, timeout_ms=3500, bank=None, names=None):
         """Return a positive latency map for provider nodes through this core."""
         if not self.owned() or not self.nodes:
             raise Problem("本机内核未就绪，无法检测节点。")
-        path = '/group/' + quote(GROUPS[0], safe='') + '/delay'
+        group = HEALTH[bank or self.pools.bank] if self.pools else GROUPS[0]
+        path = '/group/' + quote(group, safe='') + '/delay'
         try:
             response = self.api.request('GET', path,
                                         params={'timeout': timeout_ms, 'url': url},
@@ -340,8 +391,12 @@ class Core:
             raise Problem("节点健康检查返回了无效结果，未启用代理。")
         if not isinstance(body, dict):
             raise Problem("节点健康检查返回了无效结果，未启用代理。")
+        if self.pools:
+            prefix = PREFIX[bank or self.pools.bank]
+            body = {k[len(prefix):]:v for k,v in body.items() if k.startswith(prefix)}
+        available = set(self.nodes if names is None else names)
         return {name:milliseconds for name,milliseconds in body.items()
-                if name in self.nodes and type(milliseconds) is int and milliseconds > 0}
+                if name in available and type(milliseconds) is int and milliseconds > 0}
 
     def choose(self, group, node):
         if node not in self.nodes or group not in GROUPS or not self.owned():
@@ -359,7 +414,7 @@ class Core:
     def state(self):
         if not self.owned() or not self.expected:
             raise app_rules.AppRuleError("请先在「连接与订阅」启动本机内核。")
-        registry = app_rules.load_registry(self.root,1)
+        registry = app_rules.load_registry(self.live.root if self.live else self.root,1)
         if not registry:
             raise app_rules.AppRuleError("本机应用分流记录丢失。")
         return app_routes.AppState((1,'independent',1,1), (self.child.pid,),
@@ -371,7 +426,10 @@ class Core:
         for path in self.root.glob(".routewatch-*"):
             if path.is_file():
                 path.unlink(missing_ok=True)
-        for name in ('config.yaml','nodes.yaml','cache.db','mihomo.log'):
+        for path in self.root.glob('rw-*.list'):
+            if path.is_file() and (path.name.startswith('rw-RW-domains-') or path.name.startswith('rw-FMApp-')):
+                path.unlink(missing_ok=True)
+        for name in ('config.yaml','nodes.yaml','reserve.yaml','cache.db','mihomo.log'):
             (self.root/name).unlink(missing_ok=True)
 
     def close(self):
@@ -384,6 +442,9 @@ class Core:
                     self.child.kill()
                     self.child.wait(4)
         finally:
+            if self.live:
+                CONNECTIONS.pop((self.settings.api,self.settings.secret), None)
+                self.live = self.pools = None
             if self.job:
                 self.job()
             self.job = self.child = None

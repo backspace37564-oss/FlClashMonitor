@@ -99,6 +99,25 @@ public class Lab extends Instrumentation {
                 try{db.use(other.getString("id"));throw new AssertionError("switched during VPN");}catch(Engine.Problem expected){}
                 try{db.remove(id);throw new AssertionError("deleted active source");}catch(Engine.Problem expected){}
                 require(id.equals(db.active().getString("id")),"live profile changed");
+                step="pending subscription";
+                Tunnel.worker.submit(()->{
+                    JSONObject pending=db.add(app,"Pending","","",sub.getBytes("UTF-8"),null);
+                    String inactive=pending.getString("id");
+                    require(id.equals(db.active().getString("id")),"adding replaced active profile");
+                    db.preselect(pending,"codex","Portland");
+                    require("Portland".equals(db.find(inactive).getJSONObject("chosen").getString("codex")),"missing inactive pick");
+                    try{db.preselect(db.active(),"all","Portland");throw new AssertionError("edited live profile");}
+                    catch(Engine.Problem expected){}
+                    db.remove(inactive);
+                    JSONObject current=db.active();
+                    JSONObject same=db.add(app,"Sample","","total=1234",sub.getBytes("UTF-8"),current);
+                    require(current.getString("blob").equals(same.getString("blob")),"refreshed unchanged source");
+                    try{db.switchTo(other.getString("id"));throw new AssertionError("unreachable source enabled");}
+                    catch(Engine.Problem expected){}
+                    require(e==Tunnel.running&&e.healthy()&&"Portland".equals(e.selected("other"))&&
+                            id.equals(Tunnel.runningId)&&id.equals(db.active().getString("id")),"live switch rollback failed");
+                    return null;
+                }).get(35,TimeUnit.SECONDS);
                 out.putString("TUN","PASS with active profile protection");
                 step="bulk selection";
                 db.route(e,db.active(),"all","Portland",()->{throw new AssertionError("rollback");});

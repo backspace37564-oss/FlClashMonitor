@@ -16,6 +16,7 @@ public final class Tunnel extends VpnService {
     static volatile String state="未连接",message="";
     static volatile String notice="";
     static volatile Engine running;
+    private static volatile Tunnel owner;
     static volatile String runningId="";
     static volatile boolean busy;
     static volatile boolean maintaining;
@@ -89,9 +90,24 @@ public final class Tunnel extends VpnService {
         since=android.os.SystemClock.elapsedRealtime();
         manualTouchAt=since;
         runningId=p.optString("id");
+        owner=this;
         running=owned;state="已连接";busy=false;
         healthyTicks=0;misses=0;
         watch=worker.scheduleWithFixedDelay(this::checkHealth,2,3,TimeUnit.SECONDS);
+    }
+
+    static void switched(Engine session,JSONObject item){
+        Tunnel tunnel=owner;
+        if(tunnel==null)return;
+        synchronized(tunnel){
+            if(tunnel.stopping||session!=running||tunnel.owned!=session)return;
+            runningId=item.optString("id");
+            manualTouchAt=android.os.SystemClock.elapsedRealtime();
+            tunnel.healthyTicks=0;
+            notice="";
+            try{tunnel.startForeground(73,tunnel.notice(item.optString("name")+" · 已连接"));}
+            catch(RuntimeException ignored){/* Selection already committed. */}
+        }
     }
 
     private void checkHealth(){
@@ -161,7 +177,7 @@ public final class Tunnel extends VpnService {
 
     private synchronized void stop(String reason){
         if(stopping)return;
-        stopping=true;busy=true;state="正在断开";running=null;runningId="";
+        stopping=true;busy=true;owner=null;state="正在断开";running=null;runningId="";
         maintaining=false;notice="";
         if(watch!=null)watch.cancel(false);
         // Drop both copies of the VPN descriptor immediately. Cleanup is

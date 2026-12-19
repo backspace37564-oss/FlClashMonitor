@@ -38,7 +38,8 @@ final class Engine implements Closeable {
         return (int)Math.min(requested,left);
     }
     private JSONObject groups;
-    final List<String> names=new ArrayList<>();
+    volatile List<String> names=Collections.emptyList();
+    private LiveNodes live;
     Engine(Context ctx) throws Exception {
         home=Files.createTempDirectory(ctx.getCacheDir().toPath(),"core-").toFile();
     }
@@ -99,6 +100,8 @@ final class Engine implements Closeable {
             "external-controller",bind,"secret",secret,"find-process-mode","off","log-level","error",
             "profile",obj("store-selected",false),"proxy-providers",obj("nodes",provider),
             "proxy-groups",selectors,"rules",configuredRules);
+        live=new LiveNodes(this::api,home,groups,KEYS,PROBE);
+        live.prepare(cfg,selectors);
         if(vpn!=null){
             JSONArray dns=new JSONArray().put("223.5.5.5").put("119.29.29.29");
             cfg.put("dns",obj("enable",true,"ipv6",false,"enhanced-mode","fake-ip",
@@ -118,16 +121,15 @@ final class Engine implements Closeable {
                 JSONArray list=all.getJSONObject(groups.getString("other")).getJSONArray("all");
                 LinkedHashSet<String> found=new LinkedHashSet<>();
                 for(int j=0;j<list.length();j++){
-                    String n=list.getString(j);
+                    String n=live.logical(list.getString(j));
                     if(n.length()>256||n.indexOf('\n')>=0||n.indexOf('\r')>=0)throw new Problem("订阅含不支持的节点名称");
                     if(!n.isEmpty()&&!Arrays.asList("COMPATIBLE","DIRECT","REJECT","REJECT-DROP","PASS","GLOBAL").contains(n))
                         found.add(n);
                 }
-                if(!found.isEmpty()){
+                if(live.loaded(all,found,0)){
                     if(found.size()>3500)throw new Problem("本机最多导入 3500 个节点，请精简订阅");
-                    names.addAll(found); if(vpn==null)startingUntil=0; return;
+                    names=Collections.unmodifiableList(new ArrayList<>(found)); if(vpn==null)startingUntil=0; return;
                 }
-                if(i>=20)break;
             } catch(Problem issue){throw issue;}
             catch(IOException|org.json.JSONException pending) { /* Local controller is starting. */ }
             Thread.sleep(65);
@@ -191,7 +193,7 @@ final class Engine implements Closeable {
         if(p!=null&&p.isAlive())p.destroyForcibly();
     }
     String selected(String key) throws Exception {
-        return get("/proxies/"+Uri.encode(groups.getString(key))).getString("now");
+        return live.selected(key);
     }
     static boolean infoNode(String name){
         return name!=null&&name.matches(INFO_NODE);
@@ -202,33 +204,32 @@ final class Engine implements Closeable {
     }
     void select(String key,String node) throws Exception {
         if("domestic".equals(key)||!names.contains(node)) throw new Problem("该节点已移除，请重新选择");
-        api("/proxies/"+Uri.encode(groups.getString(key)),"PUT",obj("name",node),2500);
-        if(!node.equals(selected(key)))throw new Problem("切换未生效，请重新选择");
+        live.select(key,node);
     }
-    int delay(String node) throws Exception {
-        return api("/proxies/"+Uri.encode(node)+"/delay?timeout=4500&url="+
-                Uri.encode(PROBE),"GET",null,5500).getInt("delay");
+    int delay(String node)throws Exception{return delay(node,4500);}
+    int delay(String node,int timeout)throws Exception{
+        if(!names.contains(node))throw new Problem("节点已更新，请重新测速");
+        return live.delay(node,Math.max(1000,Math.min(8000,timeout)));
     }
-    int delay(String node,int timeout) throws Exception {
-        int bounded=Math.max(1000,Math.min(8000,timeout));
-        return api("/proxies/"+Uri.encode(node)+"/delay?timeout="+bounded+"&url="+
-                Uri.encode(PROBE),"GET",null,bounded+1200).getInt("delay");
-    }
-    Map<String,Integer> groupDelays(String key,int timeout) throws Exception {
+    Map<String,Integer> groupDelays(String key,int timeout)throws Exception{
         if("domestic".equals(key)||groups==null||groups.optString(key).isEmpty())
             throw new Problem("分组不可用，请重新连接");
-        int bounded=Math.max(1000,Math.min(8000,timeout));
-        JSONObject data=api("/group/"+Uri.encode(groups.getString(key))+
-                "/delay?timeout="+bounded+"&url="+Uri.encode(PROBE),"GET",null,bounded+1500);
-        Map<String,Integer> result=new LinkedHashMap<>();
-        for(Iterator<String> it=data.keys();it.hasNext();){
-            String name=it.next(),raw=data.opt(name).toString();
-            try{
-                int ms=Integer.parseInt(raw);
-                if(ms>0&&names.contains(name))result.put(name,ms);
-            }catch(NumberFormatException ignored){}
+        return live.delays(Math.max(1000,Math.min(8000,timeout)));
+    }
+    void swap(byte[] raw,JSONObject target,LiveNodes.Commit commit)throws Exception{
+        List<String> replacement=new ArrayList<>();
+        JSONArray entries=target.getJSONArray("nodes");
+        for(int i=0;i<entries.length();i++)replacement.add(entries.getString(i));
+        try{
+            live.swap(raw,replacement,target.getJSONObject("chosen"),()->{
+                if(this!=Tunnel.running||Tunnel.busy||!healthy())throw new IOException();
+                commit.save();
+            },this::abort);
+            names=Collections.unmodifiableList(replacement);
+        }catch(Exception failure){
+            if(!alive())throw new Problem("连接已中断，请检查 VPN 后重连");
+            throw new Problem("未确认全部线路可用，已保留原订阅和节点");
         }
-        return result;
     }
     static String bestReplacement(Map<String,Integer> delays,String current){
         Integer present=delays.get(current);
@@ -252,7 +253,7 @@ final class Engine implements Closeable {
             if("domestic".equals(key))continue;
             String label=groups.getString(key);
             JSONObject group=all.optJSONObject(label);
-            String now=group==null?"":group.optString("now");
+            String now=group==null?"":live.logical(group.optString("now"));
             selections.put(key,now);
             boolean selector=group!=null&&"Selector".equalsIgnoreCase(group.optString("type"));
             if(!selector||!names.contains(now))selectedOk=false;

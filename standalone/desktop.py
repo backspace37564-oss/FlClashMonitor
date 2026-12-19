@@ -28,6 +28,10 @@ class Desktop(main.App):
         self.backend = backend
         self.local_task = ''
         self.local_kind = ''
+        self.show_import = False
+        self.review_id = None
+        self.changing_live = False
+        self.route_error = ''
         self.connection_loss = ''
         self.recovery_terminal = ''
         self._recovery_retries = 0
@@ -113,10 +117,11 @@ class Desktop(main.App):
         area.protect_combobox(self.profiles)
         self.profiles.bind('<<ComboboxSelected>>',self._use)
         self.usage_label=self._label(source.body,'',FONT_SM,muted=True)
-        self.refresh_btn,self.delete_btn=self._row(source.body,('更新订阅',self._update,'tonal'),
-                                                   ('删除订阅',self._delete,'tonal'))
+        self.use_btn,self.refresh_btn,self.add_btn,self.delete_btn=self._row(source.body,
+            ('切换到此订阅',self._use_selected,'primary'), ('更新订阅',self._update,'tonal'),
+            ('添加订阅',self._toggle_import,'tonal'), ('删除订阅',self._delete,'tonal'))
         self._label(add.body,'添加订阅',FONT_TITLE)
-        self._label(add.body,'使用可信的 HTTPS 链接或 Clash 文件。只导入节点，分流由本机管理。',FONT_SM,muted=True)
+        self._label(add.body,'导入 HTTPS 链接或 Clash 文件。连接中添加只保存副本，不会换线。',FONT_SM,muted=True)
         self.import_fields=fields=tk.Frame(add.body,bd=0)
         self._card_frames.append(fields)
         fields.pack(fill='x',pady=(8,0));fields.columnconfigure(1,weight=1)
@@ -163,8 +168,23 @@ class Desktop(main.App):
         self._import_message(f'{self.local_task}…  {elapsed} 秒' if elapsed else self.local_task+'…','text')
         self.import_job=self.root.after(1000,self._import_progress,started)
 
+    def _toggle_import(self):
+        if not self.backend.core or self.local_task:
+            return
+        self.show_import = not self.show_import
+        self._local_view()
+        self.local_area.canvas.update_idletasks()
+        self.local_area.canvas.yview_moveto(1 if self.show_import else 0)
+
+    def _review(self):
+        source = self.backend.sources
+        return next((p for p in source.items if p['id']==self.review_id),source.active)
+
+    def _can_import(self):
+        return not self.local_task and (not self.backend.core or self.show_import and self._live())
+
     def _toggle_cache(self):
-        if self.local_task or self.backend.core:
+        if not self._can_import():
             return
         if self.cache_options:
             self._close_cache()
@@ -215,24 +235,27 @@ class Desktop(main.App):
         if not self.ready:
             return
         source=self.backend.sources
-        item=source.active
+        item=self._review()
         core=self.backend.core
+        preview=bool(core and item and item != source.active)
         inactive=core is None
-        interrupted=not inactive and (bool(self.connection_loss) or not core.alive())
+        interrupted=not inactive and (bool(self.connection_loss) or not core.alive()
+                                       or bool(core.live and core.live.failed))
         owned=not inactive and not interrupted and self.backend.lease.owns(core.port)
         # Keep the first import and its feedback in view, even on a small display.
-        if inactive and not self.add_card.winfo_manager():
+        if (inactive or self.show_import) and not self.add_card.winfo_manager():
             self.add_card.pack(fill='x',padx=(0,7),pady=(0,12))
         if item:
             if not self.source_card.winfo_manager():
                 self.source_card.pack(fill='x',padx=(0,7),pady=(0,12),before=self.add_card)
             if not self.connect_btn.master.winfo_manager():
                 self.connect_btn.master.pack(fill='x',pady=(10,0),before=self.local_feedback)
-            self.source_title.configure(text='已选订阅' if inactive or interrupted else '正在使用的订阅')
+            self.source_title.configure(text='已选订阅' if inactive or interrupted else
+                                        '待切换的订阅' if preview else '正在使用的订阅')
         else:
             self.source_card.pack_forget()
             self.connect_btn.master.pack_forget()
-        if not inactive:
+        if not inactive and not self.show_import:
             self.add_card.pack_forget()
         if not self.local_task:
             title='未连接' if item else '导入第一份订阅'
@@ -244,7 +267,8 @@ class Desktop(main.App):
         else:
             self.local_title.configure(text=self.local_task)
         if interrupted:
-            detail='正在核对系统代理。' if self.local_task else (self.recovery_terminal or '稍后会自动重试，也可点击「重试断开」。')
+            detail=('无法确认分流，请点击「重试断开」后重新连接。' if core.live and core.live.failed else
+                    '正在核对系统代理。' if self.local_task else (self.recovery_terminal or '稍后会自动重试，也可点击「重试断开」。'))
         elif core:
             detail=f"HTTP / SOCKS5    127.0.0.1:{core.port}   ·   {len(core.nodes)} 个节点"
             if not owned:
@@ -257,7 +281,8 @@ class Desktop(main.App):
         self.local_info.configure(text=detail)
         if message is not None:
             self.local_feedback.configure(text=message)
-        self.profiles['values']=[f"{i+1}    {p['name']}" for i,p in enumerate(source.items)]
+        self.profiles['values']=[f"{i+1}    {p['name']}"+('  ·  使用中' if core and p==source.active else '')
+                                 for i,p in enumerate(source.items)]
         if item:
             self.profiles.current(source.items.index(item))
             u=item['usage']
@@ -278,26 +303,34 @@ class Desktop(main.App):
         else:
             self.profiles.set('')
             line='暂时没有订阅'
-        if core:
-            line+='\n断开后可添加、切换、更新或删除订阅。'
-        self.usage_label.configure(text=line)
-        self.profiles.configure(state='readonly' if item and inactive and not self.local_task else 'disabled')
+        if core and not interrupted:
+            line += ('\n正在使用「'+source.active['name']+'」。确认切换后才会改变线路。' if preview
+                     else '\n可直接更新，或选择其他订阅。新连接走新线路，已有连接保留。')
+        if self.changing_live:
+            line += '\n'+self.local_task+'…'
+        self.usage_label.configure(text=line,wraplength=max(330,self.source_card.winfo_width()-50))
+        editable = not interrupted and not self.local_task
+        self.profiles.configure(state='readonly' if item and editable else 'disabled')
         self.connect_btn.configure(text='连接并启用系统代理' if inactive else '重试断开' if interrupted else '断开')
         self.proxy_btn.configure(text='仅开本机端口' if inactive else '还原系统代理' if self.backend.lease.path.exists() else '启用系统代理')
         selected=not self.cache_options or self.cache_choice.current()>=0
-        self.cache_choice.configure(state='readonly' if inactive and not self.local_task else 'disabled')
+        self.cache_choice.configure(state='readonly' if editable else 'disabled')
         self.cache_btn.set_text('返回链接' if self.cache_options else '导入已有副本')
         self.link_btn.set_text('导入中…' if self.local_kind in ('add','cached') else
                                '导入所选副本' if self.cache_options else '导入链接')
         self.refresh_btn.set_text('更新中…' if self.local_kind=='refresh' else '更新订阅')
+        self.use_btn.set_text('切换中…' if self.local_kind=='switch' else
+                              '切换到此订阅' if preview else '使用中' if core else '已选择')
+        self.add_btn.set_text('收起添加' if self.show_import else '添加订阅')
         for btn,usable in ((self.connect_btn,item),(self.proxy_btn,item and not interrupted),
-                           (self.routes_btn,core and not interrupted),
-                           (self.refresh_btn,inactive and item and item['web']),(self.delete_btn,inactive and item),
-                           (self.link_btn,inactive and selected),(self.file_btn,inactive and not self.cache_options),
-                           (self.cache_btn,inactive)):
+                           (self.routes_btn,core and not interrupted),(self.use_btn,editable and preview),
+                           (self.refresh_btn,editable and item and item['web']),
+                           (self.delete_btn,editable and item and (inactive or preview)),
+                           (self.add_btn,editable and core),(self.link_btn,editable and selected),
+                           (self.file_btn,editable and not self.cache_options),(self.cache_btn,editable)):
             btn.configure(state='normal' if usable and not self.local_task else 'disabled')
         for entry in (self.link_entry,self.name_entry):
-            entry.configure(state='normal' if inactive and not self.local_task else 'disabled')
+            entry.configure(state='normal' if editable else 'disabled')
 
     def _recovery_key(self):
         core=self.backend.core
@@ -325,6 +358,20 @@ class Desktop(main.App):
             return
         if self.local_task:
             return
+        active_update = (kind=='refresh' and self.backend.core and self._review()==self.backend.sources.active)
+        changing = bool(active_update or kind in ('switch','rules'))
+        active_blob = self.backend.sources.active['blob'] if active_update else None
+        if changing:
+            if self._restore_blocked() or self.app_routes.writing or self.diagnostic_waiting:
+                note = '另一项网络操作尚未完成，请稍后重试。'
+                self._local_view(note)
+                self.display(note,'#deab22')
+                return
+            self.invalidate()
+            self.runtime_busy = self.changing_live = True
+            self.runtime_revision += 1
+            self.pending = None
+            self.display(title+'…','gray')
         self.local_kind=kind
         self.local_task=title
         if kind in ('add','cached','cache_list'):
@@ -332,7 +379,20 @@ class Desktop(main.App):
         self._local_view('')
         def run():
             try:
-                result=action()
+                if changing:
+                    with self.switch_lock:
+                        result = action()
+                        if active_update and result.get('blob') == active_blob:
+                            self.events.put(('independent','metadata',None,''))
+                            return
+                        if kind in ('switch','refresh'):
+                            # Commit is complete; a transient read error must not report a rollback.
+                            try:
+                                result = self.backend.core.api.proxies()
+                            except Exception:
+                                result = None
+                else:
+                    result=action()
             except Exception as exc:
                 info=str(exc) if isinstance(exc,Problem) else '操作未完成，请核对订阅、可用空间和本机端口。'
                 self.events.put(('independent',kind,None,info))
@@ -341,7 +401,7 @@ class Desktop(main.App):
         threading.Thread(target=run,name='independent-'+kind,daemon=True).start()
 
     def _import_link(self):
-        if self.local_task or self.backend.core:
+        if not self._can_import():
             return
         if self.cache_options:
             idx=self.cache_choice.current()
@@ -361,7 +421,7 @@ class Desktop(main.App):
         self._work('add','正在下载并校验',lambda:self.backend.add(name,link=url))
 
     def _import_file(self):
-        if self.local_task or self.backend.core or self.cache_options:
+        if not self._can_import() or self.cache_options:
             return
         path=filedialog.askopenfilename(parent=self.root,title='选择本地订阅',
             filetypes=[('Clash 订阅','*.yaml *.yml *.txt *.json'),('所有文件','*.*')])
@@ -370,23 +430,36 @@ class Desktop(main.App):
             self._work('add','正在校验节点',lambda:self.backend.add(name,file=path))
 
     def _update(self):
-        p=self.backend.sources.active
+        p = self._review()
         if p and p['web']:
-            self._work('refresh','正在更新订阅',lambda:self.backend.add(old=p))
+            settings = self.s
+            self._work('refresh','正在更新并核对订阅',lambda:self.backend.add(old=p,settings=settings))
 
     def _delete(self):
-        p=self.backend.sources.active
+        p = self._review()
+        if self.backend.core and p == self.backend.sources.active:
+            self._local_view('请先切换订阅或断开，再删除正在使用的订阅。')
+            return
         if p and messagebox.askyesno('删除订阅','将从本机删除所选订阅和它的节点选择。继续吗？',
                                      parent=self.root,default='no'):
             self._work('delete','正在删除',lambda:self.backend.sources.delete(p))
 
     def _use(self,event=None):
-        idx=self.profiles.current()
-        source=self.backend.sources
-        if not self.local_task and not self.backend.core and 0<=idx<len(source.items):
-            item=source.items[idx]
-            if item != source.active:
+        idx = self.profiles.current()
+        source = self.backend.sources
+        if not self.local_task and 0 <= idx < len(source.items):
+            item = source.items[idx]
+            if self.backend.core:
+                self.review_id = item['id']
+                self._local_view('')
+            elif item != source.active:
                 self._work('select','正在切换订阅',lambda:source.select(item))
+
+    def _use_selected(self):
+        item = self._review()
+        if self._live() and item and item != self.backend.sources.active:
+            settings = self.s
+            self._work('switch','正在验证新订阅和各组节点',lambda:self.backend.use(item,settings))
 
     def _proxy(self):
         core=self.backend.core
@@ -438,6 +511,11 @@ class Desktop(main.App):
         was_recovery_auto=self._recovery_auto
         self._recovery_auto=False
         self.local_task=self.local_kind=''
+        changed = getattr(self, 'changing_live', False)
+        if changed:
+            self.changing_live = self.runtime_busy = False
+            self.runtime_next_due = self.next_node_sync = 0
+            self.invalidate()
         if self.import_job is not None:
             self.root.after_cancel(self.import_job)
             self.import_job=None
@@ -467,6 +545,12 @@ class Desktop(main.App):
                     self.next_check=time.monotonic()+delays[self._recovery_retries]
                     err_text=self.connection_loss+' 尚未确认系统代理已还原。'+err_text
                 self.status.set(err_text)
+            if changed:
+                if kind == 'rules':
+                    self.route_error = err_text
+                    self.update_domain_status()
+                self.display(err_text, '#db4444')
+                self.record('在线更新',err_text)
             if kind in ('add','cached','cache_list'):
                 self._import_message('导入失败 · '+err_text,'danger')
                 self._local_view()
@@ -475,6 +559,11 @@ class Desktop(main.App):
                 if kind=='refresh':
                     self.usage_label.configure(text=self.usage_label.cget('text')+'\n更新失败，已保留现有订阅。'+err_text)
             return
+        if kind in ('select','delete','start','stop','switch'):
+            self.review_id = None
+            self.show_import = False
+        if kind=='stop':
+            self.route_error = ''
         if kind=='cache_list':
             self._show_cache(result)
             return
@@ -489,6 +578,29 @@ class Desktop(main.App):
               'cached':'已导入本机副本，点击连接即可使用。','refresh':'已更新订阅。'}.get(kind,'')
         if kind in ('stop','release') and result:
             text=result
+        if self.backend.core and kind in ('add','cached'):
+            self.review_id = result['id']
+            self.show_import = False
+            text = '已添加订阅，当前线路未变。点「切换到此订阅」即可使用。'
+        if kind in ('add','cached','delete','refresh','metadata','select'):
+            self._reset_subscriptions()
+        if changed:
+            if kind == 'metadata':
+                text = '订阅已核对 · 节点内容未变化，已保留当前选点和测速。'
+            elif kind == 'rules':
+                self.route_error = ''
+                text = '分流已生效 · 已核对规则和通道，原连接保留。'
+                self.update_domain_status()
+            else:
+                self._reset_connection()
+                self.app_routes.reload(reset=True)
+                if result:
+                    self.apply_node_snapshot(result)
+                self.next_node_sync = self.runtime_next_due = 0
+                text = ('订阅已更新' if kind=='refresh' else '已切换订阅')+' · 已核验各组节点，原连接保留。'
+            self.display(text,'#219b67')
+            self.record('在线更新',text)
+            self.refresh_runtime()
         if kind=='start':
             self._close_cache()
             self._import_message('')
@@ -532,7 +644,7 @@ class Desktop(main.App):
             self.next_run=float('inf')
             self.status.set(text)
         self._local_view(text)
-        if kind in ('add','cached','delete','select','start','stop'):
+        if kind in ('add','cached','delete','select','start','stop','switch'):
             self.local_area.canvas.yview_moveto(0)
         if kind in ('add','cached'):
             for entry in (self.name_entry,self.link_entry):
@@ -547,6 +659,7 @@ class Desktop(main.App):
     def _live(self):
         core=self.backend.core
         return (not self.local_task and not self.connection_loss and core is not None and core.alive()
+                and not core.live.failed
                 and (self.s.api,self.s.secret)==(core.settings.api,core.settings.secret))
 
     def _schedule_background(self):
@@ -638,18 +751,58 @@ class Desktop(main.App):
         self.select_page(6)
 
     def configure_override(self,*args,**kwargs):
-        self.select_page(6)
-        self._local_view('分流规则由独立内核加载。已保存的修改会在下次连接时生效。')
+        if not self.backend.core:
+            self.select_page(6)
+            self._local_view('下次连接时将自动应用已保存的分流。')
+            return
+        if self._has_domain_draft():
+            self.save_route_domains()
+            return
+        self._apply_live_rules()
+
+    def _apply_live_rules(self):
+        core, settings = self.backend.core, self.s
+        if (not core or not self._live() or self._restore_blocked() or self.diagnostic_waiting
+                or self.downloading_update or self.app_routes.writing):
+            self.route_error = '分流已保存，尚未应用。请在当前操作完成后点「立即应用分流」。'
+            self.update_domain_status()
+            self.display(self.route_error, '#deab22')
+            return
+        self.route_error = '正在核对并应用分流…'
+        self.update_domain_status()
+        self._work('rules','正在应用分流',lambda:core.live.change(settings))
+
+    def save(self, *, confirmed_pin=None, **updates):
+        routing = ('route_bindings','codex_domains','domestic_domains','claude_domains','muse_domains')
+        if self.changing_live and any(k in updates and updates[k]!=getattr(self.s,k)
+                                      for k in (*routing,'group_policies')):
+            self.display('正在核验新线路，完成后再修改分流或选点设置。','#deab22')
+            return False
+        previous = self.s
+        ok = super().save(confirmed_pin=confirmed_pin, **updates)
+        if (ok and self.ready and self.backend.core and
+                any(getattr(previous,k)!=getattr(self.s,k) for k in routing)):
+            self._apply_live_rules()
+        return ok
+
+    def update_domain_status(self):
+        super().update_domain_status()
+        if self.route_error and hasattr(self,'domain_status_var') and not self._has_domain_draft():
+            self.domain_status_var.set(self.route_error)
 
     def restore_config(self,*,automatic=False):
-        if self.backend.core or self.local_task:
-            self.select_page(6)
-            self._local_view('恢复设置前请先断开本机代理。')
+        if self.local_task:
+            self.display('连接操作仍在执行，请稍后恢复。','#deab22')
             return
         return super().restore_config(automatic=automatic)
 
     def _activate_preferences(self,settings,*,reread=False):
-        return super()._activate_preferences(detached(settings),reread=reread)
+        core = self.backend.core
+        active = replace(settings,api=core.settings.api,secret=core.settings.secret) if core else detached(settings)
+        ok = super()._activate_preferences(active,reread=reread)
+        if ok and core:
+            self._apply_live_rules()
+        return ok
 
     def exit_app(self, *, change_mode=False):
         if self.local_task:

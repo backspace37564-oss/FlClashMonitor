@@ -176,3 +176,9 @@ Windows 动画偏好读取按 [Microsoft SystemParametersInfoW](https://learn.mi
 - 独立模式无自带 DNS 配置时，采用 FlClash v0.9.5 `baselineDns` 的同类基线：`enhanced-mode: fake-ip`，`nameserver` 为 `doh.pub` / `dns.alidns.com` 两个 DoH，并明确配置本地引导 DNS 与微软 fake-IP 豁免。首次导入订阅的自动选点只在首次连接执行，沿用现有地区与节点锁定语义，不改变已保存选点。
 - 继续使用应用自带的 `assets/routes.json` 六路分流，不导入服务商脚本、规则集、控制器或 TUN 参数。Android 新增分享文本链接入口、剪贴板读取、单份/全部订阅更新、可选失联自动换点和本机自查；Windows 仅调整独立入口文案与验证，不改变数据目录或原有模式隔离。
 - 验证使用 Windows 全量回归、Android 15 x86_64 隔离模拟器（VPN、DNS、切换、断连、重启与拒绝授权）和回环测试代理。未使用真实用户订阅或账号，未在 ARM 真机验证。
+
+## 4.2 热切换验证记录
+
+- 基线为 [FlClashMonitor 4.1.1](https://github.com/backspace37564-oss/FlClashMonitor/tree/618cbf68e7db10c451a47d0692c169434e797b4a)。Windows 与安卓共用同一设计，各自实现候选节点提供器、回读、失败回退和订阅索引提交。
+- [Mihomo v1.19.34](https://github.com/MetaCubeX/mihomo/tree/v1.19.34) 沿用项目固定版本。使用文件提供器的前缀区分同名节点，验证 `/providers/proxies`、`/providers/rules`、`/group` 和 `/proxies`。切换流程不依赖重载整个配置。验证入口为 `standalone/test_live.py`。
+- 安卓预览构建复用原发布包中三个 ABI 的 Mihomo 与 relay，逐文件比对。参考 [Android 构建与测试说明](standalone/README.md)，正式版本仍须使用原签名。JVM 侧联调只验证控制器协议，手机 VPN 授权、实际转发和后台保活需单独验收。

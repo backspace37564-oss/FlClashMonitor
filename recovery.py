@@ -17,6 +17,7 @@ class _StartGroup:
     confirmations: int = 0
     misses: int = 0
     attempts: int = 0
+    edited_at: float | None = None
 
     # These distances only schedule reads. No deadline retires a missing group.
     RECHECKS = (1, 2, 4, 8, 4)
@@ -62,14 +63,21 @@ class StartupRegions:
     ATTEMPT_SECONDS = 20
     MAX_ATTEMPTS = 3
 
-    def __init__(self, settings, now, *, require_profile=False):
+    def __init__(self, settings, now, *, require_profile=False, on_connect=True):
         self._groups = {g: _StartGroup(goal, next_read=now) for g in settings.known_bindings.values()
-                        if (goal := startup_region(settings, g))}
+                        if on_connect and (goal := startup_region(settings, g))}
         self._inflight = {}
         self.batch = None
         self.profile = None
         self.profile_wait = require_profile
         self._local_source = False
+
+    def region_edit(self, settings, group, now):
+        """One deliberate edit, one group. A newer edit cancels any unissued work."""
+        self.cancel(group)
+        goal = startup_region(settings, group)
+        if goal:
+            self._groups[group] = _StartGroup(goal, next_read=now+.65, edited_at=now)
 
     def record_profile(self, source, now):
         """The app and the tray use the same identity, independently of the visible page."""
@@ -112,7 +120,7 @@ class StartupRegions:
     @property
     def reserved(self):
         # A daily sweep must not race the native client's restore or the startup write.
-        return {g for g, entry in self._groups.items() if entry.state in ("restoring", "outside")}
+        return {g for g, entry in self._groups.items() if entry.state in ("restoring", "outside") or entry.edited_at is not None}
 
     @property
     def next_read(self):
@@ -139,6 +147,8 @@ class StartupRegions:
         self.keep_unchanged(settings)
         for group, entry in tuple(self._groups.items()):
             slot = entry.goal[0]
+            if entry.edited_at is not None and now < entry.edited_at + .65:
+                continue
             if self.profile_wait:
                 entry.wait(now, "profile")
                 continue
@@ -150,6 +160,9 @@ class StartupRegions:
                 continue
             pool = candidate_pool(data, group, group_policy(settings, group))
             state = startup_pool_state(data, group, pool, slot)
+            if entry.edited_at is not None and state != 'outside':
+                self.cancel(group)
+                continue
             if state == "outside":
                 # FlClash applies the group list before its saved selection. A
                 # different, still-valid selection may be about to replace this

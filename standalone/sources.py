@@ -251,7 +251,19 @@ class Sources:
         self.commit(items, active and active['id'])
         self._cleanup_blob(item)
 
-    def save(self, name, link, raw, header, inspect, old=None, *, snapshot=None):
+    def refresh_metadata(self, old, header):
+        """A byte-identical download needs no new identity or live group writes."""
+        if old not in self.items:
+            raise Problem("订阅已变化，请重新选择。")
+        fresh = dict(old, updated=int(time.time()))
+        fresh.pop('cached_at', None)
+        if (header or '').strip():
+            fresh['usage'] = usage(header)
+        self.commit([fresh if p == old else p for p in self.items], self.data['active'])
+        return fresh
+
+    def save(self, name, link, raw, header, inspect, old=None, *, snapshot=None,
+             activate=True, install=None):
         if not 8 <= len(raw) <= LIMIT or '\0' in link:
             raise Problem("订阅为空或过大，请导入小于 8 MB 的节点列表。")
         nodes = inspect(raw)
@@ -267,16 +279,25 @@ class Sources:
         item = dict(name=_display_name(name.strip(), len(self.items) + 1, not link), id=number,
                     blob=secrets.token_hex(16), count=len(nodes), web=bool(link), usage=usage(header),
                     picks=old['picks'] if old else {}, updated=int(time.time()))
+        if old is not None and not (header or '').strip():
+            item['usage'] = dict(old['usage'])
         if snapshot is not None:
             item.update(cached_at=snapshot.modified, usage=snapshot.usage)
         if old is None:
-            items, active = [*self.items, item], number
+            items, active = [*self.items, item], number if activate or not self.active else self.active['id']
         else:
             items, active = [item if p == old else p for p in self.items], self.data['active']
         path = self.file(item)
         atomic(path, seal(link.encode('utf8') + b'\0' + raw))
         try:
-            self.commit(items, active)
+            if install is None:
+                self.commit(items, active)
+            else:
+                # Keep the previous encrypted blob until runtime AND index are confirmed.
+                def publish(picks):
+                    item['picks'] = dict(picks)
+                    self.commit(items, active)
+                install(item, raw, publish)
         except Exception:
             try:
                 path.unlink(missing_ok=True)

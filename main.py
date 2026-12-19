@@ -245,6 +245,28 @@ def startup_enabled():
         return False
 
 
+def monitor_window_geometry(area, scale):
+    """Fit the client area plus native frame inside the Windows work area."""
+    left, top, right, bottom = area
+    width, height = right-left, bottom-top
+    w = max(1, min(round(1220*scale), width-round(40*scale)))
+    h = max(1, min(round(860*scale), height-round(62*scale)))
+    x = left + max(0, (width-w-round(14*scale))//2)
+    y = top + max(0, (height-h-round(40*scale))//2)
+    return w, h, x, y
+
+
+def initial_work_area(root):
+    try:
+        rect = wintypes.RECT()
+        if (ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0)
+                and rect.right > rect.left and rect.bottom > rect.top):
+            return rect.left, rect.top, rect.right, rect.bottom
+    except (AttributeError, OSError, ctypes.ArgumentError):
+        pass
+    return 0, 0, root.winfo_screenwidth(), max(1, root.winfo_screenheight()-40)
+
+
 def enable_dpi():
     try:
         if ctypes.windll.shcore.SetProcessDpiAwareness(1) == 0:
@@ -422,9 +444,8 @@ class App:
         self.scale = root.winfo_fpixels("1i") / 96
         configure_ttk_style(root, self.effective_theme)
         root.title(f"{'独立代理' if self.independent else 'FlClash 节点监控'} v{APP_VERSION}")
-        w = min(int(1220 * self.scale), root.winfo_screenwidth() - 40)
-        h = min(int(860 * self.scale), root.winfo_screenheight() - 90)
-        root.geometry(f"{w}x{h}")
+        w, h, x, y = monitor_window_geometry(initial_work_area(root), self.scale)
+        root.geometry(f"{w}x{h}+{x}+{y}")
         # Leave room for the navigation rail plus at least 350 logical pixels.
         root.minsize(min(w, max(900, round(586*self.scale))),
                      min(h, max(660, round(456*self.scale))))
@@ -1732,7 +1753,7 @@ class App:
         self._add_card_header(
             c2.body,
             "应用分流规则",
-            "本机内核连接时加载分流规则。修改后请断开再连接，原订阅不受影响。" if self.independent else
+            "保存后自动应用到新连接，旧连接保留。若上次应用失败，可在这里重试。" if self.independent else
             "将规则写入当前代理订阅。应用和还原都会重启 FlClash，网络会短暂中断。",
         )
         s_btns = tk.Frame(c2.body, bd=0)
@@ -1748,7 +1769,7 @@ class App:
         cp_btn = PillButton(s_btns, text="复制分流脚本", command=self.copy_override_script, variant="tonal", padx=14, pady=6)
         if self.independent:
             self._button_row(s_btns, self.setup_button)
-            self.setup_button.configure(text="前往连接与订阅", command=lambda: self.select_page(6))
+            self.setup_button.configure(text="立即应用分流", command=self.configure_override)
         else:
             self._button_row(s_btns, self.setup_button, self.restore_button, cp_btn)
         self._themed_widgets.append(cp_btn)
@@ -2983,8 +3004,8 @@ class App:
 
     @staticmethod
     def _button_row(frame, *buttons):
-        # Each row contains at most three actions. The last action can occupy
-        # a full second row without widening the first column.
+        # Size each column from every row. Only a lone final action spans
+        # columns (e.g. four buttons in two rows must form a true 2 x 2).
         previous = None
         def resize(event=None):
             nonlocal previous
@@ -2994,14 +3015,17 @@ class App:
             sizes = [button.winfo_reqwidth() for button in buttons]
             columns = len(buttons)
             if width > 8:
-                while columns > 1 and sum(sizes[:columns])+8*(columns-1) > width:
+                while columns > 1:
+                    required = sum(max(sizes[i::columns]) for i in range(columns)) + 8*(columns-1)
+                    if required <= width:
+                        break
                     columns -= 1
             if columns == previous:
                 return
             previous = columns
             for index, button in enumerate(buttons):
                 row, col = divmod(index, columns)
-                span = columns if row and index == len(buttons)-1 else 1
+                span = columns if row and col == 0 and index == len(buttons)-1 else 1
                 button.grid(row=row, column=col, columnspan=span, sticky="w",
                             padx=(0, 8) if col+span < columns else 0, pady=(6, 0) if row else 0)
         resize()
@@ -3550,6 +3574,8 @@ class App:
         original = self.s
         try:
             candidate = restore_candidate(original, retry_if_busy(Path(path).read_bytes))
+            if getattr(self, 'independent', False):
+                candidate = self._persisted(candidate)
         except (OSError, ValueError, TypeError) as exc:
             self.display(f"无法读取备份：{exc}。当前配置未修改。", "#db4444")
             return
@@ -3562,10 +3588,12 @@ class App:
             credentials = "将恢复备份中的密钥" if candidate.secret else "密钥将清空"
         if not messagebox.askyesno(
             "恢复配置",
+            ("将恢复偏好和选点策略，分流将在连接中重新核验。保留当前订阅和系统代理，恢复前会备份设置。继续？"
+             if getattr(self,'independent',False) else
             f"将从 {Path(path).name} 恢复 {len(changed)} 项设置。未保存的输入将被替换。\n"
             f"控制器{connection}，{credentials}。若备份未包含控制器地址，将保留现有密钥。\n"
             "恢复前会单独备份当前文件，包括损坏的原文件。保留扩展设置与已删除的推荐域名记录。\n"
-            "只恢复监控器设置，不重启 FlClash，也不应用覆写。继续？",
+            "只恢复监控器设置，不重启 FlClash，也不应用覆写。继续？"),
             parent=self.root,
         ):
             return
@@ -3573,7 +3601,8 @@ class App:
             self.display("确认期间设置或任务已变化，未恢复配置。请重新核对后再试。", "#deab22")
             return
         try:
-            archive = install_backup(CONFIG, self.s, candidate)
+            archive = install_backup(CONFIG, self._persisted(self.s) if getattr(self,'independent',False)
+                                     else self.s, candidate)
         except (OSError, ValueError, TypeError) as exc:
             self.display(f"配置恢复失败：{exc}。当前配置未修改。", "#db4444")
             return
@@ -3811,7 +3840,7 @@ class App:
             self.select_page(2, settings_section="routes")
             self.display("已保留分流域名输入，确认后可点击「保存分流域名」。", "#deab22")
             return False
-        self._remember_node_choices(self.data)
+        self._remember_node_choices(getattr(self, "data", None))
         if change_mode:
             from standalone.mode import select_independent
             problem = self._change_blocked()
@@ -4259,7 +4288,8 @@ class App:
             self.route_next_due[group] = 0
             self.next_run = self.earliest_due()
             self.render()
-            self.status.set("策略组绑定已保存。实际流量去向将在重新应用分流规则后更新。")
+            if not self.independent:
+                self.status.set("策略组绑定已保存。实际流量去向将在重新应用分流规则后更新。")
         self.refresh_route_settings()
 
     def update_route_policy(self, slot, key):
@@ -4407,7 +4437,8 @@ class App:
             text = "域名冲突 · " + next(iter(conflicts.values()))
         elif any(getattr(draft, k) != getattr(self.s, k)
                  for k in ("domestic_domains", "codex_domains", "claude_domains", "muse_domains")):
-            text = f"待保存 · 当前输入 {len(draft.domestic_domains)} 个国产域名。保存不会自动重启 FlClash"
+            text = f"待保存 · 当前输入 {len(draft.domestic_domains)} 个国产域名。" + (
+                "保存后在线应用，未连接时下次连接生效" if self.independent else "保存不会自动重启 FlClash")
         elif self.live_rules is not None and self.runtime.get("mode") == "rule":
             findings = route_rule_findings(self.s, self.live_rules)
             codes = {findings[key].code for key in ("domestic", "codex", "claude", "muse")}
@@ -4426,7 +4457,8 @@ class App:
             else:
                 text = "已回读确认 · 国产 DIRECT、Codex、Claude 与 Muse 规则一致"
         else:
-            text = "已保存 · 请在规则模式下回读核验，保存不会重启 FlClash"
+            text = ("已保存 · 连接本机代理并切到规则模式后核验" if self.independent else
+                    "已保存 · 请在规则模式下回读核验，保存不会重启 FlClash")
         if self.domain_status_var.get() != text:
             self.domain_status_var.set(text)
 
@@ -5859,6 +5891,34 @@ class App:
         else:
             self.mode_seg.set(active_mode(self.s))
 
+    def _region_edited(self):
+        self.render()
+        group = self.s.group
+        scope = self._startup_regions
+        if scope:
+            scope.cancel(group)
+        policy = group_policy(self.s, group)
+        pool = candidate_pool(self.data, group, policy)
+        if pool.state == "inside":
+            self.display("所选地区已更新，当前节点仍在范围内。", "#219b67")
+            return
+        if pool.state != "outside" or not pool.nodes:
+            self.display("已保存地区，暂无可选节点。保留当前连接。", "#deab22")
+            return
+        goal = startup_region(self.s, group)
+        if not goal or self.runtime.get("mode") != "rule" or self.connection_stale or (
+                getattr(self.route_evidence.get(goal[0]), "level", None) != "ok"
+                or not route_policy_support(self.data, goal[0], group)[1]
+                or self.group_retry_until.get(group,0) > time.monotonic()):
+            self.display("地区已保存。请核对节点锁定、暂停、冷却或分流状态，当前连接保持不变。", "#deab22")
+            return
+        now = time.monotonic()
+        if not scope or not scope.active(now):
+            self._startup_regions = scope = StartupRegions(self.s, now, require_profile=True, on_connect=False)
+        scope.region_edit(self.s, group, now)
+        self.next_node_sync = min(self.next_node_sync, scope.next_read)
+        self.display("当前节点不在所选地区，正在核对本组可用节点。不会开启日常自动切换。", "gray")
+
     def select_all(self, value):
         if active_mode(self.s) == "稳住 IP":
             return
@@ -5871,7 +5931,7 @@ class App:
             group_regions={**self.s.group_regions, self.s.group: list(regions)},
             group_policies={**self.s.group_policies, self.s.group: policy},
         ):
-            self.render()
+            self._region_edited()
 
     def on_chip_click(self, key):
         policy = group_policy(self.s, self.s.group)
@@ -5885,7 +5945,7 @@ class App:
                 group_regions={**self.s.group_regions, self.s.group: [key]},
                 group_policies={**self.s.group_policies, self.s.group: policy},
             ):
-                self.render()
+                self._region_edited()
             return
         selected = set(self.s.regions)
         if key in selected:
@@ -5899,7 +5959,7 @@ class App:
             group_regions={**self.s.group_regions, self.s.group: list(regions)},
             group_policies={**self.s.group_policies, self.s.group: policy},
         ):
-            self.render()
+            self._region_edited()
 
     def render(self):
         policy = group_policy(self.s, self.s.group)
@@ -6201,7 +6261,7 @@ class App:
                                                  read_profile=lambda: read_startup_profile(bound_settings))
             if startup_check is None:
                 return
-            self.display(f"正在核对 {len(requested_groups)} 组的启动地区，只测速已选地区。", "gray")
+            self.display(f"正在核对 {len(requested_groups)} 组的出口，只测速已选地区。", "gray")
         if only_slot:
             if ((only_slot == "domestic" and (domestic_wait or not domestic_probe_targets(self.s)))
                     or any(g in blocked for g in requested_groups)
@@ -6779,7 +6839,7 @@ class App:
                 first = switches[0]
                 self._notify_tray(
                     f"{first.old} → {first.new}",
-                    "启动时已回到所选地区" if startup else "FlClash 已完成独立策略组自动切换",
+                    "已回到所选地区" if startup else "FlClash 已完成独立策略组自动切换",
                 )
         elif kind == "auto_bind_failed":
             self._set_quick(text="一键自查" if CONFIG.exists() else "一键连接", state="normal")

@@ -1,4 +1,4 @@
-# 节点监控 · 独立代理与 Android 4.1
+# 节点监控 · 独立代理与 Android 4.2 预览
 
 Windows x64 独立代理和 Android 应用各自运行 Mihomo，不依赖 FlClash 运行。手机可以在电脑关机时独立使用，两台设备分别保存订阅；需要时可从 FlClash 复制已有缓存，但不会改动 FlClash。
 
@@ -8,12 +8,12 @@ Windows x64 独立代理和 Android 应用各自运行 Mihomo，不依赖 FlClas
 
 - 如果下载失败，保留已填的链接，点「导入已有副本」。程序只读查找本机 FlClash 缓存的副本，选择并核对下载时间后点「导入所选副本」。导入无需启动、重启或修改 FlClash。副本保留已知的流量和到期信息，有可用 HTTPS 地址的副本可在网络恢复后点「更新订阅」。本机副本不保证节点仍在线。
 - 已有系统代理或 PAC 时只开端口，不覆盖原设置。若其他 VPN 或 TUN 仍在运行，它也可能影响流量。确认新订阅可用后再自行决定何时切换旧客户端。
-- 点击「线路与节点」后可按组选择节点，保留原有的地区、巡检、自动切换、按应用分流、自查和趋势流程。修改自定义域名后需断开并重新连接。本机专用端口为 17890 至 17893，已被占用的端口会跳过。
+- 点击「线路与节点」后可按组选择节点，保留原有的地区、巡检、自动切换、按应用分流、自查和趋势流程。在规则模式下保存域名或通道后，程序会在线应用并回读核对。若提示尚未应用，点「立即应用分流」重试。本机专用端口为 17890 至 17893，已被占用的端口会跳过。
 - 关闭主窗口会最小化到托盘。用「断开」或托盘「退出」释放本机内核并还原本程序设置的系统代理。系统代理只在异常还原进程就绪后才会启用。其他软件中途接手时保留其设置，并在数据目录将原始快照另存为加密的 `proxy-before-*.bin`。
 - TUN 默认关闭；独立模式当前通过本机端口或可还原的 Windows 系统代理工作。系统代理已在隔离虚拟机中用真实订阅、真实节点验证；TUN 与 Android 真机仍需分别核对系统权限和网络条件。
 - 独立版数据目录为 `%LOCALAPPDATA%\RouteWatch`。订阅链接和文件由当前 Windows 账户通过 DPAPI 加密保存。内核运行和校验期间会在该目录临时写入可读的节点文件及本机配置，退出或下次启动时清理。不要分享整个目录。
 
-**安卓**　安装 `RouteWatch-4.1.0.apk`，点「导入」，粘贴 HTTPS 链接、读取剪贴板或选择 Clash 文件；也可以把订阅链接从浏览器/聊天软件直接分享到本应用并确认导入。点「统一选点」让五条代理线路共用一个节点，或点每行分别选择。点「连接」后由本人确认系统 VPN 授权。手机无需电脑在线。
+**安卓**　安装 `RouteWatch-4.2.0-preview.apk`（可与正式版共存，数据分开保存），点「导入」，粘贴 HTTPS 链接、读取剪贴板或选择 Clash 文件；也可以把订阅链接从浏览器/聊天软件直接分享到本应用并确认导入。点「统一选点」让五条代理线路共用一个节点，或点每行分别选择。点「连接」后由本人确认系统 VPN 授权。手机无需电脑在线。
 
 - 连接页可测当前已选节点，通过所选节点访问 `www.gstatic.com`。可开启「断线自动换点」：约每 60 秒检查当前节点，只有当前节点失联时才从同一订阅里选一个可测通的替代节点，健康节点不会被替换。关闭该开关即可保持当前选择。
 - 订阅页支持单份更新和「全部更新」。更新失败、订阅移除当前已选节点或下载格式错误时，保留原订阅和原选择；下载请求附带 `Retry-After` 时遵循冷却时间。到期日、流量和更新时间来自服务端响应，服务端未提供时沿用上一次已知值或标为未知。
@@ -27,7 +27,13 @@ Windows x64 独立代理和 Android 应用各自运行 Mihomo，不依赖 FlClas
 
 只从订阅读取节点。内置 Google/Antigravity、ChatGPT/Codex、Claude、Muse/Meta、国产模型直连、其他流量六类规则。默认其他去向包括局域网及 .cn 直连，剩余请求交给「其他流量」。域名范围详见 `assets/routes.json`。服务商自带的策略组、完整地区规则库、控制端口、TUN 设置和脚本不会照搬。
 
-请先断开再切换或更新订阅。更新失败或移除了正在使用的节点时保留原订阅。可以将新的链接另存为一份订阅，确认选点后再删旧的。网络运营商编写的节点名称可能含有地区提示，名称不等于真实出口保证。
+### 保持连接时换订阅
+
+- Windows 在「连接与订阅」里点「添加订阅」。下拉列表只预览待切换的订阅，点「切换到此订阅」才会验证并启用。每份订阅分别记住节点选择和应用规则。选择当前在线订阅后点「更新订阅」即可刷新。
+- 安卓打开「订阅」，可以先点「预选节点」，统一选择或逐组选择。点「切换」验证所选节点。切换前后国产模型仍按规则直连。连接时可删除未使用的订阅。
+- 当前订阅的节点内容没变时，只更新套餐记录。若更新移除了仍在使用的节点，先保留原订阅。可以把链接另存为一份订阅，确认可用后再删旧的。
+- 切换成功后，新建连接使用新线路。已建立的连接可能继续沿用旧线路，长连接应用可自行重连。若界面提示回退无法核验，请断开后重连。地区来自节点名，无法证明实际出口所在地。
+- 热切换适用于独立内核。经典模式仍由 FlClash 管理订阅和首次覆写。切换 Windows 运行模式、安装软件更新，以及安卓首次建立 VPN 仍有各自的确认流程。
 
 Windows 两种模式共用正式版更新。独立模式请先在「连接与订阅」断开，再去「设置 → 更新」安装新版。可从「设置 → 连接」切回 FlClash。早期 RouteWatch 预览程序没有内置更新，需单独退出后使用正式版并切到独立模式。安卓仍需手动安装 APK。Windows 文件未使用商业代码签名。安卓 APK 用本地独立预览密钥签名，后续覆盖安装需沿用同一密钥。
 
@@ -39,8 +45,8 @@ Windows 两种模式共用正式版更新。独立模式请先在「连接与订
 
 1. Windows 使用 Python 3.11、旧项目既有依赖与 PyInstaller。执行 `python standalone/build.py windows`。Windows 内核按 `standalone/hashes.json` 的 SHA-256 检查。
 2. Android 使用 JDK 17、Android SDK 35、build-tools 35.0.0、Android NDK r28c 和 Go 1.26.12。设置 `ANDROID_HOME`、`ANDROID_NDK_HOME`、`GO_EXE`，把随附的 `mihomo-1.19.34-source.zip` 放入 `release/independent/`。该归档由 GitHub API 的 `repos/MetaCubeX/mihomo/zipball/v1.19.34` 取得，指纹见 `mobile_core.py`。
-3. 若本机尚无已构建的 Android 内核，执行 `python standalone/mobile_core.py`；随后运行 `python standalone/build.py android --test`。使用上游原始源码和 `cmfa,with_gvisor` 标签，独立启动器从 `android/bridge/relay.c` 构建。构建密钥首次生成于用户目录下的 `.routewatch-signing`，请单独备份并保护，不要提交。最终 APK 文件名取自 `AndroidManifest.xml` 的 `versionName`（当前为 `RouteWatch-4.1.0.apk`）。
-4. 桌面回归可用 `python verify.py`、`python -m unittest standalone.test_independent standalone.test_layout`，可执行文件另有 `--offline-check` 模式。安卓仪器测试位于 `android/tests/`，只应在一次性模拟器内运行，会清空该测试实例的订阅。
+3. 若本机尚无已构建的 Android 内核，执行 `python standalone/mobile_core.py`；随后运行 `python standalone/build.py android --test`。使用上游原始源码和 `cmfa,with_gvisor` 标签，独立启动器从 `android/bridge/relay.c` 构建。构建密钥首次生成于用户目录下的 `.routewatch-signing`，请单独备份并保护，不要提交。最终 APK 文件名取自 `AndroidManifest.xml` 的 `versionName`。使用 `python standalone/build.py android --test --preview` 生成独立包名的预览版及其测试包。独立包名和本机测试签名都不会替换原版。
+4. 桌面回归可用 `python verify.py`、`python -m unittest discover -v`，可执行文件另有 `--offline-check` 和 `--independent-check` 模式。安卓仪器测试位于 `android/tests/`，只应在一次性模拟器内运行，会清空该测试实例的订阅。
 5. 安卓测试中的 `probe` 模式只用合成数据校验导入，`route` 和 `dns` 在授权的隔离模拟器中读取 VPN 实际转发的连接。测试目标为 `192.0.2.52` 和 `fixture.routewatch.invalid`，每次都由模拟器内的回环代理接收。
 
 Mihomo 许可及对应源码见本目录的 `assets/NOTICE.txt`、`assets/Mihomo-LICENSE.txt` 和随附源码包。GitHub 正式发布页和安卓预发布页分别附有对应源码、许可证及 SHA-256 校验文件。

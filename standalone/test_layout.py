@@ -89,6 +89,14 @@ class RecoveryRetry(unittest.TestCase):
 
 
 class Layout(unittest.TestCase):
+    def test_frame_fits_work_area_with_bottom_or_side_taskbar(self):
+        for area,scale in (((0,0,1024,720),1),((60,0,1366,768),1.25),((0,60,1920,1080),1.5)):
+            w,h,x,y = main.monitor_window_geometry(area,scale)
+            self.assertGreaterEqual(x,area[0])
+            self.assertGreaterEqual(y,area[1])
+            self.assertLessEqual(x+w+round(14*scale),area[2])
+            self.assertLessEqual(y+h+round(40*scale),area[3])
+
     def test_session_and_preferences(self):
         with ExitStack() as stack:
             folder=Path(stack.enter_context(tempfile.TemporaryDirectory()))
