@@ -20,6 +20,8 @@ def tiles(source):
         usage, fraction, expires = usage_line(item)
         note = expires or ('未提供到期日' if item.get('web') else
                            'FlClash 副本' if item.get('cached_at') else '本地文件')
+        if item.get('provider_key'):
+            note = '本地节点 · FlClash 副本'
         total = item['count']
         excluded = set(source.mix.get('excluded', {}).get(str(item['id']), ()))
         hidden = len(excluded.intersection(item.get('names', ()))) if item['id'] in active else 0
@@ -55,7 +57,10 @@ class SubscriptionStrip(PaintSurface):
             self.bind('<'+key+'>',self._move)
 
     def present(self, source, reviewed, live, disabled):
-        state = tuple(tiles(source)), reviewed, live, disabled
+        self.present_rows(tuple(tiles(source)),reviewed,live,disabled)
+
+    def present_rows(self, rows, reviewed, live, disabled):
+        state = rows, reviewed, live, disabled
         if state == (self.rows,self.reviewed,self.live,self.disabled):
             return
         self.rows,self.reviewed,self.live,self.disabled = state
@@ -104,7 +109,12 @@ class SubscriptionStrip(PaintSurface):
         return 'break'
 
     def paint(self,width,height):
-        if width<24 or not self.rows:
+        if not self.rows:
+            self.delete('all')
+            self._faces.clear()
+            self.hits.clear()
+            return
+        if width<24:
             return
         s,p = self.scale,self._palette
         rows = visible(self.rows,self.reviewed,width/s)
@@ -137,3 +147,131 @@ class SubscriptionStrip(PaintSurface):
             self.label(left,(88 if row.ratio is not None else 82)*s,row.note,end-left,FONT_SM,p['muted'])
         if old:
             self.delete(*old)
+
+
+def profile_tiles(summary):
+    current = getattr(summary,'current',None)
+    if not current:
+        return ()
+    rows = []
+    for item in (current,*summary.others):
+        used, fraction, expiry = usage_line(vars_for_usage(item))
+        rows.append(Tile(item.identity,item.name,item is current,
+                         used if not item.local else '本地配置',
+                         expiry or ('本地文件' if item.local else '未提供到期日'),fraction))
+    return tuple(rows)
+
+
+def vars_for_usage(item):
+    from dataclasses import asdict
+    return dict(usage=asdict(item.usage),web=not item.local)
+
+
+class ClassicSources:
+    """The same fourth rail destination as standalone. Reviewing a tile never switches."""
+    def __init__(self, app):
+        import tkinter as tk
+        from tkinter import ttk
+        from ui_kit import CardFrame, NavRailItem, ScrollArea, PillButton, FONT, FONT_HERO
+        self.app, self.reviewed = app,None
+        self.rows = ()
+        self._state = None
+        nav = NavRailItem(app.rail,'sources','连接与订阅',command=lambda:app.select_page(6))
+        app.nav_items.append(nav)
+        page = tk.Frame(app.page_host,bd=0)
+        app._bg_frames.append(page)
+        app.pages.append(page)
+        area = ScrollArea(page,bg_key='bg')
+        area.pack(fill='both',expand=True)
+        app._themed_widgets.extend((nav,area))
+        def card():
+            c = CardFrame(area.inner,padx=21,pady=16)
+            c.pack(fill='x',padx=(0,7),pady=(0,12))
+            app._themed_widgets.append(c)
+            return c.body
+        def label(parent,value,font=FONT_SM,muted=True):
+            w=tk.Label(parent,text=value,anchor='w',justify='left',font=font,bd=0)
+            app._wrap_text(w)
+            w.pack(fill='x',pady=3)
+            (app._muted_labels if muted else app._text_labels).append(w)
+            return w
+        def actions(parent,*items):
+            r=tk.Frame(parent,bd=0)
+            app._card_frames.append(r)
+            r.pack(fill='x',pady=(8,0))
+            buttons=[PillButton(r,text=t,command=cmd,variant='tonal' if i else 'primary',
+                                padx=12,pady=6) for i,(t,cmd) in enumerate(items)]
+            app._themed_widgets.extend(buttons)
+            app._button_row(r,*buttons)
+        top=card()
+        label(top,'连接与订阅   /   FlClash')
+        self.title=label(top,'正在读取配置',FONT_HERO,False)
+        self.status=label(top,'')
+        actions(top,('全部节点',lambda:app.select_page(app.inventory.index)),
+                ('连接设置',lambda:app.select_page(2,settings_section='connect')),
+                ('刷新',self.reload))
+        profiles=card()
+        self.count=label(profiles,'已保存的配置',FONT_BOLD,False)
+        self.strip=SubscriptionStrip(profiles,self.choose)
+        self.strip.pack(fill='x',pady=(5,8))
+        app._themed_widgets.append(self.strip)
+        self.choice=ttk.Combobox(profiles,state='readonly',font=FONT)
+        self.choice.pack(fill='x')
+        area.protect_combobox(self.choice)
+        self.choice.bind('<<ComboboxSelected>>',self.pick)
+        self.note=label(profiles,'')
+        extra=card()
+        self.extra=label(extra,'运行来源',FONT_BOLD,False)
+        self.more=label(extra,'')
+        actions(extra,('一键修复订阅',lambda:app.inventory.repair_sources()),
+                ('切换到独立代理',app.switch_client_mode))
+        label(extra,'修复会先让你确认，再将可读取的订阅和本地节点加密复制到独立模式。不会修改 FlClash。')
+
+    def reload(self):
+        self.app._subscription_due=0
+        self.app.launch('refresh')
+        self.refresh()
+
+    def pick(self,_=None):
+        idx=self.choice.current()
+        if 0<=idx<len(self.rows):
+            self.choose(self.rows[idx].identity)
+
+    def choose(self,identity):
+        self.reviewed=identity
+        self.refresh()
+
+    def refresh(self):
+        from all_nodes import origin
+        from monitor import _proxy_node
+        app=self.app
+        connected=bool(app.data and not app.connection_stale)
+        rows=self.rows=profile_tiles(getattr(app,'_home_subscription',None))
+        if self.reviewed not in {r.identity for r in rows}:
+            self.reviewed=rows[0].identity if rows else None
+        active=rows[0].label if rows else '待核对'
+        nodes=[n for n in app.data if _proxy_node(app.data,n)] if connected else []
+        extra=sorted({origin(app,n) for n in nodes
+                      if app.data[n].get('provider-name') not in (None,'','default')})
+        state = (rows,self.reviewed,connected,len(nodes),tuple(extra))
+        if state == self._state:
+            return
+        self._state = state
+        self.strip.present_rows(rows,self.reviewed,connected,not rows)
+        self.title.configure(text=('FlClash 已连接' if connected else '等待连接 FlClash'))
+        self.status.configure(text=f'当前配置 · {active}    运行节点 {len(nodes)} 个' if connected else
+                              '可刷新连接，或直接从缓存补齐独立模式的订阅。')
+        self.count.configure(text=f'已保存的配置 · {len(rows)} 份' if rows else '正在核对本机配置')
+        self.choice.configure(values=tuple(r.label+(' · 当前' if r.checked else ' · 未启用') for r in rows),
+                              state='readonly' if rows else 'disabled')
+        if rows:
+            idx=next(i for i,r in enumerate(rows) if r.identity==self.reviewed)
+            self.choice.current(idx)
+            self.note.configure(text=('当前选择由 FlClash 管理。点其他卡片仅预览，不会切线。' if idx==0 else
+                                      '正在预览未启用的配置。要同时使用多份订阅，请点「一键修复订阅」。'))
+        else:
+            self.choice.set('')
+            self.note.configure(text='尚未确认当前配置。请核对本机连接或刷新。')
+        self.extra.configure(text=f'额外的节点来源 · {len(extra)} 个' if connected else '额外的节点来源')
+        self.more.configure(text='、'.join(extra) if extra else
+                            '当前没有额外来源。' if connected else '连接后可查看实际运行的节点提供器。')

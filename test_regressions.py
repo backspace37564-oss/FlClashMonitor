@@ -6294,7 +6294,7 @@ class PanelIntegrationTest(unittest.TestCase):
         local = SimpleNamespace(live=True, port=17899, owned=False, interrupted=False, task="")
         with patch.object(home, "command") as command:
             home.activate("entry")
-            command.assert_called_once_with("settings", "claude")
+            command.assert_called_once_with("desk-sources", "claude")
             with patch.object(home, "model", replace(home.model, independent=True)), patch.object(home, "launch", local):
                 for interrupted in (False, True):
                     local.interrupted = interrupted

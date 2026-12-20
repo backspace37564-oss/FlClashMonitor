@@ -186,6 +186,9 @@ class CatalogProbe:
             self.progress = '正在取消，等待已发出的请求结束…'
             pane.tell(self.progress)
             return
+        if isinstance(getattr(getattr(pane,'geo',None),'stop',None),threading.Event):
+            pane.tell('请先等待地区识别结束。')
+            return
         if app.config_read_failed or app.connection_stale or not app.data or (pane.local and not app._live()):
             pane.tell('请先连接并刷新节点。')
             return

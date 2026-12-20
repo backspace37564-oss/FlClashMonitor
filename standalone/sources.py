@@ -570,6 +570,8 @@ class Sources:
             item['usage'] = dict(old['usage'])
         if snapshot is not None:
             item.update(cached_at=snapshot.modified, usage=snapshot.usage)
+            if getattr(snapshot, 'provider_key', None):
+                item['provider_key'] = snapshot.provider_key
         if old is None:
             items, active = [*self.items, item], number if (activate and not self.mix) or not self.active else self.active['id']
             if active == number and self.active and any(

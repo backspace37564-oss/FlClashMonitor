@@ -1212,8 +1212,38 @@ def flag_code(match):
     return "".join(chr(ord(char) - 0x1F1E6 + 65) for char in match)
 
 
+def measured_area(name, data):
+    value = (data.get(name) or {}).get('_exit') if data else None
+    if isinstance(value,tuple) and len(value)==2 and time.time()<value[1]:
+        return value[0]
+    return None
+
+
+def region(name, data=None):
+    return measured_area(name,data) or name_region(name)
+
+
+_REGION_QUERIES = frozenset((*NAMES.values(), '中国大陆', '未识别', '其他'))
+
+
+def match_node(name, query, data, source=''):
+    """A country-only search must not bring back a node disproved by its exit."""
+    area = region(name,data).casefold()
+    if query in _REGION_QUERIES:
+        return area == query or (query == '未识别' and area == '其他')
+    return query in (name+' '+area+' '+source).casefold()
+
+
+def region_label(name, data):
+    measured = measured_area(name,data)
+    if measured:
+        return measured
+    guessed = name_region(name)
+    return '未识别' if guessed=='其他' else '≈'+guessed
+
+
 @lru_cache(maxsize=8192)
-def region(name):
+def name_region(name):
     name = unicodedata.normalize("NFKC", name)
     flag = re.search("[🇦-🇿]{2}", name)
     if flag:
@@ -1428,6 +1458,9 @@ class Controller:
             except (requests.RequestException, ValueError, TypeError):
                 # Keep inline nodes available. Do not reuse stale provider rows.
                 pass
+        book = getattr(self,'area_book',None)
+        if book:
+            book.apply(self.s,data)
         bind_probe_snapshot(self, data)
         return data
 
@@ -1764,9 +1797,9 @@ def initial_regions(proxies, group, mode):
     nodes = members(proxies, group)
     if mode == "稳住 IP":
         current = proxies.get(group, {}).get("now", "")
-        area = region(current) if current in nodes else "其他"
+        area = region(current,proxies) if current in nodes else "其他"
         return (area,) if area != "其他" else ()
-    return tuple(sorted({region(node) for node in nodes}))
+    return tuple(sorted({region(node,proxies) for node in nodes}))
 
 
 def active_mode(settings):
@@ -1921,14 +1954,14 @@ def startup_pool_state(proxies, group, selection, slot):
     if (len(chain) > 2 and _proxy_node(proxies, chain[-1])
             and all(proxies.get(a, {}).get("now") == b and b in proxies[a].get("all", ())
                     for a, b in zip(chain, chain[1:]))):
-        return "inside" if region(chain[-1]) in selection.regions else "outside"
+        return "inside" if region(chain[-1],proxies) in selection.regions else "outside"
     return "indirect"
 
 
 def pool_state(proxies, group, policy):
     """For a status badge, a matching direct exit proves membership on its own."""
     current = proxies.get(group, {}).get("now")
-    if current and region(current) in _pool_areas(policy) and direct_member(proxies, group, current):
+    if current and region(current,proxies) in _pool_areas(policy) and direct_member(proxies, group, current):
         return "inside"
     return candidate_pool(proxies, group, policy).state
 
@@ -1941,7 +1974,7 @@ def candidate_pool(proxies, group, policy):
     available = tuple(members(proxies, group))
     return CandidatePool(
         proxies.get(group, {}).get("now") or "", available, areas,
-        tuple(name for name in available if region(name) in selected),
+        tuple(name for name in available if region(name,proxies) in selected),
     )
 
 
@@ -2044,7 +2077,7 @@ def check(api, proxies, valid, progress, probe_all: bool = True, delay=None, *, 
         return CheckResult(current, values, None)
     target = preferred if preferred and preferred in choices else choices[0]
     if startup:
-        reason = f"启动时回到所选地区 · {region(target)}"
+        reason = f"启动时回到所选地区 · {region(target,proxies)}"
         if mode == "阈值切换" and values[target] > s.threshold:
             reason += "（延迟超过日常切换阈值）"
     elif current not in pool:

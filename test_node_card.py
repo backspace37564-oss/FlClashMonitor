@@ -78,6 +78,15 @@ class NodeCardTests(unittest.TestCase):
         rows, _ = positions(((HEAD,(plain,)),), 330, False)
         self.assertEqual(rows[1][1] - rows[1][0], 58)
 
+    def test_measured_exit_is_visible_even_if_country_stated_in_name(self):
+        for plan,state in [((), '可预选'), (None,'可切换')]:
+            row = replace(NODE, plan=plan, state=state, verified=True)
+            self.assertIn('实测日本',[v[0] for v in self.draw(row)])
+            moved = replace(row,region='英国')
+            self.assertIn('英国',[v[0] for v in self.draw(moved)])
+        off = replace(NODE,plan=(),state='未启用',region='英国',verified=True)
+        self.assertIn('英国 · 未启用',[v[0] for v in self.draw(off)])
+
     def test_probe_states(self):
         for delay, probe, value in [(0, 'failed', '失败'), (0, '', '超时'), (82, '', '82 ms')]:
             item = replace(NODE, state='可切换', delay=delay, probe=probe)

@@ -66,7 +66,12 @@ def snapshot(app):
         if item.get('names'):
             names = tuple(n for n in item['names'] if n not in ignore)
             count += len(names)
-            regions.update(dict(_regions(names)))
+            if getattr(getattr(store,'areas',None),'entries',None):
+                from exit_regions import local_key
+                scope = local_key(item)
+                regions.update((store.areas.get(scope,n) or (region(n),))[0] for n in names)
+            else:
+                regions.update(dict(_regions(names)))
         else:
             count += item['count']
     active_item = store.active or {}

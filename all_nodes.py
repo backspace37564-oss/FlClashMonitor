@@ -11,12 +11,12 @@ from desk_preferences import CHOICES, capture, restore, star_key as _star_key
 from inventory_grid import Entry, CardBrowser
 from standalone.sources import Problem
 from ui_kit import SegmentedControl, wheel_units, NodeTableLayout
-from monitor import (members, region, group_policy, route_group_options, local_controller_port,
+from monitor import (members, region, region_label, match_node, group_policy, route_group_options, local_controller_port,
                      _proxy_node, _pool_areas)
 from ui_kit import CardFrame, FONT_TITLE, FONT_SM, FONT_BOLD, PillButton, NavRailItem
 
 
-node_region = lru_cache(maxsize=8192)(region)
+from exit_regions import Scan, local_key
 star_key = lru_cache(maxsize=8192)(_star_key)
 
 
@@ -102,6 +102,7 @@ class AllNodes:
         self.search_open = {}
         self.job = None
         self.probe = CatalogProbe(self)
+        self.geo = Scan(self, app.views.path.parent)
         self._notice = ''
         self._note_until = 0.
         nav = NavRailItem(app.rail, 'library', '全部节点', command=lambda:app.select_page(self.index))
@@ -187,7 +188,7 @@ class AllNodes:
         if not self.local:
             bar = row()
             button(bar, '一键修复订阅', self.repair_sources)
-            self.profile_box = combo(bar, (), 24, lambda *_: self.profile_box.current(0))
+            self.profile_box = combo(bar, (), 24, self.review_profile)
             self.profile_box.pack_configure(fill='x', expand=True)
         search = self.search = row()
         self.target = combo(search,(),15,self.choose_group)
@@ -209,6 +210,7 @@ class AllNodes:
         if self.local:
             self.none_btn = button(actions,'取消所示',lambda:self.mark(False))
             self.all_btn = button(actions,'勾选所示',lambda:self.mark(True))
+        self.geo_btn = button(actions,'识别地区',self.geo.press)
         self.source = combo(actions, ('所有来源',), 11, self.filter_changed)
         self.source.pack_configure(fill='x',expand=True)
         self._source_key = None
@@ -309,7 +311,9 @@ class AllNodes:
         self.target.configure(width=10 if small else 15)
         if not self.app.data and not self._plan_groups:
             self.target.set('连接后选组' if small else '连接后可切换')
-        self.source.configure(width=6 if small else 11)
+        self.source.configure(width=4 if small else 11)
+        if hasattr(self,'geo_btn'):
+            self.geo_btn.set_text('停止识别' if self.geo.stop else '地区' if tight else '识别地区')
         self.order.configure(width=7 if small else 8)
         self.measure_btn.set_text(self.measure_caption())
         self.locate_btn.set_text('定位' if small else '定位预选' if self._plan_groups else '定位当前')
@@ -331,10 +335,20 @@ class AllNodes:
             return '取消' if self._tight else '取消测速'
         return '测速' if self._small else '测速所示'
 
+    def review_profile(self, event=None):
+        index = self.profile_box.current()-1
+        self.profile_box.current(0)
+        identities = getattr(self, '_profile_options', ())
+        if 0 <= index < len(identities):
+            self.app.source_hub.choose(identities[index])
+            self.app.select_page(6)
+
     def tell(self,text):
         self._notice = text
         self._note_until = time.monotonic()+7.
         self.hint.configure(text=text)
+        if getattr(self.app,'active_page',self.index)!=self.index:
+            self.app.status.set(text)
 
     def _update_stats(self):
         text = self._abbr if self._small else self._stats
@@ -616,22 +630,24 @@ class AllNodes:
             self.tell('请先完成当前操作、恢复目录或应用勾选再补齐。')
             return
         try:
-            options = flcache.choices()
+            options = flcache.repair_choices()
         except Problem as exc:
             self.tell(str(exc))
             return
         digest = flcache.batch_key(options)
         if expected and digest != expected:
-            self.tell('配置发生变化，未导入。请在「连接与订阅」重新点「一键修复订阅」。')
+            self.tell('配置发生变化，未导入。请重新点「一键修复订阅」。')
+            app.status.set(self._notice)
             return
         if not expected:
             labels = '、'.join(p.label for p in options[:8])
             if len(options) > 8:
                 labels += ' 等'
             prompt = ('' if self.local else '经典模式只能切换当前配置的节点。将重启节点监控并切到独立模式，停止监控原客户端。\n')
-            prompt += (f'检查 {len(options)} 份缓存，补齐缺少的订阅。\n{labels}\n\n'
-                       '节点和有效的 HTTPS 订阅链接将加密保存在本机。不覆盖已有订阅，不自动连接或修改 FlClash。'
-                       '额外的节点提供器不会单独导入。继续吗？')
+            extra = sum(isinstance(p, flcache.FileSnapshot) for p in options)
+            prompt += (f'检查 {len(options)-extra} 份配置、{extra} 个本地节点来源。\n{labels}\n\n'
+                       '将缺少的节点、HTTPS 订阅链接及本地节点密钥加密保存在本机。'
+                       '不会覆盖已有订阅、自动连接或修改 FlClash。继续吗？')
             if not messagebox.askyesno('一键修复订阅', prompt, parent=app.root, default='no'):
                 return
         if not self.local:
@@ -664,7 +680,10 @@ class AllNodes:
             self.groups = [(p['id'],source_label(p),p['names']) for p in store.items]
         else:
             if hasattr(self, 'profile_box'):
-                lines = profile_lines(getattr(app, '_home_subscription', None))
+                info = getattr(app, '_home_subscription', None)
+                lines = profile_lines(info)
+                self._profile_options = tuple(getattr(p,'identity',None) for p in
+                                              (info.current, *info.others)) if getattr(info,'current',None) else ()
                 names = [s.split(' · ', 1)[1] for s in lines if s.startswith('未启用 · ')]
                 summary = lines[0] + ('　未启用 · ' + '、'.join(names) if names else '')
                 self.profile_box.configure(values=(summary, *lines))
@@ -720,7 +739,7 @@ class AllNodes:
         self._keys = keys
         titles = source_titles(app)
         if not self.local:
-            titles = {label: label + (' · 节点提供器' if all(
+            titles = {label: label + (' · 附加节点源' if all(
                 app.data[n].get('provider-name') not in (None, '', 'default') for n in names)
                 else ' · 配置节点') for _, label, names in self.groups}
         self.source.configure(values=('所有来源' if self.local else '运行来源', *(titles.get(label, label) for _, label, _ in self.groups)))
@@ -735,6 +754,8 @@ class AllNodes:
                 follow = last[-1] != route or (bool(last[0]) and not query)
         if filters != self._last_filters or (self._id_context and self._id_context[:2] != (app.generation,route)):
             self._notice = ''
+        geo = getattr(self,'geo',None)
+        area_keys = {p['id']:local_key(p) for p in app.backend.sources.items} if self.local and geo else {}
         readings = self.probe.labels(app)
         current_results = getattr(app.route_results.get(route), 'values', None)
         own = getattr(current_results, 'own', None)
@@ -764,11 +785,17 @@ class AllNodes:
                 removed += int(previous and not active)
                 if self._source_key is not None and self._source_key != key:
                     continue
-                place = node_region(name)
+                if self.local and geo:
+                    value = geo.book.get(area_keys.get(key),name)
+                    geo_data = {name:{'_exit':value}} if value else {}
+                else:
+                    geo_data = app.data
+                place = region(name,geo_data)
+                place_label = region_label(name,geo_data)
                 if places is not None:
                     if place.casefold() not in places:
                         continue
-                elif query and query not in (name+' '+place+' '+label).casefold():
+                elif query and not match_node(name,query,geo_data,label):
                     continue
                 alias = live.get((label,name)) if self.local else name
                 scope = favorite_scope(app, key, name)
@@ -817,8 +844,9 @@ class AllNodes:
                 if alias in readings:
                     delay, measured_group, probe = readings[alias]
                     probe = ('shared-' if measured_group != route else 'manual-') + probe
-                row = Entry(token,name,label,place,delay,state,active,star,current,probe=probe,
-                            plan=badges.get(token, ()) if planning else None)
+                row = Entry(token,name,label,place_label,delay,state,active,star,current,probe=probe,
+                            plan=badges.get(token, ()) if planning else None,
+                            verified=(place_label==place and place not in ('未识别','其他')))
                 rows.append(row)
                 self.tokens[token] = row
             if not rows:
@@ -826,7 +854,7 @@ class AllNodes:
             if order == 'name':
                 rows.sort(key=lambda e:e.name.casefold())
             elif order == 'region':
-                rows.sort(key=lambda e:e.region)
+                rows.sort(key=lambda e:e.region.lstrip('≈'))
             elif order == 'delay':
                 rows.sort(key=lambda e:(not e.delay,e.delay is None,e.delay or 0))
             self.shown.extend(row.token for row in rows)
@@ -845,7 +873,7 @@ class AllNodes:
         self._present_rows(sections, empty, filters)
         if reveal is not None:
             self._position_token(reveal, focus=False)
-        self._stats = f'{len(self.ids)} 份 · 已选 {chosen}/{total}' if self.local else f'{len(self.groups)} 个运行来源 · {total} 个'
+        self._stats = f'来源 {len(self.ids)}/{len(self.groups)} · 节点 {chosen}/{total}' if self.local else f'{len(self.groups)} 个运行来源 · {total} 个'
         self._abbr = f'{chosen}/{total}' if self.local else f'{total} 个'
         filtered = query or self.scope != 'all' or self._source_key is not None
         self._filter_count = f'筛选 {seen}/{total}' if filtered else ''
@@ -862,6 +890,8 @@ class AllNodes:
             hint = '勾选后按 Ctrl+Enter 应用。' if self._tight else '勾选后点「应用选择」。'+hint
         if planning:
             hint = f'{gesture}预选，勾选管理范围。' if self._small else f'{gesture}节点，预选本组出口。勾选仅调整可用范围。'
+        if seen and not self._tight and any(t.region.startswith('≈') for t in self.tokens.values()):
+            hint = '≈ 地区为名称推测。' + hint
         if not seen:
             hint = empty
         elif len(self.shown)!=total:
@@ -871,7 +901,7 @@ class AllNodes:
                     '应用后只影响新连接。' if app.backend.core else '已勾选，尚未应用。')
         if app.data and not app.connection_stale and not self.probe.job and not self.dirty and seen:
             if any(t.probe.startswith('shared-') for t in self.tokens.values()):
-                hint = '≈ 表示其他组的测速，仅供参考。'
+                hint = '≈ 延迟来自其他组，≈ 地区按名称推测。'
             elif readings:
                 hint = '手测仅供参考，本组复测后更新，最长保留 10 分钟。'
         if self._tight and self.dirty:
@@ -891,7 +921,7 @@ class AllNodes:
             self.tell(message)
         else:
             note = self._notice if self._note_until > time.monotonic() else ''
-            self.hint.configure(text=self.probe.progress or note or hint)
+            self.hint.configure(text=getattr(geo,'progress','') or self.probe.progress or note or hint)
 
     def _present_rows(self, sections, empty, filters):
         options = self.app.views.values
@@ -1180,11 +1210,11 @@ class AllNodes:
             self.hint.configure(text='当前组不包含这个节点，请在左上角选择对应策略组。')
         elif self.local and pin and pin != alias:
             self.hint.configure(text='当前组已锁定其他节点，请在设置中解除锁定。')
-        elif region(alias) not in _pool_areas(policy):
+        elif region(alias,app.data) not in _pool_areas(policy):
             if policy['mode'] == '稳住 IP' and policy['regions']:
                 self.tell(f"稳住 IP 仅使用「{policy['regions'][0]}」，请到「策略组」调整候选地区。")
             else:
-                self.tell(f'「{region(alias)}」不在「{app.s.group}」的候选地区内，请到「策略组」调整。')
+                self.tell(f'「{region(alias,app.data)}」不在「{app.s.group}」的候选地区内，请到「策略组」调整。')
         elif pin and pin != alias:
             if messagebox.askyesno('更换锁定节点',
                     f'「{app.s.group}」已锁定「{pin}」。切换成功后将改为锁定「{alias}」。继续吗？',

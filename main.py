@@ -53,7 +53,7 @@ from monitor import (
     Controller, core_mode, detect_system_theme, discover_controller, download_update, effective_group_chain, github_account, group_policy,
     confirm_manual_selection, settings_for_group, initial_regions, members, normalize_group_policy, probe_domains,
     normalize_cooldowns, reconcile_group_measurements, reconcile_group_snapshot,
-    read_strict_route, read_windows_proxy_state, region, resolved_theme, route_cooldown_remaining, route_group_options, route_policy_support, validated,
+    read_strict_route, read_windows_proxy_state, region, region_label, match_node, resolved_theme, route_cooldown_remaining, route_group_options, route_policy_support, validated,
     MINIMAX_API, MINIMAX_HOSTS, domestic_probe_host, domestic_probe_targets, local_controller_port,
     minimax_rule_missing, route_domain_conflicts, validate_route_domains, with_minimax_rule,
     quality_grade,
@@ -474,6 +474,9 @@ class App:
             warning = (warning + "\n" if warning else "") + self.views.warning
         self.startup_warning = warning
         self._build_layout(warning)
+        if not self.independent:
+            from subscription_strip import ClassicSources
+            self.source_hub = ClassicSources(self)
         from all_nodes import AllNodes
         self.inventory = AllNodes(self)
         from system_proxy import ProxyBar
@@ -582,9 +585,9 @@ class App:
         self.brand_text = brand_txt = tk.Frame(brand, bd=0)
         brand_txt.pack(side="left", padx=(10, 0), fill="x")
         self._rail_frames.append(brand_txt)
-        self.brand_title = tk.Label(brand_txt, text="FlClash", font=FONT_TITLE, anchor="w")
+        self.brand_title = tk.Label(brand_txt, text="节点监控", font=FONT_TITLE, anchor="w")
         self.brand_title.pack(anchor="w")
-        self.brand_sub = tk.Label(brand_txt, text=f"节点监控 · v{APP_VERSION}", font=(FONT_FAMILY, 8), anchor="w")
+        self.brand_sub = tk.Label(brand_txt, text=f"FlClash · v{APP_VERSION}", font=(FONT_FAMILY, 8), anchor="w")
         self.brand_sub.pack(anchor="w")
 
         self.nav_items = []
@@ -748,14 +751,13 @@ class App:
     def _first_page(self):
         key = self.views.values['start']
         return {'home':5, 'library':self.inventory.index, 'groups':0,
-                'sources':6 if self.independent else 5}.get(key, 5)
+                'sources':6}.get(key, 5)
 
     def _arrange_navigation(self):
         for nav in self.nav_items:
             nav.pack_forget()
         order = [5, 0, self.inventory.index]
-        if self.independent:
-            order.append(6)
+        order.append(6)
         order.extend((4, 1, 3, 2))
         for index, key in enumerate(order, 1):
             item = self.nav_items[key]
@@ -803,8 +805,7 @@ class App:
             self.brand_sub.pack(anchor='w')
         short_titles = {0:'策略', 1:'日志', 2:'设置', 3:'自查', 4:'趋势', 5:'首页',
                         self.inventory.index:'节点'}
-        if self.independent:
-            short_titles[6] = '订阅'
+        short_titles[6] = '订阅'
         for i,item in enumerate(self.nav_items):
             item.pill.pack_configure(padx=5 if narrow else 10,pady=1 if low else 2)
             item.icon_lbl.pack_configure(padx=(14 if tiny else 11 if narrow else 14,0),pady=5 if short else 10)
@@ -846,8 +847,7 @@ class App:
 
     def _view_settings(self, parent):
         start = [('home','首页'), ('groups','策略组'), ('library','全部节点')]
-        if self.independent:
-            start.append(('sources','订阅'))
+        start.append(('sources','订阅'))
         for key, label, choices in (
             ('accent', '强调色', [('blue','海蓝'),('jade','青松'),('iris','鸢尾'),('amber','琥珀')]),
             ('start', '启动时打开', start),
@@ -910,6 +910,17 @@ class App:
         self.view_undo.configure(text='撤销' + labels.get(key, '视图调整'),
                                  state='normal' if key else 'disabled')
 
+    def use_card_layout(self):
+        if not messagebox.askyesno('使用首页与卡片布局',
+                '启动页改为首页，策略组与全部节点使用卡片，强调色改为鸢尾。'
+                '保留明暗主题、收藏、订阅和网络设置。继续吗？', parent=self.root,default='no'):
+            return
+        if self.set_view_option('cards_home'):
+            self.switch_view_mode('cards')
+            if self.s.view_mode == 'cards':
+                self.select_page(5)
+                self.display('已应用首页与卡片布局。','#219b67')
+
     def set_view_option(self, key, value=None):
         from standalone.sources import Problem
         recovered = False
@@ -929,6 +940,8 @@ class App:
                         parent=self.root, default='no'):
                     return False
                 self.views.reset()
+            elif key == 'cards_home':
+                self.views.cards_home()
             elif key == 'undo':
                 self.views.undo()
             else:
@@ -1494,7 +1507,7 @@ class App:
         if not self.s.hide_timeout or name not in self.values or self.values[name] is not None:
             return False
         # A specific name search can reveal a timeout. A region query keeps the filter.
-        return not query or query == region(name).casefold() or query not in name.casefold()
+        return not query or query == region(name,self.data).casefold() or query not in name.casefold()
 
     def locate_current(self):
         """Reveal only an eligible current node. Never add regions or change proxy settings."""
@@ -1516,7 +1529,7 @@ class App:
             return
         query = self.search.get().strip().casefold()
         hidden = self._hidden_timeout(self.current, query)
-        filtered = query and query not in (self.current + " " + region(self.current)).casefold()
+        filtered = query and not match_node(self.current,query,self.data)
         if hidden or filtered:
             self._reveal_current = (self.s.group, self.current, query, self.s.hide_timeout)
             self.render()
@@ -1540,10 +1553,10 @@ class App:
     def _empty_nodes(self, pool, query, contains_matches, unresolved=()):
         if self.connection_stale or self.s.group not in self.data:
             return "connection", "暂时没有可查看的节点，请核对连接和策略组。", "查看连接"
-        if unresolved and (not query or any(query in (n + " " + region(n)).casefold() for n in unresolved)):
+        if unresolved and (not query or any(match_node(n,query,self.data) for n in unresolved)):
             return "provider", "策略组列出了节点，但还没读到唯一的节点详情。请刷新，仍找不到时检查来源或重名。", "重新读取"
         if query and not contains_matches:
-            areas = sorted({region(n) for n in pool.members if query in (n + " " + region(n)).casefold()})
+            areas = sorted({region(n,self.data) for n in pool.members if match_node(n,query,self.data)})
             if areas:
                 where = "、".join(areas[:3]) + ("等地区" if len(areas) > 3 else "")
                 return "regions", f"在「{where}」找到匹配节点。勾选对应地区后才会加入候选。", "选择地区"
@@ -2152,6 +2165,10 @@ class App:
             label.bind('<Configure>',lambda e,w=label:w.configure(wraplength=max(100,e.width-6)))
             self._text_labels.append(label)
 
+        preview = PillButton(pref_rows, text='使用首页与卡片布局', command=self.use_card_layout,
+                             variant='tonal',padx=12,pady=6)
+        preview.pack(anchor='w',pady=(0,5))
+        self._themed_widgets.append(preview)
         r_theme = tk.Frame(pref_rows, bd=0)
         r_theme.pack(fill="x", pady=5)
         self._card_frames.append(r_theme)
@@ -3453,7 +3470,7 @@ class App:
     def _poll_subscriptions(self, now):
         # This is a local DB read only. Do not gate it on the network/quality jobs
         # or on a change in node names: two profiles can have identical layouts.
-        if (getattr(self, "active_page", None) not in (5, getattr(getattr(self, "inventory", None), "index", -1)) or now < self._subscription_due
+        if (getattr(self, "active_page", None) not in (5, 6, getattr(getattr(self, "inventory", None), "index", -1)) or now < self._subscription_due
                 or self._subscription_request is not None or self.closing
                 or self.connection_stale or self.config_read_failed or self._home_failed_runtime
                 or self.override_cancel is not None or self.runtime_busy
@@ -3515,6 +3532,9 @@ class App:
         self.runtime_next_due = self.next_node_sync = 0
 
     def _refresh_home(self):
+        if getattr(self, 'active_page', None)==6 and hasattr(self,'source_hub'):
+            self.source_hub.refresh()
+            return
         if getattr(self, "active_page", None) != 5 or not hasattr(self, "home"):
             return
         tick = time.monotonic()
@@ -3549,7 +3569,9 @@ class App:
         self.home.surface.present(model.snapshot())
 
     def _home_action(self, key, slot):
-        if key in ('traffic-toggle','traffic-graph'):
+        if key == 'desk-sources':
+            self.select_page(6)
+        elif key in ('traffic-toggle','traffic-graph'):
             mode = self.views.values['traffic']
             if key == 'traffic-toggle':
                 self.set_view_option('traffic','rates' if mode=='off' else 'off')
@@ -3697,7 +3719,7 @@ class App:
                     and not self.config_read_failed and self.s.api and CONFIG.exists()
                     and not self.data and not self.busy):
                 self.launch("refresh")
-        elif idx == 5:
+        elif idx == 5 or (idx==6 and hasattr(self,'source_hub')):
             self._subscription_due = 0.
             self._refresh_home()
         elif idx == 4:
@@ -4192,6 +4214,8 @@ class App:
         return getattr(getattr(self, "inventory", None), "dirty", False) is True
 
     def _change_blocked(self):
+        if isinstance(getattr(getattr(getattr(self,'inventory',None),'geo',None),'stop',None),threading.Event):
+            return '正在识别地区，请等待完成或点击「停止识别」。'
         if self._has_inventory_draft():
             return "「全部节点」有未应用的勾选，请先应用或撤销。"
         if self.override_cancel is not None or getattr(getattr(self, "app_routes", None), "writing", False):
@@ -4288,6 +4312,11 @@ class App:
         return True
 
     def exit_app(self, *, change_mode=False):
+        scan = getattr(getattr(getattr(self, 'inventory', None), 'geo', None),'stop',None)
+        if isinstance(scan,threading.Event):
+            scan.set()
+            self.display('正在结束地区识别，请稍后再退出。','#deab22')
+            return False
         if getattr(self, "downloading_update", False):
             self.display("正在下载更新，请完成后再退出。", "#deab22")
             return False
@@ -6431,7 +6460,7 @@ class App:
         if new_mode == "稳住 IP":
             if policy["mode"] != new_mode and len(chosen) > 1:
                 policy["previous_multi_regions"] = list(chosen)
-            current_region = region(self.current) if self.current else "其他"
+            current_region = region(self.current,self.data) if self.current else "其他"
             if current_region != "其他" and current_region in chosen:
                 chosen = (current_region,)
             else:
@@ -6561,7 +6590,7 @@ class App:
         nodes = selection.members
         route = self.route_for_group(self.s.group)
         threshold = policy["threshold"]
-        keys = sorted({region(n) for n in nodes})
+        keys = sorted({region(n,self.data) for n in nodes})
         is_stable = policy["mode"] == "稳住 IP"
         if keys != self.region_keys:
             for widget in self.chip_grid.winfo_children():
@@ -6588,7 +6617,7 @@ class App:
         # manufacture an eligible row or a selection outside this pool.
         pool = selection.nodes
         query = self.search.get().strip().casefold()
-        shown = ([n for n in pool if query in (n + " " + region(n)).casefold()]
+        shown = ([n for n in pool if match_node(n,query,self.data)]
                  if query else list(pool))
         contains_matches = bool(shown)
         unresolved = set(self.data.get(self.s.group, {}).get("all", ())).difference(self.data)
@@ -6632,7 +6661,7 @@ class App:
             pending = [n for n in shown if display_values.get(n) is None]
             shown = sorted(tested, key=display_values.get, reverse=self.descending) + pending
         else:
-            key_fn = region if self.sort_key == "region" else str.casefold
+            key_fn = (lambda n:region(n,self.data)) if self.sort_key == "region" else str.casefold
             shown.sort(key=key_fn, reverse=self.descending)
 
         counts = f"组内 {len(nodes)} · 候选 {len(pool)} · 显示 {len(shown)}"
@@ -6670,7 +6699,7 @@ class App:
                 state = "上次节点"
                 is_active = False
             quality_text, quality_label = self._node_quality_labels(scores[n])
-            card_items.append((n, region(n), label, color_key, state, is_active,
+            card_items.append((n, region_label(n,self.data), label, color_key, state, is_active,
                                quality_text, quality_label))
 
         context = (self.s.group, self.quality_signature, regions)
@@ -7515,7 +7544,7 @@ class App:
             if startup:
                 summary = "启动地区已核对，保留当前节点。" if results else "启动时策略组不可用，未换点。"
                 if switches:
-                    areas = "、".join(dict.fromkeys(region(item.new) for item in switches))
+                    areas = "、".join(dict.fromkeys(region(item.new,self.data) for item in switches))
                     summary = f"启动核对 · {len(switches)} 组已回到所选地区（{areas}）"
                 if failures:
                     summary = (summary + " · " if switches else "启动核对 · ") + failures[0].error
@@ -7861,6 +7890,9 @@ class App:
                 self._tick_job = self.root.after(180, self.tick)
 
     def _handle_event(self, event):
+        if event[0] == 'exit_geo':
+            self.inventory.geo.finish(*event[1:])
+            return
         if event[0] == 'inventory_probe':
             probe = self.inventory.probe
             complete = event[2] == 'finished' and probe.job is event[1]

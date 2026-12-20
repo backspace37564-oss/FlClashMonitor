@@ -20,6 +20,7 @@ class Entry:
     partial: bool = False
     probe: str = ''
     plan: tuple | None = None
+    verified: bool = False
 
     @property
     def meter(self):
@@ -316,7 +317,8 @@ class CardBrowser(PaintSurface):
                                anchor=side, tail=tail)
             return width / s
         a = x+12
-        plain = (e.plan == () and e.state == '可预选' and (not e.region or e.region in e.name))
+        place = (e.region if e.region not in e.name else '实测'+e.region if e.verified else '')
+        plain = (e.plan == () and e.state == '可预选' and not place)
         center = (y+b)/2 if plain else y+18 if e.plan is not None else y+19
         if self.local:
             state = 'partial' if e.partial else 'checked' if e.active else 'box'
@@ -344,7 +346,11 @@ class CardBrowser(PaintSurface):
         if e.plan is not None:
             status = e.state
             if status == '可预选':
-                status = '其他组预选' if e.plan else e.region
+                status = '其他组预选' if e.plan else ''
+            if place:
+                detail = place + (' · ' + status if status else '')
+                if not status or self.measure(detail,FONT_SM)/s+min(2,len(e.plan))*18 < r-12-start:
+                    status = detail
             end = r - 12
             reserve = self.measure(status, FONT_SM)/s + 5
             count = min(len(e.plan), max(0, int((end-start-reserve+3)//18)))
@@ -362,8 +368,8 @@ class CardBrowser(PaintSurface):
         col = ('muted' if value is None else 'danger' if not value else
                'success' if value < 300 else 'warn' if value > 800 else 'text')
         room -= label(r-12, b-16, meter, room-reserve, col, side='e')
-        if e.region and e.region not in e.name:
-            detail = e.region + ' · ' + status if status else e.region
+        if place:
+            detail = place + ' · ' + status if status else place
             if self.measure(detail, FONT_SM) <= room*s:
                 status = detail
         ink = 'on_primary_container' if e.current or e.state in ('待启用','待移除') else 'muted'

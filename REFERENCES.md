@@ -1,5 +1,10 @@
 # 参考项目与来源记录
 
+## 2026-12-20 · Windows 出口识别与来源核对
+
+- 参考 [Cloudflare 的 /cdn-cgi/ 端点说明](https://developers.cloudflare.com/fundamentals/reference/cdn-cgi-endpoint/) 与 [Mihomo 入站监听配置](https://wiki.metacubex.one/en/config/inbound/listeners/)。对临时 HTTP 监听指定独立选择组，核对本机进程和当前节点，禁用环境代理与跳转，仅取 HTTPS 响应里的 loc 字段。出口地区无法证明物理机位置或账号可用性。
+- 以 FlClash 自有 profiles 表、currentProfileId、活动配置和实际文件缓存交叉核验。配置列表只作浏览，运行来源取自控制器。补齐前后校验缓存标识。回归入口见 test_classic_inventory.py、test_exit_regions.py 和 standalone/test_import.py。
+
 ## 2026-12-19 · 桌面与安卓界面、双模式验收
 
 - 参考 [FlClash 界面源文件](https://github.com/concord-net/FlClash/tree/75e06dad8d33cb9967868e1c9e45e313b7fc7b99/lib/views) 和 [FlClash 0.9.6](https://github.com/concord-net/FlClash/releases/tag/v0.9.6)。保留侧栏、订阅、节点与连接状态的操作习惯。用本项目的 Tk 与 Android 组件实现，策略组、勾选范围、收藏和预选分别处理。

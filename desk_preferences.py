@@ -218,6 +218,11 @@ class Preferences:
         self._commit(values={**self._raw, **self._undo})
         self._undo = {}
 
+    def cards_home(self):
+        values = dict(start='home',view='cards',accent='iris',layout='usage',density='normal')
+        self._commit(values={**self._raw,**values})
+        self._undo = {}
+
     def reset(self):
         previous = {k: self._raw[k] for k, default in DEFAULTS.items() if self._raw[k] != default}
         if previous:

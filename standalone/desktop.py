@@ -501,6 +501,11 @@ class Desktop(main.App):
             self.next_check=time.monotonic()+15
 
     def _work(self,kind,title,action,*,auto_recovery=False):
+        scan = getattr(getattr(getattr(self, 'inventory', None), 'geo', None), 'stop', None)
+        if isinstance(scan,threading.Event) and kind not in ('preflight','cache_list','index','stop','release'):
+            note = '正在识别地区。请等待完成，或先到「全部节点」停止识别。'
+            self.display(note,'#deab22')
+            return
         if self.config_read_failed and kind in ('select','switch','delete','refresh','mix','start','rules','take','preselect'):
             note = '设置未读入。请先到「设置」重新读取配置，避免覆盖锁定和选点。'
             self._local_view(note)

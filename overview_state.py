@@ -222,7 +222,10 @@ class Signals:
             names = tuple(dict.fromkeys(n for group,item in self.data.items()
                                         if group != "GLOBAL" and item.get("all")
                                         for n in members(self.data, group)))
-            inventory = _local_inventory(names)
+            if any(self.data[n].get('_exit') for n in names):
+                inventory = len(names),len({region(n,self.data) for n in names}-{'其他','未识别'})
+            else:
+                inventory = _local_inventory(names)
         return Overview(tuple(lines), connected, self.settings.paused, up, len(count), connection,
                         system if connected else "等待读取", subscription.remaining(self.now),
                         subscription.usage(), subscription.fraction, quick, self.measuring,

@@ -104,7 +104,9 @@ class LocalController(Controller):
         with core.live.lock:
             data = self._monitor_snapshot()
             providers = self.request('GET', '/providers/proxies', timeout=3).json()['providers']
-            return core.pools.present(data, providers, valid_snapshot_name)
+            from exit_regions import annotate
+            return annotate(core.pools.present(data, providers, valid_snapshot_name),
+                            getattr(core,'exit_map',{}))
 
 
 def install_local_controller():
@@ -197,7 +199,7 @@ def protect(process):
     return lambda: kernel.CloseHandle(job)
 
 
-def startup_preference(policy, nodes, saved, initial):
+def startup_preference(policy, nodes, saved, initial, areas_map=None):
     """Choose only a valid first selector; a stale preference is not a lock."""
     pin = policy.get('pinned_node')
     if pin:
@@ -205,11 +207,11 @@ def startup_preference(policy, nodes, saved, initial):
             raise Problem("订阅没有已锁定的节点，请在「策略组」核对锁定或恢复原订阅。")
         return pin
     areas = _pool_areas(policy)
-    if saved in nodes and (not areas or region(saved) in areas):
+    if saved in nodes and (not areas or region(saved,areas_map) in areas):
         return saved
-    if not areas or region(initial) in areas:
+    if not areas or region(initial,areas_map) in areas:
         return initial
-    match = next((name for name in nodes if region(name) in areas), None)
+    match = next((name for name in nodes if region(name,areas_map) in areas), None)
     if match is None:
         raise Problem("勾选的节点中没有" + "、".join(areas) + "线路。请到「策略组」调整地区或补选节点。")
     return match
@@ -226,6 +228,7 @@ class Core:
         self.expected = ()
         self.nodes = ()
         self.selection_note = ''
+        self.exit_map = {}
         self.health_delays = {}
         self.live = self.pools = None
 
@@ -346,8 +349,8 @@ class Core:
             planned = {}
             for group in GROUPS:
                 saved = (picks or {}).get(group)
-                policy = connection_policy(self.settings, group, saved, self.nodes)
-                planned[group] = startup_preference(policy, self.nodes, saved, initial)
+                policy = connection_policy(self.settings, group, saved, self.nodes, self.exit_map)
+                planned[group] = startup_preference(policy, self.nodes, saved, initial, self.exit_map)
             for group, name in planned.items():
                 if check_selection:
                     check_selection()

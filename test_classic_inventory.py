@@ -42,12 +42,18 @@ class ClassicInventoryTests(unittest.TestCase):
     def test_profile_list_is_not_a_controller_provider_list(self):
         self.pane.profile_box = Mock()
         self.app._home_subscription = SimpleNamespace(
-            current=SimpleNamespace(name='A'), others=(SimpleNamespace(name='B'), SimpleNamespace(name='C')))
+            current=SimpleNamespace(name='A',identity=1), others=(SimpleNamespace(name='B',identity=2), SimpleNamespace(name='C',identity=3)))
         self.pane.refresh()
         labels = self.pane.profile_box.configure.call_args.kwargs['values']
         self.assertEqual(labels[1:], ('当前配置 · A', '未启用 · B', '未启用 · C'))
-        self.assertEqual(self.pane.source.configure.call_args.kwargs['values'], ('运行来源','源 · 节点提供器'))
+        self.assertEqual(self.pane.source.configure.call_args.kwargs['values'], ('运行来源','源 · 附加节点源'))
         self.assertEqual(len(self.pane.groups), 1)
+        self.pane.profile_box.current.return_value=2
+        self.app.select_page=Mock()
+        self.app.source_hub=Mock()
+        self.pane.review_profile()
+        self.app.select_page.assert_called_once_with(6)
+        self.app.source_hub.choose.assert_called_once_with(2)
         self.app.manual_node.assert_not_called()
 
     def test_fast_node_outside_stable_pool_cannot_trigger_switch(self):

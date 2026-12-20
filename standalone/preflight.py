@@ -41,7 +41,9 @@ def _digest(path, seen, *, verify=True):
 
 
 def _policies(store, settings, origins):
-    places = {name: region(name) for name in origins}
+    from exit_regions import selection
+    area_map = selection(store,origins)
+    places = {name: region(name,area_map) for name in origins}
     available = set(places.values())
     # Core initializes all selectors, but an unused one has no region editor.
     bound = settings.known_bindings.values()

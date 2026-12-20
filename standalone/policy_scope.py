@@ -77,12 +77,12 @@ def _explicit_regions(settings, group, policy):
     return (group in settings.group_regions or 'regions' in raw) and not policy.get('awaiting_initial_regions')
 
 
-def connection_policy(settings, group, saved, candidates):
+def connection_policy(settings, group, saved, candidates, areas_map=None):
     """A cleared pool allows retention, never automatic substitution."""
     policy = group_policy(settings, group)
     if settings.paused and saved and not policy['pinned_node']:
         areas = _pool_areas(policy)
-        if saved not in candidates or (areas and region(saved) not in areas):
+        if saved not in candidates or (areas and region(saved,areas_map) not in areas):
             raise Problem(f'「{group}」已暂停自动换点，上次节点不可用或不在所选地区。请先预选节点或恢复自动换点。')
     if (not policy['pinned_node'] and not _pool_areas(policy)
             and group in settings.known_bindings.values()
@@ -113,8 +113,10 @@ def preselection_label(settings, group, sources, source_id, name):
         raise Problem(f'「{group}」已锁定其他节点，请先解除锁定。')
     if pin and not proof:
         raise Problem(f'「{group}」的旧锁定缺少来源记录，请先解除锁定。')
-    if (areas or explicit) and region(label) not in areas:
-        raise Problem(f'「{group}」的候选地区不含「{region(label)}」，请先调整地区。')
+    from exit_regions import selection
+    where = region(label,selection(sources,origins))
+    if (areas or explicit) and where not in areas:
+        raise Problem(f'「{group}」的候选地区不含「{where}」，请先调整地区。')
     return label
 
 

@@ -608,9 +608,9 @@ def _pool_status(settings, data, slot, group, policy, rules_ok):
     detail = f"{MODE_LABELS[policy['mode']]} · 已选 {selected} · 候选 {len(pool.nodes)} 个 · {POOL_LABELS[state]}。"
     warning = state in ("outside", "unavailable") or (state == "empty" and policy["auto_switch_enabled"])
     if state == "outside":
-        where = region(pool.current)
+        where = region(pool.current,data)
         if where in NAMES.values():
-            detail += f"当前节点名对应{where}。"
+            detail += f"当前节点地区为{where}。"
         if policy["pinned_node"]:
             detail += "节点已锁定。需要换点时，先解锁再双击候选节点。"
         elif settings.paused:

@@ -18,6 +18,7 @@ from .engine import Core, GROUPS, inspect, prepare_registry
 from .live import select
 from .policy_scope import compatible, connection_policy, verify_pins, preselection_label, preselection_policy
 from .poolset import propose, prepare, validate_transition
+from exit_regions import target_areas
 import app_routes
 import app_rules
 from .proxy import Lease
@@ -212,16 +213,17 @@ class Backend:
             old_app = app_rules.load_registry(self.engine_root, 1)
             app_routes.inspect_live(self.engine_root, core.api, core.state())
             start = pools.raw_picks()
+            areas_map = target_areas(self.sources,target,raw)
             bank, names = pools.stage(raw, target['count'])
             self._check_selection()
             delays = core.delay_map(settings.url, bank=bank, names=names)
             self._check_selection()
             picks = {}
             for group in GROUPS:
-                policy = connection_policy(settings, group, target['picks'].get(group), delays)
+                policy = connection_policy(settings, group, target['picks'].get(group), delays, areas_map)
                 pin = policy.get('pinned_node')
                 areas = _pool_areas(policy)
-                healthy = [n for n in names if n in delays and (not areas or region(n) in areas)]
+                healthy = [n for n in names if n in delays and (not areas or region(n,areas_map) in areas)]
                 if pin:
                     if pin not in names or pin not in delays:
                         raise Problem(group+" 的锁定节点缺失或不可达，已保留原订阅。")
@@ -259,6 +261,7 @@ class Backend:
                 app_routes.inspect_live(root, core.api, core.state())
                 self._check_selection()
                 commit(picks)
+                core.exit_map = areas_map
             except Exception as exc:
                 old_root, core.expected, pools.bank, pools.revision, core.nodes = previous
                 try:
@@ -330,6 +333,7 @@ class Backend:
                 item, raw = prepare(self.sources, self.sources.mix)
             else:
                 raw = self.sources.read(item)[1]
+            core.exit_map = target_areas(self.sources,item,raw)
             core.start(raw, item['picks'], dedicated=dedicated, check_selection=self._check_selection)
             self._check_selection()
             core.pools.revision = item['blob']
@@ -349,7 +353,7 @@ class Backend:
             for group, node in picks.items():
                 previous = saved.get(group) or (node if settings.paused else None)
                 policy = connection_policy(settings, group, previous,
-                                           core.nodes if delays is None else delays)
+                                           core.nodes if delays is None else delays, core.exit_map)
                 pin = policy.get('pinned_node')
                 areas = _pool_areas(policy)
                 if pin:
@@ -363,7 +367,7 @@ class Backend:
                         expected[group] = pin
                 elif delays is not None:
                     healthy = [name for name in core.nodes
-                               if name in delays and (not areas or region(name) in areas)]
+                               if name in delays and (not areas or region(name,core.exit_map) in areas)]
                     if not healthy:
                         if areas:
                             raise Problem("已选地区没有可用节点："+'、'.join(areas)+"。未启用代理。")

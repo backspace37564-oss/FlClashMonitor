@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from functools import partial
 import tkinter as tk
 
+from exit_regions import selection
 from monitor import ROUTE_ORDER, group_policy, region, _pool_areas
 from overview_state import NAMES
 from ui_kit import (FONT_BOLD, FONT_SM, FONT_HERO, PaintSurface, PillButton,
@@ -38,7 +39,7 @@ def preferred(settings, source, group, origins):
         return ''
     if pin and policy.get('pinned_origin') not in ('', None, fingerprint(name, pair)):
         return ''
-    if not pin and _pool_areas(policy) and region(name) not in _pool_areas(policy):
+    if not pin and _pool_areas(policy) and region(name,selection(source,origins)) not in _pool_areas(policy):
         return ''
     return name
 
@@ -108,6 +109,7 @@ class PlanRow:
 
 def rows(settings, source):
     origins = identities(source)
+    area_map = selection(source,origins)
     titles = source_captions(source.items)
     labels = {item['id']:titles[source_label(item)] for item in source.items}
     bindings = settings.route_bindings
@@ -140,7 +142,7 @@ def rows(settings, source):
             elif settings.paused:
                 title = '请重新预选节点' if source.picks.get(group) else '首次连接时选择'
                 note = '自动切换已暂停 · ' + note
-            if areas and not any(region(name) in areas for name in origins):
+            if areas and not any(region(name,area_map) in areas for name in origins):
                 title, note = '没有符合地区的节点', '、'.join(areas) + '  ·  请调整地区或勾选节点'
         if peers:
             note = '与' + '、'.join(peers) + '共用  ·  ' + note
@@ -350,7 +352,9 @@ class GroupPlan(ScrollArea):
         stamp = self.stamp(group)
         if stamp != self.edit_stamp:
             self.edit_stamp, self.original = stamp, selected
-            names = tuple(sorted({region(n) for n in identities(app.backend.sources)}))
+            origins = identities(app.backend.sources)
+            area_map = selection(app.backend.sources,origins)
+            names = tuple(sorted({region(n,area_map) for n in origins}))
         else:
             names = tuple(self.chips)
         offered = set(names)

@@ -363,7 +363,7 @@ class Dashboard(PaintSurface):
                 self.command("manage", "other")
         elif key == "entry":
             if self.command and self.model.line(self.slot).action == "entry":
-                self.command("desk-sources" if self.model.independent else "settings", self.slot)
+                self.command("desk-sources", self.slot)
         elif key != "explain" and self.command:
             self.command(key, self.slot)
         if previous != self.slot:
@@ -911,7 +911,7 @@ class Dashboard(PaintSurface):
         if row.action in ("settings", "group-settings"):
             actions[0] = (row.action, "检查分流" if row.action == "group-settings" else "检查设置")
         if row.action == "entry":
-            actions[0] = ("entry", "连接与订阅" if d.independent else "连接设置")
+            actions[0] = ("entry", "连接与订阅")
         if row.checkable:
             measure = ("measure", "测速中…" if d.measuring == row.slot else "复测本组")
             actions.insert(0 if row.action == "measure" else len(actions), measure)
