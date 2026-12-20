@@ -81,6 +81,15 @@ def node_source_titles(app, names):
     return result
 
 
+def profile_lines(summary):
+    active = getattr(summary, 'current', None)
+    lines = ['当前配置 · ' + active.name] if active else ['当前配置待确认']
+    lines.extend('未启用 · ' + p.name for p in getattr(summary, 'others', ()))
+    if getattr(summary, 'truncated', False):
+        lines.append('仅显示部分配置')
+    return tuple(lines)
+
+
 class AllNodes:
     def __init__(self, app):
         self.app = app
@@ -175,6 +184,11 @@ class AllNodes:
             self.save_button = button(self.plans,'保存勾选',self.save_plan)
             button(self.plans,'载入',self.load_plan,True)
             self._plan_options()
+        if not self.local:
+            bar = row()
+            button(bar, '一键修复订阅', self.repair_sources)
+            self.profile_box = combo(bar, (), 24, lambda *_: self.profile_box.current(0))
+            self.profile_box.pack_configure(fill='x', expand=True)
         search = self.search = row()
         self.target = combo(search,(),15,self.choose_group)
         self.query = tk.StringVar(master=page)
@@ -588,6 +602,46 @@ class AllNodes:
         if self.app.active_page == self.index:
             self.refresh()
 
+    def repair_sources(self, expected=''):
+        from standalone import flcache, mode
+        app = self.app
+        if app.closing:
+            return
+        if not self.local:
+            problem = app._change_blocked()
+            if problem or app.downloading_update or app._has_domain_draft():
+                self.tell(problem or '请先完成更新或保存分流修改。')
+                return
+        elif app.local_task or self.dirty or app.downloading_update or app.backend.sources.recovery_required:
+            self.tell('请先完成当前操作、恢复目录或应用勾选再补齐。')
+            return
+        try:
+            options = flcache.choices()
+        except Problem as exc:
+            self.tell(str(exc))
+            return
+        digest = flcache.batch_key(options)
+        if expected and digest != expected:
+            self.tell('配置发生变化，未导入。请在「连接与订阅」重新点「一键修复订阅」。')
+            return
+        if not expected:
+            labels = '、'.join(p.label for p in options[:8])
+            if len(options) > 8:
+                labels += ' 等'
+            prompt = ('' if self.local else '经典模式只能切换当前配置的节点。将重启节点监控并切到独立模式，停止监控原客户端。\n')
+            prompt += (f'检查 {len(options)} 份缓存，补齐缺少的订阅。\n{labels}\n\n'
+                       '节点和有效的 HTTPS 订阅链接将加密保存在本机。不覆盖已有订阅，不自动连接或修改 FlClash。'
+                       '额外的节点提供器不会单独导入。继续吗？')
+            if not messagebox.askyesno('一键修复订阅', prompt, parent=app.root, default='no'):
+                return
+        if not self.local:
+            app.exit_app(change_mode=True)
+            if getattr(app, 'restart_in_other_mode', False):
+                mode.repair_digest = digest
+            return
+        self.tell('正在检查 FlClash 缓存并补齐订阅…')
+        app._work('fill_sources', '正在补齐订阅', lambda: flcache.fill_missing(app.backend, options))
+
     def refresh(self, reset=False, message=''):
         if self.job is not None:
             self.app.root.after_cancel(self.job)
@@ -609,6 +663,12 @@ class AllNodes:
             from standalone.poolset import source_label
             self.groups = [(p['id'],source_label(p),p['names']) for p in store.items]
         else:
+            if hasattr(self, 'profile_box'):
+                lines = profile_lines(getattr(app, '_home_subscription', None))
+                names = [s.split(' · ', 1)[1] for s in lines if s.startswith('未启用 · ')]
+                summary = lines[0] + ('　未启用 · ' + '、'.join(names) if names else '')
+                self.profile_box.configure(values=(summary, *lines))
+                self.profile_box.current(0)
             by_source = defaultdict(list)
             names = [n for n in app.data if _proxy_node(app.data,n)]
             for name in names:
@@ -659,7 +719,11 @@ class AllNodes:
             self._source_key = None
         self._keys = keys
         titles = source_titles(app)
-        self.source.configure(values=('所有来源', *(titles.get(label, label) for _, label, _ in self.groups)))
+        if not self.local:
+            titles = {label: label + (' · 节点提供器' if all(
+                app.data[n].get('provider-name') not in (None, '', 'default') for n in names)
+                else ' · 配置节点') for _, label, names in self.groups}
+        self.source.configure(values=('所有来源' if self.local else '运行来源', *(titles.get(label, label) for _, label, _ in self.groups)))
         self.source.current(0 if self._source_key is None else 1+keys.index(self._source_key))
         filters = query, self.scope, self._source_key, order
         follow = False
@@ -781,7 +845,7 @@ class AllNodes:
         self._present_rows(sections, empty, filters)
         if reveal is not None:
             self._position_token(reveal, focus=False)
-        self._stats = f'{len(self.ids)} 份 · 已选 {chosen}/{total}' if self.local else f'{len(self.groups)} 个来源 · {total} 个'
+        self._stats = f'{len(self.ids)} 份 · 已选 {chosen}/{total}' if self.local else f'{len(self.groups)} 个运行来源 · {total} 个'
         self._abbr = f'{chosen}/{total}' if self.local else f'{total} 个'
         filtered = query or self.scope != 'all' or self._source_key is not None
         self._filter_count = f'筛选 {seen}/{total}' if filtered else ''

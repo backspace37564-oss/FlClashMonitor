@@ -39,6 +39,17 @@ class ClassicInventoryTests(unittest.TestCase):
         pane.probe = SimpleNamespace(labels=lambda _: {}, progress='', job=None)
         pane.refresh()
 
+    def test_profile_list_is_not_a_controller_provider_list(self):
+        self.pane.profile_box = Mock()
+        self.app._home_subscription = SimpleNamespace(
+            current=SimpleNamespace(name='A'), others=(SimpleNamespace(name='B'), SimpleNamespace(name='C')))
+        self.pane.refresh()
+        labels = self.pane.profile_box.configure.call_args.kwargs['values']
+        self.assertEqual(labels[1:], ('当前配置 · A', '未启用 · B', '未启用 · C'))
+        self.assertEqual(self.pane.source.configure.call_args.kwargs['values'], ('运行来源','源 · 节点提供器'))
+        self.assertEqual(len(self.pane.groups), 1)
+        self.app.manual_node.assert_not_called()
+
     def test_fast_node_outside_stable_pool_cannot_trigger_switch(self):
         pane = self.pane
         token = ('源', '美国 1')

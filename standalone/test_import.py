@@ -44,6 +44,29 @@ class ImportChecks(unittest.TestCase):
         self.enterContext(patch('flclash_setup.find_client_root',return_value=self.legacy))
         self.enterContext(patch.object(flclash_setup,'local_backend',self.b))
 
+    def test_batch_prefers_current_on_empty_library(self):
+        with patch.object(flclash_setup, 'read_preferences', return_value=({}, {'currentProfileId':8}, {})):
+            note = flcache.fill_missing(self.b, flcache.choices())
+        self.assertIn('新增 3 份', note)
+        self.assertEqual(self.b.sources.read(self.b.sources.active)[0], URL)
+        self.assertIsNone(self.b.core)
+
+    def test_fill_missing_repeated_and_stale(self):
+        records = flcache.choices()
+        before = self.b.import_snapshot(records[1], 'kept')
+        with patch('standalone.backend.fetch', side_effect=AssertionError('offline only')):
+            note = flcache.fill_missing(self.b, records)
+            self.assertIn('新增 2 份', note)
+            self.assertIn('已有 1 份', note)
+            self.assertNotIn('fixture-secret', note)
+            self.assertIn('新增 0 份', flcache.fill_missing(self.b, records))
+            self.assertEqual(Sources(self.root).active, before)
+            self.assertEqual(len(Sources(self.root).items), 3)
+            (self.folder/'7.yaml').write_bytes(YAML + b'# changed')
+            self.assertNotEqual(flcache.batch_key(records), flcache.batch_key(flcache.choices()))
+            self.assertIn('失败 1 份', flcache.fill_missing(self.b, records))
+            self.assertEqual(len(Sources(self.root).items), 3)
+
     def test_read_only_exact_match_usage_and_online_refresh(self):
         before = {p:p.read_bytes() for p in self.legacy.rglob('*') if p.is_file()}
         records = flcache.choices(URL)

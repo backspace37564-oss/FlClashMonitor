@@ -24,11 +24,15 @@ def select_independent(enabled):
     atomic_write(data_dir() / "monitor-mode", b"independent\n" if enabled else b"classic\n")
 
 
+repair_digest = ''
+
+
 def relaunch():
     # Only after the previous instance event has been released and the backend closed.
     args = [sys.executable]
     if not getattr(sys, "frozen", False):
         args.append(str(Path(__file__).resolve().parent.parent / "routewatch.py"))
     subprocess.Popen([*args, "--mode-changed"],
-                     env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1"),
+                     env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1",
+                              ROUTEWATCH_CACHE_REPAIR=repair_digest),
                      creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))

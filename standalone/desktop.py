@@ -59,6 +59,10 @@ class Desktop(main.App):
         self.select_page(self._first_page() if backend.sources.active and not warning else 6)
         self._local_view(warning)
         self.status.set(warning or '关闭窗口将收起到托盘。')
+        repair = os.environ.pop('ROUTEWATCH_CACHE_REPAIR', '')
+        if repair:
+            self.select_page(self.inventory.index)
+            self.root.after_idle(lambda: self.inventory.repair_sources(repair))
 
     def _release_variable_traces(self, event=None):
         if event is None or event.widget is self.root:
@@ -188,6 +192,7 @@ class Desktop(main.App):
         self.link_btn,self.file_btn,self.cache_btn=self._row(
             add.body,('导入链接',self._import_link,'primary'),('选择文件（可多选）',self._import_file,'tonal'),
             ('导入已有副本',self._toggle_cache,'tonal'))
+        self._row(add.body, ('一键修复订阅', lambda: self.inventory.repair_sources(), 'tonal'))
 
     def apply_theme(self, theme_name):
         super().apply_theme(theme_name)
@@ -735,6 +740,17 @@ class Desktop(main.App):
         if kind == 'preflight':
             self._local_view()
             self.offline_check.finish(result or (), err_text)
+            return
+        if kind == 'fill_sources':
+            self._reset_subscriptions(new_session=False)
+            if not self.backend.core:
+                self._offline_controls()
+            self._close_cache()
+            note = err_text or result
+            self._local_view(note)
+            self.select_page(self.inventory.index)
+            self.inventory.refresh(reset=True, message=note)
+            self.status.set(note)
             return
         if err_text and kind=='stop' and self.backend.core is None:
             # A cleanup error can occur after the backend has already detached.

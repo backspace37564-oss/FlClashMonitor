@@ -129,6 +129,54 @@ def choices(typed_link=""):
     return items
 
 
+def batch_key(options):
+    """Bind consent to the selected cache inventory without passing links on restart."""
+    return hashlib.sha256(b''.join(p.signature for p in options)).hexdigest()
+
+
+def fill_missing(backend, options):
+    """Copy only missing snapshots. No activation, update, controller writes or fetch."""
+    from .engine import inspect
+    store = backend.sources
+    if store.recovery_required:
+        raise Problem('请先在「连接与订阅」恢复订阅目录。')
+    known = set()
+    def key(link, raw):
+        return ('url', link) if link else ('file', hashlib.sha256(raw).digest())
+    for item in store.items:
+        known.add(key(*store.read(item)))
+    added = existing = 0
+    failed = []
+    ordered = list(options)
+    if not store.items:
+        # A first import must not choose the first row merely because it sorts first.
+        try:
+            active = flclash_setup.read_preferences(_root())[1].get('currentProfileId')
+        except (flclash_setup.SetupError, Problem, OSError, AttributeError, ValueError, KeyError, TypeError):
+            active = None
+        if type(active) is int:
+            ordered.sort(key=lambda p: p.identity != active)
+    for option in ordered:
+        try:
+            current, link, raw = read(option)
+            marker = key(link, raw)
+            if marker in known:
+                existing += 1
+                continue
+            store.save(current.label, link, raw, '', lambda data: inspect(data, backend.root),
+                       snapshot=current, activate=False)
+            known.add(marker)
+            added += 1
+        except (Problem, OSError, ValueError, RuntimeError):
+            failed.append(option.label)
+    note = f'新增 {added} 份 · 已有 {existing} 份'
+    if failed:
+        note += f' · 失败 {len(failed)} 份（' + '、'.join(failed[:3]) + '），请更新缓存后重试'
+    if getattr(options, 'skipped', 0):
+        note += f' · {options.skipped} 条缓存无效'
+    return note + '。请勾选需要的节点并应用选择。'
+
+
 def read(selected):
     try:
         for current, path, link, size in _profiles(_root(), "", selected):
