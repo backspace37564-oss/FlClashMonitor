@@ -272,7 +272,29 @@ def current_selection_choices(settings, live):
     return choices
 
 
-def remember_current_selections(root, settings, live):
+def _selection_profile(settings, config, patch):
+    address = patch.get('external-controller') or CONTROLLER
+    profile = config.get('currentProfileId')
+    if (type(profile) is not int or not local_controller_port(settings.api)
+            or settings.api.rstrip('/').lower() != 'http://' + address.lower()
+            or patch.get('secret', '') != settings.secret):
+        raise SetupError('未确认本地控制器和订阅，未保存选点。')
+    return profile
+
+
+def selection_origin(settings, root=None):
+    """Capture before the controller read and verify again inside the write transaction."""
+    try:
+        root = root or find_root()
+        _, config, patch = read_preferences(root)
+        profile = _selection_profile(settings, config, patch)
+        return (root, profile, _profile_stamp(root, profile), settings.api,
+                hashlib.sha256(settings.secret.encode('utf-8')).digest())
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return None
+
+
+def remember_current_selections(root, settings, live, *, expected=None):
     """Persist verified concrete picks into FlClash's native selected_map.
 
     FlClash disables core-side selection persistence; selected_map is its normal
@@ -282,12 +304,19 @@ def remember_current_selections(root, settings, live):
     if not choices:
         return False
     try:
-        _, config, _ = read_preferences(root)
         db_path = root / "database.sqlite"
-        with closing(sqlite3.connect(str(db_path), timeout=1.5, isolation_level=None)) as db:
-            db.execute("PRAGMA busy_timeout=1500")
+        with closing(sqlite3.connect(db_path.absolute().as_uri() + "?mode=rw", uri=True,
+                                     timeout=0.08, isolation_level=None)) as db:
             db.execute("BEGIN IMMEDIATE")
             try:
+                if expected is not None:
+                    if selection_origin(settings, root) != expected:
+                        db.rollback()
+                        return False
+                    config = {"currentProfileId": expected[1]}
+                else:
+                    _, config, patch = read_preferences(root)
+                    _selection_profile(settings, config, patch)
                 profile = open_profile(db, config)[0]
                 before = _read_selections(db, profile)
                 if before is None:

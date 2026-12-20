@@ -8,6 +8,7 @@ from tkinter import filedialog, messagebox, ttk
 
 from app_connections import MAX_AGE, OldConnections
 from app_routes import (
+    _signature,
     MISSING,
     OFF,
     REPAIR,
@@ -22,8 +23,8 @@ from app_routes import (
 from app_rules import CHANNELS, AppRuleError, exe_name, running_apps
 from app_traffic import saved_rule
 from flclash_setup import SetupError, find_root
-from monitor import Controller
-from traffic_watch import ConnectionWatch
+from monitor import ControllerHTTPError, controller_backoff
+from traffic_watch import ConnectionWatch, Controller, ControllerSource
 from ui_kit import FONT_BOLD, FONT_SM, PillButton
 
 READ_ERRORS = (OSError, sqlite3.Error, KeyError, ValueError, TypeError, RuntimeError, OverflowError)
@@ -34,17 +35,27 @@ LABELS = {**CHANNELS, "other": "其他流量组", None: DEFAULT}
 OPTIONS = {label: key for key, label in LABELS.items()}
 
 
-def _read(settings):
+def _read(settings, source):
     try:
-        root = find_root()
+        root, api = source.route(settings, find_root)
         state = read_state(root)
+        if not state.installed and state.controller != _signature(settings.api, settings.secret):
+            return None, "当前控制器与本机 FlClash 不一致。请先核对连接，再启用应用分流。"
     except (AppRuleError, SetupError) as exc:
         return None, str(exc)
     except READ_ERRORS:
         return None, UNAVAILABLE
     if state.installed:
+        wait = controller_backoff(settings, 'app-inspect')
+        if wait:
+            return state, f"控制器限流，请在 {wait} 秒后刷新应用分流。"
         try:
-            inspect_live(root, Controller(settings), state)
+            inspect_live(root, api, state)
+        except ControllerHTTPError as exc:
+            if exc.status_code != 429:
+                return state, UNAVAILABLE
+            wait = controller_backoff(settings, 'app-inspect', exc.retry_after or 60)
+            return state, f"控制器限流，请在 {wait} 秒后刷新应用分流。"
         except AppRuleError as exc:
             return state, str(exc)
         except READ_ERRORS:
@@ -55,6 +66,7 @@ def _read(settings):
 class AppRoutesPane:
     def __init__(self, app, parent, header):
         self.app = app
+        self.source = ControllerSource.capture(app)
         self.state = None
         self.issue = ""
         self.names = ()
@@ -240,17 +252,21 @@ class AppRoutesPane:
             return
         self.ticket += 1
         ticket, settings = self.ticket, self.app.s
+        source = ControllerSource.capture(self.app)
+        reset = reset or source != self.source
+        self.source = source
         if reset:
             self.forget_connections()
             self.state = None
             self._clear()
             self._rows()
+        self._read_epoch = getattr(self.app, '_probe_epoch', 0)
         self.loading = True
         self._lock(True)
         self.summary.configure(text="正在核对订阅和应用规则…")
 
         def read():
-            state, issue = _read(settings)
+            state, issue = _read(settings, source)
             try:
                 names = running_apps()
             except (OSError, ValueError, AttributeError, RuntimeError):
@@ -282,12 +298,18 @@ class AppRoutesPane:
         if ticket != self.ticket:
             return
         owner = self.app
+        if (not self.writing and getattr(self, 'loading', False)
+                and self._read_epoch != getattr(owner, '_probe_epoch', 0)):
+            self.loading = False
+            self.reload()
+            return
         if self.writing:
             owner.runtime_busy = self.writing = False
             owner.runtime_next_due = 0
             owner._invalidate_evidence("应用分流或连接状态已更新，请重新自查。")
         self.loading = False
-        if (settings.api, settings.secret) != (owner.s.api, owner.s.secret):
+        if ((settings.api, settings.secret) != (owner.s.api, owner.s.secret)
+                or self.source != ControllerSource.capture(owner)):
             self.state = None
             self.forget_connections()
             self._clear()
@@ -510,6 +532,9 @@ class AppRoutesPane:
         app = self.app
         if not self.state or self.writing or self.loading:
             return False
+        if self.source != ControllerSource.capture(app) or (app.independent and not app._live()):
+            self.summary.configure(text="当前连接已变化，请刷新应用分流后再操作。")
+            return False
         if (app.override_cancel is not None or app.updating or app.runtime_busy or app.closing
                 or app.diagnostic_busy or app.diagnostic_repairing or app.egress_busy or app._binding_in_progress()
                 or app.config_read_failed or (app.busy and app.last_launch_kind == "manual")):
@@ -554,6 +579,7 @@ class AppRoutesPane:
         self._lock(True)
         self.ticket += 1
         ticket, settings, names = self.ticket, app.s, self.names
+        source = self.source
         label = "已重新同步上次保存的规则" if repair else (
             f"{self.name_var.get().strip()} 已恢复跟随原规则" if self.channel.get() == DEFAULT
             else f"{self.name_var.get().strip()} 已切到「{self.channel.get()}」")
@@ -563,12 +589,13 @@ class AppRoutesPane:
             previous = None
             try:
                 with app.switch_lock:
-                    result = apply_live(find_root(), Controller(settings), state, target, repair=repair)
+                    root, api = source.route(settings, find_root)
+                    result = apply_live(root, api, state, target, repair=repair)
                 updated, previous = result.state, result.previous
                 issue, message = "", label + "。规则已核对。可点「核验 30 秒」查看新连接。"
             except READ_ERRORS as exc:
                 message = str(exc) if isinstance(exc, AppRuleError) else UNAVAILABLE
-                updated, issue = _read(settings)
+                updated, issue = _read(settings, source)
             app.events.put(("app_routes", ticket, settings, updated, issue, names, message, previous))
 
         self._run(write, ticket, settings)
@@ -607,16 +634,18 @@ class AppRoutesPane:
         self._lock(True)
         self.ticket += 1
         ticket, names = self.ticket, self.names
+        source = self.source
         self.summary.configure(text="正在核对并断开切换前的连接…")
 
         def disconnect():
             try:
                 with app.switch_lock:
-                    message = disconnect_previous(find_root(), Controller(settings), state, offer)
+                    root, api = source.route(settings, find_root)
+                    message = disconnect_previous(root, api, state, offer)
                 app.events.put(("app_routes", ticket, settings, state, "", names, message))
             except READ_ERRORS as exc:
                 message = str(exc) if isinstance(exc, AppRuleError) else "无法继续核对连接，已停止操作。"
-                current, issue = _read(settings)
+                current, issue = _read(settings, source)
                 app.events.put(("app_routes", ticket, settings, current, issue, names, message))
 
         self._run(disconnect, ticket, settings)

@@ -16,8 +16,11 @@ import requests
 import app_routes
 import app_rules
 from egress_probe import _loopback_owners
-from monitor import Controller, DEFAULT_ROUTE_BINDINGS, NON_NODE_TYPES, UNSAFE_SNAPSHOT_TEXT, Settings
+from monitor import (Controller, DEFAULT_ROUTE_BINDINGS, Settings, _pool_areas, region,
+                     controller_backoff,
+                     retry_after_seconds, valid_snapshot_name)
 from .live import CONNECTIONS, LiveRules, Pools, PREFIX, HEALTH, ProviderPending
+from .policy_scope import connection_policy
 from .sources import Problem, atomic
 
 BASE = Path(__file__).resolve().parent
@@ -57,7 +60,8 @@ class LocalController(Controller):
             name = unquote(path[len('/proxies/'):-len('/delay')])
             if name in core.nodes:
                 bank = core.pools.bank
-                path = '/providers/proxies/'+bank+'/'+quote(PREFIX[bank]+name,safe='')+'/healthcheck'
+                key, wire = core.pools.wire(bank, name)
+                path = '/providers/proxies/'+key+'/'+quote(wire,safe='')+'/healthcheck'
         return super().request(method, path, **kwargs)
 
     def group_delay(self, group, **kwargs):
@@ -65,6 +69,9 @@ class LocalController(Controller):
         if not core or group not in GROUPS:
             return super().group_delay(group, **kwargs)
         bank = core.pools.bank
+        if core.pools.layouts.get(bank):
+            # The native group includes unchecked nodes. Use per-member probes.
+            raise ValueError("按勾选范围逐个测速")
         rows = super().group_delay(HEALTH[bank], **kwargs)
         return {k[len(PREFIX[bank]):]:v for k,v in rows.items() if k.startswith(PREFIX[bank])}
 
@@ -91,53 +98,17 @@ class LocalController(Controller):
             live.mirror(name)
 
     def proxies(self):
-
-        def valid_name(value):
-            return isinstance(value, str) and bool(value.strip()) and not UNSAFE_SNAPSHOT_TEXT.search(value)
-
         core = self.owner
-        if core:
-            with core.live.lock:
-                data = super().proxies()
-                providers = self.request('GET','/providers/proxies',timeout=3).json()['providers']
-                return core.pools.present(data, providers, valid_name)
-
-        now = time.monotonic()
-        data = super().proxies()
-        providers = None
-        if now >= getattr(self.local, 'provider_probe_after', 0.0):
-            try:
-                response = self.request('GET', '/providers/proxies', timeout=2, allow_error=True)
-                if 200 <= response.status_code < 300:
-                    providers = response.json().get('providers')
-                else:
-                    self.local.provider_probe_after = now + 30
-            except (requests.RequestException, ValueError, TypeError):
-                self.local.provider_probe_after = now + 30
-        if isinstance(providers, dict):
-            for provider in providers.values():
-                items = provider.get('proxies') if isinstance(provider, dict) else None
-                if not isinstance(items, list):
-                    continue
-                for item in items:
-                    if not isinstance(item, dict):
-                        continue
-                    name, kind = item.get('name'), item.get('type')
-                    if (not valid_name(name) or not valid_name(kind) or name in data
-                            or 'all' in item):
-                        continue
-                    key = kind.lower()
-                    if (key == 'smart' or key in NON_NODE_TYPES
-                            or key.replace('-', '') in NON_NODE_TYPES):
-                        continue
-                    if item.get('provider-name') not in (None, '') and not valid_name(item['provider-name']):
-                        continue
-                    data[name] = dict(item)
-        return data
+        if not core:
+            return super().proxies()
+        with core.live.lock:
+            data = self._monitor_snapshot()
+            providers = self.request('GET', '/providers/proxies', timeout=3).json()['providers']
+            return core.pools.present(data, providers, valid_snapshot_name)
 
 
 def install_local_controller():
-    """Scope provider merging to the independent process, never classic mode."""
+    """Only independent mode translates bank-prefixed provider names."""
     import main
     import monitor
     import egress_probe
@@ -226,6 +197,24 @@ def protect(process):
     return lambda: kernel.CloseHandle(job)
 
 
+def startup_preference(policy, nodes, saved, initial):
+    """Choose only a valid first selector; a stale preference is not a lock."""
+    pin = policy.get('pinned_node')
+    if pin:
+        if pin not in nodes:
+            raise Problem("订阅没有已锁定的节点，请在「策略组」核对锁定或恢复原订阅。")
+        return pin
+    areas = _pool_areas(policy)
+    if saved in nodes and (not areas or region(saved) in areas):
+        return saved
+    if not areas or region(initial) in areas:
+        return initial
+    match = next((name for name in nodes if region(name) in areas), None)
+    if match is None:
+        raise Problem("勾选的节点中没有" + "、".join(areas) + "线路。请到「策略组」调整地区或补选节点。")
+    return match
+
+
 class Core:
     def __init__(self, root, settings=None):
         self.root = Path(root)
@@ -243,12 +232,23 @@ class Core:
     def alive(self):
         return self.child is not None and self.child.poll() is None
 
-    def owned(self):
-        if not self.alive():
+    def owned(self, *, distinguish_failure=False):
+        child = self.child
+        if not child or child.poll() is not None or not self.control:
             return False
         ports = {self.control, self.port} - {0}
-        owners = _loopback_owners(ports)
-        return all(owners.get(p) == self.child.pid for p in ports)
+        try:
+            owners = _loopback_owners(ports, distinguish_failure=True)
+        except OSError:
+            owners = None
+        if self.child is not child or child.poll() is not None:
+            return False
+        if owners is not None and any(
+                p not in owners or owners[p] not in (None, child.pid) for p in ports):
+            return False
+        if owners is None or any(owners[p] is None for p in ports):
+            return None if distinguish_failure else False
+        return True
 
     def configure(self, probe, dedicated):
         self.listeners = []
@@ -299,9 +299,12 @@ class Core:
         CONNECTIONS[(self.settings.api, self.settings.secret)] = self
         return config
 
-    def _start_once(self, raw, picks, *, probe, dedicated):
+    def _start_once(self, raw, picks, *, probe, dedicated, check_selection=None):
         cfg = self.configure(probe, dedicated)
-        atomic(self.root / 'nodes.yaml', raw)
+        if probe:
+            atomic(self.root / 'nodes.yaml', raw)
+        else:
+            self.pools.write('nodes', raw, refresh=False)
         atomic(self.root / 'config.yaml', json.dumps(cfg, ensure_ascii=False).encode())
         log_path = self.root / 'mihomo.log'
         with log_path.open('ab') as log:
@@ -340,21 +343,27 @@ class Core:
         if not probe:
             initial = next((node for node in self.nodes if not any(word in node for word in
                 ("剩余流量", "过期时间", "到期时间", "距离下次", "重置时间", "套餐到期", "官网地址", "订阅到期"))), self.nodes[0])
+            planned = {}
             for group in GROUPS:
-                name = (picks or {}).get(group, initial)
+                saved = (picks or {}).get(group)
+                policy = connection_policy(self.settings, group, saved, self.nodes)
+                planned[group] = startup_preference(policy, self.nodes, saved, initial)
+            for group, name in planned.items():
+                if check_selection:
+                    check_selection()
                 self.choose(group, name)
             app_routes._check_order(self.state(), self.api.raw_rules())
             owners = _loopback_owners(set(PORTS.values()))
             self.listeners = [i for i in self.listeners if owners.get(i['port']) == self.child.pid]
 
-    def start(self, raw, picks=None, *, probe=False, dedicated=True):
+    def start(self, raw, picks=None, *, probe=False, dedicated=True, check_selection=None):
         if self.child is not None:
             raise Problem("请先断开当前内核。")
         self.root.mkdir(parents=True, exist_ok=True)
         last_bind = None
         for attempt in range(3):
             try:
-                self._start_once(raw, picks, probe=probe, dedicated=dedicated)
+                self._start_once(raw, picks, probe=probe, dedicated=dedicated, check_selection=check_selection)
                 return self
             except PortBindProblem as exc:
                 last_bind = exc
@@ -373,6 +382,48 @@ class Core:
         """Return a positive latency map for provider nodes through this core."""
         if not self.owned() or not self.nodes:
             raise Problem("本机内核未就绪，无法检测节点。")
+        if self.pools and self.pools.layouts.get(bank or self.pools.bank):
+            from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+            from itertools import islice
+            chosen = bank or self.pools.bank
+            retry = controller_backoff(self.settings, 'health')
+            if retry:
+                raise Problem(f'内核限流，请在 {retry} 秒后重试。', status=429, retry_after=retry)
+
+            def probe(name):
+                key, wire = self.pools.wire(chosen, name)
+                path = '/providers/proxies/'+key+'/'+quote(wire,safe='')+'/healthcheck'
+                try:
+                    response = self.api.request('GET', path, params={'url':url, 'timeout':timeout_ms},
+                                                timeout=(2, timeout_ms/1000+2), allow_error=True)
+                    status = response.status_code
+                    if status in (503, 504):
+                        return None
+                    if status == 429:
+                        seconds = retry_after_seconds(getattr(response, 'headers', {})) or 60
+                        retry = controller_backoff(self.settings, 'health', seconds)
+                        raise Problem(f'内核限流，请在 {retry} 秒后重试。', status=429, retry_after=retry)
+                    if status != 200:
+                        raise Problem(f'内核健康检查返回 HTTP {status}，已取消本次操作。', status=status)
+                    value = response.json()['delay']
+                except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
+                    raise Problem('内核健康检查未完成，请检查连接后重试。') from exc
+                if type(value) is not int or value < 0:
+                    raise Problem('内核返回的延迟无效，已取消本次操作。')
+                return (name, value) if value else None
+
+            remaining = iter(self.nodes if names is None else names)
+            delays = {}
+            with ThreadPoolExecutor(max_workers=12) as executor:
+                pending = {executor.submit(probe, n) for n in islice(remaining, 12)}
+                while pending:
+                    done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                    for future in done:
+                        row = future.result()
+                        if row:
+                            delays[row[0]] = row[1]
+                    pending.update(executor.submit(probe, n) for n in islice(remaining, len(done)))
+            return delays
         group = HEALTH[bank or self.pools.bank] if self.pools else GROUPS[0]
         path = '/group/' + quote(group, safe='') + '/delay'
         try:
@@ -426,6 +477,10 @@ class Core:
         for path in self.root.glob(".routewatch-*"):
             if path.is_file():
                 path.unlink(missing_ok=True)
+        for bank in ('nodes', 'reserve'):
+            for path in self.root.glob(bank+'-[0-9]*.yaml'):
+                if path.stem[len(bank)+1:].isdigit() and path.is_file():
+                    path.unlink(missing_ok=True)
         for path in self.root.glob('rw-*.list'):
             if path.is_file() and (path.name.startswith('rw-RW-domains-') or path.name.startswith('rw-FMApp-')):
                 path.unlink(missing_ok=True)

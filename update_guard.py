@@ -27,7 +27,7 @@ GITHUB_DOWNLOAD_HOSTS = {
     "codeload.github.com",
 }
 MAX_UPDATE_BYTES = 256 * 1024 * 1024
-UPGRADE_STATES = frozenset({"waiting", "replaced", "rolled-back", "failed"})
+UPGRADE_STATES = frozenset({"waiting", "replaced", "rolled-back", "failed", "unconfirmed", "confirmed"})
 
 
 def upgrade_status_path(executable):
@@ -87,8 +87,17 @@ def upgrade_status_message(status, current_version):
     if state in {"waiting", "replaced"} and tag and tag == version:
         # The running build matches the requested release.
         return ""
+    if state == "confirmed":
+        return ""
+    if state == "unconfirmed":
+        if status.get("detail") == "installer":
+            return "上次安装更新未确认启动。请核对当前版本，必要时重新运行安装包。"
+        name = status.get("detail")
+        if not isinstance(name, str) or not re.fullmatch(r"[\w .()\[\]&-]{1,215}\.[0-9a-f]{32}\.backup", name):
+            name = "*.backup"
+        return f"上次便携更新未确认启动。请核对当前版本，程序目录中的备份为 {name}。"
     if state == "waiting":
-        return "上次更新仍在等待或未能确认，原程序未被静默替换。请重新检查更新后再试。"
+        return "上次更新仍在等待或未能确认，请核对当前版本后再试。"
     if state == "replaced":
         return "上次更新已替换程序，但启动结果未能确认。若当前运行正常可继续使用。"
     if state == "rolled-back":
@@ -261,7 +270,12 @@ def upgrade_script_text():
     """Run only after the old process exits. Arguments are never interpolated."""
     return r"""param([int]$PidToWait, [string]$Installer, [string]$Target, [string]$ExpectedSha256, [string]$OriginalSha256, [string]$StatePath, [string]$Generation, [string]$Tag)
 $ErrorActionPreference = 'Stop'
-function Write-UpgradeState([string]$State) {
+$ScriptDigest = $env:FLCLASHMONITOR_SCRIPT_SHA256
+$env:FLCLASHMONITOR_SCRIPT_SHA256 = $null
+$Download = $env:FLCLASHMONITOR_DOWNLOAD
+$env:FLCLASHMONITOR_DOWNLOAD = $null
+function Write-UpgradeState([string]$State, [string]$Detail = '') {
+  if (-not $StatePath) { return }
   try {
     $Record = [ordered]@{
       version = 1
@@ -269,7 +283,7 @@ function Write-UpgradeState([string]$State) {
       generation = $Generation
       target = $Target
       tag = $Tag
-      detail = ''
+      detail = $Detail
       updated = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
     }
     $Tmp = $StatePath + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
@@ -294,6 +308,9 @@ function Test-MonitorBinary([string]$Path, [string]$Expected) {
     $Hash.Dispose()
   }
 }
+if ($StatePath -and ($Generation -cnotmatch '^[0-9a-f]{32}$' -or $Tag -notmatch '^v?[0-9]+(\.[0-9]+){1,3}$')) {
+  exit 6
+}
 Write-UpgradeState 'waiting'
 for ($i = 0; $i -lt 240; $i++) {
   if (-not (Get-Process -Id $PidToWait -ErrorAction SilentlyContinue)) { break }
@@ -308,7 +325,7 @@ if (-not (Test-MonitorBinary $Target $OriginalSha256)) {
   exit 4
 }
 $TempFile = $Target + '.' + [guid]::NewGuid().ToString('N') + '.new'
-$Backup = $TempFile + '.backup'
+$Backup = $Target + '.' + [guid]::NewGuid().ToString('N') + '.backup'
 $Replaced = $false
 $Directory = Split-Path -Parent $Target
 try {
@@ -329,14 +346,22 @@ try {
     }
   }
   if (-not (Test-MonitorBinary $Target $ExpectedSha256)) { throw 'Unexpected replacement' }
+  if (-not (Test-MonitorBinary $Backup $OriginalSha256)) { throw 'Unexpected backup' }
+  if ($StatePath) {
+    Write-UpgradeState 'unconfirmed' ([System.IO.Path]::GetFileName($Backup))
+    $env:FLCLASHMONITOR_UPGRADE = $Generation
+  }
   $Process = Start-Process -FilePath $Target -WorkingDirectory $Directory -WindowStyle Hidden -PassThru
-  if ($Process.WaitForExit(3500) -and $Process.ExitCode -ne 0) { throw 'Startup failed' }
-  Write-UpgradeState 'replaced'
-  Remove-Item -LiteralPath $Backup -Force -ErrorAction SilentlyContinue
+  # Legacy callers have no status channel. Only a definite early failure can trigger recovery.
+  if (-not $StatePath -and $Process.WaitForExit(3500) -and $Process.ExitCode -ne 0) { throw 'Startup failed' }
 } catch {
   if ($Replaced) {
-    if (-not (Test-MonitorBinary $Backup $OriginalSha256)) {
-      Write-UpgradeState 'failed'
+    if ($StatePath) {
+      Write-UpgradeState 'unconfirmed' ([System.IO.Path]::GetFileName($Backup))
+      exit 5
+    }
+    if (-not (Test-MonitorBinary $Backup $OriginalSha256) -or
+        -not (Test-MonitorBinary $Target $ExpectedSha256)) {
       exit 5
     }
     [System.IO.File]::Replace($Backup, $Target, $TempFile)
@@ -351,6 +376,21 @@ try {
 } finally {
   Remove-Item -LiteralPath $TempFile -Force -ErrorAction SilentlyContinue
 }
-Remove-Item -LiteralPath $Installer -Force -ErrorAction SilentlyContinue
-Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
+# Only clean files created by this generation in the monitor's download directory.
+if ($StatePath -and $env:LOCALAPPDATA -and $ScriptDigest -cmatch '^[0-9a-f]{64}$') {
+  try {
+    $Cache = [System.IO.Path]::Combine($env:LOCALAPPDATA, 'FlClashMonitor', 'updates')
+    $OwnedScript = [System.IO.Path]::Combine($Cache, 'flclash_upgrade_' + $Generation + '.ps1')
+    if ($PSCommandPath -eq $OwnedScript -and (Test-MonitorBinary $OwnedScript $ScriptDigest)) {
+      if ($Installer -eq $Download -and [System.IO.Path]::GetDirectoryName($Installer) -eq $Cache -and
+          [System.IO.Path]::GetFileName($Installer) -cmatch '^flclash-update-[0-9a-f]{32}\.exe$' -and
+          $Installer -ne $Target -and (Test-MonitorBinary $Installer $ExpectedSha256)) {
+        [System.IO.File]::Delete($Installer)
+      }
+      if (Test-MonitorBinary $OwnedScript $ScriptDigest) { [System.IO.File]::Delete($OwnedScript) }
+    }
+  } catch {
+    # Cleanup failures must not change the launch result or touch the backup.
+  }
+}
 """

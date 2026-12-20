@@ -2,12 +2,62 @@
 import sqlite3
 import threading
 import time
+from dataclasses import dataclass
 
 import flclash_setup
 from app_routes import MISSING, OFF, REPAIR, STALE, read_app_connections
 from app_rules import AppRuleError, exe_name
 from app_traffic import SLOTS, describe, saved_rule, summarize
-from monitor import Controller
+from monitor import Controller as _ClassicController, controller_backoff
+
+
+def traffic_wait(settings, error=None):
+    seconds = (getattr(error, 'retry_after', 0) or 60) if getattr(error, 'status_code', None) == 429 else 0
+    return controller_backoff(settings, 'traffic', seconds)
+
+
+def Controller(settings):
+    """Compatibility entry for synchronous callers without a pane."""
+    backend = flclash_setup.local_backend
+    return _ClassicController(settings) if backend is None else backend.app_controller(settings)
+
+
+@dataclass(frozen=True, repr=False)
+class ControllerSource:
+    backend: object = None
+    core: object = None
+    root: object = None
+    revision: object = None
+
+    @classmethod
+    def capture(cls, app):
+        if not app.independent:
+            return cls()
+        backend = app.backend
+        core = backend.core
+        return cls(backend, core, backend.engine_root, getattr(getattr(core, 'pools', None), 'revision', None))
+
+    def check(self):
+        if self.backend is not None and (
+                self.core is None or self.backend.core is not self.core or self.backend.engine_root != self.root
+                or getattr(getattr(self.core, 'pools', None), 'revision', None) != self.revision):
+            raise AppRuleError(STALE)
+
+    def controller(self, settings):
+        if self.backend is None:
+            return _ClassicController(settings)
+        self.check()
+        api = self.backend.app_controller(settings)
+        self.check()
+        return api
+
+    def route(self, settings, find_root):
+        # read_state() also dispatches on local_backend. Never mix two roots.
+        if flclash_setup.local_backend is not self.backend:
+            raise AppRuleError(STALE)
+        api = self.controller(settings)
+        return (find_root() if self.backend is None else self.root), api
+
 
 SECONDS = 30
 INTERVAL = 2
@@ -30,7 +80,7 @@ def _read_error(exc):
     return "暂时无法核验，请检查本机连接和规则模式，再点「刷新」。"
 
 
-def sample_loop(events, token, lock, settings, state, name, offer, started, until):
+def sample_loop(events, token, lock, settings, state, name, offer, started, until, source=None):
     """Never touch Tk here. A canceled run and a new one cannot read concurrently."""
     def done():
         return token.is_set() or time.monotonic() >= until
@@ -45,9 +95,19 @@ def sample_loop(events, token, lock, settings, state, name, offer, started, unti
         try:
             if done():
                 return
-            root = flclash_setup.find_root()
-            controller = Controller(settings)
+            if source is None:
+                root, controller = flclash_setup.find_root(), Controller(settings)
+            elif source.backend is None:
+                root, controller = source.route(settings, flclash_setup.find_root)
             while not done():
+                wait = traffic_wait(settings)
+                if wait:
+                    events.put(("app_traffic", token, None, f"控制器限流，请在 {wait} 秒后重新核验。"))
+                    return
+                if source is not None and source.backend is not None:
+                    root, controller = source.route(settings, flclash_setup.find_root)
+                if done():
+                    return
                 entries = read_app_connections(root, controller, state, done)
                 if done():
                     return
@@ -66,8 +126,10 @@ def sample_loop(events, token, lock, settings, state, name, offer, started, unti
         finally:
             lock.release()
     except _LIMIT as exc:
+        wait = traffic_wait(settings, exc) if getattr(exc, 'status_code', None) == 429 else 0
         if not done():
-            events.put(("app_traffic", token, None, _read_error(exc)))
+            message = f"控制器限流，请在 {wait} 秒后重新核验。" if wait else _read_error(exc)
+            events.put(("app_traffic", token, None, message))
     except Exception:  # noqa: BLE001 - end sampling without forwarding private controller errors
         if not done():
             events.put(("app_traffic", token, None, "未能读取本次连接，请刷新应用分流后再试。"))
@@ -105,8 +167,11 @@ class ConnectionWatch:
             name = exe_name(pane.name_var.get()).lower()
         except AppRuleError:
             return None
+        source = ControllerSource.capture(app)
+        if source != pane.source or (app.independent and not app._live()):
+            return None
         return (name, pane.ticket, pane.state, app.runtime_revision, app.s.api, app.s.secret,
-                tuple(app.s.route_bindings.items()))
+                tuple(app.s.route_bindings.items()), getattr(app, '_probe_epoch', 0), source)
 
     def sync(self):
         pane = self.pane
@@ -180,6 +245,10 @@ class ConnectionWatch:
         if context is None:
             self._output("请先选一个应用，确认本机已连接并等待当前任务完成。")
             return
+        wait = traffic_wait(self.app.s)
+        if wait:
+            self._output(f"控制器限流，请在 {wait} 秒后重新核验。")
+            return
         self.context = context
         self.pane.focus()
         previous = self.pane.previous
@@ -193,7 +262,7 @@ class ConnectionWatch:
         if self.token is None:
             return
         args = (self.app.events, self.token, self.lock, self.app.s, self.pane.state,
-                self.name, self.pane.previous, time.time(), self.until)
+                self.name, self.pane.previous, time.time(), self.until, self.pane.source)
         try:
             threading.Thread(target=sample_loop, args=args, daemon=True).start()
         except RuntimeError:

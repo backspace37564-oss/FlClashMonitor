@@ -183,20 +183,56 @@ class Cases(unittest.TestCase):
         self.assertEqual(data[GROUPS[0]]['now'],'UK-test')
         self.assertEqual(data[GROUPS[1]]['now'],'US-test')
 
-    def test_saved_out_of_region_pick_is_corrected_on_startup_even_when_paused(self):
+    def test_pause_never_substitutes_an_outside_or_unhealthy_saved_pick(self):
         self.add()
-        first=replace(Settings(),group_policies={GROUPS[0]:{'regions':['英国']}})
-        self.b.connect(first,dedicated=False)
-        self.assertEqual(self.b.core.picks()[GROUPS[0]],'UK-test')
+        first = replace(Settings(), group_policies={GROUPS[0]: {'regions': ['英国']}})
+        self.b.connect(first, dedicated=False)
         self.b.disconnect()
-        second=replace(Settings(),paused=True,
-                       group_policies={GROUPS[0]:{'regions':['美国'],'auto_switch_enabled':False}})
-        with patch.object(Core,'delay_map',return_value={'UK-test':20,'US-test':90}) as probe:
-            settings,data=self.b.connect(second,dedicated=True)
-        probe.assert_called_once()
-        self.assertEqual(data[GROUPS[0]]['now'],'US-test')
-        self.assertEqual(data[GROUPS[1]]['now'],'UK-test')
-        self.assertIn('2 个可用节点',self.b.core.selection_note)
+        before = self.b.sources.index.read_bytes()
+        paused = replace(first, paused=True)
+        usa = replace(paused, group_policies={GROUPS[0]: {'regions': ['美国'], 'auto_switch_enabled': False}})
+        for opts, dedicated in ((usa, False), (usa, True), (paused, True)):
+            with self.subTest(dedicated=dedicated, settings=opts.group_policies):
+                with patch.object(Core, 'delay_map', return_value={'US-test': 20}):
+                    with self.assertRaisesRegex(Problem, '暂停'):
+                        self.b.connect(opts, dedicated=dedicated)
+                self.assertIsNone(self.b.core)
+                self.assertEqual(self.b.sources.index.read_bytes(), before)
+        with patch.object(Core, 'delay_map', return_value={'UK-test': 200, 'US-test': 20}):
+            self.b.connect(paused)
+            self.assertEqual(self.b.core.picks()[GROUPS[0]], 'UK-test')
+            self.b.disconnect()
+            self.b.connect(replace(usa, paused=False))
+            self.assertEqual(self.b.core.picks()[GROUPS[0]], 'US-test')
+        self.assertEqual(self.reg.values, self.reg.original)
+
+    def test_pause_during_start_discards_delays_and_keeps_history(self):
+        self.add()
+        before = self.b.sources.index.read_bytes()
+        self.b.selection_cancel = threading.Event()
+        def late(url):
+            self.b.selection_cancel.set()
+            return {'US-test': 20}
+        with patch.object(Core, 'delay_map', side_effect=late):
+            with self.assertRaisesRegex(Problem, '已取消'):
+                self.b.connect(Settings())
+        self.assertIsNone(self.b.core)
+        self.assertEqual(self.b.sources.index.read_bytes(), before)
+        self.assertEqual(self.reg.values, self.reg.original)
+
+    def test_two_consistent_but_unexpected_readbacks_do_not_replace_history(self):
+        self.add()
+        before = self.b.sources.index.read_bytes()
+        original = Core.picks
+        def moved(core):
+            if core.health_delays:
+                core.choose(GROUPS[0], 'UK-test')
+            return original(core)
+        with patch.object(Core, 'delay_map', return_value={'US-test': 10}), patch.object(Core, 'picks', moved):
+            with self.assertRaisesRegex(Problem, '未确认'):
+                self.b.connect(Settings())
+        self.assertIsNone(self.b.core)
+        self.assertEqual(self.b.sources.index.read_bytes(), before)
 
     def test_initial_connect_fails_closed_when_no_node_is_healthy(self):
         self.add()

@@ -317,7 +317,7 @@ class HomeStateTest(unittest.TestCase):
         return replace(self.signals, **updates).snapshot().line("claude")
 
     def test_fresh_rule_verified_measurement_only(self):
-        self.assertEqual(self.line().status, "线路就绪")
+        self.assertEqual(self.line().status, "测速有响应")
         self.assertEqual(self.line().metric, "120 ms")
         for opts in ({"signature": "other"}, {"now": self.signals.now + 601},
                      {"now": self.signals.now - 1}, {"data": {}}, {"mode": "global"},
@@ -332,7 +332,7 @@ class HomeStateTest(unittest.TestCase):
         self.sample(delay=6000)
         self.assertEqual(self.line().status, "延迟偏高")
         self.sample(delay=None)
-        self.assertEqual(self.line().status, "线路超时")
+        self.assertEqual(self.line().status, "测速未通过")
         self.assertEqual(self.line(errors={"claude"}).status, "巡检未完成")
         cooling = self.line(waits={"claude": 61})
         self.assertEqual((cooling.metric, cooling.checkable), ("1:01", False))
@@ -423,9 +423,30 @@ class HomeStateTest(unittest.TestCase):
         state = replace(self.signals, tun=False, system_proxy=False).snapshot()
         self.assertTrue(state.connected)
         self.assertTrue(state.no_default_entry)
-        self.assertEqual(state.line("claude").status, "请核对入口")
-        self.assertEqual(state.ready, 0)
-        self.assertEqual(self.line(tun=True, system_proxy=False).status, "线路就绪")
+        self.assertEqual(state.line("claude").action, "entry")
+        self.assertEqual((state.ready, state.issues), (0, ()))
+        self.assertEqual(self.line(tun=True, system_proxy=False).action, "observe")
+        self.assertEqual(self.line(tun=None, system_proxy=False).action, "observe")
+
+    def test_local_port_does_not_multiply_route_warnings(self):
+        self.sample("google", 1)
+        self.sample("codex", 1)
+        self.sample("claude", None)
+        self.sample("muse", 1, manual=True)
+        health = {k: {"ok": True} for k in domestic_probe_targets(self.s)}
+        health[next(iter(health))]["ok"] = False
+        self.watch.domestic(self.s, health, now=self.signals.now)
+        local = replace(self.signals, independent=True, tun=False, system_proxy=False)
+        view = local.snapshot()
+        self.assertEqual([r.slot for r in view.issues], ["claude", "domestic"])
+        row = view.line("codex")
+        self.assertEqual((row.status, row.metric, row.action), ("测速有响应", "1 ms", "entry"))
+        self.assertEqual(row.tone, "warn")
+        self.assertIn("实际访问未验证", row.reason)
+        self.assertTrue(view.line("muse").one_off)
+        self.assertEqual(view.line("claude").action, "measure")
+        for change in (dict(waits={"codex": 30}), dict(findings={}), dict(signature="old")):
+            self.assertNotEqual(replace(local, **change).snapshot().line("codex").action, "entry")
 
     def test_monotonic_clock_in_this_session_ignores_wall_clock_jumps(self):
         group = "Claude 出站"

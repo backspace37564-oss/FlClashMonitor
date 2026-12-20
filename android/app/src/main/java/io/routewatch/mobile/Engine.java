@@ -19,8 +19,17 @@ final class Engine implements Closeable {
     static final String[] TITLES={"Google · 反重力","ChatGPT · Codex","Claude","Muse · Meta","国产模型","其他流量"};
     private static final String PROBE="https://www.gstatic.com/generate_204";
     private static final String INFO_NODE=".*(剩余流量|过期时间|到期时间|距离下次|重置时间|套餐到期|官网地址|订阅到期).*";
-    static final class Problem extends IOException {
+    static class Problem extends IOException {
         Problem(String message) { super(message); }
+    }
+    static final class ResponseProblem extends Problem {
+        final int status,retry;
+        ResponseProblem(int code,int wait){
+            super("本机内核响应 "+code+"，请稍后重试");
+            status=code;
+            retry=wait>0?Math.min(3600,wait):code==429?60:0;
+        }
+        boolean possibleProbeFailure(){return retry==0&&(status==503||status==504||status==408);}
     }
     private final File home;
     private final String secret=UUID.randomUUID().toString();
@@ -74,7 +83,14 @@ final class Engine implements Closeable {
                 try(OutputStream out=c.getOutputStream()){out.write(payload.toString().getBytes("UTF-8"));}
             }
             int code=c.getResponseCode();
-            if(code<200 || code>=300)throw new Problem("本机内核响应 "+code+"，请重试");
+            if(code<200 || code>=300){
+                int retry=c.getHeaderFieldInt("Retry-After",0);
+                if(retry<=0&&c.getHeaderField("Retry-After")!=null){
+                    long date=c.getHeaderFieldDate("Retry-After",0);
+                    retry=(int)Math.min(3600,Math.max(1,(date-System.currentTimeMillis()+999)/1000));
+                }
+                throw new ResponseProblem(code,retry);
+            }
             if(code==204)return new JSONObject();
             String data=text(c.getInputStream(),16*1024*1024);
             return data.isEmpty()?new JSONObject():new JSONObject(data);
@@ -224,7 +240,7 @@ final class Engine implements Closeable {
             live.swap(raw,replacement,target.getJSONObject("chosen"),()->{
                 if(this!=Tunnel.running||Tunnel.busy||!healthy())throw new IOException();
                 commit.save();
-            },this::abort);
+            },()->Tunnel.rollbackFailed(this));
             names=Collections.unmodifiableList(replacement);
         }catch(Exception failure){
             if(!alive())throw new Problem("连接已中断，请检查 VPN 后重连");

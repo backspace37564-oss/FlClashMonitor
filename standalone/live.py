@@ -134,7 +134,7 @@ class LiveRules:
     def rows(self):
         with self.lock:
             self.check_sets(self.settings)
-            table = self.raw.proxies()
+            table = self.raw.raw_proxies()
             targets = {alias:table.get(alias, {}).get('now') for alias in SLOTS.values()}
             if any(targets[alias] != self.settings.route_bindings[slot] for slot, alias in SLOTS.items()):
                 raise Problem('运行中的通道与预期不符，已暂停分流写入。')
@@ -230,17 +230,56 @@ class Pools:
         self.core = core
         self.bank = 'nodes'
         self.revision = ''
+        self.capacity = max(4, getattr(core, 'source_slots', 0))
+        self.layouts = {}
         template = config['proxy-providers']['nodes']
+        keys = [self.key(b,i) for b in BANKS for i in range(self.capacity)]
         for group in config['proxy-groups']:
-            group.update(proxies=['REJECT'], use=list(BANKS))
-        for name in BANKS:
-            config['proxy-providers'][name] = dict(template, path='./'+name+'.yaml',
-                override={'additional-prefix':PREFIX[name]})
-            config['proxy-groups'].append({'name':HEALTH[name], 'type':'select', 'hidden':True,
-                                          'use':[name]})
-        atomic(core.root/'reserve.yaml', EMPTY)
+            group.update(proxies=['REJECT'], use=keys)
+        for bank in BANKS:
+            for i in range(self.capacity):
+                name = self.key(bank,i)
+                config['proxy-providers'][name] = dict(template, path='./'+name+'.yaml',
+                    override={'additional-prefix':self.prefix(bank,i)})
+                if i or bank=='reserve':
+                    atomic(core.root/(name+'.yaml'), EMPTY)
+            config['proxy-groups'].append({'name':HEALTH[bank], 'type':'select', 'hidden':True,
+                                          'use':[bank]})
+
+    @staticmethod
+    def key(bank, i):
+        return bank + ('-'+str(i) if i else '')
+
+    @staticmethod
+    def prefix(bank, i):
+        return PREFIX[bank][:-1] + (str(i) if i else '') + ':'
+
+    def write(self, bank, raw, *, refresh):
+        packets = raw if isinstance(raw, list) else [('', {}, raw)]
+        if len(packets) > self.capacity:
+            raise Problem('本次添加的订阅较多，请先断开，再应用选择并连接。')
+        public = {}
+        for i,(label,names,content) in enumerate(packets):
+            key = self.key(bank,i)
+            for name, original in names.items():
+                public[name] = (key, self.prefix(bank,i)+original, label, original)
+            atomic(self.core.root/(key+'.yaml'), content)
+            if refresh:
+                checked_put(self.core.live.raw, '/providers/proxies/'+key)
+        # Do not retain decrypted source contents in the index.
+        self.layouts[bank] = public
+
+    def wire(self, bank, name):
+        layout = self.layouts.get(bank)
+        return layout[name][:2] if layout else (bank, PREFIX[bank]+name)
 
     def snapshot(self, data, bank):
+        layout = self.layouts.get(bank)
+        if layout:
+            expected = {row[1] for row in layout.values()}
+            if any(not expected.issubset(data.get(g,{}).get('all', ())) for g in GROUPS):
+                raise ProviderPending('正在读取所选订阅。')
+            return tuple(layout)
         prefix = PREFIX[bank]
         listed = data.get(HEALTH[bank],{}).get('all') or ()
         names = tuple(n[len(prefix):] for n in listed if n.startswith(prefix))
@@ -255,39 +294,51 @@ class Pools:
         bank = self.bank
         prefix = PREFIX[bank]
         names = self.snapshot(data,bank)
-        visible = {k:v for k,v in data.items() if k not in HIDDEN and
-                   not k.startswith(tuple(PREFIX.values()))}
+        layout = self.layouts.get(bank) or {}
+        aliases = {info[1]:name for name,info in layout.items()}
+        prefixes = tuple(self.prefix(b,i) for b in BANKS for i in range(self.capacity))
+        visible = {k:v for k,v in data.items() if k not in HIDDEN and not k.startswith(prefixes)}
         for group in GROUPS:
             row = visible[group]
             now = row['now']
-            selected = now[len(prefix):] if now.startswith(prefix) else now
+            selected = (aliases.get(now, now) if layout else
+                        now[len(prefix):] if now.startswith(prefix) else now)
             members = set(row.get('all') or ())
-            if any(prefix+n not in members for n in names):
+            if any(self.wire(bank,n)[1] not in members for n in names):
                 raise ProviderPending('正在更新节点列表，请稍后重试。')
             visible[group] = dict(row, all=list(names), now=selected)
         if 'GLOBAL' in visible:
             visible['GLOBAL'] = dict(visible['GLOBAL'], all=[n for n in visible['GLOBAL'].get('all',[])
-                                      if n not in HIDDEN and not n.startswith(tuple(PREFIX.values()))])
-        for item in providers.get(bank,{}).get('proxies') or ():
-            wire = item.get('name','')
-            if not wire.startswith(prefix):
-                continue
-            name = wire[len(prefix):]
-            if not valid_name(name) or not valid_name(item.get('type')) or name in visible:
-                raise Problem('订阅包含重复、保留或无效的节点名。')
-            visible[name] = dict(item, name=name, **{'provider-name':'nodes', 'rw-revision':self.revision})
+                                      if n not in HIDDEN and not n.startswith(prefixes)])
+        for key in {row[0] for row in layout.values()} or (bank,):
+            for item in providers.get(key,{}).get('proxies') or ():
+                wire = item.get('name','')
+                if layout:
+                    name = aliases.get(wire)
+                    if name is None or layout[name][0] != key:
+                        continue
+                else:
+                    if not wire.startswith(prefix):
+                        continue
+                    name = wire[len(prefix):]
+                if (not valid_name(name) or not valid_name(item.get('type')) or name in visible
+                        or name in HIDDEN or name in GROUPS or name.startswith(prefixes)):
+                    raise Problem('订阅包含重复、保留或无效的节点名。')
+                visible[name] = dict(item, name=name, **{'provider-name':'nodes', 'rw-revision':self.revision})
+                if layout:
+                    visible[name].update({'rw-source':layout[name][2], 'rw-original':layout[name][3]})
         if not set(names).issubset(visible):
             raise ProviderPending('未读取到完整的订阅节点。')
         return visible
 
     def raw_picks(self):
-        data = self.core.live.raw.proxies()
+        data = self.core.live.raw.raw_proxies()
         return {g:data[g]['now'] for g in GROUPS}
 
     def choose(self, group, node):
         if self.core.live.failed or group not in GROUPS or node not in self.core.nodes or not self.core.owned():
             raise Problem('订阅已变化，请重新选择。')
-        select(self.core.live.raw, group, PREFIX[self.bank]+node)
+        select(self.core.live.raw, group, self.wire(self.bank, node)[1])
 
     @contextmanager
     def staged(self):
@@ -298,26 +349,26 @@ class Pools:
         finally:
             if not self.core.live.failed:
                 idle = 'nodes' if self.bank == 'reserve' else 'reserve'
-                try:
-                    atomic(self.core.root/(idle+'.yaml'), EMPTY)
-                except OSError:
-                    # Never turn a completed catalog commit into a failed import.
-                    # Core.close and the next startup also remove both files.
-                    pass
+                self.layouts.pop(idle, None)
+                for i in range(self.capacity):
+                    try:
+                        atomic(self.core.root/(self.key(idle,i)+'.yaml'), EMPTY)
+                    except OSError:
+                        # Core.close also clears any staging files.
+                        pass
 
     def stage(self, raw, expected_count):
         bank = 'nodes' if self.bank == 'reserve' else 'reserve'
-        atomic(self.core.root/(bank+'.yaml'), raw)
         api = self.core.live.raw
-        checked_put(api, '/providers/proxies/'+bank)
+        self.write(bank, raw, refresh=True)
         deadline = time.monotonic() + 3
         while self.core.alive():
-            data = api.proxies()
+            data = api.raw_proxies()
             try:
                 names = self.snapshot(data, bank)
             except ProviderPending:
                 names = ()
-            staged = {PREFIX[bank]+name for name in names}
+            staged = {self.wire(bank,name)[1] for name in names}
             if (len(staged) == len(names) == expected_count and names
                     and all(staged.issubset(data.get(g, {}).get('all') or ()) for g in GROUPS)):
                 return bank, names

@@ -1,5 +1,19 @@
 # 参考项目与来源记录
 
+## 2026-12-19 · 桌面与安卓界面、双模式验收
+
+- 参考 [FlClash 界面源文件](https://github.com/concord-net/FlClash/tree/75e06dad8d33cb9967868e1c9e45e313b7fc7b99/lib/views) 和 [FlClash 0.9.6](https://github.com/concord-net/FlClash/releases/tag/v0.9.6)。保留侧栏、订阅、节点与连接状态的操作习惯。用本项目的 Tk 与 Android 组件实现，策略组、勾选范围、收藏和预选分别处理。
+- 桌面用本机控制器和回环测试节点检查策略组切换、重新读取、测速共享、到期和代理状态。独立模式另用授权订阅的隔离副本检查已保存选点和 HTTPS。测试延迟、节点名称与网络环境无关，不能作为线路推荐。
+- 安卓测试使用 [Android-x86 9.0-r2](https://www.android-x86.org/releases/releasenote-9-0-r2.html) 和隔离 QEMU 网络。体验包检查系统文件选择器、实际 VPN 授权、前台通知和热选点。Lab 构建通过系统另一个 UID 发起请求，验证回环 HTTP 与域名路由。尚需单独检查 ARM 真机和厂商后台策略。
+- Windows 安装程序构建参考 [Inno Setup 6.7.4](https://github.com/jrsoftware/issrc/releases/tag/is-6_7_4) 和 [官方便携模式](https://github.com/jrsoftware/issrc/blob/is-6_7_4/setup.iss)。编译器只在客体测试目录临时使用。验证安装程序的版本、哈希和发布者后再运行，禁止把签名私钥、测试 APK、订阅或构建缓存提交到仓库。
+
+## Windows 多订阅与本地提供器
+
+- 在隔离 Windows 虚拟机上使用已有的 Mihomo v1.19.34 核心复核。含文件来源的选择组在 `GET /proxies` 中有成员名，但可能没有对应详情。仅按缺失的成员查询 `GET /providers/proxies`，逐节点通过对应来源的 `healthcheck` 测速。
+- 同一内核丢失本地 File 来源时，直接 `PUT /providers/proxies/{name}` 返回 503。用临时硬链接接入后返回 204。移除入口再测，原选择不变，补回的节点仍可测速。
+- 多订阅使用各自的原始文件、独立前缀和加密索引，不把订阅中的路由、监听或脚本并入本地策略。测试包括同名节点、旧连接保持、勾选过滤、次要订阅更新与恢复。
+- Windows 手动代理复用项目现有的 WinINet 租约和崩溃守护。已在虚拟机回读启用和还原后的真实注册表状态。没有修改主机代理。
+
 本文件记录 FlClashMonitor 优化过程中查阅过的参考项目、版本标识、许可与采纳状态。后续批次应先查阅本文件，避免重复调研。只借鉴公开设计思路，不复制不兼容许可的代码；不接入账号池、风控规避或地区伪装。
 
 | 来源 | 标识/SHA | 许可 | 查阅日期 | 可借鉴点 | 采纳状态 |

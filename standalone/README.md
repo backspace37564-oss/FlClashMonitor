@@ -8,16 +8,18 @@ Windows x64 独立代理和 Android 应用各自运行 Mihomo，不依赖 FlClas
 
 - 如果下载失败，保留已填的链接，点「导入已有副本」。程序只读查找本机 FlClash 缓存的副本，选择并核对下载时间后点「导入所选副本」。导入无需启动、重启或修改 FlClash。副本保留已知的流量和到期信息，有可用 HTTPS 地址的副本可在网络恢复后点「更新订阅」。本机副本不保证节点仍在线。
 - 已有系统代理或 PAC 时只开端口，不覆盖原设置。若其他 VPN 或 TUN 仍在运行，它也可能影响流量。确认新订阅可用后再自行决定何时切换旧客户端。
-- 点击「线路与节点」后可按组选择节点，保留原有的地区、巡检、自动切换、按应用分流、自查和趋势流程。在规则模式下保存域名或通道后，程序会在线应用并回读核对。若提示尚未应用，点「立即应用分流」重试。本机专用端口为 17890 至 17893，已被占用的端口会跳过。
+- 点击「策略组」后可按组选择节点，保留原有的地区、巡检、自动切换、按应用分流、自查和趋势流程。在规则模式下保存域名或通道后，程序会在线应用并回读核对。若提示尚未应用，点「立即应用分流」重试。本机专用端口为 17890 至 17893，已被占用的端口会跳过。
 - 关闭主窗口会最小化到托盘。用「断开」或托盘「退出」释放本机内核并还原本程序设置的系统代理。系统代理只在异常还原进程就绪后才会启用。其他软件中途接手时保留其设置，并在数据目录将原始快照另存为加密的 `proxy-before-*.bin`。
-- TUN 默认关闭；独立模式当前通过本机端口或可还原的 Windows 系统代理工作。系统代理已在隔离虚拟机中用真实订阅、真实节点验证；TUN 与 Android 真机仍需分别核对系统权限和网络条件。
+- 独立模式使用本机端口或可还原的 Windows 系统代理。连接本机端口并不会自动启用系统代理，也不代表启用了 TUN。首页的自动切换总开关控制选点，不负责连接和断开。
 - 独立版数据目录为 `%LOCALAPPDATA%\RouteWatch`。订阅链接和文件由当前 Windows 账户通过 DPAPI 加密保存。内核运行和校验期间会在该目录临时写入可读的节点文件及本机配置，退出或下次启动时清理。不要分享整个目录。
 
-**安卓**　安装 `RouteWatch-4.2.0-preview.apk`（可与正式版共存，数据分开保存），点「导入」，粘贴 HTTPS 链接、读取剪贴板或选择 Clash 文件；也可以把订阅链接从浏览器/聊天软件直接分享到本应用并确认导入。点「统一选点」让五条代理线路共用一个节点，或点每行分别选择。点「连接」后由本人确认系统 VPN 授权。手机无需电脑在线。
+**安卓**　当前体验包为 `RouteWatch-4.2.0-design.apk`，与 `RouteWatch-4.2.0-preview.apk` 和正式包分开安装、分开保存数据。进入「订阅」导入 HTTPS 链接或本地 Clash 文件，也可以把链接分享到应用中并确认。连接时需要本人确认 Android VPN 授权。手机无需电脑在线。
 
-- 连接页可测当前已选节点，通过所选节点访问 `www.gstatic.com`。可开启「断线自动换点」：约每 60 秒检查当前节点，只有当前节点失联时才从同一订阅里选一个可测通的替代节点，健康节点不会被替换。关闭该开关即可保持当前选择。
+- 「连接」页可以统一选点，也可点每组单独选择。「节点」页支持搜索、收藏、定位和测筛选结果。断开时可预选，连接中改选对新连接生效。每组可选择跟随自动换点总开关或固定本组。
+- 在「节点 → 选项」调整排序、收藏置顶、列表密度、固定本组和全局巡检间隔。点「收起」或按系统返回键回到列表。巡检间隔可选 30 秒、60 秒、2 分钟或 5 分钟。调整间隔不会自动打开换点。开启「断线自动换点」后，连续两次测速失败才尝试同订阅可用候选。手动选点后暂停 2 分钟。
+- 在「自查 → 外观」设置跟随系统、浅色、深色、强调色和启动页。
 - 订阅页支持单份更新和「全部更新」。更新失败、订阅移除当前已选节点或下载格式错误时，保留原订阅和原选择；下载请求附带 `Retry-After` 时遵循冷却时间。到期日、流量和更新时间来自服务端响应，服务端未提供时沿用上一次已知值或标为未知。
-- 「自查与工具」会核对订阅文件、线路选择、VPN、内核运行模式和六路规则；「修复可修复项」会修复失效的节点选择，或把当前 VPN 线路恢复到已保存的选择。通知权限允许后可从通知栏直接断开。
+- 「自查与工具」核对订阅文件、线路选择、VPN、内核运行模式和六路规则。点「修复线路」可在确认后修复失效选点或恢复保存的选择。通知权限允许后可从通知栏直接断开。
 - APK 支持 Android 8 及以上，包含 arm64-v8a、armeabi-v7a、x86_64。手机端采用 IPv4 VPN，未配置 IPv6 透传。订阅保存在本应用私有目录，未启用系统备份。应用自身及其订阅下载不进入该 VPN。
 - 手机端与桌面端都只读取订阅节点，使用应用内置的六路分流；服务商策略组、脚本、控制器和 TUN 设置不会被执行。桌面端还提供按进程分流和定时巡检，手机端不依赖电脑在线。
 
@@ -45,8 +47,10 @@ Windows 两种模式共用正式版更新。独立模式请先在「连接与订
 
 1. Windows 使用 Python 3.11、旧项目既有依赖与 PyInstaller。执行 `python standalone/build.py windows`。Windows 内核按 `standalone/hashes.json` 的 SHA-256 检查。
 2. Android 使用 JDK 17、Android SDK 35、build-tools 35.0.0、Android NDK r28c 和 Go 1.26.12。设置 `ANDROID_HOME`、`ANDROID_NDK_HOME`、`GO_EXE`，把随附的 `mihomo-1.19.34-source.zip` 放入 `release/independent/`。该归档由 GitHub API 的 `repos/MetaCubeX/mihomo/zipball/v1.19.34` 取得，指纹见 `mobile_core.py`。
-3. 若本机尚无已构建的 Android 内核，执行 `python standalone/mobile_core.py`；随后运行 `python standalone/build.py android --test`。使用上游原始源码和 `cmfa,with_gvisor` 标签，独立启动器从 `android/bridge/relay.c` 构建。构建密钥首次生成于用户目录下的 `.routewatch-signing`，请单独备份并保护，不要提交。最终 APK 文件名取自 `AndroidManifest.xml` 的 `versionName`。使用 `python standalone/build.py android --test --preview` 生成独立包名的预览版及其测试包。独立包名和本机测试签名都不会替换原版。
+3. 若本机尚无已构建的 Android 内核，执行 `python standalone/mobile_core.py`；随后运行 `python standalone/build.py android --test`。使用上游原始源码和 `cmfa,with_gvisor` 标签，独立启动器从 `android/bridge/relay.c` 构建。构建密钥首次生成于用户目录下的 `.routewatch-signing`，请单独备份并保护，不要提交。最终 APK 文件名取自 `AndroidManifest.xml` 的 `versionName`。使用 `python standalone/build.py android --preview` 生成普通预览包，追加 `--design` 生成独立签名的体验包。`--test` 即使搭配 `--preview` 也只生成隔离的 Lab 应用和测试包，位于 `work/standalone/apk-lab/`。`--instrumentation-only` 只重建测试包，需要先用 `--test` 构建匹配的 Lab 应用。
 4. 桌面回归可用 `python verify.py`、`python -m unittest discover -v`，可执行文件另有 `--offline-check` 和 `--independent-check` 模式。安卓仪器测试位于 `android/tests/`，只应在一次性模拟器内运行，会清空该测试实例的订阅。
 5. 安卓测试中的 `probe` 模式只用合成数据校验导入，`route` 和 `dns` 在授权的隔离模拟器中读取 VPN 实际转发的连接。测试目标为 `192.0.2.52` 和 `fixture.routewatch.invalid`，每次都由模拟器内的回环代理接收。
+
+体验包使用 `python standalone/build.py android --preview --design`。签名与原预览渠道分开。测试参数 `--test` 只生成独立 Lab 包。测试应用会重建自己的数据，禁止对个人手机、正式包或日常使用的模拟器执行。验证顺序为面板操作、前台服务生命周期、HTTP 转发、DNS 分流和重连恢复。网络转发用隔离目标，结果不能代表手机公网质量。
 
 Mihomo 许可及对应源码见本目录的 `assets/NOTICE.txt`、`assets/Mihomo-LICENSE.txt` 和随附源码包。GitHub 正式发布页和安卓预发布页分别附有对应源码、许可证及 SHA-256 校验文件。

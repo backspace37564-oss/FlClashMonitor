@@ -92,6 +92,9 @@ def _merge_backup(current, raw):
         if group in incoming or legacy.get(group) or merged["api"] != current.api:
             policies[group] = {**base["group_policies"].get(group, {}), **legacy.get(group, {}),
                                "auto_switch_enabled": False, **policy}
+            if "pinned_node" in policy and "pinned_origin" not in policy:
+                # A pin from an old backup has not proved its source identity.
+                policies[group].pop("pinned_origin", None)
             if "awaiting_initial_regions" not in policy and (
                     "regions" in policy or "regions" in legacy.get(group, {}) or merged["api"] != current.api):
                 policies[group].pop("awaiting_initial_regions", None)

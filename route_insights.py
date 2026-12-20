@@ -319,7 +319,7 @@ class ObservationPage(ScrollArea):
         elif series.points:
             hint = "按最终测速结果统计。波动越小越稳定。至少需要 3 轮成功测速才能计算。"
         else:
-            hint = "等待下一轮测速，或到「线路与节点」点「各组测速」。"
+            hint = "等待下一轮测速，或到「策略组」点「各组测速」。"
         if slot in RELIABILITY_ROUTES:
             hint += " 此路不参与全量评估。"
         if held:
@@ -329,7 +329,7 @@ class ObservationPage(ScrollArea):
         count = trail.change_count if trail else 0
         if slot == "domestic":
             changes_head = "直连范围"
-            changes = "请在「线路与节点」的国产卡片中选择测速目标。测试结果不代表账号状态。"
+            changes = "请在「策略组」的国产卡片中选择测速目标。测试结果不代表账号状态。"
         else:
             changes_head = f"本次连接 · 观测到 {count} 次路径变化"
             changes = "\n".join(f"{clock(at)}     {old}  →  {new}" for at, old, new in

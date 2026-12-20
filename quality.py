@@ -375,14 +375,19 @@ class QualityStore:
         self.dirty = False
 
 
-def probe_shard(settings, groups, proxies, valid, controller_cls, *, expected_signature=None, skip_nodes=()):
+def probe_shard(settings, groups, proxies, valid, controller_cls, *, expected_signature=None, skip_nodes=(),
+                only_nodes=None, report=None, snapshot_guard=None):
     """Probe one URL union with one group request when possible, then fill gaps."""
-    from monitor import ProbeUnavailable, members, settings_for_group
+    from monitor import ProbeUnavailable, bind_probe_snapshot, members, settings_for_group
 
     groups = tuple(groups)
     if not groups:
         return {}
+    skip_nodes = set(skip_nodes)
     by_group = {group: set(members(proxies, group)).difference(skip_nodes) for _route, group in groups}
+    if only_nodes is not None:
+        for names in by_group.values():
+            names.intersection_update(only_nodes)
     union = set().union(*by_group.values()) if by_group else set()
     if not union:
         return {}
@@ -394,12 +399,16 @@ def probe_shard(settings, groups, proxies, valid, controller_cls, *, expected_si
     best = max(safe_groups or groups, key=lambda item: len(by_group[item[1]] & union))
     best_group = best[1]
     api = controller_cls(settings_for_group(settings, best_group))
+    bind_probe_snapshot(api, proxies)
     url = api.s.url
 
     def check_snapshot():
         if expected_signature is not None and valid():
             fresh = api.proxies()
-            if subscription_signature(fresh, settings.route_bindings) != expected_signature:
+            if (subscription_signature(fresh, settings.route_bindings) != expected_signature
+                    or any(fresh.get(n, {}).get('id') != proxies.get(n, {}).get('id')
+                           for n in union | skip_nodes)
+                    or (snapshot_guard is not None and not snapshot_guard(fresh))):
                 raise QualitySnapshotChanged(fresh)
 
     check_snapshot()
@@ -409,7 +418,7 @@ def probe_shard(settings, groups, proxies, valid, controller_cls, *, expected_si
     try:
         response = api.group_delay(
             best_group, url=url, timeout_ms=min(45000, max(15000, api.s.threshold * 2 + 10000))
-        ) if safe_groups else {}
+        ) if safe_groups and only_nodes is None else {}
         if not isinstance(response, dict):
             raise ValueError("invalid group delay response")
         for node, delay in response.items():
@@ -430,29 +439,70 @@ def probe_shard(settings, groups, proxies, valid, controller_cls, *, expected_si
         check_snapshot()
         return results
 
-    from concurrent.futures import ThreadPoolExecutor
+    from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
     stop = threading.Event()
 
     def fallback(node):
         if stop.is_set() or not valid():
             return node, ProbeResult("cancelled", None, "node", url)
         try:
+            # Browsing a large inventory should remain cancellable even with
+            # a two-minute policy threshold. Do not change scheduled checks.
+            if only_nodes is not None and api.s.threshold > 8000:
+                return node, api.delay_result(node, url=url, timeout_ms=8000)
             return node, api.delay_result(node, url=url)
         except ProbeUnavailable as exc:
             stop.set()
             return node, exc
 
-    with ThreadPoolExecutor(max_workers=min(8, len(missing))) as executor:
-        fallback_results = dict(executor.map(fallback, missing))
-    check_snapshot()
+    limit = min(8, len(missing))
+    remaining = iter(missing)
+    fallback_results, pending = {}, set()
+    with ThreadPoolExecutor(max_workers=limit) as executor:
+        while True:
+            while len(pending) < limit and not stop.is_set() and valid():
+                node = next(remaining, None)
+                if node is None:
+                    break
+                pending.add(executor.submit(fallback, node))
+            if not pending:
+                break
+            done, pending = wait(pending, return_when=FIRST_COMPLETED)
+            for task in done:
+                if task.cancelled():
+                    continue
+                name, value = task.result()
+                fallback_results[name] = value
+                if report is not None and not stop.is_set() and valid():
+                    report(len(fallback_results), len(missing))
+            if stop.is_set() or not valid():
+                stop.set()
+                for task in pending:
+                    task.cancel()
+    errors = [value for value in fallback_results.values() if isinstance(value, ProbeUnavailable)]
+    error = max(errors, key=lambda exc: exc.retry_after or 0, default=None)
+    try:
+        check_snapshot()
+    except Exception as exc:
+        if error is None:
+            raise
+        # A final snapshot failure invalidates all samples, not the server's
+        # Retry-After. Preserve the larger backoff if that read also failed.
+        if isinstance(exc, ProbeUnavailable) and (exc.retry_after or 0) > (error.retry_after or 0):
+            error = exc
+        error.partial_results = {}
+        raise error from None
+    if not valid():
+        if error is not None:
+            error.partial_results = {}
+            raise error
+        return {}
     for route, group in groups:
         for node in by_group[group]:
             sample = fallback_results.get(node)
             if isinstance(sample, ProbeResult) and sample.status != "cancelled":
                 results[(route, node)] = sample
-    errors = [value for value in fallback_results.values() if isinstance(value, ProbeUnavailable)]
-    if errors:
-        error = max(errors, key=lambda exc: exc.retry_after)
+    if error is not None:
         error.partial_results = results
         raise error
     return results

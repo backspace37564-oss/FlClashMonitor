@@ -1,0 +1,96 @@
+import unittest
+from unittest.mock import Mock
+
+from main import App
+from ui_kit import RouteStatusCard
+
+
+class CompactRouteTests(unittest.TestCase):
+    def setUp(self):
+        app = self.app = App.__new__(App)
+        app.scale = 1
+        app.pages = [Mock()]
+        app.pages[0].winfo_height.return_value = 476
+        app.node_toolbar = Mock()
+        app.node_toolbar.winfo_reqheight.return_value = 35
+        app._toolbar_gap = 4
+        app._route_dense = False
+        app._route_layout_columns = 0
+        app._controls_focus = None
+        app._queue_controls_size = Mock()
+        app.route_grid = Mock()
+        app.route_cards = {i: Mock() for i in range(6)}
+        app.quality_card = Mock()
+        app.app_routes = Mock(expanded=False)
+        app._policy_card, app.quality_panel, app.probe_panel = Mock(), Mock(), Mock()
+        for panel in (app._policy_card, app.quality_panel, app.probe_panel):
+            panel.winfo_manager.return_value = ''
+        app.group_head, app.region_head, app.policy_toggle = Mock(), Mock(), Mock()
+        app.monitor_controls = Mock()
+        self.area = app.monitor_controls
+        self.area.canvas.cget.return_value = '370'
+        self.area.inner.winfo_reqheight.return_value = 800
+
+    def test_three_rows_and_column_breakpoints(self):
+        app = self.app
+        app._fit_controls()
+        self.area.canvas.configure.assert_called_with(height=221)
+        for width, columns in ((690, 2), (717, 3), (1190, 4), (717, 3)):
+            app.route_grid.winfo_width.return_value = width
+            app._apply_route_grid_layout()
+            self.assertEqual(app._route_layout_columns, columns)
+            app.quality_card.set_compact.assert_called_with(columns < 4, dense=True)
+        self.area.inner.winfo_reqheight.return_value = 217
+        app._fit_controls()
+        self.area.canvas.configure.assert_called_with(height=217)
+        self.area.canvas.yview_moveto.assert_called_with(0)
+        app.pages[0].winfo_height.return_value = 740
+        app._fit_controls()
+        app.route_cards[0].set_compact.assert_called_with(False, dense=False)
+
+    def test_wrapped_toolbar_and_dense_card_sizes(self):
+        app = self.app
+        for scale in (1, 1.5, 2):
+            app.scale = scale
+            app.node_toolbar.winfo_reqheight.return_value = round(70 * scale)
+            app._fit_controls()
+            height = self.area.canvas.configure.call_args.kwargs['height']
+            self.assertGreaterEqual(476 - 4 - round(70 * scale) - height, round(64 * scale) + 10)
+            card = Mock(scale=scale, _compact=False, _dense=False)
+            for compact, dense, size in ((False, True, 68), (True, True, 34),
+                                         (True, False, 46), (False, False, 97)):
+                RouteStatusCard.set_compact(card, compact, dense=dense)
+                card.configure.assert_called_with(height=round(size * scale))
+
+    def test_regions_reveal_then_fold_without_destroying_inputs(self):
+        app = self.app
+        app._show_regions()
+        app._fit_controls()
+        app._policy_card.pack.assert_called_once()
+        self.assertIs(app._controls_focus, app.region_head)
+        self.area.canvas.yview_moveto.assert_not_called()
+        app._policy_card.winfo_manager.return_value = 'pack'
+        app.region_head.master = self.area.inner
+        app.region_head.winfo_y.return_value = 450
+        app._fit_controls()
+        self.area.canvas.configure.assert_called_with(height=292)
+        self.area.canvas.yview_moveto.assert_called_with(444 / 800)
+        app._toggle_policy_controls()
+        app._policy_card.pack_forget.assert_called_once()
+        app._policy_card.destroy.assert_not_called()
+        app.policy_toggle.focus_set.assert_called_once()
+        self.area.canvas.yview_moveto.assert_called_with(0)
+
+    def test_policy_button_focuses_visible_group_after_layout(self):
+        app = self.app
+        app.group = Mock()
+        app.group.winfo_viewable.return_value = True
+        app._toggle_policy_controls()
+        app._fit_controls()
+        app.group.focus_set.assert_not_called()
+        app._policy_card.winfo_manager.return_value = 'pack'
+        app.group_head.master = self.area.inner
+        app.group_head.winfo_y.return_value = 220
+        app._fit_controls()
+        app.group.focus_set.assert_called_once()
+        self.assertIsNone(app._controls_focus)

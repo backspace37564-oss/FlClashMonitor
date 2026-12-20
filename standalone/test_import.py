@@ -192,6 +192,129 @@ class ImportChecks(unittest.TestCase):
     def _fixture_source(self, name):
         return self.b.sources.save(name, "", YAML, "", lambda raw: ["TestA"])
 
+    def test_index_loss_and_damage_keep_every_encrypted_file_until_explicit_restore(self):
+        a, b = self._fixture_source('Alpha'), self._fixture_source('Beta')
+        source = self.b.sources
+        ids = [a['id'], b['id']]
+        source.commit(source.items, ids[0], mix=dict(ids=ids, excluded={}, picks={'g':'TestA 〔2〕'}))
+        before = {source.file(p):source.file(p).read_bytes() for p in source.items}
+        for broken in (None, b'', b'corrupt'):
+            if broken is None:
+                source.index.unlink()
+            else:
+                source.index.write_bytes(broken)
+            offline = Sources(self.root)
+            self.assertTrue(offline.recovery_required)
+            self.assertFalse(offline.items)
+            with self.assertRaises(Problem):
+                offline.commit([],None)
+            self.assertEqual({k:k.read_bytes() for k in before}, before)
+            plan = offline.recovery_plan()
+            self.assertEqual((plan[0],plan[-1]),('mirror',2))
+            offline.restore_index(plan)
+            self.assertEqual(offline.selected,tuple(ids))
+            self.assertEqual(offline.picks,source.picks)
+            self.assertEqual({k:k.read_bytes() for k in before}, before)
+            self.assertEqual(offline.index.read_bytes(),offline.backup.read_bytes())
+            self.assertNotIn(b'TestA',offline.backup.read_bytes())
+            self.assertEqual(Sources(self.root).items,source.items)
+        self.assertIn(b'corrupt',[p.read_bytes() for p in source.folder.glob('*.bak')])
+
+    def test_legacy_manual_rebuild_never_reimports_without_confirmation_or_fetch(self):
+        a = self._fixture_source('Alpha')
+        source = self.b.sources
+        path = source.file(a)
+        original = path.read_bytes()
+        source.backup.unlink()
+        self.assertEqual(Sources(self.root).items,[a])
+        self.assertTrue(source.backup.exists())
+        source.backup.unlink()
+        source.index.unlink()
+        offline = Sources(self.root)
+        plan = offline.recovery_plan()
+        self.assertEqual((plan[0],plan[-1]),('manual',1))
+        with self.assertRaises(Problem):
+            offline.restore_index(plan, lambda _:[])
+        self.assertFalse(source.index.exists())
+        self.assertEqual(path.read_bytes(),original)
+        with patch('standalone.backend.fetch', side_effect=AssertionError('network')):
+            offline.restore_index(plan, lambda _:['TestA'])
+        self.assertEqual(offline.read(offline.active)[1],YAML)
+        self.assertFalse(offline.picks)
+        self.assertEqual(offline.active['blob'],a['blob'])
+        self.assertNotEqual(offline.active['id'],a['id'])
+        self.assertEqual(Sources(self.root).items,offline.items)
+
+    def test_backup_failure_cannot_undo_published_payload_or_resurrect_deleted_data(self):
+        from . import sources
+        original = sources.atomic
+        a = self._fixture_source('One')
+        store = self.b.sources
+        def full(path, data):
+            if path == store.backup:
+                raise PermissionError()
+            return original(path,data)
+        with patch.object(sources,'atomic',full):
+            b = self._fixture_source('Two')
+            store.delete(a)
+            self.assertTrue(store.backup_warning)
+            self.assertEqual(store.read(b)[1],YAML)
+        store.index.unlink()
+        locked = Sources(self.root)
+        self.assertEqual(locked.recovery_plan()[0],'manual')
+        self.assertTrue(store.file(b).exists())
+
+    def test_old_backup_with_same_blobs_does_not_appear_current_after_power_loss(self):
+        from . import sources
+        self._fixture_source('Alpha')
+        store = self.b.sources
+        primary_write = sources.atomic
+        def fail_mirror(path,data):
+            if path == store.backup:
+                raise PermissionError('scanner')
+            primary_write(path,data)
+        with patch.object(sources,'atomic',fail_mirror):
+            store.remember({'g':'TestA'})
+        latest = store.index.read_bytes()
+        store.index.unlink()
+        self.assertEqual(Sources(self.root).recovery_plan()[0],'manual')
+        store.index.write_bytes(latest)
+        repaired = Sources(self.root)
+        self.assertFalse(repaired.sync_marker.exists())
+        self.assertEqual(repaired.backup.read_bytes(),latest)
+        self.assertEqual(repaired.picks,{'g':'TestA'})
+
+    def test_recovery_rejects_stale_confirmation_and_unindexed_data_never_collected(self):
+        a = self._fixture_source('Alpha')
+        store = self.b.sources
+        orphan = store.folder / ('b'*32 + '.source')
+        orphan.write_bytes(b'not our data')
+        self.assertEqual(Sources(self.root).items,[a])
+        original = store.index.read_bytes()
+        store.index.write_bytes(b'broken')
+        locked = Sources(self.root)
+        plan = locked.recovery_plan()
+        store.index.write_bytes(original)
+        with self.assertRaisesRegex(Problem,'外部改变'):
+            locked.restore_index(plan,empty=True)
+        self.assertEqual(store.index.read_bytes(),original)
+        store.index.write_bytes(b'broken')
+        locked.restore_index(plan,empty=True)
+        self.assertFalse(Sources(self.root).items)
+        self.assertTrue(store.file(a).is_file())
+        self.assertEqual(orphan.read_bytes(),b'not our data')
+
+    def test_switch_legacy_index_never_reads_broken_unrelated_payload(self):
+        a,b,c = [self._fixture_source(x) for x in ('A','B','C')]
+        store = self.b.sources
+        store.commit([{k:v for k,v in p.items() if k!='names'} for p in store.items],a['id'])
+        store.file(c).write_bytes(b'bad')
+        with patch('standalone.backend.inspect',return_value=['TestA']) as mocked:
+            self.b.use(store.items[1],None)
+            self.assertEqual(mocked.call_count,2)
+        self.assertEqual(store.active['id'],b['id'])
+        self.assertNotIn('names',store.items[2])
+
     def test_delete_after_commit_cleanup_failure_never_touches_next_source(self):
         first = self._fixture_source("One")
         second = self._fixture_source("Two")
@@ -287,6 +410,9 @@ class ImportChecks(unittest.TestCase):
             self.assertNotIn("never-print-this", str(raised.exception))
 
     def test_import_flow_feedback_and_buttons(self):
+        # Finalize Tk cycles here, before a subsequent HTTP worker triggers GC.
+        import gc
+        self.addCleanup(gc.collect)
         self.enterContext(patch.object(main, 'CONFIG_DIR',self.root))
         self.enterContext(patch.object(main, 'CONFIG',self.root/'monitor.json'))
         for name in ('main.apply_win_titlebar','main.startup_enabled','main.pystray.Icon','main.messagebox'):
@@ -355,13 +481,19 @@ class ImportChecks(unittest.TestCase):
             app._import_file()
             step()
         self.assertEqual(app.profiles.current(),1)
-        self.assertFalse(app.backend.sources.active['web'])
+        self.assertEqual(app.backend.sources.active['name'],'Edited')
+        self.assertFalse(app._review()['web'])
         self.assertTrue(app.refresh_btn._disabled)
         self.assertIn('已导入',app.import_note.cget('text'))
         app._use()
         self.assertFalse(app.local_task)
+        app._use_selected()
+        step()
+        self.assertFalse(app.backend.sources.active['web'])
         app.profiles.current(0)
         app._use()
+        self.assertFalse(app.backend.sources.active['web'])
+        app._use_selected()
         step()
         self.assertFalse(app.refresh_btn._disabled)
         self.assertEqual(app.import_note.cget('text'),'')

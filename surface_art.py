@@ -13,6 +13,8 @@ LANCZOS = Image.Resampling.LANCZOS
 @lru_cache(maxsize=192)
 def _corner(radius, border, fill, outline):
     # Sample the perimeter only. A 2000px-wide panel costs the same as a button.
+    if not fill and not outline:
+        return (Image.new('RGBA', (radius, radius)),) * 4
     size = (radius + 1) * 2
     image = Image.new("RGBA", (size * AA, size * AA))
     draw = ImageDraw.Draw(image)
@@ -91,6 +93,32 @@ def icon(style, size, ink):
     if style == "home":
         path(3, 10.4, 11.2, 3.5, 12.8, 3.5, 21, 10.4, 21, 19, 19.5, 20.5,
              15, 20.5, 15, 14, 9, 14, 9, 20.5, 4.5, 20.5, 3, 19, 3, 10.4)
+    elif style == "library":
+        for x in (3, 13.5):
+            for y in (3, 13.5):
+                draw.rounded_rectangle(xy(x, y, x+7.5, y+7.5), round(2*k), outline=ink, width=weight)
+    elif style == "sources":
+        path(2.5, 7.5, 12, 2.8, 21.5, 7.5, 12, 12, 2.5, 7.5)
+        path(2.5, 12, 12, 16.5, 21.5, 12)
+        path(2.5, 16.5, 12, 21, 21.5, 16.5)
+    elif style in ("starred", "star"):
+        points = [(12+sin(i*pi/5)*(10 if not i%2 else 5), 12-cos(i*pi/5)*(10 if not i%2 else 5)) for i in range(10)]
+        draw.polygon([xy(x,y) for x,y in points], fill=ink if style == "starred" else None,
+                     outline=ink, width=weight)
+    elif style in ("checked", "box", "partial"):
+        draw.rounded_rectangle(xy(2.5, 2.5, 21.5, 21.5), round(k*5),
+                               outline=ink, width=weight, fill=ink if style != "box" else None)
+        if style != "box":
+            coords = xy(6.5, 12.2, 10.3, 16, 17.5, 8.4) if style == "checked" else xy(6.5,12,17.5,12)
+            draw.line(coords, fill="white", width=max(weight,round(2.4*k)), joint="curve")
+    elif style == "automatic":
+        draw.arc(xy(3, 3, 21, 21), 190, 330, fill=ink, width=weight)
+        draw.arc(xy(3, 3, 21, 21), 10, 150, fill=ink, width=weight)
+        path(20, 3, 20, 8.3, 14.7, 8.3)
+        path(4, 21, 4, 15.7, 9.3, 15.7)
+    elif style == "paused":
+        for x in (6.5, 14):
+            draw.rounded_rectangle(xy(x, 4, x+3.5, 20), max(1, round(1.5*k)), fill=ink)
     elif style == "power":
         draw.arc(xy(2.4, 2.6, 21.6, 21.8), -54, 234, fill=ink, width=round(2.3*k))
         path(12, 2.1, 12, 11.8, thick=round(2.3*k))

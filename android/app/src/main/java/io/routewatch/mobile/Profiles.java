@@ -1,7 +1,6 @@
 package io.routewatch.mobile;
 
 import android.content.Context;
-import android.util.AtomicFile;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import java.io.*;
@@ -20,17 +19,17 @@ final class Profiles {
     private static final Pattern HTTPS_LINK=Pattern.compile("https://[^\\s\"'<>]+",Pattern.CASE_INSENSITIVE);
     static volatile long revision;
     final File dir;
-    private final AtomicFile index;
+    final Catalog catalog;
     private final File cooldownFile;
     private final Map<String,Long> cooldowns=new HashMap<>();
-    private JSONObject db;
+    // Published snapshots are immutable. A file sync or a slow inactive
+    // subscription must not block the UI thread reading the current selection.
+    private volatile JSONObject db;
     private Profiles(Context ctx)throws Exception{
         dir=new File(ctx.getNoBackupFilesDir(),"sources");dir.mkdirs();
         cooldownFile=new File(dir,"cooldowns.json");
-        index=new AtomicFile(new File(dir,"index.json"));
-        boolean indexLoaded=false;
-        try{db=new JSONObject(Engine.text(index.openRead(),8*1024*1024));indexLoaded=true;}
-        catch(FileNotFoundException e){db=Engine.obj("sources",new JSONArray(),"active","");}
+        catalog=new Catalog(dir);
+        db=catalog.open();
         try{
             JSONObject saved=new JSONObject(Engine.text(new FileInputStream(cooldownFile),65536));
             long now=System.currentTimeMillis();
@@ -39,34 +38,70 @@ final class Profiles {
                 if(until>now)cooldowns.put(key,until);
             }
         }catch(Exception ignored){}
-        Set<String> keep=new HashSet<>();
-        for(int i=0;i<list().length();i++)keep.add(list().getJSONObject(i).getString("blob"));
+        // Unknown payloads may belong to a damaged or older catalog. Only
+        // completed, explicitly committed removals clean up their own blob.
         File[] files=dir.listFiles();
-        if(indexLoaded&&files!=null)for(File f:files)
-            if((f.getName().endsWith(".nodes")||f.getName().contains(".nodes.tmp-"))
-                    &&!keep.contains(f.getName()))f.delete();
         for(File f:files==null?new File[0]:files)
             if(f.getName().startsWith("cooldowns.json.tmp-"))f.delete();
         File[] stale=ctx.getCacheDir().listFiles();
         if(stale!=null)for(File f:stale)if(f.getName().startsWith("core-")) Engine.erase(f);
     }
-    private static Profiles singleton;
+    private static volatile Profiles singleton;
+    // Never open files or wait for catalog initialization in onStartCommand.
+    static JSONObject cachedActive(){
+        Profiles store=singleton;
+        return store==null||store.catalog.locked?null:store.active();
+    }
     static synchronized Profiles get(Context ctx)throws Exception{
         if(singleton==null)singleton=new Profiles(ctx);
         return singleton;
     }
     private void commit(JSONObject next)throws Exception{
-        if(next.toString().getBytes("UTF-8").length>LIMIT)throw new Engine.Problem("订阅目录过大，请先删除不用的订阅");
-        FileOutputStream f=index.startWrite();
-        try {f.write(next.toString().getBytes("UTF-8"));index.finishWrite(f);}
-        catch(Exception ex){index.failWrite(f);throw ex;}
+        try{catalog.save(next);}
+        catch(Exception failure){
+            if(!catalog.uncertain)throw failure;
+            Engine session=Tunnel.running;
+            if(session!=null)Tunnel.rollbackFailed(session);
+            throw Catalog.unknown();
+        }
         db=next;
         revision++;
     }
-    synchronized JSONArray list(){return db.optJSONArray("sources");}
-    synchronized JSONObject active(){return find(db.optString("active"));}
-    synchronized JSONObject find(String id){
-        for(int i=0;i<list().length();i++)if(id.equals(list().optJSONObject(i).optString("id")))return list().optJSONObject(i);
+    synchronized int recover(boolean empty)throws Exception{
+        editable();
+        db=catalog.recover(this,empty);
+        revision++;
+        return list().length();
+    }
+    synchronized void resync()throws Exception{
+        stable();
+        if(catalog.locked)throw new Engine.Problem("请先恢复本机订阅目录");
+        if(!catalog.unsynced)return;
+        try{catalog.resync();}
+        catch(Engine.Problem reason){throw reason;}
+        catch(IOException failure){throw new Engine.Problem("副本仍未同步，主目录未改动，请检查存储空间后重试");}
+    }
+    synchronized void recheck()throws Exception{
+        editable();
+        db=catalog.recheck();
+        revision++;
+    }
+    private void requireUsable(JSONObject row)throws Exception{
+        if(invalidPicks(row)>0)throw new Engine.Problem("有失效的线路选择，请先在自查中修复");
+        load(row);
+    }
+    JSONArray list(){return db.optJSONArray("sources");}
+    JSONObject active(){
+        JSONObject snapshot=db;
+        return lookup(snapshot,snapshot.optString("active"));
+    }
+    JSONObject find(String id){return lookup(db,id);}
+    private static JSONObject lookup(JSONObject snapshot,String id){
+        JSONArray rows=snapshot.optJSONArray("sources");
+        for(int i=0;i<rows.length();i++){
+            JSONObject row=rows.optJSONObject(i);
+            if(id.equals(row.optString("id")))return row;
+        }
         return null;
     }
     private static void editable()throws Engine.Problem{
@@ -76,8 +111,7 @@ final class Profiles {
         editable();
         JSONObject item=find(id);
         if(item==null)throw new IOException();
-        File blob=new File(dir,item.getString("blob"));
-        if(!blob.isFile()||blob.length()<8)throw new Engine.Problem("订阅文件缺失或已损坏，请更新订阅或重新导入");
+        requireUsable(item);
         commit(new JSONObject(db.toString()).put("active",id));
     }
     private static void stable()throws Engine.Problem{
@@ -106,7 +140,8 @@ final class Profiles {
             if(item==active())return;
             next=new JSONObject(db.toString()).put("active",id);
         }
-        session.swap(load(item),item,()->publish(before,next,session));
+        if(invalidPicks(item)>0)throw new Engine.Problem("订阅的线路选择失效，请重新预选节点");
+        swap(session,load(item),item,before,next);
         Tunnel.switched(session,item);
     }
 
@@ -118,7 +153,18 @@ final class Profiles {
         if(old==null)return;
         JSONArray sources=next.getJSONArray("sources");
         for(int i=0;i<sources.length();i++)if(id.equals(sources.getJSONObject(i).getString("id"))){sources.remove(i);break;}
-        if(id.equals(db.optString("active")))next.put("active",sources.length()==0?"":sources.getJSONObject(0).getString("id"));
+        if(id.equals(db.optString("active"))){
+            String fallback="";
+            for(int i=0;i<sources.length();i++){
+                JSONObject candidate=sources.getJSONObject(i);
+                try{requireUsable(candidate);}
+                catch(Exception unreadable){continue;}
+                fallback=candidate.getString("id");break;
+            }
+            if(sources.length()>0&&fallback.isEmpty())
+                throw new Engine.Problem("其他订阅都不可用，已保留当前订阅。请先更新或移除异常订阅");
+            next.put("active",fallback);
+        }
         commit(next);
         try{new File(dir,old.getString("blob")).delete();}catch(Exception ignored){}
     }
@@ -142,6 +188,7 @@ final class Profiles {
                 JSONArray nodes=p.getJSONArray("nodes");
                 for(int j=0;j<nodes.length();j++)if(node.equals(nodes.optString(j)))allowed=true;
                 if(!allowed)throw new Engine.Problem("节点已被移除，请重新选择");
+                if(p.optJSONObject("chosen")==null)p.put("chosen",new JSONObject());
                 if("all".equals(key)){
                     for(String k:Engine.KEYS)if(!"domestic".equals(k))p.getJSONObject("chosen").put(k,node);
                 }else p.getJSONObject("chosen").put(key,node);
@@ -166,6 +213,7 @@ final class Profiles {
             if(current.optString("id").equals(p.optString("id"))){target=p;break;}
         }
         if(target==null)return 0;
+        if(target.optJSONObject("chosen")==null)target.put("chosen",new JSONObject());
         JSONObject picks=target.getJSONObject("chosen");int fixed=0;
         for(String key:Engine.KEYS){
             if("domestic".equals(key))continue;
@@ -174,6 +222,32 @@ final class Profiles {
         }
         if(fixed>0)commit(next);
         return fixed;
+    }
+    private void swap(Engine session,byte[] raw,JSONObject item,JSONObject before,JSONObject next)throws Exception{
+        try{session.swap(raw,item,()->publish(before,next,session));}
+        catch(Exception failure){
+            if(catalog.uncertain)throw Catalog.unknown();
+            throw failure;
+        }
+    }
+    static JSONObject retainedPicks(JSONObject previous,List<String> names)throws Exception{
+        JSONObject picks=new JSONObject();
+        String initial=previous==null?Engine.firstUsableNode(names):null;
+        for(String key:Engine.KEYS){
+            if("domestic".equals(key))continue;
+            String value=previous==null?initial:previous.getJSONObject("chosen").getString(key);
+            if(!names.contains(value))throw new Engine.Problem("订阅已移除选中的节点，已保留原订阅。可作为新订阅导入后重新选择");
+            picks.put(key,value);
+        }
+        return picks;
+    }
+    static void inheritUsage(JSONObject p,JSONObject previous)throws Exception{
+        if(previous==null||!p.optString("link").equals(previous.optString("link")))return;
+        for(String key:new String[]{"expire","upload","download","total"}){
+            if(p.has(key))continue;
+            String raw=previous.optString(key,"").trim();
+            if(raw.matches("[0-9]{1,15}"))p.put(key,Long.parseLong(raw));
+        }
     }
     int invalidPicks(JSONObject p){
         if(p==null)return Engine.KEYS.length-1;
@@ -195,6 +269,11 @@ final class Profiles {
         route(engine,p,key,node,unsafe,"");
     }
     void route(Engine engine,JSONObject p,String key,String node,Runnable unsafe,String expectedCurrent)throws Exception{
+        route(engine,p,key,node,unsafe,expectedCurrent,()->true);
+    }
+    void route(Engine engine,JSONObject p,String key,String node,Runnable unsafe,
+               String expectedCurrent,java.util.function.BooleanSupplier authorized)throws Exception{
+        if(!authorized.getAsBoolean())throw new Engine.Problem("操作已取消，未切换节点");
         if(engine!=Tunnel.running||Tunnel.busy||(engine!=null&&!p.optString("id").equals(Tunnel.runningId)))
             throw new Engine.Problem("连接状态已改变，请重新选择");
         if(p!=active()||"domestic".equals(key)||(!"all".equals(key)&&!Arrays.asList(Engine.KEYS).contains(key)))throw new Engine.Problem("订阅已切换，请重试");
@@ -210,12 +289,23 @@ final class Profiles {
             for(String slot:Engine.KEYS){
                 if("domestic".equals(slot)||(!"all".equals(key)&&!slot.equals(key)))continue;
                 if(engine!=null){
-                    old.put(slot,engine.selected(slot));engine.select(slot,node);
+                    String previous=engine.selected(slot);
+                    if(!authorized.getAsBoolean()||p!=active()||engine!=Tunnel.running||Tunnel.busy
+                            ||expectedCurrent!=null&&!expectedCurrent.isEmpty()&&!expectedCurrent.equals(previous))
+                        throw new Engine.Problem("切换条件已变化");
+                    if(!previous.equals(node)){
+                        old.put(slot,previous);
+                        engine.select(slot,node);
+                    }
                 }
             }
-            if(engine!=Tunnel.running||Tunnel.busy)throw new Engine.Problem("连接状态已改变");
-            choose(p.getString("id"),key,node);
+            synchronized(this){
+                if(engine!=Tunnel.running||Tunnel.busy||p!=active()||!authorized.getAsBoolean())
+                    throw new Engine.Problem("连接状态已改变");
+                choose(p.getString("id"),key,node);
+            }
         }catch(Exception ex){
+            if(catalog.uncertain)throw Catalog.unknown();
             boolean restored=true;
             for(Map.Entry<String,String> item:old.entrySet()){
                 try{engine.select(item.getKey(),item.getValue());}
@@ -230,7 +320,14 @@ final class Profiles {
     }
 
     byte[] load(JSONObject p)throws Exception{
-        return Engine.bytes(new FileInputStream(new File(dir,p.getString("blob"))),LIMIT);
+        String key=p.getString("blob");
+        if(!key.matches("[A-Za-z0-9_-]{1,96}\\.nodes"))throw new Engine.Problem("订阅文件名无效");
+        File file=new File(dir,key);
+        if(!file.isFile()||Files.isSymbolicLink(file.toPath()))throw new Engine.Problem("缺少本机订阅文件，请更新订阅");
+        byte[] raw=Engine.bytes(new FileInputStream(file),LIMIT);
+        if(raw.length<8||(p.has("sha256")&&!Catalog.digest(raw).equals(p.optString("sha256"))))
+            throw new Engine.Problem("订阅文件校验失败，请更新订阅或重新导入");
+        return raw;
     }
     private static String uuid(){return UUID.randomUUID().toString();}
     static String checked(String link)throws Exception{
@@ -305,6 +402,7 @@ final class Profiles {
     }
     JSONObject download(Context c,String label,String link,JSONObject previous)throws Exception{
         stable();
+        if(catalog.locked)throw new Engine.Problem("请先恢复本机订阅目录");
         String clean=checked(link.trim());checkCooldown(clean);
         URL url=new URL(clean);
         byte[] data=null;String info=null;
@@ -359,7 +457,9 @@ final class Profiles {
     }
     JSONObject add(Context c,String label,String link,String info,byte[] raw,JSONObject previous)throws Exception{
         stable();
+        if(catalog.locked)throw new Engine.Problem("请先恢复本机订阅目录");
         final Engine session=Tunnel.running;
+        if(catalog.locked)throw new Engine.Problem("请先恢复本机订阅目录");
         if(raw.length<8||raw.length>LIMIT)throw new Engine.Problem("文件为空或超过 8 MB");
         boolean unchanged=false;
         if(previous!=null&&link.equals(previous.optString("link"))){
@@ -375,26 +475,20 @@ final class Profiles {
             try(Engine verify=new Engine(c)){verify.open(c,raw,null);names=verify.names;}
         }
         String id=previous==null?uuid():previous.getString("id");
-        JSONObject picks=previous==null?new JSONObject():previous.getJSONObject("chosen");
-        for(Iterator<String> it=picks.keys();it.hasNext();){
-            if(!names.contains(picks.getString(it.next())))throw new Engine.Problem("订阅已移除选中的节点，已保留原订阅。可作为新订阅导入后重新选择");
-        }
-        if(previous==null){
-            String initial=Engine.firstUsableNode(names);
-            for(String key:Engine.KEYS)if(!"domestic".equals(key))picks.put(key,initial);
-        }
+        if(previous!=null&&invalidPicks(previous)>0)
+            throw new Engine.Problem("原订阅的选点不完整，请先在自查中修复或重新预选");
+        JSONObject picks=retainedPicks(previous,names);
         if(label.contains("://")||label.length()>60)label="";
         JSONObject p=Engine.obj("id",id,"name",label.isEmpty()?"我的订阅 "+(list().length()+1):label,
-            "link",link,"blob",uuid()+".nodes","chosen",picks,"nodes",new JSONArray(names),"time",System.currentTimeMillis());
+            "link",link,"blob",uuid()+".nodes","sha256",Catalog.digest(raw),"chosen",picks,
+            "nodes",new JSONArray(names),"time",System.currentTimeMillis());
         boolean metadata=info!=null&&!info.trim().isEmpty();
         if(metadata)for(String token:info.split(";")){
             String[] v=token.trim().split("=",2);
             if(v.length==2&&v[0].trim().matches("expire|upload|download|total")&&v[1].trim().matches("\\d{1,15}"))
                 p.put(v[0].trim(),Long.parseLong(v[1].trim()));
-        }else if(previous!=null)for(String key:new String[]{"expire","upload","download","total"}){
-            long value=previous.optLong(key,0);
-            if(value>0)p.put(key,value);
         }
+        inheritUsage(p,previous);
         final JSONObject before,next;
         synchronized(this){
             stable();
@@ -417,15 +511,21 @@ final class Profiles {
         File stage=new File(dir,blob.getName()+".tmp-"+uuid());
         boolean live=session!=null&&id.equals(before.optString("active"));
         try{
-            Files.write(stage.toPath(),raw);
+            try(FileOutputStream disk=new FileOutputStream(stage)){
+                disk.write(raw);disk.getFD().sync();
+            }
             try{Files.move(stage.toPath(),blob.toPath(),StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING);}
             catch(java.nio.file.AtomicMoveNotSupportedException unsupported){
                 Files.move(stage.toPath(),blob.toPath(),StandardCopyOption.REPLACE_EXISTING);
             }
-            if(live)session.swap(raw,p,()->publish(before,next,session));
+            if(live)swap(session,raw,p,before,next);
             else publish(before,next,session);
         }
-        catch(Exception e){stage.delete();blob.delete();throw e;}
+        catch(Exception e){
+            stage.delete();
+            if(!catalog.uncertain)blob.delete();
+            throw e;
+        }
         if(live)Tunnel.switched(session,p);
         if(previous!=null)try{new File(dir,previous.getString("blob")).delete();}catch(Exception ignored){}
         return p;

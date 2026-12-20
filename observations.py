@@ -226,7 +226,7 @@ def full_series(store, settings, data, signature, slot, node, now):
     if result.get("stale"):
         reason = "旧记录已过期，暂不显示等级。"
     elif not count:
-        reason = "这个节点还没有评估记录。可从「线路与节点」展开「节点质量」后评估。"
+        reason = "这个节点还没有评估记录。可从「策略组」展开「节点质量」后评估。"
     elif count < 3:
         reason = f"还需 {3-count} 轮才可暂定评分，满 5 轮才给出正式等级。"
     elif count < 5:

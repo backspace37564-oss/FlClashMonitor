@@ -33,10 +33,11 @@ MAX_RESPONSE_BYTES = 4096
 _PROCESS_SALT = secrets.token_bytes(16)
 
 
-def _loopback_owners(ports):
+def _loopback_owners(ports, *, distinguish_failure=False):
     """Ask Windows for local LISTEN rows only. No traffic or client connections."""
+    unavailable = None if distinguish_failure else {}
     if os.name != "nt":
-        return {}
+        return unavailable
     query = ctypes.WinDLL("iphlpapi").GetExtendedTcpTable
     query.argtypes = (ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32), ctypes.c_int,
                       ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32)
@@ -48,14 +49,14 @@ def _loopback_owners(ports):
         if rc == 0 and buf is not None:
             break
         if rc != 122 or not 4 <= size.value <= 16 * 1024 * 1024:
-            return {}
+            return unavailable
         buf = ctypes.create_string_buffer(size.value)
     else:
-        return {}
+        return unavailable
     rows = struct.Struct("<I4sIIII")
     count, = struct.unpack_from("<I", buf)
     if 4 + rows.size * count > len(buf):
-        return {}
+        return unavailable
     found = {}
     for index in range(count):
         _, addr, port, _, _, pid = rows.unpack_from(buf, 4 + index * rows.size)

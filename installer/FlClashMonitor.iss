@@ -1,10 +1,10 @@
-﻿; FlClash 节点监控 - 一键安装包脚本 (Inno Setup 6)
+; FlClash 节点监控 - 一键安装包脚本 (Inno Setup 6)
 ; 无管理员权限要求，默认安装到当前用户可写目录，避免 config.json 权限问题，且不包含任何个人配置。
 
 #define MyAppName "FlClash 节点监控"
 #define MyAppExeName "FlClashMonitor.exe"
 #ifndef MyAppVersion
-#define MyAppVersion "4.2.0"
+#define MyAppVersion "4.3.0"
 #endif
 #define MyAppPublisher "FlClashMonitor"
 #ifndef MyAppSourceDir
@@ -63,7 +63,7 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: de
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; Flags: nowait postinstall skipifsilent runascurrentuser; Check: PrepareMonitorLaunch
-Filename: "{app}\{#MyAppExeName}"; Flags: nowait skipifnotsilent; Check: PrepareSilentMonitorLaunch
+Filename: "{app}\{#MyAppExeName}"; Flags: nowait skipifnotsilent runascurrentuser; Check: PrepareSilentMonitorLaunch
 Filename: "{app}\使用说明.md"; Description: "{cm:ViewGuide}"; Flags: postinstall shellexec skipifsilent unchecked
 
 [Code]
@@ -85,10 +85,16 @@ begin
 end;
 
 function PrepareSilentMonitorLaunch(): Boolean;
+var
+  Generation: String;
 begin
   Result := False;
-  if ExpandConstant('{param:AUTORUN|0}') = '1' then
-    Result := PrepareMonitorLaunch();
+  if ExpandConstant('{param:AUTORUN|0}') <> '1' then Exit;
+  Result := PrepareMonitorLaunch();
+  Generation := ExpandConstant('{param:RWGEN|}');
+  if Result and (Length(Generation) = 32) then
+    if SetProcessEnvironmentVariable('FLCLASHMONITOR_UPGRADE', Generation) = 0 then
+      Log('Could not pass the upgrade generation to the monitor.');
 end;
 
 function BuildStartupCommand(ExePath: string): string;

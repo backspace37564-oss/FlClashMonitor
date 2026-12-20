@@ -280,13 +280,66 @@ class MonitorFlowTest(unittest.TestCase):
         update = monitor.GroupCheckResult(g1, "A", {"A": 42, "B": None}, None, "")
         result = monitor.reconcile_group_measurements(data, {}, {g1: update}, settings=settings)
         self.assertEqual(result[g2].current, "A")
-        self.assertEqual(result[g2].values, {"A": 42, "B": None})
+        self.assertEqual(result[g1].values, {"A": 42, "B": None})
+        # A different service timing out cannot hide an untested node here.
+        self.assertEqual(result[g2].values, {"A": 42})
         self.assertIsNone(result[g2].switch)
 
         own = monitor.GroupCheckResult(g2, "A", {"A": 99}, None, "")
         result = monitor.reconcile_group_measurements(
             data, {g1: update, g2: own}, {}, settings=settings)
-        self.assertEqual(result[g2].values, {"A": 99, "B": None})
+        self.assertEqual(result[g2].values, {"A": 99})
+        self.assertIsNone(result[g1].values['B'])
+
+    def test_one_refresh_preserves_peer_samples_through_scheduled_updates(self):
+        data = {"Google": selector("A", "B"), "Codex": selector("B", "A"),
+                "A": {"type": "Vless", "id": "one"}, "B": {"type": "Vless", "id": "two"}}
+        a = monitor.GroupCheckResult("Google", "A", {"A": 32}, None, "")
+        b = monitor.GroupCheckResult("Codex", "B", {"B": 76}, None, "")
+        merge = monitor.reconcile_group_measurements
+        with patch("monitor.time.monotonic", return_value=20):
+            first = merge(data, {}, {"Google": a, "Codex": b})
+        self.assertEqual(first["Codex"].values, {"B": 76, "A": 32})
+        self.assertEqual(first["Google"].values, {"B": 76, "A": 32})
+        self.assertEqual(set(first["Codex"].values.own), {"B"})
+        with patch("monitor.time.monotonic", return_value=200):
+            fresh = merge(data, first, {"Codex": b._replace(values={"B": 63})})
+            idle = merge(data, fresh, {})
+            self.assertEqual(fresh["Codex"].values, {"A": 32, "B": 63})
+            self.assertEqual(fresh["Codex"].values, idle["Codex"].values)
+            self.assertEqual(fresh["Codex"].values.expires, 620)
+            failed = merge(data, fresh, {"Codex": b._replace(values={"A": None, "B": 48})})
+            self.assertIsNone(failed["Codex"].values["A"])
+            self.assertEqual(failed["Google"].values, {"A": 32, "B": 48})
+            self.assertEqual(b.values, {"B": 76})
+        with patch("monitor.time.monotonic", return_value=620):
+            expired = merge(data, fresh, {})
+            self.assertEqual(expired["Codex"].values, {"B": 63})
+            self.assertEqual(expired["Google"].values, {"A": 32, "B": 63})
+
+    def test_reference_lifetime_is_not_extended_by_idle_refresh_or_partial_retest(self):
+        data = {"G1": selector("A","B"), "G2": selector("A","B"),
+                "A":{"type":"Vless","id":"first"}, "B":{"type":"Vless","id":"second"}}
+        s = Settings(group="G1",route_bindings={**monitor.DEFAULT_ROUTE_BINDINGS,"google":"G1","other":"G2"})
+        first = monitor.GroupCheckResult('G1','A',{'A':12,'B':57},None,'')
+        merge = monitor.reconcile_group_measurements
+        with patch('monitor.time.monotonic',return_value=200):
+            data0 = merge(data,{}, {'G1':first},settings=s)
+        self.assertEqual(data0['G2'].values.expires,800)
+        with patch('monitor.time.monotonic',return_value=700):
+            data1 = merge(data,data0, {},settings=s)
+            part = first._replace(values={'A':19})
+            data2 = merge(data,data1, {'G1':part},settings=s,current_only=True)
+        self.assertEqual(data2['G2'].values.expires,800)
+        self.assertEqual(data2['G2'].values,{'A':19,'B':57})
+        with patch('monitor.time.monotonic',return_value=800):
+            data3 = merge(data,data2,{},settings=s)
+        self.assertEqual(data3['G2'].values,{'A':19})
+        self.assertEqual(data3['G1'].values,{'A':19,'B':57})
+        with patch('monitor.time.monotonic',return_value=1301):
+            data4 = merge(data,data3,{},settings=s)
+        self.assertFalse(data4['G2'].values)
+        self.assertFalse(data4['G2'].values.own)
 
     def test_probe_cache_identity_follows_changed_provider_not_only_node_label(self):
         data = example_data()
@@ -4930,6 +4983,7 @@ class PanelIntegrationTest(unittest.TestCase):
         home.paint(round(920 * home.scale), 720)
         self.assertIn("pause", home.hits)
         self.assertEqual(home._switch_labels[0], "仅启动时选点")
+        self.assertIn("自动切换总开关", [home.itemcget(i, "text") for i in home.find_all() if home.type(i) == "text"])
         app._schedule_background()
         self.drain_events()
         self.assertEqual(backend.writes, [(group, "美国 01")])
@@ -5068,6 +5122,19 @@ class PanelIntegrationTest(unittest.TestCase):
         self.assertFalse(backend.writes)
         self.assertFalse(backend.queries)
 
+    def test_failed_pause_then_immediate_resume_does_not_revive_startup(self):
+        app = self.app
+        with patch("main.selection_origin", return_value=None), patch("main.read_startup_profile", return_value=None):
+            backend = self._open_startup_fixture()
+        with patch("main.write_config_json", side_effect=OSError("read only")):
+            app.toggle_pause()
+        self.assertTrue(app.s.paused)
+        app.toggle_pause()
+        self.assertFalse(app.s.paused)
+        app._schedule_background()
+        self.drain_events()
+        self.assertFalse(backend.queries or backend.writes)
+
     def test_startup_waits_for_verified_route_and_never_overwrites_manual_choice(self):
         app = self.app
         backend = self._open_startup_fixture()
@@ -5159,6 +5226,44 @@ class PanelIntegrationTest(unittest.TestCase):
         self.assertTrue(app._table_rows["日本 1"][4])
         self.assertNotIn("不在候选内", app.stats.get())
         self.assertEqual(app.hero_node_var.get(), "日本 1")
+
+    def test_catalog_reading_visible_across_groups_only_as_an_expiring_reference(self):
+        app, data = self.app, example_data()
+        group = app.s.group
+        app.s = replace(app.s, regions=("日本",), view_mode="table")
+        data[group] = selector("日本 3", "日本 1")
+        app.accept(("result", app.generation, data, None, "", True, group))
+        probe = app.inventory.probe
+        probe.labels(app)
+        name = "日本 3"
+        until = time.monotonic() + 600
+        probe.samples[name, "Other"] = (until, 91, "success", app.data[name].get("id"))
+        before = dict(app.route_results)
+        app.sync_focused_node()
+        app.render()
+        self.assertEqual(app.hero_delay_var.get(), "参考 91 ms")
+        self.assertEqual(app._table_rows[name][1], "参考 91 ms")
+        self.assertEqual(app.route_cards["codex"]._delay, "参考 91 ms")
+        self.assertNotIn(name, app.values)
+        self.assertEqual(app.route_results, before)
+        app.switch_view_mode("cards")
+        self.assertEqual(next(r[2] for r in app.card_grid._items if r[0] == name), "参考 91 ms")
+        app.values[name] = None
+        app.render()
+        self.assertEqual(next(r[2] for r in app.card_grid._items if r[0] == name), "超时")
+        app.values.clear()
+        with patch("catalog_probe.time.monotonic", return_value=until+1):
+            # A page change can prune results before the next GUI timer fires.
+            self.assertFalse(probe.labels(app))
+            self.assertIsNone(probe.reference_reader(app))
+            self.assertTrue(probe.expire(until+1))
+            app.sync_focused_node()
+            app.render()
+            self.assertFalse(probe.expire(until+2))
+        self.assertEqual(app.hero_delay_var.get(), "—")
+        self.assertFalse(probe.samples)
+        self.assertEqual(app.route_results, before)
+        app.launch.assert_not_called()
 
     def test_cards_and_table_receive_the_same_latest_manual_selection(self):
         app = self.app
@@ -5527,10 +5632,14 @@ class PanelIntegrationTest(unittest.TestCase):
             self.assertGreater(app._quality_retry[1], 0)
             app.launch_quality_evaluation()
             self.assertEqual(len(calls), 2)
-            app._quality_blocked_until = 0
-            app.launch_quality_evaluation()
-            while not app.events.empty():
-                app._handle_event(app.events.get_nowait())
+            affected = {group for _, group in calls[1]}
+            self.assertTrue(all(app.group_retry_until[g] > time.monotonic()+238 for g in affected))
+            self.assertFalse(affected.intersection(g for _,g in calls[0]))
+            self.assertTrue(all(app.group_retry_until.get(g,0) <= time.monotonic() for _,g in calls[0]))
+            with patch('main.time.monotonic',return_value=app.quality_next_due + 1):
+                app.launch_quality_evaluation()
+                while not app.events.empty():
+                    app._handle_event(app.events.get_nowait())
         self.assertEqual(calls[1], calls[2])
         self.assertEqual(calls.count(calls[0]), 1)
         self.assertFalse(app.quality_pending)
@@ -5557,9 +5666,10 @@ class PanelIntegrationTest(unittest.TestCase):
             self.assertEqual(app._quality_retry[2], ("N1", "N2"))
             app.launch_quality_evaluation()
             self.assertEqual(api.delay_result.call_count, 1)
-            app._quality_blocked_until = 0
-            app.launch_quality_evaluation()
-            self.drain_events()
+            self.assertGreater(app.group_retry_until[group], time.monotonic()+117)
+            with patch('main.time.monotonic',return_value=app.quality_next_due + 1):
+                app.launch_quality_evaluation()
+                self.drain_events()
         self.assertFalse(app.quality_pending)
         self.assertIsNone(app._quality_retry)
         api.group_delay.assert_called_once()
@@ -5615,6 +5725,27 @@ class PanelIntegrationTest(unittest.TestCase):
             self.assertEqual(app.view_seg.grid_info()["row"], row)
             self.assertEqual(app._timeout_controls.grid_info()["row"], row)
             self.assertEqual(app.sort_seg.grid_info()["row"], 0)
+
+    def test_short_monitor_keeps_sort_and_view_reachable_without_a_permanent_second_row(self):
+        app = self.app
+        app.select_page(0)
+        self.root.update_idletasks()
+        app._short_monitor = True
+        with patch.object(app.node_toolbar, "winfo_width", return_value=390):
+            app._layout_node_toolbar()
+            self.assertTrue(app.view_toggle.winfo_manager())
+            self.assertFalse(app.node_actions.winfo_manager())
+            app._toggle_toolbar()
+            self.assertIs(app.pages[0].pack_slaves()[0], app.node_toolbar)
+            self.assertEqual(app.node_actions.grid_info()["row"], 1)
+            self.assertTrue(app._toolbar_open)
+            app._toggle_policy_controls()
+            self.assertFalse(app.node_actions.winfo_manager())
+            app._short_monitor = False
+            app._layout_node_toolbar()
+            self.assertTrue(app.node_actions.winfo_manager())
+            self.assertFalse(app.view_toggle.winfo_manager())
+            self.assertIs(app.pages[0].pack_slaves()[0], app.monitor_controls)
 
     def test_toolbar_reflows_and_the_keyboard_sorts_the_card_view(self):
         app = self.app
@@ -5759,7 +5890,7 @@ class PanelIntegrationTest(unittest.TestCase):
             self.assertEqual(delay.call_args.args[1], "日本 2")
         self.assertEqual(app.s, before)
         self.assertFalse(app._home_measuring)
-        self.assertEqual(app.home.surface.model.line("claude").status, "线路超时")
+        self.assertEqual(app.home.surface.model.line("claude").status, "测速未通过")
         self.assertNotIn("codex", {k for k, v in app.watch.trails.items() if v.points})
 
     def test_home_retest_domestic_does_not_query_proxies_or_other_routes(self):
@@ -5789,6 +5920,24 @@ class PanelIntegrationTest(unittest.TestCase):
             app._home_action("measure", "claude")
             self.assertEqual(app.home.surface.model.line("claude").status, "探测暂停")
             launch.assert_not_called()
+
+    def test_rail_clarifies_paused_automation_without_hiding_a_controller_error(self):
+        app = self.app
+        app.s = replace(app.s, paused=False)
+        app._set_rail_state("多组监控中", "success")
+        app.s = replace(app.s, paused=True)
+        app.update_pause_label()
+        self.assertEqual(app.rail_state_var.get(), "自动切换已暂停")
+        self.assertEqual(app.rail_tone, "muted")
+        app.s = replace(app.s, paused=False)
+        app.update_pause_label()
+        self.assertEqual(app.rail_state_var.get(), "多组监控中")
+        self.assertEqual(app.rail_tone, "success")
+        app._set_rail_state("连接失败", "danger")
+        app.s = replace(app.s, paused=True)
+        app.update_pause_label()
+        self.assertEqual(app.rail_state_var.get(), "连接失败")
+        self.assertEqual(app.rail_tone, "danger")
 
     def test_home_pause_preserves_monitor_authorizations(self):
         app = self.app
@@ -5861,7 +6010,7 @@ class PanelIntegrationTest(unittest.TestCase):
         app.select_page(5)
         self._observe_sample("claude", 76)
         row = app.home.surface.model.line("claude")
-        self.assertEqual((row.status, row.metric, row.node), ("线路就绪", "76 ms", "日本 2"))
+        self.assertEqual((row.status, row.metric, row.node), ("测速有响应", "76 ms", "日本 2"))
         new = deepcopy(app.data)
         new["Claude 出站"] = selector("日本 3", "日本 2")
         app.apply_node_snapshot(new, quiet=True)
@@ -6104,7 +6253,14 @@ class PanelIntegrationTest(unittest.TestCase):
         self._observe_sample("codex", None)
         home.activate("attention")
         self.assertEqual(home.slot, "codex")
+        self.assertEqual(home._reveal, "route")
         home.paint(round(820*home.scale), 650)
+        self.assertIn("route", home._sections)
+        home._stop_reveal()
+        with patch.object(home, "command") as command:
+            home.activate("explain")
+            command.assert_not_called()
+            self.assertEqual(home._reveal, "route")
         home._key(SimpleNamespace(keysym="Right", state=0))
         self.assertEqual(home.slot, "claude")
         def center(key):
@@ -6126,6 +6282,28 @@ class PanelIntegrationTest(unittest.TestCase):
         home._key(SimpleNamespace(keysym="Escape", state=0))
         self.assertFalse(home.expanded)
 
+    def test_home_entry_only_opens_connection_page(self):
+        app = self.app
+        app.select_page(5)
+        self._observe_sample("claude", 1)
+        app.runtime["tun"] = {"enable": False}
+        app._home_proxy = False
+        app._refresh_home()
+        home = app.home.surface
+        self.assertEqual(home.model.line("claude").action, "entry")
+        local = SimpleNamespace(live=True, port=17899, owned=False, interrupted=False, task="")
+        with patch.object(home, "command") as command:
+            home.activate("entry")
+            command.assert_called_once_with("settings", "claude")
+            with patch.object(home, "model", replace(home.model, independent=True)), patch.object(home, "launch", local):
+                for interrupted in (False, True):
+                    local.interrupted = interrupted
+                    home.paint(round(760*home.scale), 640)
+                    labels = [home.itemcget(i, "text") for i in home.find_all() if home.type(i) == "text"]
+                    self.assertEqual(any("请核对应用代理 127.0.0.1:17899" in t for t in labels), not local.interrupted)
+                home.activate("entry")
+                command.assert_called_with("desk-sources", "claude")
+
     def test_home_dashboard_scaling_and_interaction_bounds(self):
         app = self.app
         app.select_page(5)
@@ -6139,7 +6317,7 @@ class PanelIntegrationTest(unittest.TestCase):
                 surface.expanded = width % 2 == 0
                 surface.paint(px, 600)
                 hits = list(surface.hits.items())
-                self.assertTrue({"pause", "quick", "details", "measure", "observe"} <= surface.hits.keys())
+                self.assertTrue({"explain", "pause", "quick", "details", "measure", "observe"} <= surface.hits.keys())
                 self.assertTrue(all("pick/" + k in surface.hits for k in monitor.ROUTE_ORDER))
                 for i, (key, (x,y,r,b)) in enumerate(hits):
                     self.assertTrue(0 <= x < r <= width+1, (width, key))

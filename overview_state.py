@@ -1,5 +1,6 @@
 """Read-only dashboard projection. A selected node is not proof of a working route."""
 
+from functools import lru_cache
 import math
 from dataclasses import dataclass, field, replace
 
@@ -9,6 +10,8 @@ from monitor import (
     RELIABILITY_ROUTES,
     ROUTE_ORDER,
     domestic_probe_targets,
+    members,
+    region,
     group_policy,
     route_cooldown_remaining,
     route_policy_support,
@@ -80,6 +83,12 @@ class ProfileLine:
         return cls(profile.name, deadline, remaining, tone, used, usage_tone, profile.local)
 
 
+@lru_cache(maxsize=2)
+def _local_inventory(names):
+    places = {region(name) for name in names}
+    return len(names), len(places - {'其他'})
+
+
 @dataclass(frozen=True)
 class Overview:
     lines: tuple
@@ -103,6 +112,7 @@ class Overview:
     startup_groups: int = 0
     independent: bool = False
     offer_import: bool = False
+    local_inventory: tuple[int, int] = (0, 0)
 
     @property
     def switch_enabled(self):
@@ -114,7 +124,7 @@ class Overview:
     @property
     def issues(self):
         return tuple(row for level in ("danger", "warn")
-                     for row in self.lines if row.tone == level and row.action != "connect")
+                     for row in self.lines if row.tone == level and row.action not in ("connect", "entry"))
 
     @property
     def ready(self):
@@ -206,12 +216,19 @@ class Signals:
         system = f"TUN {labels.get(self.tun, '未知')}  ·  系统代理 {labels.get(self.system_proxy, '未知')}"
         quick = "重新读取" if self.failed else ("一键连接" if not self.config else "一键自查")
         offer_import = not (self.independent or connected or self.data or self.failed or pending)
+        inventory = (0, 0)
+        if connected and profiles and profiles[0].local and not self.independent:
+            # One physical node can appear in every selector. Count it once.
+            names = tuple(dict.fromkeys(n for group,item in self.data.items()
+                                        if group != "GLOBAL" and item.get("all")
+                                        for n in members(self.data, group)))
+            inventory = _local_inventory(names)
         return Overview(tuple(lines), connected, self.settings.paused, up, len(count), connection,
                         system if connected else "等待读取", subscription.remaining(self.now),
                         subscription.usage(), subscription.fraction, quick, self.measuring,
                         self.temporary, self.mode if connected else "", self.exit_note if connected else "",
                         no_default, profiles, truncated, len(startup_groups),
-                        independent=self.independent, offer_import=offer_import)
+                        independent=self.independent, offer_import=offer_import, local_inventory=inventory)
 
     def describe(self, slot):
         if self.unavailable:
@@ -235,7 +252,7 @@ class Signals:
         domestic = slot == "domestic"
         finding = self.findings.get(slot)
         level = getattr(finding, "level", "")
-        rule = {"ok": "规则已核对", "error": "规则不符", "warning": "规则待核"}.get(level, "规则待核")
+        rule = {"ok": "分流规则匹配", "error": "规则不符", "warning": "规则待核"}.get(level, "规则待核")
         selected = self.other if slot == "other" and self.other else group
         path = route_path(self.data, selected)
         terminal, kind = resolve_terminal(selected, self.data)
@@ -302,7 +319,7 @@ class Signals:
                 if domestic:
                     metric = f"{point.value}/{trail.total} 可达"
                 else:
-                    metric = f"{point.value} ms" if point.value is not None else "超时"
+                    metric = f"{point.value} ms" if point.value is not None else "无延迟数据"
             else:
                 sample = "上次结果已失效"
 
@@ -316,23 +333,26 @@ class Signals:
             elif policy["auto_switch_enabled"]:
                 note = "实际出口不在已选地区，请核对节点是否可用。"
             else:
-                note = "日常自动切换已关，可在「线路与节点」双击候选节点。"
+                note = "日常自动切换已关，可在「策略组」双击候选节点。"
             return line("warn", "不在候选内", note)
         if not fresh:
             if not domestic and not policy["monitor_enabled"]:
                 return line("muted", "仅手动测速", "可单次测速，本组的定时测速设置不会改变。", "measure")
-            return line("muted", "等待测速", "规则已核对，等待当前线路的有效测速。", "measure")
+            return line("muted", "等待测速", "尚无有效结果，可点「复测本组」。", "measure")
         if domestic:
             if point.value != trail.total:
                 return line("danger" if not point.value else "warn", "直连有异常",
-                            "请展开国产模型卡片，查看异常服务。")
+                            "点「查看测速项」检查未通过的服务。")
             return line("success", "直连可达", "已勾选的服务均通过本次直连测试。", "observe")
         if point.value is None:
-            return line("danger", "线路超时", "节点响应超时，建议先复测再换线。", "measure")
+            return line("danger", "测速未通过", "请先复测本组，仍失败再检查线路。", "measure")
         if point.value > policy["threshold"]:
             return line("warn", "延迟偏高", f"本次延迟超过 {policy['threshold']} ms，建议查看近期趋势。", "observe")
-        if not policy["monitor_enabled"]:
-            return replace(line("success", "单次测速通过", "这是手动结果，定时测速仍关闭。", "observe"), one_off=True)
+        manual = not policy["monitor_enabled"]
         if self.system_proxy is False and self.tun is False and kind != "direct":
-            return line("warn", "请核对入口", "系统代理和 TUN 均关闭，请核对应用入口。", "settings")
-        return line("success", "线路就绪", "分流规则与节点测速通过，尚未验证账号状态。", "observe")
+            tone = "success" if manual else "warn"
+            return replace(line(tone, "单次测速通过" if manual else "测速有响应",
+                                "实际访问未验证，请核对应用代理地址。", "entry"), one_off=manual)
+        if manual:
+            return replace(line("success", "单次测速通过", "定时测速仍关闭，实际访问未验证。", "observe"), one_off=True)
+        return line("success", "测速有响应", "实际访问未验证，请在应用中试用。", "observe")

@@ -9,12 +9,15 @@ import os
 import subprocess
 import sys
 import time
+from threading import Lock
 
 from app_rules import AppRuleError
-from monitor import group_policy, region, DEFAULT_ROUTE_BINDINGS
+from monitor import _pool_areas, group_policy, region, DEFAULT_ROUTE_BINDINGS
 from subscription_summary import StartupProfile
 from .engine import Core, GROUPS, inspect, prepare_registry
-from .live import PREFIX, select
+from .live import select
+from .policy_scope import compatible, connection_policy, verify_pins, preselection_label, preselection_policy
+from .poolset import propose, prepare, validate_transition
 import app_routes
 import app_rules
 from .proxy import Lease
@@ -33,7 +36,11 @@ class Backend:
         self.root.mkdir(parents=True, exist_ok=True)
         self.lease = Lease(self.root, registry)
         self.recovery_note = self.lease.release()
+        self._lease_tag = None
         self.sources = Sources(self.root)
+        self._connection_lock = Lock()
+        self.selection_cancel = None
+        self._selection_epoch = object()
         self.core = None
         self.engine_root = self.root/'offline'
         self.guard = registry is None
@@ -43,6 +50,14 @@ class Backend:
         for directory in self.root.glob('inspect-*'):
             if directory.is_dir():
                 Core(directory).clear_runtime()
+
+    def app_controller(self, settings):
+        core = self.core
+        if (core is None or not core.live or core.live.failed or core.live.root != self.engine_root
+                or not settings.secret or (settings.api, settings.secret) != (core.settings.api, core.settings.secret)
+                or core.api.owner is not core or not core.owned() or self.core is not core):
+            raise AppRuleError('本机内核或订阅已变化，请重新连接并刷新应用分流。')
+        return core.api
 
     def state(self, root):
         core = self.core
@@ -59,13 +74,13 @@ class Backend:
         p = self.sources.active
         if not core or not p or core.settings.api != settings.api or not core.owned() or core.live.failed:
             return StartupProfile()
-        return StartupProfile(p['id'], (p['blob'],core.child.pid), p['picks'].copy())
+        return StartupProfile(p['id'], (core.pools.revision,core.child.pid), self.sources.picks.copy())
 
-    def add(self, name='', link='', file=None, old=None, *, settings=None):
-        active_update = self.core is not None and old is not None and old == self.sources.active
+    def add(self, name='', link='', file=None, old=None, *, settings=None, keep_selection=False):
+        active_update = bool(self.core and old in self.sources.items and old['id'] in self.sources.selected)
         if active_update:
             self._remember_current()
-            old = self.sources.active
+            old = next(p for p in self.sources.items if p['id']==old['id'])
         if old:
             if old not in self.sources.items:
                 raise Problem("订阅已变化，请重新选择。")
@@ -97,16 +112,53 @@ class Backend:
             self._fetch_cooldowns.pop(key, None)
             if old and raw == existing:
                 return self.sources.refresh_metadata(old, header)
+        if old and old['id'] in self.sources.selected and not old.get('names'):
+            self.index_names(set(self.sources.selected))
+            old = next(p for p in self.sources.items if p['id'] == old['id'])
         return self.sources.save(name,link,raw,header,lambda data:inspect(data,self.root),old,
-            activate=self.core is None,
-            install=(lambda item, data, commit: self._install(item, data, commit, settings))
+            activate=self.core is None and not keep_selection, settings=settings or getattr(self.core, "settings", None),
+            install=(lambda item, data, commit: self._refresh_selected(item, data, commit, settings))
                     if active_update else None)
 
-    def import_snapshot(self, selection, name=""):
+    def _refresh_selected(self, item, raw, commit, settings):
+        if self.sources.mix:
+            item, raw = prepare(self.sources, self.sources.mix, replacement=item)
+        self._install(item, raw, commit, settings)
+
+    def restore_catalog(self, plan, *, empty=False):
+        if self.core:
+            raise Problem('请先断开本机连接。')
+        return self.sources.restore_index(plan, lambda raw: inspect(raw, self.root), empty=empty)
+
+    def index_names(self, ids=None):
+        """Upgrade old encrypted indexes on demand, outside the Tk thread."""
+        store = self.sources
+        items = [p if p.get('names') or (ids is not None and p['id'] not in ids)
+                 else dict(p, names=list(inspect(store.read(p)[1], self.root)))
+                 for p in store.items]
+        if items != store.items:
+            store.commit(items, store.data['active'])
+
+    def mix_sources(self, ids, excluded, settings, *, expected=None):
+        store = self.sources
+        if expected is not None and tuple((p['id'],p['blob']) for p in store.items) != expected:
+            raise Problem('订阅已更新，请刷新列表后重新勾选。')
+        if self.core:
+            self._remember_current()
+        mix = propose(store, ids, excluded, settings)
+        target, files = prepare(store, mix)
+        def commit(picks):
+            store.commit(store.items, target['id'], mix=dict(mix, picks=dict(picks)))
+        if not self.core:
+            commit(target['picks'])
+        else:
+            self._install(target, files, commit, settings)
+
+    def import_snapshot(self, selection, name="", *, keep_selection=False):
         from .flcache import read
         current, link, raw = read(selection)
         return self.sources.save(name.strip() or current.label, link, raw, "",
-                                 lambda data: inspect(data, self.root), snapshot=current, activate=self.core is None)
+                                 lambda data: inspect(data, self.root), snapshot=current, activate=self.core is None and not keep_selection)
 
     def _remember_current(self):
         core = self.core
@@ -121,16 +173,27 @@ class Backend:
     def use(self, target, settings):
         if target not in self.sources.items:
             raise Problem("订阅已改变，请重新选择。")
-        if target == self.sources.active:
+        if target == self.sources.active and not self.sources.mix:
             return
         if not self.core:
-            self.sources.select(target)
+            self.sources.select(target, inspect=lambda raw: inspect(raw, self.root), settings=settings)
             return
+        if any(not row.get('names') for row in self.sources.items
+               if row['id'] in (*self.sources.selected, target['id'])):
+            self.index_names(set(self.sources.selected) | {target['id']})
         self._remember_current()
+        target = next(p for p in self.sources.items if p['id'] == target['id'])
+        validate_transition(self.sources, self.sources.items, [target['id']], {},
+                            settings or self.core.settings)
         def commit(picks):
             rows = [dict(p, picks=dict(picks)) if p == target else p for p in self.sources.items]
-            self.sources.commit(rows, target['id'])
+            self.sources.commit(rows, target['id'], mix={})
         self._install(target, self.sources.read(target)[1], commit, settings)
+
+    def _check_selection(self):
+        cancel = self.selection_cancel
+        if cancel is not None and cancel.is_set():
+            raise Problem('选点设置已变化，已取消本次操作。请核对暂停状态和节点后重试。')
 
     def _install(self, target, raw, commit, settings):
         core = self.core
@@ -150,12 +213,14 @@ class Backend:
             app_routes.inspect_live(self.engine_root, core.api, core.state())
             start = pools.raw_picks()
             bank, names = pools.stage(raw, target['count'])
+            self._check_selection()
             delays = core.delay_map(settings.url, bank=bank, names=names)
+            self._check_selection()
             picks = {}
             for group in GROUPS:
-                policy = group_policy(settings, group)
+                policy = connection_policy(settings, group, target['picks'].get(group), delays)
                 pin = policy.get('pinned_node')
-                areas = policy.get('regions')
+                areas = _pool_areas(policy)
                 healthy = [n for n in names if n in delays and (not areas or region(n) in areas)]
                 if pin:
                     if pin not in names or pin not in delays:
@@ -165,13 +230,15 @@ class Backend:
                     raise Problem(group+" 在指定范围内暂无可用节点，已保留原订阅。")
                 else:
                     saved = target['picks'].get(group)
+                    if settings.paused and not saved:
+                        raise Problem(group+' 已暂停自动换点，新范围没有可恢复的选点，已保留原订阅。')
                     picks[group] = saved if saved in healthy else min(healthy, key=delays.get)
             if (not core.owned() or start != pools.raw_picks() or live.raw.configs().get('mode') != 'rule'
                     or app_rules.load_registry(self.engine_root,1) != old_app
                     or app_rules.load_registry(root,1) != registry):
                 raise Problem("检查期间连接或规则已改变，已取消切换。")
             previous = self.engine_root, core.expected, pools.bank, pools.revision, core.nodes
-            desired = {g:PREFIX[bank]+name for g,name in picks.items()}
+            desired = {g:pools.wire(bank,name)[1] for g,name in picks.items()}
             def apply_apps(path, app):
                 live.activate(path, app)
                 for name in live.files:
@@ -179,15 +246,18 @@ class Backend:
                 self.engine_root = path
                 core.expected = live.make_rules(live.settings,app)[0]
 
+            self._check_selection()
             try:
                 if root != self.engine_root:
                     apply_apps(root, registry)
                 for group, name in desired.items():
+                    self._check_selection()
                     select(live.raw, group, name)
                 pools.bank, pools.revision, core.nodes = bank, target['blob'], names
                 if pools.raw_picks() != desired or core.picks() != picks:
                     raise Problem("核心未确认所有选点。")
                 app_routes.inspect_live(root, core.api, core.state())
+                self._check_selection()
                 commit(picks)
             except Exception as exc:
                 old_root, core.expected, pools.bank, pools.revision, core.nodes = previous
@@ -211,17 +281,57 @@ class Backend:
             core.health_delays = delays
             core.selection_note = "已切换并核验五组节点，原有连接继续使用原线路。"
 
+    def preselection_stamp(self, settings, group):
+        """Capture with the rendered rows. Do not recreate it on click."""
+        return (self._selection_epoch, self.sources.revision, preselection_policy(settings, group))
+
+    def preselect(self, settings, group, source_id, name, *, expected):
+        if not self._connection_lock.acquire(blocking=False):
+            raise Problem('正在连接、断开或保存预选，请稍后刷新。')
+        try:
+            store = self.sources
+
+            def check():
+                if self.core is not None or self._lease_tag is not None:
+                    raise Problem('请先断开连接，在线时请使用正常切换。')
+                if store.recovery_required or not store.active:
+                    raise Problem('请先恢复目录或启用订阅。')
+                if expected != self.preselection_stamp(settings, group):
+                    raise Problem('订阅、策略或连接状态已变化，请刷新后重选。')
+
+            check()
+            label = preselection_label(settings, group, store, source_id, name)
+            store.verify_node(source_id, name, lambda raw: inspect(raw, self.root))
+            check()
+            previous = store.picks.get(group)
+            store.remember({**store.picks, group: label})
+            return dict(group=group, source_id=source_id, name=name, label=label,
+                        previous=previous, changed=previous != label, warning=store.backup_warning)
+        finally:
+            self._connection_lock.release()
+
     def connect(self, settings, *, dedicated=True):
+        with self._connection_lock:
+            self._selection_epoch = object()
+            return self._connect(settings, dedicated=dedicated)
+
+    def _connect(self, settings, *, dedicated):
         item = self.sources.active
         if self.core or not item:
             raise Problem("请先选择一份订阅。")
         self.engine_root = self.root/'sessions'/str(item['id'])/'engine'
         core = Core(self.engine_root, settings)
-        if (any(settings.route_bindings.get(k) not in GROUPS for k in DEFAULT_ROUTE_BINDINGS
-                if k not in ('other','domestic')) or settings.route_bindings.get('other') not in (*GROUPS,'DIRECT')):
-            raise Problem("原策略组与本机通道不一致，请先在设置中选择内置策略组。")
+        if not compatible(settings):
+            raise Problem("策略组与本机通道不一致，请在设置中选择内置策略组。")
+        verify_pins(settings, self.sources)
         try:
-            core.start(self.sources.read(item)[1],item['picks'],dedicated=dedicated)
+            core.source_slots = len(self.sources.items)+2
+            if self.sources.mix:
+                item, raw = prepare(self.sources, self.sources.mix)
+            else:
+                raw = self.sources.read(item)[1]
+            core.start(raw, item['picks'], dedicated=dedicated, check_selection=self._check_selection)
+            self._check_selection()
             core.pools.revision = item['blob']
             picks = core.picks()
             initial = not item['picks']
@@ -234,14 +344,23 @@ class Backend:
             if delays is not None:
                 core.health_delays = dict(delays)
             changed = []
-            for group,node in picks.items():
-                policy = group_policy(settings, group)
+            self._check_selection()
+            expected = dict(picks)
+            for group, node in picks.items():
+                previous = saved.get(group) or (node if settings.paused else None)
+                policy = connection_policy(settings, group, previous,
+                                           core.nodes if delays is None else delays)
                 pin = policy.get('pinned_node')
-                areas = policy.get('regions')
+                areas = _pool_areas(policy)
                 if pin:
                     if pin not in core.nodes:
                         raise Problem("订阅没有已锁定的节点，请使用原订阅解除锁定再切换。")
-                    core.choose(group,pin)
+                    if delays is not None and pin not in delays:
+                        raise Problem(f'{group} 的锁定节点未通过连通性检查，未启用代理。请重试或在设置中解除锁定。')
+                    if node != pin:
+                        self._check_selection()
+                        core.choose(group,pin)
+                        expected[group] = pin
                 elif delays is not None:
                     healthy = [name for name in core.nodes
                                if name in delays and (not areas or region(name) in areas)]
@@ -249,21 +368,28 @@ class Backend:
                         if areas:
                             raise Problem("已选地区没有可用节点："+'、'.join(areas)+"。未启用代理。")
                         raise Problem("所有节点都未通过连通性检查，未启用代理。请更新订阅或检查网络。")
-                    chosen=(node if group in saved and node in healthy else
-                            min(healthy,key=lambda name:(delays[name],core.nodes.index(name))))
-                    core.choose(group,chosen)
-                    if chosen!=node:
+                    # Stable ties follow provider order. A fallback made by Core.start
+                    # must not be mistaken for a user preference.
+                    chosen = previous if previous in healthy else min(healthy, key=delays.get)
+                    if chosen != node:
+                        self._check_selection()
+                        core.choose(group,chosen)
+                        expected[group] = chosen
+                    if previous is not None and chosen != previous:
                         changed.append(group)
-                elif areas and region(node) not in areas:
-                    candidate = next((n for n in core.nodes if region(n) in areas),None)
-                    if candidate:
-                        core.choose(group,candidate)
             if delays is not None:
                 core.selection_note = (f"已从 {len(delays)} 个可用节点中自动选择" if initial else
                                        f"上次选点失效或越界，已从 {len(delays)} 个可用节点中自动切换" if changed else
+                                       "已核验预选，其余组已自动选择" if len(saved) < len(GROUPS) else
                                        "上次选点已验证可用")
-            self.sources.remember(core.picks())
+            actual = core.picks()
             data = core.api.proxies()
+            self._check_selection()
+            if actual != expected or set(actual) != set(GROUPS) or any(
+                    data.get(g, {}).get('now') != n or n not in data[g].get('all', ())
+                    for g, n in actual.items()):
+                raise Problem('内核未确认全部通道的节点，未保存选点。请重新连接。')
+            self.sources.remember(actual)
             self.core = core
             return core.settings, data
         except BaseException:
@@ -271,9 +397,29 @@ class Backend:
             raise
 
     def take_proxy(self):
-        if not self.core or not self.core.owned():
-            raise Problem("请先启动本机代理。")
-        self.lease.acquire(self.core.port, self._start_guard if self.guard else None)
+        core = self.core
+        if not core or not core.port or not core.owned():
+            raise Problem("请先启动并核对本机代理。")
+
+        def prepare(tag):
+            if self.guard:
+                self._start_guard(tag)
+            if self.core is not core or not core.owned():
+                raise Problem("未确认端口归属，未修改系统代理。")
+            self._lease_tag = tag
+
+        self.lease.acquire(core.port, prepare)
+        if self.core is not core or not core.owned():
+            self.release_proxy()
+            raise Problem("启用期间无法确认端口归属，已停止接管。")
+
+    def release_proxy(self):
+        tag = self._lease_tag
+        if tag is None:
+            return '未接管此代理，已保留现状。' if self.lease.path.exists() else ''
+        note = self.lease.release(tag)
+        self._lease_tag = None
+        return note or ('代理租约已变化，已保留现状。' if self.lease.path.exists() else '')
 
     def _start_guard(self, tag):
         self._guard_process = _start_guard(tag)
@@ -281,8 +427,13 @@ class Backend:
             raise Problem("内核已断开，未修改系统代理。")
 
     def disconnect(self):
+        with self._connection_lock:
+            self._selection_epoch = object()
+            return self._disconnect()
+
+    def _disconnect(self):
         core = self.core
-        note = self.lease.release()
+        note = self.release_proxy()
         if core:
             try:
                 if core.owned() and core.live and not core.live.failed:
@@ -316,7 +467,7 @@ def _ready_name(tag):
     return 'Local\\RouteWatch.Ready.'+tag
 
 
-def _start_guard(tag, *, executable=None, env=None):
+def _start_guard(tag, *, executable=None, env=None, classic=False):
     """No WinINet writes until the child holds a handle to this exact process."""
     lib = _kernel()
     event = lib.CreateEventW(None, True, False, _ready_name(tag))
@@ -326,7 +477,7 @@ def _start_guard(tag, *, executable=None, env=None):
         args = [executable or sys.executable]
         if not executable and not getattr(sys, 'frozen', False):
             args.append(str(Path(__file__).resolve().parent.parent/'routewatch.py'))
-        child = subprocess.Popen([*args,'--proxy-guard',str(os.getpid()),tag],stdin=subprocess.DEVNULL,
+        child = subprocess.Popen([*args,'--classic-proxy-guard' if classic else '--proxy-guard',str(os.getpid()),tag],stdin=subprocess.DEVNULL,
                                  stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
                                  creationflags=subprocess.CREATE_NO_WINDOW,
                                  env=dict(env or os.environ,PYINSTALLER_RESET_ENVIRONMENT='1'))

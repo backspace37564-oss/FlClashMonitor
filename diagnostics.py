@@ -618,7 +618,7 @@ def _pool_status(settings, data, slot, group, policy, rules_ok):
         elif not rules_ok or route_cooldown_remaining(settings, slot):
             detail += "规则未核验或仍在冷却，暂不自动换点。"
         elif not policy["auto_switch_enabled"] or not policy["monitor_enabled"]:
-            detail += "仅在启动时核对已选地区。日常自动切换已关，可在「线路与节点」双击候选节点。"
+            detail += "仅在启动时核对已选地区。日常自动切换已关，可在「策略组」双击候选节点。"
         else:
             detail += "巡检时只会改选符合条件的候选节点。"
     elif state == "unavailable":
@@ -781,7 +781,7 @@ def run_diagnostics(settings, *, controller=Controller, windows_proxy=read_windo
             endpoint, terminal_kind = resolve_terminal(target, data)
             if slot != "other" and (terminal_kind != "node" or endpoint != item.get("now")
                                     or not direct_member(data, target, endpoint)):
-                findings.append(Finding(title, "error", f"「{target}」当前未选中组内独立代理节点，已跳过探测。请在「线路与节点」双击候选节点。",
+                findings.append(Finding(title, "error", f"「{target}」当前未选中组内独立代理节点，已跳过探测。请在「策略组」双击候选节点。",
                                         slot, "route.unsafe_terminal"))
                 continue
             if slot == "other" and terminal_kind != "node":

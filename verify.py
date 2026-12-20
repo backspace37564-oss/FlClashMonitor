@@ -54,6 +54,117 @@ from leakguard import (audit_capture, audit_match, audit_reliability, fingerprin
 from egress_probe import compare_egress, probe_egress
 
 
+class WindowsProxyBarTest(unittest.TestCase):
+    def test_state_is_never_owned_by_address_alone(self):
+        from system_proxy import describe
+        self.assertEqual(describe({},7890)[1], 'unknown')
+        self.assertEqual(describe({'enabled':False},7890)[1], 'enable')
+        for state in ({'enabled':False,'pac':True},{'enabled':True,'server':'127.0.0.1:7891'},
+                      {'enabled':True,'server':'other:7890'},{'enabled':True,'pac':True}):
+            self.assertEqual(describe(state,7890)[1],'external')
+        ours={'enabled':True,'server':'127.0.0.1:7890'}
+        self.assertEqual(describe(ours,7890)[1],'disable')
+        self.assertEqual(describe(ours,7890,True)[1],'release')
+
+    def test_lease_rollback_if_core_lost_or_windows_changed(self):
+        import system_proxy as sp
+        from standalone.test_independent import Registry
+        from standalone.proxy import Lease
+        original = {'enabled':False,'server':'old.invalid:1'}
+        reg=Registry()
+        with tempfile.TemporaryDirectory() as root:
+            lease=Lease(root,reg)
+            with patch.object(sp,'verified_owner',side_effect=[44,ValueError()]), \
+                 patch.object(sp,'read_windows_proxy_state',return_value=original):
+                def guard(tag):
+                    self.assertEqual(tag, hashlib.sha256(lease.path.read_bytes()).hexdigest())
+                    self.assertEqual(reg.read(), reg.original)
+                protection = Mock(side_effect=guard)
+                with self.assertRaisesRegex(sp.Problem,'已还原'):
+                    sp.change(Settings(),lease,'enable',7890,original,protection)
+                protection.assert_called_once()
+            self.assertFalse(lease.path.exists())
+            self.assertEqual(reg.read(),reg.original)
+            with patch.object(sp, 'verified_owner', return_value=44), \
+                 patch.object(sp, 'read_windows_proxy_state', return_value=original), \
+                 patch.object(lease, 'acquire', wraps=lease.acquire) as acquire:
+                with self.assertRaisesRegex(sp.Problem, '还原保护'):
+                    sp.change(Settings(), lease, 'enable', 7890, original, None)
+                acquire.assert_not_called()
+            self.assertFalse(lease.path.exists())
+            self.assertEqual(reg.read(), reg.original)
+            with patch.object(sp,'verified_owner',return_value=44), \
+                 patch.object(sp,'read_windows_proxy_state',return_value=dict(original,pac=True)):
+                with self.assertRaisesRegex(sp.Problem,'状态已变化'):
+                    sp.change(Settings(),lease,'enable',7890,original,None)
+            self.assertFalse(lease.path.exists())
+
+
+class ProviderMembersTest(unittest.TestCase):
+    def setUp(self):
+        self.api = Controller(Settings(group="G"))
+        self.names = ["Inline", "Tokyo #1", "Conflict", "Ignored", "Direct", "Group", "Bad"]
+        self.providers = {"local file": {"vehicleType": "File", "proxies": [
+            {"name": "Tokyo #1", "type": "WireGuard"},
+            {"name": "Inline", "type": "Vless"},
+            {"name": "Conflict", "type": "Vless"},
+            {"name": "Hidden", "type": "WireGuard"},
+            {"name": "Direct", "type": "DIRECT"},
+            {"name": "Group", "type": "Selector", "all": ["Inline"]},
+            {"name": "Bad", "type": "WireGuard", "provider-name": "other"},
+            {"name": ["malformed"], "type": "WireGuard"},
+        ]}, "other": {"proxies": [{"name": "Conflict", "type": "WireGuard"}]},
+            "default": {"vehicleType": "Compatible", "proxies": [{"name": "Ignored", "type": "Http"}]}}
+        self.api.request = Mock(side_effect=self.response)
+
+    def response(self, method, path, **kwargs):
+        self.assertEqual(method, "GET")
+        if path == "/proxies":
+            result = {"proxies": {"G": {"type": "Selector", "all": self.names, "now": "Inline"},
+                                  "Inline": {"type": "Http"}}}
+        elif path == "/providers/proxies":
+            if isinstance(self.providers, Exception):
+                raise self.providers
+            result = {"providers": self.providers}
+        else:
+            result = {"delay": 43}
+        return Mock(status_code=200, headers={}, json=lambda: result)
+
+    def test_provider_membership_and_probe_routes_are_snapshot_scoped(self):
+        from monitor import members
+        rows = self.api.proxies()
+        self.assertEqual(members(rows, "G"), ["Inline", "Tokyo #1"])
+        self.assertEqual(set(rows), {"G", "Inline", "Tokyo #1"})
+        self.assertEqual(rows["Inline"]["type"], "Http")
+        self.assertEqual(rows["Tokyo #1"]["provider-name"], "local file")
+        self.assertEqual(region("Tokyo #1"), "日本")
+        expected = "/providers/proxies/local%20file/Tokyo%20%231/healthcheck"
+        self.assertEqual(self.api.delay("Tokyo #1"), 43)
+        self.assertEqual(self.api.request.call_args.args[1], expected)
+        self.assertEqual(self.api.service_probe("Tokyo #1", "http://check.invalid").delay, 43)
+        self.assertEqual(self.api.request.call_args.args[1], expected)
+        self.assertEqual(self.api.delay("Inline"), 43)
+        self.assertEqual(self.api.request.call_args.args[1], "/proxies/Inline/delay")
+        for bad in (requests.Timeout(), ValueError(), None, [], {}):
+            self.providers = bad
+            self.assertEqual(members(self.api.proxies(), "G"), ["Inline"])
+            self.assertEqual(self.api._delay_path("Tokyo #1"), "/proxies/Tokyo%20%231/delay")
+
+    def test_no_extra_fetch_for_inline_groups(self):
+        self.names = ["Inline"]
+        self.api.proxies()
+        self.assertEqual(self.api.request.call_count, 1)
+
+    def test_quality_fallback_keeps_provider_identity(self):
+        from quality import probe_shard
+        rows = self.api.proxies()
+        clone = Controller(self.api.s)
+        clone.request = self.api.request
+        probe_shard(self.api.s, [("google", "G")], rows, lambda: True, lambda s: clone)
+        self.assertIn("/providers/proxies/local%20file/Tokyo%20%231/healthcheck",
+                      [call.args[1] for call in clone.request.call_args_list])
+
+
 class FailoverTest(unittest.TestCase):
     def setUp(self):
         self.current = "JP/01"
@@ -562,6 +673,7 @@ class FailoverTest(unittest.TestCase):
         app.values = {}
         app.events = Mock()
         self.current = "东京 02"
+        app.data = Controller(app.s).proxies()
         thread_tools = SimpleNamespace(Thread=lambda target, **_: SimpleNamespace(start=target))
         with patch("main.threading", thread_tools):
             app.launch("manual", "东京 02")
@@ -964,6 +1076,64 @@ class OverrideTest(unittest.TestCase):
     def profiles(self):
         with closing(sqlite3.connect(self.db)) as db:
             return db.execute("SELECT * FROM profiles ORDER BY id").fetchall()
+
+    def local_provider_fixture(self):
+        self.old_script.write_text(
+            'const id = "LocalTest"; providers[id] = {type: "file", path: "./Private/lab.yaml"};',
+            encoding="utf-8")
+        source = self.root / "Private" / "lab.yaml"
+        source.parent.mkdir()
+        source.write_text("proxies: []", encoding="utf-8")
+        cache = self.root / "profiles" / "providers" / "1" / "proxies" / ("1" * 32)
+        cache.parent.mkdir(parents=True)
+        (self.root / "config.yaml").write_text(yaml.safe_dump({
+            "external-controller": "127.0.0.1:9090", "secret": "fixture",
+            "proxy-providers": {"LocalTest": {"type": "file", "path": str(cache)}}
+        }), encoding="utf-8")
+        return Settings(api="http://127.0.0.1:9090", secret="fixture"), source, cache
+
+    def test_reconnect_file_removes_only_temporary_entry_after_failed_refresh(self):
+        import local_provider as lp
+        settings, source, cache = self.local_provider_fixture()
+        plan = lp.resolve(settings, self.root)
+        original = source.read_bytes()
+        def refresh(verb, path, **options):
+            self.assertEqual((verb, path), ("PUT", "/providers/proxies/LocalTest"))
+            self.assertTrue(cache.samefile(source))
+            raise OSError("controller unavailable")
+        with patch.object(lp, "available", return_value=set()), patch.object(lp.Controller, "request", side_effect=refresh):
+            with self.assertRaisesRegex(OSError, "controller unavailable"):
+                lp.reconnect(settings, plan, root=self.root)
+        self.assertFalse(cache.exists())
+        self.assertEqual(source.read_bytes(), original)
+
+    def test_reconnect_file_rechecks_identity_and_refuses_existing_paths(self):
+        import local_provider as lp
+        settings, source, cache = self.local_provider_fixture()
+        plan = lp.resolve(settings, self.root)
+        source.write_text("proxies: [] # changed", encoding="utf-8")
+        self.assertNotEqual(plan.token, lp.resolve(settings, self.root).token)
+        with patch.object(lp, "available", return_value=set()), patch.object(lp.os, "link") as link:
+            with self.assertRaises(lp.Unavailable):
+                lp.reconnect(settings, plan, root=self.root)
+            link.assert_not_called()
+        cache.write_bytes(b"other owner")
+        with self.assertRaises(lp.Unavailable):
+            lp.resolve(settings, self.root)
+        self.assertEqual(cache.read_bytes(), b"other owner")
+        self.assertFalse(lp.plain_path(self.root, self.root / ".." / "private"))
+        self.assertFalse(lp.plain_path(self.root, source.with_name("lab.yaml:alt")))
+
+    def test_reconnect_file_rejects_other_controllers_and_unrelated_files(self):
+        import local_provider as lp
+        settings, source, cache = self.local_provider_fixture()
+        with self.assertRaises(lp.Unavailable):
+            lp.resolve(Settings(api=settings.api, secret="different"), self.root)
+        self.old_script.write_text('providers["LocalTest"] = {type: "file", path: "./../lab.yaml"};',
+                                   encoding="utf-8")
+        with self.assertRaises(lp.Unavailable):
+            lp.resolve(settings, self.root)
+        self.assertFalse(cache.exists())
 
     def selection_fixture(self, version=26):
         self.original_choices = {"Codex 出站": "旧选择", "🚀 节点选择": "保留 🎯", "其他": "日本 9"}
@@ -1403,6 +1573,27 @@ class OverrideTest(unittest.TestCase):
         self.assertEqual(self.profiles()[1][3], sid)
         with closing(sqlite3.connect(self.db)) as db:
             self.assertIsNotNone(db.execute("SELECT 1 FROM scripts WHERE id=?", (sid,)).fetchone())
+
+    @patch("flclash_setup.port_listening", return_value=False)
+    def test_rebuilding_routes_retains_external_file_provider_in_all_selectors(self, _):
+        original = """function main(cfg) {
+          cfg['proxy-providers'].lab = {type:'file',path:'./local.yaml'};
+          cfg['proxy-groups'].find(g => g.name === '🚀 节点选择').use = ['lab'];
+          return cfg;
+        }"""
+        self.old_script.write_text(original, encoding="utf-8")
+        for index in range(3):
+            change_override(self.root, self.source + f"\n// pass {index}\n")
+            script_id = self.profiles()[0][3]
+            saved = (self.root / "scripts" / f"{script_id}.js").read_text("utf-8")
+            result = NodeOverrideTest.run_node(self, saved, NodeOverrideTest.base_config(self))
+            self.assertEqual(result["proxy-providers"]["lab"]["path"], "./local.yaml")
+            expected = {"Antigravity 出站", "Codex 出站", "Claude 出站", "Muse 出站", "🚀 节点选择"}
+            self.assertEqual({g["name"] for g in result["proxy-groups"] if g.get("use", []).count("lab") == 1},
+                             expected)
+            self.assertEqual(self.old_script.read_text("utf-8"), original)
+        change_override(self.root, "", restore=True)
+        self.assertEqual(self.profiles()[0][3], 11)
 
     @patch("flclash_setup.port_listening", return_value=False)
     def test_reapply_updates_managed_script_and_accepts_legacy_label(self, _):
@@ -3017,7 +3208,7 @@ class DocumentationConsistencyTest(unittest.TestCase):
             text = (Path(__file__).parent / name).read_text("utf-8-sig")
             for label in ("自动切换总开关", "本组自动切换", "定时测速", "稳定优先", "超限切换",
                           "TUN 严格路由（可选）", "关（推断）", "只查分流", "一键开启保护", "重新检测", "撤销",
-                          "代理订阅", "线路与节点", "测试连接", "应用分流", "核验 30 秒", "检查应用分流",
+                          "代理订阅", "策略组", "测试连接", "应用分流", "核验 30 秒", "检查应用分流",
                           "定位当前", "恢复筛选", "本组巡检", "完整自查", "自查与修复",
                           "一键修复", "修复并复测", "修复直连", "修复分流", "核对直连规则…",
                           "api.minimax.cn", "api.minimax.io", "重评节点", "重试更新", "刷新显示",
@@ -3432,6 +3623,8 @@ def load_tests(loader, tests, pattern):
     import test_regressions
     import test_recovery
     import test_startup_regions
+    import test_desktop_views
+    tests.addTests(loader.loadTestsFromModule(test_desktop_views))
     tests.addTests(loader.loadTestsFromModule(test_app_routes))
     tests.addTests(loader.loadTestsFromModule(test_app_traffic))
     tests.addTests(loader.loadTestsFromModule(test_network_care))

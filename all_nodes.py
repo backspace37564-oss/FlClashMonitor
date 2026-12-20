@@ -1,0 +1,1133 @@
+"""One inventory for loaded FlClash members and the independent encrypted library."""
+import time
+from catalog_probe import CatalogProbe
+import tkinter as tk
+from tkinter import ttk
+from collections import defaultdict
+
+from functools import lru_cache
+from tkinter import messagebox
+from desk_preferences import CHOICES, capture, restore, star_key as _star_key
+from inventory_grid import Entry, CardBrowser
+from standalone.sources import Problem
+from ui_kit import SegmentedControl, wheel_units, NodeTableLayout
+from monitor import (members, region, group_policy, route_group_options, local_controller_port,
+                     _proxy_node, _pool_areas)
+from ui_kit import CardFrame, FONT_TITLE, FONT_SM, FONT_BOLD, PillButton, NavRailItem
+
+
+node_region = lru_cache(maxsize=8192)(region)
+star_key = lru_cache(maxsize=8192)(_star_key)
+
+
+def favorite_scope(app, key, name):
+    if app.independent:
+        return key
+    summary = getattr(app, '_home_subscription', None)
+    profile = getattr(summary, 'current', None)
+    identity = getattr(profile, 'identity', None)
+    if identity is None:
+        if (not hasattr(summary, 'current') or getattr(app, '_subscription_identity', None) is not None
+                or local_controller_port(app.s.api)):
+            # A first read or a temporary database lock is not a separate subscription.
+            return None
+        # Standalone controllers without a FlClash profile use the endpoint and
+        # a provider fingerprint. Never store their display caption or secret.
+        identity = ('controller', app.s.api, getattr(app, 'quality_signature', ''))
+    return ('classic', identity, app.data.get(name, {}).get('provider-name') or 'default')
+
+
+def node_stamp(data, name):
+    meta = data.get(name, {})
+    return tuple(meta.get(k) for k in ('id','type','provider-name','rw-source','rw-original'))
+
+
+def origin(app, name):
+    meta = app.data.get(name, {})
+    if meta.get('rw-source'):
+        raw = meta['rw-source']
+        if app.independent:
+            # Provider numbers are unique while a source exists, even after an inline rename.
+            from standalone.poolset import source_label
+            tag = raw.rpartition(' · ')[2]
+            return next((source_label(p) for p in app.backend.sources.items if str(p['number']) == tag), raw)
+        return raw
+    if app.independent:
+        from standalone.poolset import source_label
+        p = app.backend.sources.active
+        return source_label(p) if p else '本机订阅'
+    provider = meta.get('provider-name')
+    if provider and provider != 'default':
+        return provider if '://' not in provider and len(provider) <= 80 else '外部来源'
+    current = getattr(getattr(app, '_home_subscription', None), 'current', None)
+    return current.name if current else 'FlClash · 当前配置'
+
+
+def source_titles(app):
+    """Display captions only. Keep the full provider labels for all lookups."""
+    if not app.independent:
+        return {}
+    from standalone.poolset import source_captions
+    return source_captions(app.backend.sources.items)
+
+
+def node_source_titles(app, names):
+    titles = source_titles(app)
+    result = {}
+    for name in names:
+        if app.data.get(name, {}).get('rw-source'):
+            raw = origin(app, name)
+            result[name] = titles.get(raw, raw)
+    return result
+
+
+class AllNodes:
+    def __init__(self, app):
+        self.app = app
+        self.index = len(app.pages)
+        self.local = app.independent
+        self.stamp = None
+        self.dirty = False
+        self.lookup = {}
+        self.opened = {}
+        self.search_open = {}
+        self.job = None
+        self.probe = CatalogProbe(self)
+        self._notice = ''
+        self._note_until = 0.
+        nav = NavRailItem(app.rail, 'library', '全部节点', command=lambda:app.select_page(self.index))
+        nav.pack(fill='x',before=app.nav_items[4])
+        app.nav_items.append(nav)
+        app._themed_widgets.append(nav)
+        page = tk.Frame(app.page_host,bd=0)
+        app._bg_frames.append(page)
+        app.pages.append(page)
+        card = CardFrame(page,padx=16,pady=14)
+        card.pack(fill='both',expand=True)
+        app._themed_widgets.append(card)
+        body = card.body
+        def row():
+            f = tk.Frame(body,bd=0)
+            f.pack(fill='x',pady=(0,8))
+            app._card_frames.append(f)
+            return f
+        def label(parent, text, *, title=False):
+            w = tk.Label(parent,text=text,font=FONT_TITLE if title else FONT_SM,anchor='w')
+            (app._text_labels if title else app._muted_labels).append(w)
+            return w
+        def button(parent, text, command, primary=False):
+            b = PillButton(parent,text=text,command=command,variant='primary' if primary else 'tonal',
+                           padx=10,pady=5)
+            b.pack(side='right',padx=(5,0))
+            app._themed_widgets.append(b)
+            return b
+        def combo(parent, values, size, handler):
+            box = ttk.Combobox(parent, values=values, state='readonly', width=size, font=FONT_SM)
+            box.bind('<<ComboboxSelected>>',handler)
+            box.bind('<MouseWheel>',lambda _:'break')
+            box.pack(side='left',padx=(0,6))
+            if values:
+                box.current(0)
+            return box
+
+        self.scope = 'all'
+        self.groups, self.shown = [], []
+        self.live, self.tokens = {}, {}
+        self.ids, self.skip, self.baseline_skip = [], {}, {}
+        self.plan_open = False
+        self._tree_view = self._pending_click = None
+        self._id_context = None
+        self._plan_group = ''
+        self._preselect_stamp = None
+        self._plan_groups = ()
+        self._preferred_token = None
+        self._last_filters = None
+        self._view_filters = {}
+        self._filter_count = ''
+        self._rendering = False
+        head = row()
+        self._small = self._tight = False
+        self._stats = self._abbr = ''
+        label(head,'全部节点',title=True).pack(side='left')
+        self.view = SegmentedControl(head, [('cards','卡片'),('list','列表')],
+            value=app.views.values['view'],command=lambda value:app.set_view_option('view',value))
+        self.view.pack(side='right',padx=(8,0))
+        app._themed_widgets.append(self.view)
+        if self.local:
+            self.plan_button = button(head,'节点方案',self.show_plans)
+            self.manage_btn = button(head,'管理订阅',lambda:app.select_page(6))
+        else:
+            button(head,'刷新',lambda:app.launch('refresh'),True)
+            from local_provider import Recovery
+            self.manage_btn = button(head,'找回本地节点',lambda:app.file_source.toggle())
+            app.file_source = Recovery(app,self.manage_btn)
+        self.stats = label(head,'')
+        self.stats.pack(side='left',fill='x',expand=True,padx=10)
+
+        if self.local:
+            self.plans = row()
+            self.plans.pack_forget()
+            self.plan_choice = combo(self.plans, (), 13, self.plan_selected)
+            self.plan_name = ttk.Entry(self.plans,width=13,font=FONT_SM)
+            self.plan_name.pack(side='left',fill='x',expand=True)
+            self.plan_name.bind('<Return>',lambda _:self.save_plan())
+            button(self.plans,'删除',self.delete_plan)
+            self.save_button = button(self.plans,'保存勾选',self.save_plan)
+            button(self.plans,'载入',self.load_plan,True)
+            self._plan_options()
+        search = self.search = row()
+        self.target = combo(search,(),15,self.choose_group)
+        self.query = tk.StringVar(master=page)
+        self.entry = ttk.Entry(search,textvariable=self.query,width=8)
+        self.entry.bind('<Escape>', lambda e:self.clear_filters())
+        app._watch_value(self.query,self.queue)
+        label(search,'搜索').pack(side='left',padx=(2,5))
+        button(search,'清空',self.clear_filters)
+        self.order = combo(search, ('订阅顺序','延迟优先','按地区','按名称'), 8, self.sort_changed)
+        self.order.pack_configure(side='right',padx=(6,0))
+        self.order.current(CHOICES['sort'].index(app.views.values['sort']))
+        self.entry.pack(side='left',fill='x',expand=True,pady=2)
+        actions = self.actions = row()
+        self.scope_seg = SegmentedControl(actions, [('all','全部'), ('on','已选' if self.local else '本组'),
+                                                    ('fav','收藏')],value='all',command=self.set_scope)
+        self.scope_seg.pack(side='left',padx=(0,6))
+        app._themed_widgets.append(self.scope_seg)
+        if self.local:
+            self.none_btn = button(actions,'取消所示',lambda:self.mark(False))
+            self.all_btn = button(actions,'勾选所示',lambda:self.mark(True))
+        self.source = combo(actions, ('所有来源',), 11, self.filter_changed)
+        self.source.pack_configure(fill='x',expand=True)
+        self._source_key = None
+        self._keys = ()
+        self.footer = tk.Frame(body, bd=0)
+        self.footer.pack(side='bottom',fill='x',pady=(7,0))
+        app._card_frames.append(self.footer)
+        if self.local:
+            self.apply_btn = button(self.footer,'应用选择',self.apply,True)
+            self.undo_btn = button(self.footer,'撤销',lambda:self.refresh(reset=True,message='已撤销未应用的勾选。'))
+        self.measure_btn = button(self.footer,'测速所示',self.probe.press)
+        self.measure_btn.pack_configure(side='left',padx=(0,6))
+        self.locate_btn = button(self.footer,'定位当前', self.locate)
+        self.locate_btn.pack_configure(side='left',padx=(0,6))
+        self.hint = label(self.footer,'')
+        self.hint.configure(justify='left')
+        self.hint.pack(side='left',fill='x',expand=True)
+        self.hint.bind('<Configure>',lambda e:self.hint.configure(wraplength=max(155,e.width-6)))
+        host = tk.Frame(body,bd=0)
+        app._card_frames.append(host)
+        host.pack(fill='both',expand=True)
+        self.cards = CardBrowser(host,self.local,self.card_action)
+        app._themed_widgets.append(self.cards)
+        self.table_host = tk.Frame(host,bd=0)
+        app._card_frames.append(self.table_host)
+        self.table = t = ttk.Treeview(self.table_host,show='tree headings',selectmode='browse',
+                                    columns=('node','source','region','delay','state','star'),height=4)
+        for key,title,width,small in (
+            ('#0','勾选' if self.local else '',70 if self.local else 38,36),
+            ('node','订阅与节点' if self.local else '来源与节点',196,125),
+            ('source','来自',137,82),('region','地区',72,54),('delay','延迟',85,62),
+            ('state','状态',88,72),('star','收藏',48,42)):
+            t.heading(key,text=title,anchor='w')
+            t.column(key,width=width,minwidth=small,stretch=key in ('node','source'))
+        t.column('star',anchor='center')
+        t.heading('star',anchor='center')
+        for column, sort in (('node','name'),('source','source'),('delay','delay'),('region','region')):
+            t.heading(column, command=lambda key=sort:app.set_view_option('sort',key))
+        bar = ttk.Scrollbar(self.table_host,orient='vertical',command=t.yview)
+        bar.pack(side='right',fill='y')
+        horizontal = ttk.Scrollbar(self.table_host,orient='horizontal',command=t.xview)
+        def scroll_x(first,last):
+            horizontal.set(first,last)
+            if float(first) <= 0 and float(last) >= 1:
+                if horizontal.winfo_manager():
+                    horizontal.pack_forget()
+            elif not horizontal.winfo_manager():
+                horizontal.pack(side='bottom',fill='x',before=t)
+        t.pack(fill='both',expand=True)
+        t.configure(yscrollcommand=bar.set,xscrollcommand=scroll_x)
+        self.single_source = None
+        self._layout = NodeTableLayout(t, lambda: app.palette, inventory=True, local=self.local,
+                                       scrollbar=bar, caption=self._row_caption)
+        self.paint_rows(app.palette)
+        t.bind('<Button-1>',self.click,add='+')
+        t.bind('<ButtonRelease-1>',self.release,add='+')
+        t.bind('<MouseWheel>', self.table_wheel)
+        t.bind('<space>',self.keyboard_toggle)
+        t.bind('<Key-f>',self.keyboard_star)
+        t.bind('<Double-1>',self.activate)
+        t.bind('<Return>',self.activate)
+        t.bind('<<TreeviewOpen>>',lambda e:self.expansion(True))
+        t.bind('<<TreeviewClose>>',lambda e:self.expansion(False))
+        if self.local:
+            # A focused Entry or button resolves <Return> before toplevel bindings.
+            # Route Ctrl+Enter first so it cannot overwrite a plan, toggle a node or switch a group.
+            def bind_apply(widget):
+                widget.bind('<Control-Return>', self.apply_key)
+                for child in widget.winfo_children():
+                    bind_apply(child)
+            bind_apply(body)
+            page.winfo_toplevel().bind('<Control-Return>', self.apply_key,add='+')
+        head.bind('<Configure>',self.fit)
+        self._set_view()
+
+    def paint_rows(self,palette):
+        self.table.tag_configure('section',background=palette['card_alt'],
+                                 foreground=palette['muted'],font=FONT_BOLD)
+        self.table.tag_configure('current',background=palette['primary_container'],
+                                 foreground=palette['on_primary_container'])
+        self.table.tag_configure('inactive',foreground=palette['muted'])
+
+    def apply_key(self,event):
+        if self.app.active_page == self.index:
+            self.apply()
+            return 'break'
+
+    def fit(self, event):
+        width = event.width/self.app.scale
+        small, tight = width < 477, width < 391
+        if (small,tight) == (self._small,self._tight):
+            return
+        self._small, self._tight = small, tight
+        self.stats.configure(text=self._abbr if small else self._stats)
+        if self.local and self._last_filters is not None:
+            self.render()
+        self.stats.pack_configure(padx=3 if small else 10)
+        self.target.configure(width=10 if small else 15)
+        if not self.app.data and not self._plan_groups:
+            self.target.set('连接后选组' if small else '连接后可切换')
+        self.source.configure(width=6 if small else 11)
+        self.order.configure(width=7 if small else 8)
+        self.measure_btn.set_text(self.measure_caption())
+        self.locate_btn.set_text('定位' if small else '定位预选' if self._plan_groups else '定位当前')
+        if self.local:
+            self.manage_btn.set_text('订阅' if small else '管理订阅')
+            self.plan_button.set_text(self.plan_caption())
+            self._fit_plan_bar()
+            self.plan_choice.configure(width=8 if small else 13)
+            self.save_button.set_text('保存' if small else '保存勾选')
+            self.all_btn.set_text('选所示' if tight else '勾选所示')
+            self.none_btn.set_text('清所示' if tight else '取消所示')
+            self.apply_btn.set_text('应用' if tight else '应用选择')
+        elif hasattr(self.app, 'file_source'):
+            self.app.file_source.short_label = small
+            self.app.file_source.label()
+
+    def measure_caption(self):
+        if self.probe.job:
+            return '取消' if self._tight else '取消测速'
+        return '测速' if self._small else '测速所示'
+
+    def tell(self,text):
+        self._notice = text
+        self._note_until = time.monotonic()+7.
+        self.hint.configure(text=text)
+
+    def _update_stats(self):
+        text = self._abbr if self._small else self._stats
+        if self._tight and self.plan_open and self._filter_count:
+            text = self._filter_count
+        self.stats.configure(text=text)
+
+    def _fit_plan_bar(self):
+        self._update_stats()
+        if self._tight and self.plan_open:
+            self.search.pack_forget()
+        elif not self.search.winfo_manager():
+            self.search.pack(fill='x',pady=(0,8),before=self.actions)
+
+    def focus_search(self):
+        if self.local and self._tight and self.plan_open:
+            self.show_plans()
+        self.entry.focus_set()
+        self.entry.select_range(0,'end')
+
+    def plan_caption(self):
+        if self._small:
+            return '收起' if self.plan_open else '方案'
+        return '收起方案' if self.plan_open else '节点方案'
+
+    def _set_view(self):
+        options = self.app.views.values
+        self.view.set(options['view'])
+        self.cards.single = options['gesture'] == 'single'
+        self._pending_click = None
+        self.order.current(CHOICES['sort'].index(options['sort']))
+        self.table.configure(style='Tight.Treeview' if options['density']=='compact' else 'Treeview')
+        if options['view']=='cards':
+            self.table_host.pack_forget()
+            self.cards.show()
+        else:
+            self.cards.hide()
+            self.table_host.pack(fill='both',expand=True)
+
+    def options_changed(self):
+        self._set_view()
+        self._tree_view = None
+        if self.app.active_page == self.index:
+            self.refresh()
+
+    def set_scope(self, key):
+        self.scope = key
+        self.refresh()
+
+    def filter_changed(self,_):
+        idx = self.source.current()-1
+        self._source_key = self._keys[idx] if 0<=idx<len(self._keys) else None
+        self.refresh()
+
+    def sort_changed(self,_):
+        idx = self.order.current()
+        if idx>=0:
+            self.app.set_view_option('sort',CHOICES['sort'][idx])
+
+    def show_regions(self, places):
+        self._source_key = None
+        self.scope = 'on'
+        self.scope_seg.set('on')
+        self.query.set('地区:'+'、'.join(places))
+        self.app.select_page(self.index)
+
+    def clear_filters(self):
+        self.query.set('')
+        self._source_key = None
+        self.scope = 'all'
+        self.scope_seg.set('all')
+        self.refresh()
+        return 'break'
+
+    def _offline(self):
+        return self.local and self.app.backend.core is None and not self.app.data
+
+    def _route(self):
+        if self._offline():
+            from standalone.group_plan import available
+            choices = available(self.app.s)
+            if self._plan_group in choices:
+                return self._plan_group
+            if self.app.s.group not in choices and choices:
+                return choices[0]
+        return self.app.s.group
+
+    def pick_offline(self, group):
+        self._plan_group = group
+        self._source_key = None
+        self.scope = 'on'
+        self.scope_seg.set('on')
+        self.query.set('')
+        self.app.select_page(self.index)
+        if self._preferred_token and not self.app.local_task:
+            self.locate()
+
+    def locate(self):
+        """Reveal a live selection or an offline preference, without changing either."""
+        app = self.app
+        if self._offline():
+            self.refresh()
+            token = self._preferred_token
+            if not token:
+                self.tell('本组还没有可定位的预选节点。')
+                return
+            if token not in self.tokens:
+                self.clear_filters()
+            if token in self.tokens:
+                self._reveal(token, '已定位下次连接优先使用的节点。')
+            return
+        if app.connection_stale or not app.data or not app.current:
+            self.tell('请先连接并刷新策略组。')
+            return
+        if self.job is not None:
+            self.refresh()
+        if app.current not in self.live.values():
+            meta = app.data.get(app.current)
+            if (not meta or not _proxy_node(app.data,app.current) or not any(
+                    label == origin(app,app.current)
+                    and (meta.get('rw-original',app.current) if self.local else app.current) in names
+                    for _,label,names in self.groups)):
+                self.tell('当前是嵌套策略组、系统规则或未载入的节点。已保留筛选。')
+                return
+            self.clear_filters()
+        token = next((t for t,n in self.live.items() if n == app.current), None)
+        if not token:
+            self.tell('当前是嵌套策略组或系统规则，没有可定位的节点。')
+            return
+        self._reveal(token, '已定位当前节点。')
+
+    def _reveal(self, token, message):
+        opened = self.search_open if self.query.get().strip() else self.opened
+        opened[token[0]] = True
+        self.render(message)
+        self._position_token(token, focus=True)
+
+    def _position_token(self, token, *, focus):
+        if self.app.views.values['view'] == 'cards':
+            if focus:
+                self.cards.locate(token)
+            else:
+                # Use deferred positioning without taking focus from search or the group selector.
+                self.cards._locate = token
+                self.cards._schedule_paint()
+        else:
+            iid = next((i for i,k in self.lookup.items() if k == token), None)
+            if iid:
+                if focus:
+                    self.table.focus_set()
+                self.table.focus(iid)
+                self.table.selection_set(iid)
+                self.table.see(iid)
+
+    def _plan_options(self, selected=None):
+        names = tuple(self.app.views.plans)
+        self.plan_choice.configure(values=('新方案', *names))
+        self.plan_choice.current(names.index(selected)+1 if selected in names else 0)
+        self.plan_selected()
+
+    def plan_selected(self, _=None):
+        self.plan_name.delete(0,'end')
+        if self.plan_choice.current()>0:
+            self.plan_name.insert(0,self.plan_choice.get())
+
+    def show_plans(self):
+        self.plan_open = not self.plan_open
+        if self.plan_open:
+            self.plans.pack(fill='x',pady=(0,9),before=self.search)
+            self._fit_plan_bar()
+            self.plan_name.focus_set()
+            self.hint.configure(text='保存当前勾选。载入后需应用。' if self._tight else
+                                '输入方案名保存当前勾选。载入后需要点「应用选择」才生效。')
+        else:
+            self.plans.pack_forget()
+            self._fit_plan_bar()
+            self.entry.focus_set()
+            self.render()
+        self.plan_button.set_text(self.plan_caption())
+
+    def save_plan(self):
+        if self.app.local_task:
+            return
+        title = self.plan_name.get().strip()
+        if title in self.app.views.plans and not messagebox.askyesno(
+                '更新方案','用当前勾选替换同名方案？不会切换线路。',parent=self.app.root,default='no'):
+            return
+        try:
+            plan = capture(self.groups,self.ids,self.skip)
+            self.app.views.remember(title,plan)
+        except Problem as exc:
+            self.hint.configure(text=str(exc))
+            return
+        self._plan_options(title)
+        self.hint.configure(text=f'已保存「{title}」，包含 {sum(map(len,plan.values()))} 个节点。当前线路未变。')
+
+    def _chosen_plan(self):
+        if self.app.local_task:
+            return
+        name = self.plan_choice.get()
+        if self.plan_choice.current()<1 or name not in self.app.views.plans:
+            self.hint.configure(text='请在左侧选择已保存的方案。')
+            return
+        return name
+
+    def load_plan(self):
+        title = self._chosen_plan()
+        if not title:
+            return
+        try:
+            ids,skip = restore(self.groups,self.app.views.plans[title])
+        except Problem as exc:
+            self.hint.configure(text=str(exc))
+            return
+        if self.dirty and not messagebox.askyesno('载入方案','用该方案替换尚未应用的勾选？当前线路不会改变。',
+                                                  parent=self.app.root,default='no'):
+            return
+        self.ids, self.skip = ids,skip
+        self.normalize()
+        self.clear_filters()
+        self.hint.configure(text='已载入勾选，点「应用选择」生效。' if self.dirty else '当前勾选与方案一致。')
+
+    def delete_plan(self):
+        title = self._chosen_plan()
+        if title and messagebox.askyesno('删除方案',f'要删除「{title}」吗？订阅、勾选与连接不受影响。',
+                                          parent=self.app.root,default='no'):
+            try:
+                self.app.views.forget(title)
+            except Problem as exc:
+                self.hint.configure(text=str(exc))
+                return
+            self._plan_options()
+            self.hint.configure(text='已删除方案，当前勾选保持不变。')
+
+    def choose_group(self, _):
+        if self._plan_groups:
+            idx = self.target.current()
+            if self._offline() and not self.app.local_task and 0 <= idx < len(self._plan_groups):
+                self._plan_group = self._plan_groups[idx]
+            self.refresh()
+            return
+        previous = self.app.s.group
+        if not self.app.connection_stale and not getattr(self.app,'local_task',''):
+            self.app.activate_group(self.target.get())
+        self.target.set(self.app.s.group)
+        if not self.local and self.app.s.group != previous:
+            self.refresh()
+
+    def expansion(self, opened):
+        entry = self.lookup.get(self.table.focus())
+        if entry and entry[1] is None:
+            state = self.search_open if self.query.get().strip() else self.opened
+            state[entry[0]] = opened
+            self._tree_view = None
+
+    def queue(self,*args):
+        if args:
+            self.search_open.clear()
+        if self.job is not None:
+            self.app.root.after_cancel(self.job)
+        self.job = self.app.root.after(90,self._redraw)
+
+    def _redraw(self):
+        self.job = None
+        if self.app.active_page == self.index:
+            self.refresh()
+
+    def refresh(self, reset=False, message=''):
+        if self.job is not None:
+            self.app.root.after_cancel(self.job)
+            self.job = None
+        app = self.app
+        if self.local:
+            store = app.backend.sources
+            stamp = tuple((p['id'],p['blob']) for p in store.items)
+            if reset or self.stamp != stamp or not self.dirty:
+                self.ids = list(store.selected)
+                self.skip = {k:set(v) for k,v in store.mix.get('excluded',{}).items()}
+                self.baseline_skip = {k:set(v) for k,v in self.skip.items()}
+                self.stamp, self.dirty = stamp, False
+            if any(not p.get('names') for p in store.items):
+                self.hint.configure(text=message or '正在读取旧版订阅的节点名称…')
+                if not (app.local_task or message):
+                    app._work('index','正在读取订阅目录',app.backend.index_names)
+                return
+            from standalone.poolset import source_label
+            self.groups = [(p['id'],source_label(p),p['names']) for p in store.items]
+        else:
+            by_source = defaultdict(list)
+            names = [n for n in app.data if _proxy_node(app.data,n)]
+            for name in names:
+                by_source[origin(app,name)].append(name)
+            self.groups = [(k,k,v) for k,v in by_source.items()]
+        self.render(message)
+
+    def render(self,message=''):
+        app = self.app
+        query = self.query.get().strip().casefold()
+        places = set(query[3:].split('、')) if query.startswith(('地区:', '地区：')) else None
+        order = app.views.values['sort']
+        route = self._route()
+        planning = self._offline() and bool(app.backend.sources.active)
+        self._preselect_stamp = app.backend.preselection_stamp(app.s, route) if planning else None
+        self._preferred_token = None
+        self._plan_groups = ()
+        if planning:
+            from standalone.group_plan import available, identities, preferred, uses, NAMES
+            from standalone.policy_scope import preselection_policy
+            self._plan_groups = available(app.s)
+            labels = ['预选 · ' + ' / '.join(NAMES[slot] for slot in NAMES
+                                        if app.s.route_bindings.get(slot) == group)
+                      for group in self._plan_groups]
+            self.target.configure(values=labels, state='readonly' if labels and not app.local_task else 'disabled')
+            if route in self._plan_groups:
+                self.target.current(self._plan_groups.index(route))
+            else:
+                self.target.set('核对策略组')
+            origins = identities(app.backend.sources)
+            badges = uses(app.s, app.backend.sources, origins)
+            pref = preferred(app.s, app.backend.sources, route, origins)
+            self._preferred_token = origins.get(pref)
+        else:
+            options = route_group_options(app.data,'google')
+            self.target.configure(values=options,state='readonly' if options and not app.connection_stale else 'disabled')
+            self.target.set(route if options else '连接后选组' if self._small else '连接后可切换')
+        self.locate_btn.set_text('定位' if self._small else '定位预选' if planning else '定位当前')
+        nodes = set(members(app.data,route))
+        policy = group_policy(app.s,route)
+        allowed = set(_pool_areas(policy))
+        empty_plan = planning and not allowed and preselection_policy(app.s, route)[-1]
+        pinned = policy.get('pinned_node') or ''
+        live = {(origin(app,n),meta.get('rw-original',n)):n for n,meta in app.data.items()
+                if 'all' not in meta and meta.get('type') not in ('Direct','Reject','Pass')} if self.local else {}
+        keys = tuple(k for k,_,_ in self.groups)
+        if self._source_key not in keys:
+            self._source_key = None
+        self._keys = keys
+        titles = source_titles(app)
+        self.source.configure(values=('所有来源', *(titles.get(label, label) for _, label, _ in self.groups)))
+        self.source.current(0 if self._source_key is None else 1+keys.index(self._source_key))
+        filters = query, self.scope, self._source_key, order
+        follow = False
+        reveal = None
+        if not self.local:
+            filters += (route,)
+            last = self._last_filters
+            if last and app.active_page == self.index and not app.connection_stale:
+                follow = last[-1] != route or (bool(last[0]) and not query)
+        if filters != self._last_filters or (self._id_context and self._id_context[:2] != (app.generation,route)):
+            self._notice = ''
+        readings = self.probe.labels(app)
+        current_results = getattr(app.route_results.get(route), 'values', None)
+        own = getattr(current_results, 'own', None)
+        self._last_filters = filters
+        self.shown, self.live, self.tokens = [], {}, {}
+        context = self._session() + (filters,)
+        if self._id_context != context:
+            self._pending_click = None
+        self._id_context = context
+        self._node_stamps = {}
+        sections = []
+        total = chosen = added = removed = 0
+        before = set(app.backend.sources.selected) if self.local else set()
+        for key,label,names in self.groups:
+            caption = titles.get(label, label)
+            enabled = not self.local or key in self.ids
+            ignored = self.skip.get(str(key),set())
+            initial = self.baseline_skip.get(str(key),set())
+            total += len(names)
+            rows = []
+            for name in names:
+                token = (key,name)
+                active = enabled and name not in ignored
+                chosen += int(active)
+                previous = not self.local or (key in before and name not in initial)
+                added += int(active and not previous)
+                removed += int(previous and not active)
+                if self._source_key is not None and self._source_key != key:
+                    continue
+                place = node_region(name)
+                if places is not None:
+                    if place.casefold() not in places:
+                        continue
+                elif query and query not in (name+' '+place+' '+label).casefold():
+                    continue
+                alias = live.get((label,name)) if self.local else name
+                scope = favorite_scope(app, key, name)
+                star = scope is not None and star_key(scope,name) in app.views.stars
+                if self.scope == 'fav' and not star:
+                    continue
+                if self.scope == 'on' and not (active if self.local else alias in nodes):
+                    continue
+                if alias:
+                    self.live[token] = alias
+                    self._node_stamps[token] = node_stamp(app.data, alias)
+                current = (token == self._preferred_token) if planning else bool(alias and app.current == alias)
+                if follow and current:
+                    reveal = token
+                    expansion = self.search_open if query else self.opened
+                    expansion[key] = True
+                if active != previous:
+                    state = '待启用' if active else '待移除'
+                elif not active:
+                    state = '未启用'
+                elif planning:
+                    state = ('已锁定' if pinned else '优先使用') if current else (
+                        '本组锁定' if pinned else '未选地区' if empty_plan else
+                        '池外' if allowed and place not in allowed else '可预选')
+                elif not alias:
+                    state = '未加载'
+                elif app.connection_stale:
+                    state = '上次读取'
+                elif current:
+                    state = '当前节点'
+                elif alias not in nodes:
+                    state = '其他组'
+                elif pinned and alias != pinned:
+                    state = '本组锁定'
+                elif place not in allowed:
+                    state = '池外'
+                else:
+                    state = '可切换'
+                delay = (app.values.get(alias) or 0) if alias and alias in app.values else None
+                probe = ''
+                if delay is not None and own is not None and alias not in own:
+                    if delay:
+                        probe = 'shared-success'
+                    else:
+                        delay = None
+                if alias in readings:
+                    delay, measured_group, probe = readings[alias]
+                    probe = ('shared-' if measured_group != route else 'manual-') + probe
+                row = Entry(token,name,label,place,delay,state,active,star,current,probe=probe,
+                            plan=badges.get(token, ()) if planning else None)
+                rows.append(row)
+                self.tokens[token] = row
+            if not rows:
+                continue
+            if order == 'name':
+                rows.sort(key=lambda e:e.name.casefold())
+            elif order == 'region':
+                rows.sort(key=lambda e:e.region)
+            elif order == 'delay':
+                rows.sort(key=lambda e:(not e.delay,e.delay is None,e.delay or 0))
+            self.shown.extend(row.token for row in rows)
+            count = sum(row.active for row in rows)
+            amount = f'{count}/{len(rows)}' if self.local else str(len(rows))
+            opened = (self.opened.get(key,True) if not query else self.search_open.get(key,True))
+            head = Entry((key,None),caption,amount+' 个','',None,'open' if opened else 'folded',
+                         count==len(rows),False,False,0<count<len(rows))
+            sections.append((head,tuple(rows)))
+        seen = len(self.shown)
+        empty = '没有匹配的节点，请清空筛选。'
+        if not total:
+            empty = '在「连接与订阅」导入订阅。' if self.local else '请连接 FlClash 并刷新。'
+        elif not seen and self.scope=='fav' and not self.app.views.stars:
+            empty = '点节点旁的星标即可收藏。'
+        self._present_rows(sections, empty, filters)
+        if reveal is not None:
+            self._position_token(reveal, focus=False)
+        self._stats = f'{len(self.ids)} 份 · 已选 {chosen}/{total}' if self.local else f'{len(self.groups)} 个来源 · {total} 个'
+        self._abbr = f'{chosen}/{total}' if self.local else f'{total} 个'
+        filtered = query or self.scope != 'all' or self._source_key is not None
+        self._filter_count = f'筛选 {seen}/{total}' if filtered else ''
+        self._update_stats()
+        if self.local:
+            ready = self.dirty and not app.local_task
+            self.apply_btn.configure(state='normal' if ready and chosen and (not app.backend.core or app._live()) else 'disabled')
+            self.undo_btn.configure(state='normal' if ready else 'disabled')
+            self.all_btn.configure(state='normal' if seen and not app.local_task else 'disabled')
+            self.none_btn.configure(state='normal' if seen and not app.local_task else 'disabled')
+        gesture = '单击' if self.cards.single else '双击'
+        hint = f'{gesture}节点切换当前组，星标仅用于收藏。' if app.data else f'连接后可{gesture}切换节点。'
+        if self.local:
+            hint = '勾选后按 Ctrl+Enter 应用。' if self._tight else '勾选后点「应用选择」。'+hint
+        if planning:
+            hint = f'{gesture}预选，勾选管理范围。' if self._small else f'{gesture}节点，预选本组出口。勾选仅调整可用范围。'
+        if not seen:
+            hint = empty
+        elif len(self.shown)!=total:
+            hint = f'显示 {seen} / {total} 个。'+('批量操作只改筛选结果。' if self.local and not planning else hint)
+        if self.local and self.dirty:
+            hint = f'待启用 {added} 个，移除 {removed} 个。'+('至少保留一个节点。' if not chosen else
+                    '应用后只影响新连接。' if app.backend.core else '已勾选，尚未应用。')
+        if app.data and not app.connection_stale and not self.probe.job and not self.dirty and seen:
+            if any(t.probe.startswith('shared-') for t in self.tokens.values()):
+                hint = '≈ 表示其他组的测速，仅供参考。'
+            elif readings:
+                hint = '手测仅供参考，本组复测后更新，最长保留 10 分钟。'
+        if self._tight and self.dirty:
+            hint = f'新增 {added}，移除 {removed}。' if chosen else '至少保留一个节点。'
+        if app.data or self.probe.job:
+            if not self.measure_btn.winfo_manager():
+                self.measure_btn.pack(side='left',padx=(0,6),before=self.hint)
+        else:
+            self.measure_btn.pack_forget()
+        available = self._preferred_token if planning else (app.data and app.current and not app.connection_stale)
+        if available and not (self.local and self._tight and self.dirty):
+            if not self.locate_btn.winfo_manager():
+                self.locate_btn.pack(side='left',padx=(0,6),before=self.hint)
+        else:
+            self.locate_btn.pack_forget()
+        if message:
+            self.tell(message)
+        else:
+            note = self._notice if self._note_until > time.monotonic() else ''
+            self.hint.configure(text=self.probe.progress or note or hint)
+
+    def _present_rows(self, sections, empty, filters):
+        options = self.app.views.values
+        view = options['view']
+        reset = self._view_filters.get(view) != filters
+        if view == 'cards':
+            visible = tuple((head, rows if head.state == 'open' else ()) for head, rows in sections)
+            self.cards.present(visible, options['density'] == 'compact', self._id_context, empty)
+            if reset:
+                self.cards.yview_moveto(0)
+                self.cards._schedule_paint()
+        else:
+            self._render_table(tuple(sections), reset)
+        self._view_filters[view] = filters
+
+    def _row_caption(self, iid):
+        item = self.tokens.get(self.lookup.get(iid))
+        return (item.name, '') if item else None
+
+    def _render_table(self,sections,reset):
+        t = self.table
+        if self._tree_view == sections and not reset:
+            return
+        y = t.yview()[0] if t.get_children() and not reset else 0
+        focused = self.lookup.get(t.focus())
+        self.lookup.clear()
+        self._layout.clear()
+        t.delete(*t.get_children())
+        self._tree_view = sections
+        self._pending_click = None
+        # Keep column indexes stable for the star and checkbox hit targets.
+        single = len(sections)==1
+        if self.single_source != single:
+            self.single_source = single
+            self._layout.fit(single=single)
+        t.heading('node',text='节点名称' if single else '订阅与节点' if self.local else '来源与节点')
+        for head,rows in sections:
+            mark = ('◩' if head.partial else '☑' if head.active else '☐') if self.local else ''
+            parent = t.insert('','end',text=mark,open=head.state=='open',
+                              values=(head.name,'','','',head.origin,''),tags=('section',))
+            self.lookup[parent] = head.token
+            if focused == head.token:
+                t.focus(parent)
+                t.selection_set(parent)
+            for row in rows:
+                prefix = ('☑' if row.active else '☐') if self.local else ''
+                iid = t.insert(parent,'end',text=prefix,
+                               values=(row.name,head.name,row.region,row.display_meter,row.display_state,
+                                       '★' if row.star else '☆'),
+                               tags=('current',) if row.current else ('inactive',) if not row.active else ())
+                self.lookup[iid] = row.token
+                if focused == row.token and head.state == 'open':
+                    t.focus(iid)
+                    t.selection_set(iid)
+        t.yview_moveto(y)
+        self._layout.fit_labels()
+
+    def _session(self):
+        app = self.app
+        catalog = tuple((p['id'],p['blob']) for p in app.backend.sources.items) if self.local else None
+        if self._offline():
+            catalog = (catalog, app.backend.preselection_stamp(app.s, self._route()))
+        return (app.generation, self._route(), catalog, getattr(app,'quality_signature',''),
+                getattr(app,'_subscription_identity',None), getattr(app,'_probe_epoch',0))
+
+    def _fresh(self, token):
+        if not token or not self._id_context:
+            return False
+        if self._id_context[:-1] != self._session():
+            self.refresh(message='策略组或订阅已变化，请重新选择节点。')
+            return False
+        alias = self.live.get(token)
+        if alias and self._node_stamps.get(token) != node_stamp(self.app.data, alias):
+            self.refresh(message='节点已更新，请重新选择。')
+            return False
+        if self.job is not None:
+            self.refresh()
+        if token[1] is None:
+            return any(t[0] == token[0] for t in self.shown)
+        return token in self.tokens
+
+    def _visible_focus(self):
+        iid = self.table.focus()
+        bounds = self.table.bbox(iid) if iid else ()
+        if bounds:
+            _,top,_,height=bounds
+            if (top+height <= self.table.winfo_height() and top >= 0
+                    and self.table.identify_row(top+1)==iid):
+                return iid
+        return ''
+
+    def table_wheel(self, event):
+        units = wheel_units(self.table, event.delta)
+        if units:
+            self._pending_click = None
+            self.table.yview_scroll(units, 'units')
+        return 'break'
+
+    def keyboard_toggle(self, event):
+        if not event.state & 12:
+            return self.toggle(self._visible_focus())
+
+    def card_action(self,action,token):
+        if action == 'fold':
+            if not self._fresh(token):
+                return
+            state = self.search_open if self.query.get().strip() else self.opened
+            state[token[0]] = not state.get(token[0],True)
+            self.render()
+        elif action == 'toggle':
+            self.toggle_token(token)
+        elif action == 'star':
+            self.star(token)
+        elif action == 'switch':
+            self.switch(token)
+
+    def keyboard_star(self,event):
+        if event.state & 12:
+            return
+        self.star(self.lookup.get(self._visible_focus()))
+        return 'break'
+
+    def star(self,token):
+        if not self._fresh(token) or token not in self.tokens:
+            return
+        scope = favorite_scope(self.app, *token)
+        if scope is None:
+            self.tell('尚未确认订阅来源。请确认 FlClash 已选配置，刷新后再收藏。')
+            return
+        try:
+            self.app.views.toggle_star(star_key(scope, token[1]))
+        except Problem as exc:
+            self.hint.configure(text=str(exc))
+            return
+        self.render('已取消收藏。' if self.tokens[token].star else '已收藏，使用「收藏」可快速找到。')
+
+    def set_member(self,k,name,enabled):
+        excluded = self.skip.setdefault(str(k),set())
+        if enabled:
+            if k not in self.ids:
+                self.ids.append(k)
+                excluded.update(next(names for key,_,names in self.groups if key==k))
+            excluded.discard(name)
+        else:
+            excluded.add(name)
+
+    def normalize(self):
+        self._notice = ''
+        for k,_,names in self.groups:
+            if k in self.ids and all(n in self.skip.get(str(k),()) for n in names):
+                self.ids.remove(k)
+        before = self.app.backend.sources.selected
+        # Plans contain current names only. Ignore dormant exclusions when comparing drafts.
+        self.dirty = (set(self.ids) != set(before) or any(
+            (self.skip.get(str(k), set()) ^ self.baseline_skip.get(str(k), set())).intersection(names)
+            for k, _, names in self.groups if k in self.ids))
+        self.render()
+
+    def mark(self,enabled):
+        if self.app.local_task:
+            return
+        # Bulk actions must use the text already in the search box, even before debounce.
+        if self.job is not None:
+            self.refresh()
+        for k,n in self.shown:
+            self.set_member(k,n,enabled)
+        self.normalize()
+
+    def toggle(self,iid):
+        return self.toggle_token(self.lookup.get(iid))
+
+    def toggle_token(self, row):
+        if not self.local or not row or self.app.local_task or not self._fresh(row):
+            return 'break'
+        key,name = row
+        if name is None:
+            subset = [t for t in self.shown if t[0]==key]
+            enabled = any(not self.tokens[t].active for t in subset)
+            for t in subset:
+                self.set_member(*t, enabled)
+        elif row in self.tokens:
+            self.set_member(key,name,not self.tokens[row].active)
+        self.normalize()
+        return 'break'
+
+    def _hit_column(self,iid,x):
+        t = self.table
+        if x < 0 or x >= t.winfo_width():
+            return ''
+        if iid:
+            # Tk's identify_column includes a divider drag halo that extends
+            # into the star column. Test actual cell geometry before routing.
+            bounds = t.bbox(iid,'star')
+            if bounds:
+                left,_,width,_ = bounds
+                if left <= x < left+width:
+                    return '#6'
+                if left-5 <= x < left or x >= left+width:
+                    return ''
+        return t.identify_column(x)
+
+    def click(self,e):
+        t = self.table
+        iid = t.identify_row(e.y)
+        col = self._hit_column(iid,e.x)
+        token = self.lookup.get(iid)
+        self._pending_click = None if col in ('#0','#6','') else (token,self._id_context)
+        if not token:
+            return
+        if col == '#6':
+            self.star(token)
+            return 'break'
+        if (self.local and col=='#0' and t.identify_region(e.x,e.y)=='tree'
+                and 'indicator' not in t.identify_element(e.x,e.y)):
+            t.focus_set()
+            t.focus(iid)
+            return self.toggle(iid)
+
+    def release(self,event):
+        if not self.cards.single:
+            return
+        click, self._pending_click = self._pending_click, None
+        t = self.table
+        iid = t.identify_row(event.y)
+        if not click or self._hit_column(iid,event.x) in ('','#0','#6'):
+            return
+        token = self.lookup.get(iid)
+        if token and token[1] is not None and click == (token, self._id_context):
+            self.switch(token)
+
+    def apply(self):
+        app = self.app
+        if not self.dirty or not self.ids or app.local_task or (app.backend.core and not app._live()):
+            return
+        ids = tuple(self.ids)
+        excluded = {k:sorted(v) for k,v in self.skip.items()}
+        settings,stamp = app.s,self.stamp
+        app._work('mix','正在核验所选节点',lambda:app.backend.mix_sources(
+            ids,excluded,settings,expected=stamp))
+
+    def activate(self,event):
+        t,app = self.table,self.app
+        if getattr(event, 'keysym', None) == 'Return':
+            if event.state & 12:
+                return 'break'
+            iid = self._visible_focus()
+            if not iid:
+                return 'break'
+        else:
+            iid = t.identify_row(event.y)
+            if self.cards.single or self._hit_column(iid,event.x) in ('','#0','#6'):
+                return 'break'
+            if not iid or self._pending_click != (self.lookup.get(iid), self._id_context):
+                return 'break'
+        return self.switch(self.lookup.get(iid))
+
+    def switch(self,row):
+        app = self.app
+        if not row or row[1] is None or not self._fresh(row):
+            return 'break'
+        if self._offline():
+            if app.local_task:
+                self.tell(app.local_task+'，请稍候。')
+            elif self.dirty or not self.tokens[row].active:
+                self.tell('请先勾选节点并点「应用选择」，然后再预选。')
+            elif self._route() not in self._plan_groups:
+                self.tell('请先选择策略组。')
+            elif self._preferred_token == row:
+                self.tell('本组已优先使用此节点，连接时会再次检测。')
+            else:
+                route, settings, stamp = self._route(), app.s, self._preselect_stamp
+                if app.downloading_update or app.config_read_failed:
+                    self.tell('请等待更新完成或在设置中重新读取配置。')
+                    return 'break'
+                app._work('preselect','正在核对并保存预选节点',
+                          lambda:app.backend.preselect(settings,route,*row,expected=stamp))
+                if app.local_kind == 'preselect':
+                    self.render('正在核对并保存预选节点…')
+            return 'break'
+        alias = self.live.get(row)
+        policy = group_policy(app.s, app.s.group)
+        pin = policy.get('pinned_node')
+        if self.dirty or not alias or app.connection_stale or (self.local and not app._live()):
+            self.hint.configure(text='请先应用勾选并连接，再切换节点。' if self.local else '请先刷新 FlClash 状态。')
+        elif alias not in members(app.data,app.s.group):
+            self.hint.configure(text='当前组不包含这个节点，请在左上角选择对应策略组。')
+        elif self.local and pin and pin != alias:
+            self.hint.configure(text='当前组已锁定其他节点，请在设置中解除锁定。')
+        elif region(alias) not in _pool_areas(policy):
+            if policy['mode'] == '稳住 IP' and policy['regions']:
+                self.tell(f"稳住 IP 仅使用「{policy['regions'][0]}」，请到「策略组」调整候选地区。")
+            else:
+                self.tell(f'「{region(alias)}」不在「{app.s.group}」的候选地区内，请到「策略组」调整。')
+        elif pin and pin != alias:
+            if messagebox.askyesno('更换锁定节点',
+                    f'「{app.s.group}」已锁定「{pin}」。切换成功后将改为锁定「{alias}」。继续吗？',
+                    parent=app.root, default='no') and self._fresh(row):
+                if (app.s.group == self._id_context[1] and not app.connection_stale
+                        and alias == self.live.get(row) and group_policy(app.s,app.s.group).get('pinned_node') == pin):
+                    app.manual_node(alias)
+        else:
+            app.manual_node(alias)
+        return 'break'

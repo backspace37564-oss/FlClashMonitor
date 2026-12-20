@@ -40,9 +40,10 @@ def entry(args):
         except Exception:
             return 25
     from standalone import mode
-    if len(args)==3 and args[0]=='--proxy-guard' and args[1].isdigit() and re.fullmatch('[a-f0-9]{64}',args[2]):
+    if len(args)==3 and args[0] in ('--proxy-guard','--classic-proxy-guard') and args[1].isdigit() and re.fullmatch('[a-f0-9]{64}',args[2]):
         from standalone.backend import guard
-        guard(mode.data_dir(),int(args[1]),args[2])
+        base = mode.data_dir()
+        guard(base/'classic' if args[0]=='--classic-proxy-guard' else base,int(args[1]),args[2])
         return 0
     if args not in ([], ['--update-rolled-back'], ['--mode-changed']):
         return 2

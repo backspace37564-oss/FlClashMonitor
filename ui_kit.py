@@ -143,7 +143,7 @@ def save_app_ico(path):
 # Color pairs use a single blue for focus/selection. Green is reserved for observed health.
 THEMES = {
     "light": {
-        "name": "light", "bg": "#f3f5f9", "rail": "#edf0f6", "card": "#ffffff",
+        "name": "light", "bg": "#f5f7fb", "rail": "#f0f3f9", "card": "#ffffff",
         "card_alt": "#f2f4f9", "card_hover": "#e8eef9", "input_bg": "#fafbfe",
         "border": "#e0e5ee", "border_strong": "#a7b2c6", "shade": "#e9edf5",
         "primary": "#225fd5", "primary_hover": "#194fba", "primary_fg": "#ffffff",
@@ -208,7 +208,8 @@ def _make_dot_check(size, palette, *, checked=False, hover=False, disabled=False
 
 
 def configure_ttk_style(root, theme_name="dark"):
-    palette = THEMES.get(theme_name, THEMES["dark"])
+    from desk_preferences import palette_for
+    palette = palette_for(THEMES.get(theme_name, THEMES["dark"]), getattr(root, '_desktop_accent', 'blue'))
     root.configure(bg=palette["bg"])
     style = ttk.Style(root)
     style.theme_use("clam")
@@ -268,8 +269,11 @@ def configure_ttk_style(root, theme_name="dark"):
         "off_dis": ImageTk.PhotoImage(_make_dot_check(ind_size, palette, checked=False, disabled=True), master=root),
         "on_dis": ImageTk.PhotoImage(_make_dot_check(ind_size, palette, checked=True, disabled=True), master=root),
     }
-    root._check_images = imgs
-    elem = f"DotCheck_{theme_name}.indicator"
+    # Tcl keeps image names, so keep the original Tk handles when changing themes.
+    if not hasattr(root, "_check_sets"):
+        root._check_sets = {}
+    elem = f"DotCheck_{theme_name}_{palette['primary'][1:]}.indicator"
+    root._check_images = imgs = root._check_sets.setdefault(elem, imgs)
     if elem not in style.element_names():
         style.element_create(
             elem, "image", imgs["off"],
@@ -312,6 +316,7 @@ def configure_ttk_style(root, theme_name="dark"):
         borderwidth=0,
         relief="flat",
     )
+    style.configure("Tight.Treeview",rowheight=max(19,row_h-7),font=FONT_SM)
     style.map(
         "Treeview",
         background=[("selected", palette["tree_sel"])],
@@ -328,6 +333,14 @@ def configure_ttk_style(root, theme_name="dark"):
     )
     style.map("Treeview.Heading", background=[("active", palette["card_hover"])])
 
+    # Keep a fixed gutter when content fits, so toggling a scroll thumb
+    # cannot change the number of node columns during an interactive resize.
+    for scroll_style in ("Vertical.TScrollbar", "Card.Vertical.TScrollbar"):
+        style.layout(scroll_style, [("Vertical.Scrollbar.trough", {
+            "sticky":"nswe", "children":[("Vertical.Scrollbar.thumb", {
+                "expand":True, "sticky":"nswe"
+            })],
+        })])
     style.configure(
         "Vertical.TScrollbar",
         background=palette["scroll_thumb"],
@@ -340,7 +353,9 @@ def configure_ttk_style(root, theme_name="dark"):
         relief="flat",
         width=10,
     )
-    style.map("Vertical.TScrollbar", background=[("active", palette["muted"])])
+    style.map("Vertical.TScrollbar",
+              **{key:[("disabled",palette["bg"]),("active",palette["muted"])]
+                 for key in ("background","lightcolor","darkcolor")})
     style.configure(
         "Card.Vertical.TScrollbar",
         background=palette["scroll_thumb"],
@@ -353,7 +368,9 @@ def configure_ttk_style(root, theme_name="dark"):
         relief="flat",
         width=10,
     )
-    style.map("Card.Vertical.TScrollbar", background=[("active", palette["muted"])])
+    style.map("Card.Vertical.TScrollbar",
+              **{key:[("disabled",palette["card"]),("active",palette["muted"])]
+                 for key in ("background","lightcolor","darkcolor")})
     style.configure(
         "Update.Horizontal.TProgressbar",
         background=palette["primary"],
@@ -364,6 +381,184 @@ def configure_ttk_style(root, theme_name="dark"):
         thickness=6,
     )
     return palette
+
+
+class NodeTableLayout:
+    """Keep node identity and readings legible without changing Treeview hit indexes."""
+    def __init__(self, tree, palette, *, inventory=False, local=False, scrollbar=None, caption=None):
+        self.tree, self.palette = tree, palette
+        self.inventory, self.local = inventory, local
+        self._scrollbar, self._caption = scrollbar, caption
+        self._caption_job = self._span = None
+        if scrollbar:
+            tree.configure(yscrollcommand=self._scroll)
+            tree.bind("<ButtonRelease-1>", self.fit_labels, add="+")
+        self.single = self.collapsed = False
+        self._shape = self._tip_job = self._target = None
+        self._tip = None
+        self.text = tkfont.Font(root=tree, font=FONT)
+        self.small = tkfont.Font(root=tree, font=FONT_SM)
+        self.bold = tkfont.Font(root=tree, font=FONT_BOLD)
+        head = self.small.measure
+        self._star = max(48, head("收藏") + 21)
+        self._box = max(70, head("勾选")+21, self.text.measure("☑")+45) if local else 38
+        self._name = max(116, head("订阅与节点")+22)
+        self._source = max(82, self.text.measure("自建线路")+9)
+        self._region = max(72, self.text.measure("新加坡")+10)
+        self._state = max(88, self.text.measure("当前节点")+10, self.bold.measure("88/88 个")+9)
+        self._quality = max(105, self.text.measure("100分 优秀")+11, self.text.measure("评分待更新")+9)
+        self._delay = max(98, self.text.measure(("≈ " if inventory else "参考 ")+"88888 ms")+10)
+        tree.bind("<Configure>", self._configure, add="+")
+        tree.bind("<Motion>", self._motion, add="+")
+        for seq in ("<Leave>", "<Unmap>", "<KeyPress>", "<ButtonPress>", "<MouseWheel>"):
+            tree.bind(seq, self.clear, add="+")
+        self.fit()
+
+    def _configure(self, event):
+        self.clear()
+        self.fit(event.width)
+        self.fit_labels()
+
+    def _scroll(self, first, last):
+        self._scrollbar.set(first, last)
+        span = first, last
+        if span != self._span:
+            self._span = span
+            self.clear()
+            self.fit_labels()
+
+    def fit_labels(self, _event=None):
+        if self._caption_job is None and self._caption:
+            self._caption_job = self.tree.after(48, self._fit_visible)
+
+    def _fit_visible(self):
+        # Treeview clips at the right edge with no ellipsis. Change only text,
+        # never identity. Restrict font measurement to rows in the viewport.
+        self._caption_job = None
+        t = self.tree
+        if not t.winfo_viewable():
+            return
+        cell = "node" if self.inventory else "name"
+        width = t.column(cell, "width") - 9
+        font = self.small if t.cget("style") == "Tight.Treeview" else self.text
+        step = max(8, font.metrics("linespace")//2)
+        seen = set()
+        for y in range(2, t.winfo_height(), step):
+            row = t.identify_row(y)
+            if not row or row in seen:
+                continue
+            seen.add(row)
+            caption = self._caption(row)
+            if not caption:
+                continue
+            name, suffix = caption
+            full = name+suffix
+            if len(full) <= 240 and font.measure(full) <= width:
+                shown = full
+            else:
+                shown = fit_text(font.measure, name, width, tail=True)
+            if shown != t.set(row, cell):
+                t.set(row, cell, shown)
+
+    def fit(self, width=None, *, single=None):
+        if single is not None:
+            self.single = single
+        t = self.tree
+        available = width if width is not None else t.winfo_width()
+        source = self._source if self.inventory and not self.single else 0
+        reserved = self._state + self._delay + 4
+        reserved += self._box + self._star if self.inventory else self._quality
+        compact = 1 < available < self._name + self._region + source + reserved + 28
+        shape = self.single, compact, available > 1
+        if self._shape == shape:
+            return
+        self._shape, self.collapsed = shape, compact
+        self.clear()
+        # A collapsed column stays in the model. #0 remains the checkbox, #6 the star.
+        def fixed(key, size):
+            t.column(key, width=size, minwidth=size, stretch=False)
+        region = 0 if compact else self._region
+        fixed("region", region)
+        fixed("delay", self._delay)
+        # Changing widths in <Configure> happens after ttk distributes its slack.
+        # Seed both stretch columns from the space left, not their previous widths.
+        space = available-reserved-region if available > 1 else 316
+        extra = max(0, space-self._name-source)
+        source_width = source + extra//3 if source else 0
+        name = "node" if self.inventory else "name"
+        t.column(name, width=max(self._name, space-source_width), minwidth=self._name, stretch=True)
+        if self.inventory:
+            fixed("#0", self._box)
+            fixed("star", self._star)
+            fixed("state", self._state)
+            t.column("source", width=source_width,
+                     minwidth=source, stretch=bool(source))
+        else:
+            fixed("quality", self._quality)
+            fixed("active", self._state)
+            short = compact or space < self.small.measure("节点（双击切换）")+20
+            t.heading("name", text="节点" if short else "节点（双击切换）")
+
+    def clear(self, _event=None):
+        if self._tip_job is not None:
+            self.tree.after_cancel(self._tip_job)
+            self._tip_job = None
+        self._target = None
+        if self._tip is not None:
+            self._tip.place_forget()
+
+    def _motion(self, event):
+        t = self.tree
+        row = t.identify_row(event.y)
+        col = t.identify_column(event.x)
+        cell = row, col
+        if self._target == cell:
+            return
+        self.clear()
+        if not row or col not in (("#1", "#2", "#3", "#4", "#5") if self.inventory else ("#1", "#2", "#3", "#4")):
+            return
+        self._target = cell
+        self._tip_job = t.after(480, self._show)
+
+    def _show(self):
+        self._tip_job = None
+        t = self.tree
+        if not self._target or not t.winfo_viewable():
+            return
+        row, col = self._target
+        if not t.exists(row):
+            return
+        bounds = t.bbox(row, col)
+        if not bounds:
+            return
+        _, y, width, height = bounds
+        shown = value = t.set(row, col)
+        if col == "#1" and self._caption:
+            full = self._caption(row)
+            if full:
+                value = "".join(full)
+        location = t.set(row, "region") if self.collapsed and col == "#1" else ""
+        if not value or (shown == value and not location and self.bold.measure(value) + 7 <= width):
+            return
+        origin = t.set(row, "source") if self.inventory and col == "#1" else ""
+        message = "  ·  ".join(x for x in (value, origin, location) if x)
+        message = " ".join(message.split())
+        wide = t.winfo_width()
+        edge = y+height/2 < t.winfo_height()/2
+        room = t.winfo_height()-(y+height) if edge else y
+        if room < self.small.metrics("linespace")+10:
+            return
+        if self._tip is None:
+            self._tip = tk.Label(t, font=FONT_SM, anchor="w", justify="left",
+                                 padx=8, pady=4, bd=0, highlightthickness=1)
+        p = self.palette()
+        self._tip.configure(text=message, wraplength=max(1, wide-32),
+                            bg=p["card_alt"], fg=p["text"], highlightbackground=p["active_border"])
+        if self._tip.winfo_reqheight() > room:
+            self._tip.configure(text=fit_text(self.small.measure, message, max(1, wide-32), tail=True))
+        self._tip.place(x=4, y=t.winfo_height()-1 if edge else 1, anchor="sw" if edge else "nw",
+                        width=max(1, wide-8))
+        self._tip.lift()
 
 
 class _ImagePool:
@@ -1204,7 +1399,7 @@ class NavRailItem(Motion, tk.Frame):
         self._command = command
         self._palette = THEMES["dark"]
         self._init_motion()
-        self.pill = RoundPanel(self, radius=12, cursor="hand2")
+        self.pill = RoundPanel(self, radius=15, cursor="hand2")
         self.pill.pack(fill="x", padx=10, pady=2)
         self._glyph = icon_text
         self._edge = round(max(1, self.winfo_fpixels("1i") / 96) * 19)
@@ -1261,8 +1456,8 @@ class NavRailItem(Motion, tk.Frame):
     def _refresh(self, animate):
         p = self._palette
         super().configure(bg=p["rail"])
-        bg = p["card"] if self._selected else (p["card_hover"] if self._hovered else p["rail"])
-        fg = p["text"] if self._selected or self._hovered else p["muted"]
+        bg = p["primary_container"] if self._selected else (p["card_hover"] if self._hovered else p["rail"])
+        fg = p["on_primary_container"] if self._selected else p["text"] if self._hovered else p["muted"]
         self.text_lbl.configure(fg=fg, font=FONT_BOLD if self._selected else FONT)
         self._icon = stroke_icon(self.icon_lbl, self._glyph, 0, 0, self._edge,
                                  p["chart"] if self._selected else fg, item=self._icon)
@@ -1270,7 +1465,8 @@ class NavRailItem(Motion, tk.Frame):
 
     def _frame(self, colors):
         bg, p = colors[0], self._palette
-        self.pill.panel(bg, p["active_border"] if self._focused else "", outside=p["rail"])
+        self.pill.panel(bg if bg != p["rail"] or self._focused else "",
+                        p["active_border"] if self._focused else "", outside=p["rail"])
         self.icon_lbl.configure(bg=bg)
         self.text_lbl.configure(bg=bg)
 
@@ -1399,7 +1595,8 @@ class RouteStatusCard(Motion, PaintSurface):
         self.title = self.TITLES.get(route_key, title)
         self._command = command
         self._inspect = inspect
-        self._selected = self._hover = self._focused = self._compact = False
+        self._selected = self._hover = self._focused = False
+        self._compact = self._dense = False
         self._status = "待连接"
         self._status_color = "gray"
         self._node = "等待同步"
@@ -1470,11 +1667,13 @@ class RouteStatusCard(Motion, PaintSurface):
         self._hover = False
         self._to(self._tones(), True, .14)
 
-    def set_compact(self, compact):
-        if self._compact != compact:
-            self._compact = compact
-            self.configure(height=round((46 if compact else 97) * self.scale))
-            self._schedule_paint()
+    def set_compact(self, compact, *, dense=False):
+        if (self._compact, self._dense) == (compact, dense):
+            return
+        self._compact, self._dense = compact, dense
+        height = (34 if compact else 68) if dense else (46 if compact else 97)
+        self.configure(height=round(height * self.scale))
+        self._schedule_paint()
 
     def set_series(self, series):
         if series != self._series:
@@ -1506,7 +1705,7 @@ class RouteStatusCard(Motion, PaintSurface):
         narrow = width < 202*s and not self._compact
         pad = round((10 if narrow else 13)*s)
         left, right = pad, width-pad
-        cy = height / 2 if self._compact else 21*s
+        cy = height / 2 if self._compact else (15 if self._dense else 21)*s
         small = (FONT_FAMILY, 8)
         strong = (FONT_FAMILY, 8, "bold")
         title_font = (FONT_FAMILY, 9, "bold") if narrow else FONT_BOLD
@@ -1545,9 +1744,10 @@ class RouteStatusCard(Motion, PaintSurface):
         if show_dot:
             draw_dot(self, right-status_w-8*s, cy, 3*s, status_ink)
         node = self._node.replace("\n", "   /   ")
-        self.label(left, 47*s, node, right-left-2, FONT_SM, p["text"], tail=True)
-        y = height-21*s
-        delay_w = self.label(left, y, self._delay, right-left, (FONT_FAMILY, 11, "bold"), status_ink)
+        self.label(left, (34 if self._dense else 47)*s, node, right-left-2, FONT_SM, p["text"], tail=True)
+        y = height - (14 if self._dense else 21)*s
+        delay_font = FONT_BOLD if self._dense else (FONT_FAMILY, 11, "bold")
+        delay_w = self.label(left, y, self._delay, right-left, delay_font, status_ink)
         x = left + delay_w + 8*s
         badges = tuple(str(b) for b in self._badges if b)
         if len(badges) > 1:
@@ -1849,7 +2049,12 @@ class NodeCardGrid(tk.Frame):
             self._menu_node = None
             self._hover = -1
             self.canvas.yview_moveto(0)
-        if changed_context or items != self._items:
+        titles = getattr(self, 'sources', {})
+        changed_titles = titles != getattr(self, '_source_titles', {})
+        if changed_titles:
+            self._source_titles = dict(titles)
+            self._drawn_items = ()
+        if changed_context or changed_titles or items != self._items:
             self._items = list(items)
             if self._menu_node and not any(item[0] == self._menu_node for item in self._items):
                 self._menu_node = None
@@ -1978,7 +2183,9 @@ class NodeCardGrid(tk.Frame):
                                  outlines=borders, state=int(index == self._hover))
 
                 state_w = self._measure_state(state_text) + 12 if state_text else 0
-                title = self._fit_title(name, max(20, card_w - 30 - state_w))
+                source = getattr(self, 'sources', {}).get(name)
+                caption = (name + ' · ' + source) if source else name
+                title = self._fit_title(caption, max(20, card_w - 30 - state_w))
                 self.canvas.create_text(
                     x1 + 12, y1 + 10 * scale, text=title, fill=p["text"],
                     font=self._title_font, anchor="nw",

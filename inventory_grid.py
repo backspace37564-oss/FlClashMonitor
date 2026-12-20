@@ -1,0 +1,370 @@
+"""Viewport-only, DPI-aware node cards. Rows live in the inventory, never in Tk state."""
+from dataclasses import dataclass
+from math import ceil
+from tkinter import ttk
+
+from ui_kit import PaintSurface, FONT_BOLD, FONT_SM, draw_rounded_rect, stroke_icon, mix_color, service_icon_ink
+
+
+@dataclass(frozen=True)
+class Entry:
+    token: tuple
+    name: str
+    origin: str
+    region: str
+    delay: int | None
+    state: str
+    active: bool
+    star: bool
+    current: bool
+    partial: bool = False
+    probe: str = ''
+    plan: tuple | None = None
+
+    @property
+    def meter(self):
+        if self.delay is None:
+            return '—'
+        value = f'{self.delay} ms' if self.delay else '失败' if self.probe.endswith('failed') else '超时'
+        prefix = '≈ ' if self.probe.startswith('shared-') else '手测 ' if self.probe.startswith('manual-') else ''
+        return prefix + value
+
+    @property
+    def display_meter(self):
+        return '未测速' if self.delay is None and self.plan is None else self.meter
+
+    @property
+    def display_state(self):
+        return '' if self.state == '可切换' else self.state
+
+    @property
+    def header(self):
+        return self.token[1] is None
+
+
+def positions(sections, width, compact):
+    """Whole rows only. Header and short last row keep the same column geometry."""
+    gutter, gap = 4, 8
+    cols = max(1, min(8, int((width-2*gutter+gap) / (188 if compact else 222))))
+    cell = (width-2*gutter+gap) / cols
+    rows, y = [], 1
+    for header, nodes in sections:
+        rows.append((y, y+38, ((header, gutter, width-gutter),)))
+        y += 40
+        for i in range(0, len(nodes), cols):
+            height = (60 if compact else 66) if nodes[i].plan is not None else (68 if compact else 76)
+            members = tuple((item, gutter+j*cell, gutter+(j+1)*cell-gap)
+                            for j, item in enumerate(nodes[i:i+cols]))
+            rows.append((y,y+height-gap,members))
+            y += height
+        y += 5
+    return rows, y
+
+
+class CardBrowser(PaintSurface):
+    def __init__(self, parent, local, command):
+        super().__init__(parent, 160, takefocus=True)
+        self.bar = ttk.Scrollbar(parent, orient='vertical', command=self._scroll)
+        self.configure(yscrollcommand=self.bar.set, yscrollincrement=1)
+        self.local, self.command = local, command
+        self.sections, self.rows, self.targets = (), [], {}
+        self._positions = {}
+        self.cursor_token = self.hover = self.down = self._context = None
+        self._layout_key = self._last_click = None
+        self._locate = None
+        self.single = False
+        self._compact = self._short = False
+        self._keyboard = False
+        self.empty = ''
+        self.bind('<MouseWheel>', self._wheel)
+        self.bind('<Motion>', self._move)
+        self.bind('<Leave>', lambda e:self._over(None))
+        self.bind('<ButtonPress-1>', self._press)
+        self.bind('<ButtonRelease-1>', self._release)
+        self.bind('<Double-1>', self._double)
+        self.bind('<FocusOut>', self._blur)
+        self.bind('<FocusIn>', self._focus_in)
+        self.bind('<Key>', self._key)
+
+    def show(self):
+        if not self.winfo_manager():
+            self.bar.pack(side='right',fill='y')
+            self.pack(fill='both',expand=True)
+
+    def hide(self):
+        self.pack_forget()
+        self.bar.pack_forget()
+        self.down = self._last_click = None
+
+    def present(self, sections, compact, context, empty):
+        if context != self._context:
+            self._last_click = self.down = None
+        self._context = context
+        if (self.sections, self._compact, self.empty) == (sections, compact, empty):
+            return
+        self.sections, self._compact, self.empty = sections,compact,empty
+        self._layout_key = None
+        self._schedule_paint()
+
+    def _scroll(self, *args):
+        if args[0]=='scroll' and args[-1]=='units':
+            self.yview_scroll(int(args[1])*round(36*self.scale),'units')
+        else:
+            self.yview(*args)
+        self._over(None)
+        self.down = self._last_click = None
+        self._schedule_paint()
+
+    def _wheel(self, event):
+        if event.delta:
+            step = max(1, round(abs(event.delta)/120*64*self.scale))
+            self.yview_scroll(-step if event.delta>0 else step,'units')
+            self._over(None)
+            self.down = self._last_click = None
+            self._schedule_paint()
+        return 'break'
+
+    def _hit(self, event):
+        width, height = self.winfo_width(), self.winfo_height()
+        if (self._layout_key != (width,height)
+                or not 0 <= event.x < width or not 0 <= event.y < height):
+            return None
+        x = event.x/self.scale
+        y = self.canvasy(event.y)/self.scale
+        for token, (a,b,c,d) in self.targets.items():
+            if a<=x<c and b<=y<d:
+                if token[1] is None:
+                    action = 'toggle' if self.local and x<a+38 else 'fold'
+                elif x>=c-37 and y<b+39:
+                    action = 'star'
+                elif self.local and x<a+38 and y<b+39:
+                    action = 'toggle'
+                else:
+                    action = 'body'
+                return token, action
+        return None
+
+    def _over(self, token):
+        if token == self.hover:
+            return
+        prev, self.hover = self.hover, token
+        self.configure(cursor='hand2' if token else '')
+        for t in (prev, token):
+            if t in self.targets:
+                self.restyle(self._tags[t],int(t==token))
+
+    def _move(self,event):
+        hit = self._hit(event)
+        self._over(hit[0] if hit else None)
+
+    def _visible(self, token):
+        width, height = self.winfo_width(), self.winfo_height()
+        if token not in self.targets or self._layout_key != (width,height):
+            return False
+        _, top, _, _ = self.targets[token]
+        y = self.canvasy(0)/self.scale
+        # A visible footer is not enough to identify the node being activated.
+        return y <= top + 9 and top + 29 <= y + height/self.scale
+
+    def _focus_in(self,_):
+        if not self._visible(self.cursor_token):
+            self.cursor_token = next((t for t in self.targets if t[1] is not None and self._visible(t)), None)
+        self._keyboard = True
+        self._schedule_paint()
+
+    def _blur(self,_):
+        self._keyboard = False
+        self.down = self._last_click = None
+        self._schedule_paint()
+
+    def _press(self, event):
+        self.down = self._hit(event), self._context
+        self._last_click = None
+        if self.down[0]:
+            self.focus_set()
+            self.cursor_token = self.down[0][0]
+            self._keyboard = False
+            self._schedule_paint()
+
+    def _release(self,event):
+        before,self.down = self.down,None
+        hit = self._hit(event)
+        if hit and before == (hit, self._context):
+            self._last_click = before
+            token,action = hit
+            if action != 'body':
+                self.command(action, token)
+            elif self.single:
+                self._last_click = None
+                self.command('switch', token)
+        return 'break'
+
+    def _double(self,event):
+        hit = self._hit(event)
+        self.down = None
+        if (not self.single and hit and hit[1]=='body' and self._last_click==(hit,self._context)
+                and self._layout_key is not None):
+            self.command('switch', hit[0])
+        self._last_click = None
+        return 'break'
+
+    def locate(self, token):
+        self._locate = token
+        self.focus_set()
+        self._schedule_paint()
+
+    def _key(self,event):
+        if not self.rows:
+            return
+        key, token = event.keysym, self.cursor_token
+        if key not in ('Home','End','Up','Down','Left','Right','space','Return','f','F','Prior','Next') or event.state & 12:
+            return
+        # Never redirect Space/Return to another node or a whole subscription
+        # after the focused tile disappeared, scrolled away or is being redrawn.
+        if self._layout_key is None or not self._positions:
+            return 'break'
+        if key in ('space','Return','f','F'):
+            if token not in self._positions or not self._visible(token):
+                return 'break'
+            if token[1] is None:
+                if key not in ('f','F'):
+                    self.command('toggle' if key=='space' and self.local else 'fold',token)
+            else:
+                action = 'switch' if key=='Return' else ('toggle' if key=='space' and self.local else 'star')
+                self.command(action, token)
+            return 'break'
+        if token not in self._positions:
+            token = next((t for t in self.targets if self._visible(t)), next(iter(self._positions)))
+        i,j = self._positions[token]
+        row = self.rows[i][-1]
+        if key in ('Left','Right'):
+            j += 1 if key=='Right' else -1
+            if j < 0 and i:
+                i,j = i-1, len(self.rows[i-1][-1])-1
+            elif j >= len(row) and i+1<len(self.rows):
+                i,j = i+1,0
+        else:
+            page = max(1,round(self.winfo_height()/(self.scale*85)))
+            i = max(0,min(len(self.rows)-1, i+{'Up':-1,'Down':1,'Prior':-page,'Next':page,
+                                                'Home':-len(self.rows),'End':len(self.rows)}[key]))
+            if key in ('Home','End'):
+                j = 0 if key=='Home' else len(self.rows[i][-1])-1
+        top,bottom,row = self.rows[i]
+        self.cursor_token = row[max(0,min(j,len(row)-1))][0].token
+        self._keyboard = True
+        y, h = self.canvasy(0)/self.scale, self.winfo_height()/self.scale
+        if top<y or bottom>y+h:
+            self.yview_moveto(max(0, top-3 if top<y else bottom-h+4)/self._extent)
+        self._schedule_paint()
+        return 'break'
+
+    def paint(self,width,height):
+        if width<15 or height<5:
+            return
+        p,s = self._palette,self.scale
+        w = width/s
+        if self._layout_key != (width,height):
+            self._short = self._compact or height/s < 138
+            self.rows,self._extent = positions(self.sections,w,self._short)
+            self._positions = {node.token:(i,j) for i,(_,_,row) in enumerate(self.rows)
+                               for j,(node,_,_) in enumerate(row)}
+            if self.cursor_token not in self._positions:
+                self.cursor_token = None
+            self.configure(scrollregion=(0,0,width,max(height,ceil(s*self._extent))))
+            self._layout_key = (width,height)
+        if self._locate is not None:
+            token, self._locate = self._locate, None
+            if token in self._positions:
+                i, _ = self._positions[token]
+                top, bottom, _ = self.rows[i]
+                self.yview_moveto(max(0., (top + bottom - height/s) / 2) / max(1,self._extent))
+                self.cursor_token, self._keyboard = token, True
+                self.down = self._last_click = self.hover = None
+        old = self.find_all()
+        self.targets, self._tags, self._faces = {}, {}, {}
+        y = self.canvasy(0)/s
+        if not self.rows:
+            self.label(width/2,min(height/2,73*s),self.empty,width-30,FONT_BOLD,p['muted'],anchor='center')
+        for top,bottom,row in self.rows:
+            if top>y+height/s+3:
+                break
+            if bottom<y-3:
+                continue
+            for node,left,right in row:
+                self._tile(node,left,top,right,bottom)
+        if old:
+            self.delete(*old)
+
+    def _tile(self,e,x,y,r,b):
+        s,p = self.scale,self._palette
+        tag = len(self.targets)
+        self.targets[e.token] = x,y,r,b
+        self._tags[e.token] = tag
+        focus = self._keyboard and self.cursor_token==e.token
+        border = p['chart'] if e.current else p['border_strong'] if focus else ''
+        bg = p['card'] if e.header else p['primary_container'] if e.current else p['card_alt']
+        if not e.active and not e.header:
+            bg = p['card']
+        if not e.active and not e.header and not border:
+            border = p['border']
+        self.face(tag,(x*s,y*s,r*s,b*s),round(s*14),(bg,p['active_card'] if e.current else p['card_hover']),
+                  outlines=(border,),state=int(self.hover==e.token))
+        def icon(kind, left, center, ink, size=18):
+            stroke_icon(self,kind,(left)*s,(center-size/2)*s,size*s,ink)
+        def label(left,center,value,room,ink='text',font=FONT_SM,side='w',*,tail=False):
+            width = self.label(left*s, center*s, value, max(0, room*s), font, p[ink],
+                               anchor=side, tail=tail)
+            return width / s
+        a = x+12
+        plain = (e.plan == () and e.state == '可预选' and (not e.region or e.region in e.name))
+        center = (y+b)/2 if plain else y+18 if e.plan is not None else y+19
+        if self.local:
+            state = 'partial' if e.partial else 'checked' if e.active else 'box'
+            icon(state,a,center,p['primary' if e.active or e.partial else 'border_strong'])
+            a += 27
+        if e.header:
+            icon('next' if e.state=='folded' else 'down',a,y+19,p['muted'],15)
+            count = '已选 ' + e.origin if self.local else e.origin + '节点'
+            room = r - 11 - (a + 21) - 10
+            used = label(r-11, y+19, count, max(0, room-52), 'muted', side='e')
+            title = e.name
+            if room-used >= 135:
+                title = '来源 ' + title
+            label(a+21, y+19, title, room-used, 'text', FONT_BOLD, tail=True)
+            return
+        ink = 'on_primary_container' if e.current else 'text' if e.active else 'muted'
+        label(a, center, e.name, r-a-38, ink, FONT_BOLD, tail=True)
+        icon('starred' if e.star else 'star',r-28,center,p['warn' if e.star else 'subtle'])
+        if plain:
+            return
+        start = x+13
+        if e.current:
+            icon('check', x+12, b-16, p['on_primary_container'], 15)
+            start = x+31
+        if e.plan is not None:
+            status = e.state
+            if status == '可预选':
+                status = '其他组预选' if e.plan else e.region
+            end = r - 12
+            reserve = self.measure(status, FONT_SM)/s + 5
+            count = min(len(e.plan), max(0, int((end-start-reserve+3)//18)))
+            for slot in reversed(e.plan[:count]):
+                icon(slot, end-14, b-16, service_icon_ink(slot, p), 14)
+                end -= 18
+            label(start, b-16, status, end-start, 'on_primary_container' if e.current else 'muted')
+            return
+        # Reserve the status before fitting a potentially long shared delay.
+        room = r-12-start-8
+        status = e.display_state
+        reserve = self.measure(status, FONT_SM) / s
+        value = e.delay
+        meter = e.display_meter
+        col = ('muted' if value is None else 'danger' if not value else
+               'success' if value < 300 else 'warn' if value > 800 else 'text')
+        room -= label(r-12, b-16, meter, room-reserve, col, side='e')
+        if e.region and e.region not in e.name:
+            detail = e.region + ' · ' + status if status else e.region
+            if self.measure(detail, FONT_SM) <= room*s:
+                status = detail
+        ink = 'on_primary_container' if e.current or e.state in ('待启用','待移除') else 'muted'
+        label(start, b-16, status, room, ink)

@@ -75,6 +75,15 @@ class Switching(unittest.TestCase):
         with self.assertRaisesRegex(Problem,'冲突'):
             original(pools,{HEALTH['nodes']:{'all':['RW-A:DIRECT']}},'nodes')
 
+    def test_incomplete_first_confirmation_cannot_overwrite_previous_session(self):
+        self.b.disconnect()
+        original = self.b.sources.index.read_bytes()
+        with patch('standalone.engine.Core.picks',return_value={GROUPS[0]:'UK-test'}):
+            with self.assertRaisesRegex(Problem,'全部通道'):
+                self.b.connect(self.s,dedicated=False)
+        self.assertIsNone(self.b.core)
+        self.assertEqual(self.b.sources.index.read_bytes(),original)
+
     def test_change_and_reconnect(self):
         core = self.core
         old = self.stream()
@@ -98,6 +107,111 @@ class Switching(unittest.TestCase):
         self.b.connect(Settings(),dedicated=False)
         self.assertEqual(self.b.core.picks()[GROUPS[0]],'US-test')
 
+    def test_mixed_files_same_names_exclusion_and_reconnect(self):
+        ids = [p['id'] for p in self.b.sources.items]
+        core = self.core
+        original_stream = self.stream()
+        self.b.mix_sources(ids, {str(ids[1]):['UK-test']}, self.s)
+        self.assertEqual(core.nodes, ('UK-test', 'US-test', 'US-test 〔2〕'))
+        data = core.api.proxies()
+        self.assertEqual(data['US-test 〔2〕']['rw-source'],'B · 2')
+        self.assertEqual(data['US-test']['rw-source'],'A · 1')
+        self.assertEqual(set(core.delay_map(self.s.url)), set(core.nodes))
+        core.choose(GROUPS[0], 'US-test 〔2〕')
+        self.assertGreater(core.api.delay('US-test 〔2〕',url=self.s.url) or 0,0)
+        self.assertEqual(original_stream(), b'B')
+        self.assertEqual(self.stream()(), b'A')
+        pin = replace(self.s,group_policies={GROUPS[0]:{'pinned_node':'US-test 〔2〕'}})
+        with self.assertRaisesRegex(Problem,'锁定'):
+            self.b.mix_sources([ids[0]], {}, pin)
+        self.b.disconnect()
+        self.b.sources = Sources(self.home)
+        self.s,_ = self.b.connect(replace(Settings(),url='http://check.invalid/status'),dedicated=False)
+        self.core = self.b.core
+        self.assertEqual(self.core.picks()[GROUPS[0]], 'US-test 〔2〕')
+        self.assertNotIn('UK-test 〔2〕',self.core.nodes)
+        self.assertEqual(self.stream()(), b'A')
+        self.b.mix_sources([ids[0]], {}, self.s)
+        self.assertEqual(len(self.core.nodes),2)
+        self.assertEqual(len(self.b.sources.items),2)
+
+    def test_mixed_uri_and_yaml_keep_disabled_nodes_out_of_probes(self):
+        import base64
+        self.path.write_bytes(base64.b64encode(b'trojan://example@127.0.0.1:1#US-test'))
+        third = self.b.add('URI',file=self.path)
+        ids = [self.a['id'],third['id']]
+        self.b.mix_sources(ids, {str(ids[0]):['UK-test']}, self.s)
+        self.assertEqual(self.core.nodes,('US-test','US-test 〔3〕'))
+        self.assertEqual(set(self.core.delay_map(self.s.url)),{'US-test'})
+        self.assertEqual(self.core.api.proxies()['US-test 〔3〕']['type'].lower(),'trojan')
+
+    def test_same_name_pin_cannot_cross_subscriptions_in_any_mode(self):
+        ids = [p['id'] for p in self.b.sources.items]
+        lock = replace(self.s, group_policies={GROUPS[0]:{'pinned_node':'US-test'}})
+        target = lambda: self.b.sources.items[1]
+        with self.assertRaisesRegex(Problem, '锁定'):
+            self.b.use(target(), lock)
+        self.b.mix_sources(ids, {}, lock)
+        old = self.stream()
+        with self.assertRaisesRegex(Problem, '锁定'):
+            self.b.use(target(), lock)
+        self.assertEqual(self.b.sources.selected, tuple(ids))
+        self.assertEqual(self.stream()(), b'B')
+        self.assertEqual(old(), b'B')
+        self.b.disconnect()
+        with self.assertRaisesRegex(Problem, '锁定'):
+            self.b.use(target(), lock)
+        self.assertEqual(Sources(self.home).selected, tuple(ids))
+        self.b.use(target(), self.s)
+        self.assertEqual(Sources(self.home).selected, (ids[1],))
+
+    def test_offline_mix_refresh_does_not_rebind_selected_alias(self):
+        ids = [p['id'] for p in self.b.sources.items]
+        self.b.mix_sources(ids, {str(ids[1]):['UK-test']}, self.s)
+        self.core.choose(GROUPS[0], 'US-test 〔2〕')
+        self.b.disconnect()
+        store = self.b.sources
+        previous = store.index.read_bytes()
+        old = store.items[1]
+        blob = store.file(old).read_bytes()
+        with patch('standalone.backend.fetch',return_value=(self.source.replace(b'US-test', b'JP-test'),'')):
+            with self.assertRaisesRegex(Problem, '正在使用'):
+                self.b.add(old=old, settings=self.s)
+        self.assertEqual(store.index.read_bytes(), previous)
+        self.assertEqual(store.file(old).read_bytes(), blob)
+        self.s,_ = self.b.connect(replace(Settings(),url='http://check.invalid/status'),dedicated=False)
+        self.core = self.b.core
+        self.assertEqual(self.core.picks()[GROUPS[0]], 'US-test 〔2〕')
+        self.assertEqual(self.stream()(), b'A')
+
+    def test_refresh_secondary_source_keeps_identity_checks_and_exclusions(self):
+        ids = [p['id'] for p in self.b.sources.items]
+        self.b.mix_sources(ids, {str(ids[1]):['UK-test']}, self.s)
+        self.core.choose(GROUPS[0], 'US-test 〔2〕')
+        self.assertEqual(self.stream()(),b'A')
+        with patch('standalone.backend.fetch',return_value=(self.source,'total=123')):
+            self.b.add(old=self.b.sources.items[1],settings=self.s)
+        self.assertEqual(self.b.sources.selected, tuple(ids))
+        self.assertEqual(self.core.picks()[GROUPS[0]],'US-test 〔2〕')
+        self.assertEqual(self.stream()(),b'B')
+        self.assertNotIn('UK-test 〔2〕',self.core.nodes)
+        self.assertEqual(self.b.sources.items[1]['usage']['total'],123)
+        with self.assertRaises(Problem):
+            self.b.sources.delete(self.b.sources.items[1])
+
+    def test_empty_mix_and_disk_failure_do_not_replace_active_stream(self):
+        ids = list(p['id'] for p in self.b.sources.items)
+        with self.assertRaises(Problem):
+            self.b.mix_sources([], {}, self.s)
+        with self.assertRaises(Problem):
+            self.b.mix_sources(ids, {str(ids[0]):list(self.core.nodes)}, self.s)
+        self.b.sources.remember(self.core.picks())
+        with patch.object(self.b.sources,'commit',side_effect=OSError('full')):
+            with self.assertRaisesRegex(Problem,'已恢复'):
+                self.b.mix_sources(ids, {}, self.s)
+        self.assertFalse(self.core.live.failed)
+        self.assertEqual(self.stream()(),b'B')
+
     def test_failed_disk_commit_rolls_back(self):
         self.b.sources.remember(self.core.picks())
         saved = self.b.sources.active
@@ -108,6 +222,37 @@ class Switching(unittest.TestCase):
         self.assertNotIn(b'US-test',(self.core.root/'reserve.yaml').read_bytes())
         self.assertEqual(self.stream()(), b'B')
         self.assertFalse(self.core.live.failed)
+
+    def test_paused_live_mix_never_borrows_another_sources_same_name(self):
+        self.b.sources.remember(self.core.picks())
+        before = self.b.sources.index.read_bytes()
+        with patch.object(self.core, 'delay_map', return_value={'UK-test': 9, 'US-test': 10}):
+            with self.assertRaisesRegex(Problem, '暂停'):
+                self.b.mix_sources([self.bitem['id']], {}, replace(self.s, paused=True))
+        self.assertEqual(self.b.sources.index.read_bytes(), before)
+        self.assertEqual(self.stream()(), b'B')
+
+    def test_live_cancel_after_health_keeps_the_original_provider(self):
+        from threading import Event
+        self.b.selection_cancel = Event()
+        def late(*args, **kwargs):
+            self.b.selection_cancel.set()
+            return {'UK-test': 9, 'US-test': 10}
+        with patch.object(self.core, 'delay_map', side_effect=late):
+            with self.assertRaisesRegex(Problem, '已取消'):
+                self.b.use(self.bitem, self.s)
+        self.assertEqual(self.b.sources.active['id'], self.a['id'])
+        self.assertEqual(self.stream()(), b'B')
+
+    def test_strict_first_region_does_not_fall_through_during_live_switch(self):
+        self.b.sources.remember(self.core.picks())  # settle the last manual choice before the transaction
+        original = self.b.sources.index.read_bytes()
+        opts = replace(self.s, group_policies={GROUPS[0]:dict(mode='稳住 IP', regions=['日本','美国'])})
+        with self.assertRaisesRegex(Problem, '已保留'):
+            self.b.use(self.bitem, opts)
+        self.assertIs(self.core, self.b.core)
+        self.assertEqual(self.b.sources.index.read_bytes(), original)
+        self.assertEqual(self.stream()(), b'B')
 
     def test_unavailable_region_keeps_current(self):
         options = replace(self.s,group_policies={GROUPS[0]:{'regions':['日本']}})
@@ -205,7 +350,11 @@ class Switching(unittest.TestCase):
             extra = self.b.add(old=extra)
         self.assertEqual(self.b.sources.active['id'],self.a['id'])
         pinned = replace(self.s,group_policies={g:{'pinned_node':'US-test'} for g in GROUPS})
-        self.b.use(extra,pinned)
+        with self.assertRaisesRegex(Problem, '锁定'):
+            self.b.use(extra,pinned)
+        self.b.use(extra, self.s)
+        for group in GROUPS:
+            self.core.choose(group, 'US-test')
         old = self.stream()
         self.assertEqual(old(),b'B')
         original = self.b.sources.active['blob']
@@ -237,6 +386,9 @@ class Switching(unittest.TestCase):
         self.assertIsNone(self.b.sources.active['usage']['expires'])
 
     def test_desktop_preview_apply_and_change_back(self):
+        # Finalize Tk cycles here, before a subsequent HTTP worker triggers GC.
+        import gc
+        self.addCleanup(gc.collect)
         import main
         import tkinter as tk
         from contextlib import ExitStack
@@ -253,6 +405,7 @@ class Switching(unittest.TestCase):
             root = tk.Tk()
             root.withdraw()
             stack.callback(root.destroy)
+            stack.callback(root.update_idletasks)
             app = Desktop(root,self.b)
             stack.callback(app._release_variable_traces)
             app._handle_event(('independent','start',(self.s,self.core.api.proxies(),''),''))
@@ -274,7 +427,9 @@ class Switching(unittest.TestCase):
                 app.profiles.current(index)
                 app._use()
                 self.assertEqual(self.b.sources.active,active)
-                self.assertEqual(app.source_title.cget('text'),'待切换的订阅')
+                self.assertEqual(app.source_title.cget('text'),'正在查看的订阅')
+                self.assertEqual(app._review()['id'],target['id'])
+                self.assertIn(active['name'],app.usage_label.cget('text'))
                 self.assertFalse(app.use_btn._disabled)
                 app._use_selected()
                 self.assertTrue(app.changing_live)
@@ -284,6 +439,16 @@ class Switching(unittest.TestCase):
                 self.assertEqual(app.source_title.cget('text'),'正在使用的订阅')
                 self.assertEqual(app.data[GROUPS[0]]['now'],self.core.picks()[GROUPS[0]])
                 self.assertEqual(app.data['US-test']['rw-revision'],target['blob'])
+            app.select_page(app.inventory.index)
+            app.inventory.mark(True)
+            app.inventory.apply()
+            finish('mix')
+            self.assertFalse(app.inventory.dirty)
+            self.assertEqual(len(app.inventory.live),4)
+            self.assertEqual(len(self.b.sources.selected),2)
+            self.assertIn('US-test 〔2〕',app.data)
+            self.assertIn('B · 2',app.data['US-test 〔2〕']['rw-source'])
+            app.select_page(6)
             self.assertTrue(app.save(codex_domains=(*app.s.codex_domains,'lab.invalid')))
             finish('rules')
             self.assertIn('lab.invalid',self.core.live.settings.codex_domains)
@@ -304,6 +469,49 @@ class Switching(unittest.TestCase):
         self.assertEqual(scope.take(options,2,{'codex':SimpleNamespace(level='ok')},{}),(g,))
         scope.keep_unchanged(replace(options,paused=True))
         self.assertFalse(scope.remaining)
+
+    def test_filtered_probe_reads_only_target_aliases_preserves_stream_and_counts(self):
+        import queue
+        import threading
+        from catalog_probe import Job, worker
+        from quality import subscription_signature
+        from .engine import LocalController, install_local_controller
+        install_local_controller()
+        stream = self.stream()
+        self.assertEqual(stream(), b'B')
+        down,up,count = self.core.api.connection_totals()
+        self.assertGreaterEqual(count,1)
+        ids = [p['id'] for p in self.b.sources.items]
+        self.b.mix_sources(ids, {}, self.s)
+        data = self.core.api.proxies()
+        sig = subscription_signature(data,self.s.route_bindings)
+        policy = {'probe_url':'http://check.invalid/status'}
+        focus = replace(self.s,group=GROUPS[0],group_policies={GROUPS[0]:policy})
+        before = self.core.picks()
+        events = queue.SimpleQueue()
+        names = frozenset(('US-test 〔2〕',))
+        job = Job(2,sig,GROUPS[0],'google',names,threading.Event())
+        called = []
+        original = LocalController.delay_result
+        def call(api,name,**kwargs):
+            called.append(name)
+            return original(api,name,**kwargs)
+        with patch.object(LocalController,'group_delay',side_effect=AssertionError('broad scan')), \
+                patch.object(LocalController,'delay_result',call):
+            worker(events,job,focus,data,threading.Event())
+        result = []
+        while not events.empty():
+            result.append(events.get_nowait())
+        self.assertEqual(result[-1],('done',2))
+        self.assertEqual(result[-2][2],'finished')
+        self.assertEqual(called,list(names))
+        self.assertEqual(set(result[-2][3]),names)
+        self.assertEqual(result[-2][3]['US-test 〔2〕'].status,'success')
+        self.assertEqual(self.core.picks(),before)
+        self.assertEqual(stream(),b'B')
+        after_down,after_up,_ = self.core.api.connection_totals()
+        self.assertGreaterEqual(after_down,down)
+        self.assertGreaterEqual(after_up,up)
 
     def test_shared_values_on_real_provider_snapshot(self):
         data = self.core.api.proxies()

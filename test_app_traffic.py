@@ -669,6 +669,31 @@ class AppViewTest(unittest.TestCase):
             app.connection_stale = False
         self.assertEqual(self.file.read_bytes(), self.original)
 
+    def test_name_search_temporarily_reveals_timeout_and_explains_unresolved_members(self):
+        for mode in ("cards","table"):
+            app = self.configure_pool(mode)
+            app.s = replace(app.s,hide_timeout=True,group_regions={})
+            app.data["Tokyo-Lab"]={"type":"WireGuard"}
+            app.data[app.s.group]=reg.selector("Tokyo-Lab","Tokyo-Pending")
+            app.values={"Tokyo-Lab":None}
+            app.search.set(" tokyo-lab ")
+            app.render()
+            self.assertIn("含超时", app.stats.get())
+            if mode=="table":
+                self.assertTrue(app.table.exists("Tokyo-Lab"))
+            app.search.set("Tokyo-Pending")
+            app.render()
+            self.assertEqual(app._empty_reason,"provider")
+            with patch.object(app,"launch") as launch:
+                app.empty_action._command()
+                launch.assert_called_once_with("refresh")
+            app.s = replace(app.s,regions=("美国",))
+            app.search.set("Tokyo-Lab")
+            app.render()
+            self.assertIn("日本", app.empty_note.cget("text"))
+            self.assertEqual(app.s.regions,("美国",))
+            self.assertTrue(app.s.hide_timeout)
+
     def test_timeouts_need_explicit_action_and_search_space_is_ignored(self):
         app = self.configure_pool("cards")
         app.s = replace(app.s, hide_timeout=True)

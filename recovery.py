@@ -18,6 +18,7 @@ class _StartGroup:
     misses: int = 0
     attempts: int = 0
     edited_at: float | None = None
+    retry_current: str = ""
 
     # These distances only schedule reads. No deadline retires a missing group.
     RECHECKS = (1, 2, 4, 8, 4)
@@ -71,6 +72,7 @@ class StartupRegions:
         self.profile = None
         self.profile_wait = require_profile
         self._local_source = False
+        self.defer_memory = False
 
     def region_edit(self, settings, group, now):
         """One deliberate edit, one group. A newer edit cancels any unissued work."""
@@ -96,6 +98,7 @@ class StartupRegions:
         if previous is None:
             return ""
         if previous.identity != source.identity:
+            self.defer_memory = True
             for group in tuple(self._groups) + tuple(self._inflight):
                 self.cancel(group)
             return "已切换订阅，原订阅的启动选点已取消。"
@@ -103,6 +106,7 @@ class StartupRegions:
         for group, entry in tuple(self._groups.items()):
             if previous.selected.get(group) != source.selected.get(group):
                 # An explicit selection in the native client takes precedence.
+                self.defer_memory = True
                 self.cancel(group)
                 cancelled += 1
             elif previous.revision != source.revision:
@@ -159,6 +163,10 @@ class StartupRegions:
                     entry.wait(now)
                 continue
             pool = candidate_pool(data, group, group_policy(settings, group))
+            if entry.retry_current and pool.current and pool.current != entry.retry_current:
+                self.defer_memory = True
+                self.cancel(group)
+                continue
             state = startup_pool_state(data, group, pool, slot)
             if entry.edited_at is not None and state != 'outside':
                 self.cancel(group)
@@ -217,7 +225,7 @@ class StartupRegions:
                     ready.append(group)
         return tuple(ready)
 
-    def begin(self, data, groups, current_settings, now, *, read_profile=None):
+    def begin(self, data, groups, current_settings, now, *, read_profile=None, classic=False):
         # The dispatcher calls this only AFTER its busy / queue / override checks.
         if self.batch or not groups or self.profile_wait:
             return None
@@ -225,9 +233,10 @@ class StartupRegions:
         if not set(groups) <= self.pending or any(
                 now - self._groups[group].observed > self.FRESH_FOR for group in groups):
             return None
+        classic_groups = {g for g in groups if self._groups[g].edited_at is None} if classic else ()
         self.batch = StartupCheck(data, now + self.ATTEMPT_SECONDS, groups, current_settings,
                                   profile=self.profile, read_profile=read_profile,
-                                  group_seconds=self.ATTEMPT_SECONDS)
+                                  group_seconds=self.ATTEMPT_SECONDS, classic_groups=classic_groups)
         self._inflight = {g: self._groups.pop(g) for g in groups}
         return self.batch
 
@@ -235,7 +244,8 @@ class StartupRegions:
         """Return only unissued work. Neither a lost acknowledgement nor a 429 can re-arm a write."""
         if self.batch is None:
             return
-        unwritten = self.batch.interrupt()
+        batch = self.batch
+        unwritten = batch.interrupt()
         previous = self._inflight
         self._inflight = {}
         self.batch = None
@@ -243,6 +253,8 @@ class StartupRegions:
             entry = previous.get(group)
             if not entry or not goal or startup_region(settings, group) != goal or entry.goal != goal:
                 continue
+            if failed_read and group in batch.classic_groups:
+                entry.retry_current = batch.observed.get(group, {}).get("now", "")
             if failed_read and not preempted:
                 entry.attempts += 1
             if entry.attempts < self.MAX_ATTEMPTS:

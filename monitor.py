@@ -5,6 +5,7 @@ from dataclasses import dataclass, field, fields, replace
 from datetime import datetime
 from email.utils import parsedate_to_datetime
 from functools import lru_cache
+import hashlib
 import json
 import math
 import os
@@ -25,7 +26,7 @@ from update_guard import (MAX_UPDATE_BYTES, normalize_digest, release_kind, rele
                           validate_download_url, validate_release_asset, verify_file_digest)
 
 
-APP_VERSION = "4.2.0"
+APP_VERSION = "4.3.0"
 DEFAULT_UPDATE_REPO = "backspace37564-oss/FlClashMonitor"
 CORE_MODES = ("rule", "global", "direct")
 CORE_MODE_LABELS = {"rule": "规则", "global": "全局", "direct": "直连"}
@@ -76,7 +77,7 @@ DEFAULT_ROUTE_BINDINGS = {
 AUTO_GROUP_TYPES = ("urltest", "fallback", "loadbalance")
 UNSAFE_SNAPSHOT_TEXT = re.compile(r"[\x00-\x1f\ud800-\udfff]")
 NON_NODE_TYPES = frozenset({
-    "direct", "reject", "rejectdrop", "reject-drop", "pass", "compatible",
+    "direct", "reject", "rejectdrop", "reject-drop", "pass", "passrule", "pass-rule", "compatible",
     "dns", "rematch", "selector", "relay", *AUTO_GROUP_TYPES,
 })
 # Older subscriptions may still use either of the other China endpoints.
@@ -922,12 +923,16 @@ def read_windows_proxy_state():
 
         path = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path) as key:
-            enabled = int(winreg.QueryValueEx(key, "ProxyEnable")[0]) != 0
-            try:
-                server = str(winreg.QueryValueEx(key, "ProxyServer")[0])
-            except FileNotFoundError:
-                server = ""
-        return {"enabled": enabled, "server": server}
+            def get(name, default):
+                try:
+                    return winreg.QueryValueEx(key, name)[0]
+                except FileNotFoundError:
+                    return default
+            enabled = int(get("ProxyEnable", 0)) != 0
+            server = str(get("ProxyServer", ""))
+            pac = bool(str(get("AutoConfigURL", "")).strip())
+            auto = bool(get("AutoDetect", 0))
+        return {"enabled": enabled, "server": server, "pac": pac, "auto": auto}
     except (OSError, ValueError, TypeError):
         return {"enabled": None, "server": ""}
 
@@ -1183,14 +1188,14 @@ def download_update(url, dest, progress=None, cancel=None, timeout=20, expected_
 
 # 匹配英文代码时允许紧邻数字、中文及分隔符。
 ALIASES = {
-    "HK": "香港|Hong ?Kong|HKG", "JP": "日本|东京|大阪|Japan|Tokyo|Osaka|NRT|KIX",
+    "HK": "香港|Hong ?Kong|HKG", "JP": "日本|东京|東京|大阪|横滨|札幌|名古屋|福冈|Japan|Tokyo|Osaka|NRT|KIX",
     "US": r"美国|美國|洛杉矶|洛杉磯|圣何塞|USA|U\.S\.A\.?|U\.S\.|America|United ?States|Los ?Angeles|San ?Jose|LAX|SJC|纽约|西雅图|硅谷|达拉斯|芝加哥|弗吉尼亚|New ?York|Seattle|Silicon ?Valley|Dallas|Chicago|Virginia|NYC|SEA|DFW|ORD",
-    "SG": "新加坡|狮城|Singapore|SIN", "TW": "台湾|台灣|Taiwan|Taipei|TPE",
-    "KR": "韩国|韓國|首尔|Korea|Seoul|ICN", "GB": r"英国|英國|伦敦|倫敦|UK|U\.K\.|United ?Kingdom|Britain|London|LHR",
-    "DE": "德国|德國|Germany|Frankfurt|FRA", "IN": "印度|India|Mumbai|BOM",
-    "CA": "加拿大|Canada|Toronto|YYZ", "AU": "澳大利亚|澳洲|Australia|Sydney",
-    "FR": "法国|France|Paris", "NL": "荷兰|Netherlands|Amsterdam",
-    "RU": "俄罗斯|Russia|Moscow", "MO": "澳门|澳門|Macau", "MY": "马来西亚|Malaysia",
+    "SG": "新加坡|狮城|Singapore|SIN", "TW": "台湾|台灣|台北|臺北|高雄|Taiwan|Taipei|TPE",
+    "KR": "韩国|韓國|首尔|首爾|Korea|Seoul|ICN", "GB": r"英国|英國|伦敦|倫敦|UK|U\.K\.|United ?Kingdom|Britain|London|LHR",
+    "DE": "德国|德國|法兰克福|法蘭克福|慕尼黑|柏林|Germany|Frankfurt|FRA", "IN": "印度|India|Mumbai|BOM",
+    "CA": "加拿大|多伦多|溫哥華|温哥华|Canada|Toronto|Vancouver|YYZ|YVR", "AU": "澳大利亚|澳洲|悉尼|墨尔本|Australia|Sydney|Melbourne",
+    "FR": "法国|法國|巴黎|France|Paris", "NL": "荷兰|荷蘭|阿姆斯特丹|Netherlands|Amsterdam",
+    "RU": "俄罗斯|莫斯科|Russia|Moscow", "MO": "澳门|澳門|Macau", "MY": "马来西亚|吉隆坡|Malaysia|Kuala ?Lumpur",
     "VN": "越南|Vietnam|Hanoi|Saigon|SGN", "TH": "泰国|曼谷|Thailand|Bangkok|BKK",
     "ID": "印尼|印度尼西亚|雅加达|Indonesia|Jakarta|CGK", "PH": "菲律宾|马尼拉|Philippines|Manila|MNL",
     "TR": "土耳其|伊斯坦布尔|Turkey|Türkiye|Istanbul|IST", "AR": "阿根廷|Argentina|Buenos ?Aires|EZE",
@@ -1261,18 +1266,98 @@ class ProbeUnavailable(ValueError):
         self.partial_results = {}
 
 
+def runtime_node_identity(item):
+    """In-process fencing only. A restarted provider can reuse a display name."""
+    fingerprint = node_fingerprint(item)
+    if item.get('id') is not None:
+        fingerprint['id'] = item['id']
+    return fingerprint
+
+
 class ControllerHTTPError(ValueError):
     """Expose a status code without reflecting any response or authentication data."""
 
-    def __init__(self, status_code):
+    def __init__(self, status_code, retry_after=0):
         self.status_code = status_code
+        self.retry_after = retry_after
         super().__init__(f"控制器返回 HTTP {status_code}")
+
+
+def valid_snapshot_name(value):
+    return isinstance(value, str) and bool(value.strip()) and not UNSAFE_SNAPSHOT_TEXT.search(value)
+
+
+class _ProviderNode(dict):
+    """A group member found only in /providers/proxies, never an inline proxy."""
+
+
+def _provider_members(providers, missing):
+    # A provider may contain nodes excluded by group filters. Never create new
+    # membership, or guess which endpoint to probe for an ambiguous name.
+    if not isinstance(providers, dict):
+        return {}
+    found = {}
+    seen = set()
+    for source, provider in providers.items():
+        if (not isinstance(provider, dict) or provider.get("vehicleType") == "Compatible"
+                or not isinstance(provider.get("proxies"), list)):
+            continue
+        for row in provider["proxies"]:
+            if not isinstance(row, dict):
+                continue
+            name, kind = row.get("name"), row.get("type")
+            if not valid_snapshot_name(name) or name not in missing:
+                continue
+            if name in seen:
+                found.pop(name, None)
+                continue
+            seen.add(name)
+            if (not valid_snapshot_name(source) or source in (".", "..") or name in (".", "..")
+                    or "all" in row or not valid_snapshot_name(kind)
+                    or row.get("provider-name") not in (None, "", source)
+                    or kind.lower().replace("-", "") in NON_NODE_TYPES | {"smart"}):
+                continue
+            found[name] = _ProviderNode(row, **{"provider-name": source})
+    return found
+
+
+def bind_probe_snapshot(api, data):
+    """Parallel checks create new controllers. Reuse this read, scoped to this batch."""
+    if hasattr(api, "_probe_snapshot"):
+        api._probe_snapshot = data
+
+
+# Cooldowns survive short-lived controller objects, provider rows never do.
+_provider_wait = {}
+_provider_lock = threading.Lock()
+
+
+def _provider_scope(settings):
+    return settings.api.rstrip('/'), hashlib.sha256(settings.secret.encode('utf-8')).digest()
+
+
+def _provider_backoff(settings, seconds=0):
+    return controller_backoff(settings, 'provider', seconds)
+
+
+def controller_backoff(settings, scope, seconds=0):
+    key = (scope, *_provider_scope(settings))
+    now = time.monotonic()
+    with _provider_lock:
+        for expired in [k for k,v in _provider_wait.items() if v <= now]:
+            _provider_wait.pop(expired, None)
+        if seconds:
+            if len(_provider_wait) >= 64 and key not in _provider_wait:
+                _provider_wait.pop(min(_provider_wait, key=_provider_wait.get))
+            _provider_wait[key] = max(_provider_wait.get(key,0), now + seconds)
+        return max(0, math.ceil(_provider_wait.get(key,0) - now))
 
 
 class Controller:
     def __init__(self, settings):
         self.s = settings
         self.local = threading.local()
+        self._probe_snapshot = {}
 
     def request(self, method, path, **kwargs):
         headers = {"Authorization": f"Bearer {self.s.secret}"} if self.s.secret else {}
@@ -1284,26 +1369,74 @@ class Controller:
         response = session.request(method, self.s.api.rstrip("/") + path,
                                    headers=headers, allow_redirects=False, **kwargs)
         if not allow_error and not 200 <= response.status_code < 300:
-            raise ControllerHTTPError(response.status_code)
+            retry = retry_after_seconds(getattr(response, 'headers', {})) if response.status_code == 429 else 0
+            raise ControllerHTTPError(response.status_code, retry)
         return response
 
-    def proxies(self):
-        payload = self.request("GET", "/proxies", timeout=5).json()
+    def raw_proxies(self):
+        try:
+            payload = self.request("GET", "/proxies", timeout=5).json()
+        except ControllerHTTPError as exc:
+            if exc.status_code != 429:
+                raise
+            raise ProbeUnavailable('控制器暂时限流，已暂停读取节点。', exc.retry_after or 60) from exc
         data = payload.get("proxies") if isinstance(payload, dict) else None
 
-        def valid_name(value):
-            return isinstance(value, str) and bool(value.strip()) and not UNSAFE_SNAPSHOT_TEXT.search(value)
-
         if not isinstance(data, dict) or any(
-            not valid_name(name) or not isinstance(item, dict) or not valid_name(item.get("type"))
-            or item.get("provider-name") not in (None, "") and not valid_name(item["provider-name"])
-            or "now" in item and item["now"] != "" and not valid_name(item["now"])
+            not valid_snapshot_name(name) or not isinstance(item, dict) or not valid_snapshot_name(item.get("type"))
+            or item.get("provider-name") not in (None, "") and not valid_snapshot_name(item["provider-name"])
+            or "now" in item and item["now"] != "" and not valid_snapshot_name(item["now"])
             or "all" in item and (not isinstance(item["all"], list)
-                                  or any(not valid_name(node) for node in item["all"]))
+                                  or any(not valid_snapshot_name(node) for node in item["all"]))
             for name, item in data.items()
         ):
             raise ValueError("控制器返回的策略组格式无效")
         return data
+
+    def provider_rows(self, timeout=3):
+        wait = _provider_backoff(self.s)
+        if wait:
+            raise ProbeUnavailable('提供器正在等待重试。', wait)
+        response = self.request("GET", "/providers/proxies", timeout=timeout, allow_error=True)
+        if response.status_code in (404, 405, 429):
+            seconds = retry_after_seconds(response.headers) if response.status_code == 429 else 30
+            raise ProbeUnavailable('提供器暂不可用。', _provider_backoff(self.s, seconds or 30))
+        if response.status_code != 200:
+            raise ControllerHTTPError(response.status_code)
+        usage = response.json()
+        if not isinstance(usage, dict) or not isinstance(usage.get('providers'), dict):
+            raise ValueError('提供器信息不完整。')
+        return usage['providers']
+
+    def _monitor_snapshot(self):
+        wait = controller_backoff(self.s, 'snapshot')
+        if wait:
+            raise ProbeUnavailable(f'控制器限流，{wait} 秒后重新读取节点。', wait)
+        try:
+            return self.raw_proxies()
+        except ProbeUnavailable as exc:
+            if exc.retry_after:
+                controller_backoff(self.s, 'snapshot', exc.retry_after)
+            raise
+
+    def proxies(self):
+        data = self._monitor_snapshot()
+        missing = {n for group in data.values() for n in group.get("all", ()) if n not in data}
+        if missing:
+            try:
+                data.update(_provider_members(self.provider_rows(), missing))
+            except (requests.RequestException, ValueError, TypeError):
+                # Keep inline nodes available. Do not reuse stale provider rows.
+                pass
+        bind_probe_snapshot(self, data)
+        return data
+
+    def _delay_path(self, name):
+        item = self._probe_snapshot.get(name)
+        if isinstance(item, _ProviderNode):
+            source = quote(item["provider-name"], safe="")
+            return "/providers/proxies/" + source + "/" + quote(name, safe="") + "/healthcheck"
+        return "/proxies/" + quote(name, safe="") + "/delay"
 
     def configs(self):
         data = self.request("GET", "/configs", timeout=5).json()
@@ -1342,7 +1475,7 @@ class Controller:
             raise ValueError("控制器返回的分流规则格式无效")
         return rules
 
-    def connection_snapshot(self):
+    def _connection_data(self):
         """Bounded local data for transient matching. Never save the response."""
         if not local_controller_port(self.s.api):
             return None
@@ -1359,9 +1492,23 @@ class Controller:
         if (isinstance(payload, dict) and "connections" in payload and payload["connections"] is None
                 and all(type(payload.get(k)) is int and payload[k] >= 0
                         for k in ("uploadTotal", "downloadTotal", "memory"))):
-            return []
+            payload["connections"] = []
         items = payload.get("connections") if isinstance(payload, dict) else None
-        return items if isinstance(items, list) and len(items) <= 4096 else None
+        return payload if isinstance(items, list) and len(items) <= 4096 else None
+
+    def connection_snapshot(self):
+        data = self._connection_data()
+        return data["connections"] if data is not None else None
+
+    def connection_totals(self):
+        """The home panel only receives three numbers. Never export connection details."""
+        data = self._connection_data()
+        if data is None:
+            return None
+        amounts = data.get("downloadTotal"), data.get("uploadTotal")
+        if not all(type(n) is int and 0 <= n < 2**64 for n in amounts):
+            return None
+        return *amounts, len(data["connections"])
 
     def close_application_connection(self, connection_id):
         # Empty or malformed IDs must never reach the controller's bulk endpoint.
@@ -1475,8 +1622,7 @@ class Controller:
         if expected:
             params["expected"] = expected
         try:
-            response = self.request("GET", "/proxies/" + quote(name, safe="") + "/delay",
-                                    params=params,
+            response = self.request("GET", self._delay_path(name), params=params,
                                     timeout=(3, timeout / 1000 + 1), allow_error=True)
             if response.status_code in (503, 504):
                 return ProbeResult("timeout" if response.status_code == 504 else "failed",
@@ -1521,7 +1667,7 @@ class Controller:
     def service_probe(self, endpoint, url, timeout_ms=4000, expected="200-499"):
         # The controller returns {"delay": ...}, never the upstream HTTP response.
         response = self.request(
-            "GET", "/proxies/" + quote(endpoint, safe="") + "/delay",
+            "GET", self._delay_path(endpoint),
             params={"url": url, "timeout": timeout_ms, "expected": expected},
             timeout=(3, timeout_ms / 1000 + 1), allow_error=True,
         )
@@ -1656,7 +1802,8 @@ class StartupCheck:
     """One batch of selected groups. A manual action can reclaim only unissued writes."""
 
     def __init__(self, observed, deadline, groups, current_settings, *, profile=None, read_profile=None,
-                 group_seconds=None):
+                 group_seconds=None, classic_groups=()):
+        self.classic_groups = frozenset(classic_groups)
         self.observed = observed
         self._profile = profile
         self._read_profile = read_profile
@@ -1729,6 +1876,14 @@ class StartupCheck:
         if self.remaining_time(group) <= 0:
             raise ProbeUnavailable("已超过启动核对时间，保留当前出口。")
 
+    def preferred(self, group):
+        origin = getattr(self.observed, "origin", None)
+        if (group in self.classic_groups and origin and self._profile is not None
+                and self._read_profile is not None
+                and origin[1:3] == (self._profile.identity, self._profile.revision)):
+            return self._profile.selected.get(group)
+        return None
+
     def verify(self, proxies, group, candidates):
         self.check_policy(group)
         old = self.observed.get(group, {})
@@ -1736,7 +1891,7 @@ class StartupCheck:
         path = effective_group_chain(self.observed, group)
         if (old.get("type") != new.get("type") or old.get("all") != new.get("all")
                 or path != effective_group_chain(proxies, group)
-                or any(node_fingerprint(self.observed.get(n, {})) != node_fingerprint(proxies.get(n, {}))
+                or any(runtime_node_identity(self.observed.get(n, {})) != runtime_node_identity(proxies.get(n, {}))
                        for n in (*path[1:], *candidates))):
             raise ProbeUnavailable("启动核对期间当前节点或订阅发生变化，已停止换点。")
 
@@ -1858,6 +2013,10 @@ def check(api, proxies, valid, progress, probe_all: bool = True, delay=None, *, 
             raise
 
     others = [n for n in pool if n != current]
+    preferred = startup.preferred(s.group) if startup else None
+    if preferred and preferred in others:
+        others.remove(preferred)
+        others.insert(0, preferred)
     if others and valid():
         workers = min(len(others), max(1, probe_workers))
         # Startup needs one reachable exit, not a benchmark of the whole subscription.
@@ -1883,7 +2042,7 @@ def check(api, proxies, valid, progress, probe_all: bool = True, delay=None, *, 
         raise ProbeUnavailable("启动时所选地区的节点均未测通，保留当前出口。请检查订阅或稍后复测。")
     if not choices or choices[0] == current or s.paused or not allow_switch or not valid():
         return CheckResult(current, values, None)
-    target = choices[0]
+    target = preferred if preferred and preferred in choices else choices[0]
     if startup:
         reason = f"启动时回到所选地区 · {region(target)}"
         if mode == "阈值切换" and values[target] > s.threshold:
@@ -1924,7 +2083,7 @@ def check(api, proxies, valid, progress, probe_all: bool = True, delay=None, *, 
                 or target not in live_pool.nodes or (dedicated and current not in live_pool.members)
                 or not valid()):
             return CheckResult(actual, values, None)
-        if any(node_fingerprint(live.get(n, {})) != node_fingerprint(proxies.get(n, {}))
+        if any(runtime_node_identity(live.get(n, {})) != runtime_node_identity(proxies.get(n, {}))
                for n in (current, target)):
             raise ProbeUnavailable("订阅节点发生变化，本轮结果已丢弃，未切换节点。")
         progress("正在切换")
@@ -1933,6 +2092,8 @@ def check(api, proxies, valid, progress, probe_all: bool = True, delay=None, *, 
         if startup:
             # A switch sent within the deadline still needs an acknowledgement after it.
             startup.check_policy(s.group, commit=True)
+            if not valid():
+                return CheckResult(current, values, None)
         api.switch(target)
         latest, confirmed = confirm_manual_selection(api, s.group, target, live, valid=valid)
     if not valid():
@@ -1940,7 +2101,7 @@ def check(api, proxies, valid, progress, probe_all: bool = True, delay=None, *, 
     info = SwitchInfo(current, target, values.get(current), values[target], f"{mode} · {reason}")
     if not confirmed:
         actual = latest.get(s.group, {}).get("now", "")
-        pending = PendingSelection(info, node_fingerprint(live[target]))
+        pending = PendingSelection(info, runtime_node_identity(live[target]))
         raise SwitchVerificationError("切换请求已提交，暂未确认目标节点", actual or current, values, pending)
     return CheckResult(target, values, info)
 
@@ -1981,6 +2142,21 @@ def check_groups(settings, groups, proxies, valid, progress, probe_all=True,
                     # Re-observe on the next sync without spending a failed-read retry.
                     release = None
                     return GroupCheckResult(group, pool.current, {}, None, "")
+                if group in startup.classic_groups and pool.current not in proxies:
+                    old = startup.observed.get(group, {})
+                    if (pool.current == old.get("now") and pool.current in old.get("all", ())
+                            and old.get("all") == item.get("all") and old.get("type") == item.get("type")
+                            and direct_member(startup.observed, group, pool.current)
+                            and not controller_backoff(settings, "provider")
+                            and all(runtime_node_identity(startup.observed.get(n, {})) ==
+                                    runtime_node_identity(proxies.get(n, {}))
+                                    for n in item["all"] if n != pool.current)):
+                        # A provider-only current node can disappear from a partial GET.
+                        # Use the bounded pre-write read retry, never the old node data.
+                        startup.failed_read(group)
+                        release = None
+                        return GroupCheckResult(group, pool.current, {}, None,
+                                                "当前出口详情暂未加载，本轮未换点。")
                 startup.start_group(group)
             scoped = settings_for_group(settings, group)
             if startup:
@@ -1988,6 +2164,7 @@ def check_groups(settings, groups, proxies, valid, progress, probe_all=True,
                 # daily failover is off. Keep the persisted and regular policy intact.
                 scoped = replace(scoped, paused=settings.paused)
             api = Controller(scoped)
+            bind_probe_snapshot(api, proxies)
             if item.get("type", "").lower() != "selector":
                 current = item.get("now") or ""
                 # An automatic group's underlying terminal can change between ticks.
@@ -2056,13 +2233,13 @@ def reconcile_group_snapshot(proxies, results, reread):
 def _selection_confirmed(proxies, group, target, identity):
     item = proxies.get(group, {})
     return (item.get("type", "").lower() == "selector" and item.get("now") == target
-            and target in members(proxies, group) and node_fingerprint(proxies[target]) == identity)
+            and target in members(proxies, group) and runtime_node_identity(proxies[target]) == identity)
 
 
 def confirm_manual_selection(api, group, target, previous, retry_wait=time.sleep, *, valid=None):
     """Read back the same selector member after one write. Never repeat the write."""
     latest = previous
-    identity = node_fingerprint(previous.get(target, {}))
+    identity = runtime_node_identity(previous.get(target, {}))
     for attempt in range(3):
         if valid is not None and not valid():
             break
@@ -2072,6 +2249,8 @@ def confirm_manual_selection(api, group, target, previous, retry_wait=time.sleep
                 break
         try:
             snapshot = api.proxies()
+        except ProbeUnavailable:
+            break  # Do not repeat reads inside a provider or controller cooldown.
         except (requests.RequestException, OSError, ValueError, KeyError, TypeError):
             continue
         if not isinstance(snapshot, dict):
@@ -2089,7 +2268,7 @@ def checked_group_results(before, after, results):
         initial, latest = before.get(group, {}), after.get(group, {})
         changed = (initial.get("type") != latest.get("type")
                    or initial.get("all") != latest.get("all")
-                   or any(node_fingerprint(before.get(node, {})) != node_fingerprint(after.get(node, {}))
+                   or any(runtime_node_identity(before.get(node, {})) != runtime_node_identity(after.get(node, {}))
                           for node in result.values))
         superseded = result.switch and latest.get("now") != result.switch.new
         if changed or superseded:
@@ -2109,9 +2288,14 @@ def _display_identity(proxies, name):
     return (name, json.dumps((item.get("id"), node_fingerprint(item)), sort_keys=True))
 
 
+REFERENCE_LIFETIME = 600  # seconds, for cross-service display only
+
+
 class _DisplaySamples(dict):
     """Borrowed values never become the receiving group's own measurements."""
-    def __init__(self, identity, own, borrowed):
+    def __init__(self, identity, own, borrowed, deadlines, expires):
+        self.deadlines = deadlines
+        self.expires = expires
         super().__init__(borrowed)
         self.update(own)
         self.own = {n: identity(n) for n in own}
@@ -2139,6 +2323,7 @@ def reconcile_group_measurements(proxies, previous, updates, *, current_only=Fal
     # First establish authoritative samples, then distribute them. An empty
     # retest or a removed group must retire its old samples in the same frame.
     shared, eligible = {}, {}
+    now = time.monotonic()
     combined={**previous,**updates}
     if settings is not None:
         for group in dict.fromkeys(settings.known_bindings.values()):
@@ -2161,6 +2346,7 @@ def reconcile_group_measurements(proxies, previous, updates, *, current_only=Fal
             # don't replay an old switch notification or overwrite another error.
             result = result._replace(error="", pending=None)
         samples = measured(result.values)
+        updated = set(samples) if group in updates else set()
         prior = previous.get(group)
         # A dashboard retest touches one exit. Preserve its siblings for display
         # only, never for switching, scoring or a different subscription/exit.
@@ -2170,20 +2356,33 @@ def reconcile_group_measurements(proxies, previous, updates, *, current_only=Fal
                 and not (prior.error or result.error or result.switch)):
             samples = {**measured(prior.values), **samples}
         own = {name: delay for name, delay in samples.items() if name in available}
-        eligible[group] = (result, current, own, (current,) if group_type in AUTO_GROUP_TYPES else available)
+        # Snapshot refreshes and partial retests must not renew old references.
+        past = getattr(prior.values, "deadlines", {}) if prior else {}
+        deadlines = {n: now + REFERENCE_LIFETIME if n in updated else past.get(n, now + REFERENCE_LIFETIME)
+                     for n in own}
+        eligible[group] = (result, current, own, deadlines,
+                           (current,) if group_type in AUTO_GROUP_TYPES else available)
         for name, delay in own.items():
-            if _proxy_node(proxies, name) and (group in updates or name not in shared):
-                shared[name] = (group, delay)
+            if type(delay) is not int or delay <= 0 or deadlines[name] <= now or not _proxy_node(proxies, name):
+                continue
+            if name not in shared or deadlines[name] > shared[name][2] or (
+                    deadlines[name] == shared[name][2] and name in updated):
+                shared[name] = (group, delay, deadlines[name])
 
-    for group, (result, current, own, available) in eligible.items():
-        borrowed = {}
-        if group not in ("GLOBAL", "DIRECT", "REJECT") and group not in updates:
+    for group, (result, current, own, deadlines, available) in eligible.items():
+        borrowed, expires = {}, float("inf")
+        # The current poll can refresh one node without measuring its siblings.
+        # Populate their hints in this same frame, exactly as an idle sync would.
+        # An explicit timeout is present in own and always wins over a peer.
+        if group not in ("GLOBAL", "DIRECT", "REJECT") and not result.error:
             automatic = proxies[group].get("type", "").lower() in AUTO_GROUP_TYPES
             for name in available:
                 sample = shared.get(name)
-                if sample and sample[0] != group:
-                    borrowed[group if automatic else name] = sample[1]
-        values = _DisplaySamples(identity, own, borrowed)
+                key = group if automatic else name
+                if sample and sample[0] != group and key not in own:
+                    borrowed[key] = sample[1]
+                    expires = min(expires, sample[2])
+        values = _DisplaySamples(identity, own, borrowed, deadlines, expires)
         resolved[group] = result._replace(current=current, values=values)
     return resolved
 

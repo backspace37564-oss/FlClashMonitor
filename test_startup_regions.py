@@ -735,6 +735,39 @@ class StartupProfileTest(unittest.TestCase):
         self.rules = {"codex": Mock(level="ok")}
         self.w = StartupRegions(self.s, self.now, require_profile=True)
 
+    def test_verified_classic_preference_and_late_cancel(self):
+        for case in ("saved", "timeout", "cancel", "unverified"):
+            with self.subTest(case=case):
+                data = deepcopy(self.data)
+                nodes = [f"美国 {i}" for i in range(100, 111)]
+                data[self.g] = selector(GB, *nodes, US2)
+                for name in nodes:
+                    data[name] = {"type": "Vless"}
+                source = replace(self.source, selected={self.g: US2})
+                origin = None if case == "unverified" else ("fixture", 41, source.revision)
+                observed = main._SelectionSnapshot(deepcopy(data), origin)
+                w = StartupRegions(self.s, self.now, require_profile=True)
+                w.record_profile(source, self.now)
+                for t in (0, 1, 3):
+                    w.observe(self.s, observed, self.now + t, self.rules)
+                cancelled = threading.Event()
+                reads = []
+                def read():
+                    reads.append(1)
+                    if case == "cancel" and len(reads) == 3:
+                        cancelled.set()
+                    return source
+                job = w.begin(observed, (self.g,), lambda: self.s, self.now + 3,
+                              read_profile=read, classic=True)
+                self.assertIsNotNone(job)
+                backend = ControllerFixture(self.s, data)
+                backend.delays[US2] = None if case == "timeout" else 500
+                backend.check(startup=job, valid=lambda: not cancelled.is_set())
+                target = US2 if case == "saved" else nodes[0]
+                self.assertEqual(backend.writes, [] if case == "cancel" else [(self.g, target)])
+                self.assertEqual(len(backend.queries), 10)
+                self.assertNotIn((self.g, GB), backend.queries)
+
     def test_late_flclash_restore_takes_precedence_over_a_provisional_exit(self):
         for saved, restored, expect in (
             (US2, US2, False),
@@ -801,6 +834,154 @@ class StartupProfileTest(unittest.TestCase):
         self.assertTrue(all(r.switch and not r.error for r in results.values()))
         w.interrupt(s, 149, preempted=False)
         self.assertFalse(w.remaining)
+
+    def test_first_summary_checks_the_profile_even_after_leaving_home(self):
+        from subscription_summary import Profile
+        for identity in (41, 42):
+            app = object.__new__(main.App)
+            context = (1, 2, "same")
+            app.generation, app.runtime_revision, app.quality_signature = context
+            app._subscription_request = ticket = object()
+            app._subscription_due, app._subscription_identity = 5, None
+            app._home_subscription = main.Subscriptions()
+            app._startup_regions, app.data = self.w, self.data
+            self.w.record_profile(self.source, self.now)
+            app.connection_stale = app._home_failed_runtime = False
+            app.override_cancel, app.active_page = None, 0
+            app._discard_profile_state = Mock()
+            result = main.Subscriptions(Profile(identity, "local", main.Subscription()))
+            app._accept_subscriptions(ticket, context, result)
+            self.assertEqual(app._discard_profile_state.call_count, int(identity != 41))
+
+    def test_classic_retry_does_not_follow_a_new_exit_before_metadata_catches_up(self):
+        w, s, now = self.w, self.s, self.now
+        w.record_profile(self.source, now)
+        w.observe(s, self.data, now, self.rules)
+        job = w.begin(self.data, (self.g,), lambda: s, now, classic=True, read_profile=lambda: self.source)
+        backend = ControllerFixture(s, deepcopy(self.data))
+        del backend.data[GB]
+        with patch("monitor.controller_backoff", return_value=0):
+            backend.check(startup=job)
+        w.interrupt(s, now, preempted=False)
+        self.assertIn(self.g, w.remaining)
+        live = deepcopy(self.data)
+        live[self.g]["now"] = GB2
+        for t in (2, 3, 5, 30):
+            w.record_profile(self.source, now + t)
+            w.observe(s, live, now + t, self.rules)
+            self.assertFalse(w.take(s, now + t, self.rules, {}))
+        self.assertFalse(w.active(now + 30))
+
+    def test_native_choice_cannot_be_saved_back_from_earlier_get(self):
+        app = object.__new__(main.App)
+        app.s, app._startup_regions = self.s, self.w
+        app._selection_memory_ready = True
+        app._remembered_selection_signature = None
+        app.connection_stale = app.config_read_failed = False
+        app.data = main._SelectionSnapshot(self.data, ("fixture", 41, self.source.revision))
+        self.w.record_profile(self.source, self.now)
+        self.w.record_profile(replace(self.source, selected={self.g: GB2}), self.now + 1)
+        self.assertFalse(self.w.active(self.now + 1))
+        with patch("main.remember_current_selections") as save:
+            self.assertFalse(app._remember_node_choices(app.data))
+            save.assert_not_called()
+
+    def test_classic_selection_origin_across_reads(self):
+        from test_regressions import immediate_thread
+        a = ("fixture", 41, self.source.revision)
+        b = ("fixture", 42, self.source.revision)
+        for mode, origins, profile, writes, stale in (
+            ("sync", [a], 42, 0, True),
+            ("refresh", [a], 42, 0, True),
+            ("sync", [a], 41, 0, False),
+            ("sync", [("fixture", 41, (9, 9, 9))], 41, 0, True),
+            ("manual", [b], 41, 0, True),
+            ("manual", [a, b], 41, 0, True),
+            ("manual", [a, None], 41, 0, True),
+            ("manual", [a, a, b], 41, 1, True),
+            ("manual", [a, a, a], 41, 1, False),
+        ):
+            with self.subTest(mode=mode, origins=origins, profile=profile):
+                app = object.__new__(main.App)
+                app.s, app.generation, app.values = self.s, 1, {}
+                app._selection_memory_ready = True
+                app.data = main._SelectionSnapshot(self.data, a) if mode == "manual" else {}
+                app._startup_regions = StartupRegions(self.s, self.now, require_profile=True)
+                app.cancel, app.events = threading.Event(), Mock()
+                app.busy, app.override_cancel = False, None
+                backend = ControllerFixture(self.s, deepcopy(self.data))
+                source = replace(self.source, identity=profile)
+                with (
+                    patch("main.Controller", backend.connect),
+                    patch("main.threading.Thread", immediate_thread),
+                    patch("main.selection_origin", side_effect=origins),
+                    patch("main.read_startup_profile", return_value=source),
+                ):
+                    app.launch(mode, US if mode == "manual" else None)
+                events = [c.args[0][0] for c in app.events.put.call_args_list]
+                self.assertEqual(len(backend.writes), writes)
+                self.assertNotIn("error", events)
+                if stale:
+                    self.assertEqual(events, ["selection_stale", "done"])
+                else:
+                    self.assertIn("result" if mode == "manual" else "node_snapshot", events)
+
+    def test_classic_current_missing_at_dispatch(self):
+        cases = ("manual_only", "monitor_only", "persistent", "pause", "pin", "native", "profile",
+                 "rules", "moved", "list", "drift", "backoff", "default", "edit")
+        for case in cases:
+            wait = 30 if case == "backoff" else 0
+            with self.subTest(case=case), patch("monitor.controller_backoff", return_value=wait):
+                s, data = fixture(enabled=case == "monitor_only", auto=False)
+                w = StartupRegions(s, self.now, require_profile=True)
+                if case == "edit":
+                    w.region_edit(s, s.group, self.now - 1)
+                backend = ControllerFixture(s, deepcopy(data))
+                del backend.data[GB]  # Still listed and selected, but no provider detail.
+                if case == "moved":
+                    backend.data[s.group]["now"] = GB2
+                    del backend.data[GB2]
+                if case == "list":
+                    backend.data[s.group]["all"].remove(US2)
+                if case == "drift":
+                    backend.data[US]["provider-name"] = "changed"
+                source = self.source
+                starts = 0
+                for step in range(5):
+                    now = self.now + step * 10
+                    w.record_profile(source, now)
+                    w.observe(s, data, now, self.rules)
+                    groups = w.take(s, now, self.rules, {})
+                    if not groups:
+                        break
+                    starts += 1
+                    job = w.begin(data, groups, lambda: s, now, classic=case != "default",
+                                  read_profile=lambda: source)
+                    result = backend.check(*groups, startup=job)[s.group]
+                    w.interrupt(s, now, preempted=False)
+                    if not step or case == "persistent":
+                        self.assertTrue(result.error)
+                        self.assertFalse(backend.queries or backend.writes)
+                        self.assertFalse(w.take(s, now, self.rules, {}))
+                    if step or case == "persistent":
+                        continue
+                    backend.data = deepcopy(data)
+                    if case == "pause":
+                        s = replace(s, paused=True)
+                    elif case == "pin":
+                        s.group_policies[s.group]["pinned_node"] = US
+                    elif case == "native":
+                        source = replace(source, selected={s.group: GB2})
+                    elif case == "profile":
+                        source = replace(source, identity=42)
+                    elif case == "rules":
+                        backend.routes = []
+                recover = case in ("manual_only", "monitor_only")
+                self.assertEqual(starts, 2 if recover else {"persistent": 3, "rules": 2}.get(case, 1))
+                self.assertEqual(backend.writes, [(s.group, US)] if recover else [])
+                self.assertEqual({n for _, n in backend.queries}, {US, US2} if recover else set())
+                self.assertTrue(monitor.settings_for_group(s, s.group).paused)
+                self.assertFalse(w.active(now))
 
     def test_group_unavailable_at_dispatch_does_not_exhaust_read_retries(self):
         for case in ("absent", "incomplete", "not_ready", "temporarily_inside"):
