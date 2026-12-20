@@ -1,5 +1,12 @@
 # FlClash 节点监控
 
+## 独立代理出现超时或 TUN 无法开启时
+
+1. 打开「自查与修复」点「只查分流」。若提示 FlClash 的 TUN 仍在运行，先在 FlClash 关闭 TUN，再回到独立模式复测。关闭 FlClash 窗口后，后台内核仍可能继续接管网络。节点监控不会自动关停其他客户端。
+2. 在「连接与订阅」点「仅开本机端口」，到「全部节点」点「测速所示」。可以先筛选几个节点。普通权限即可测速。单个目标失败只能说明该次探测未获得有效延迟，无法据此断定所有服务都不可用。
+3. 想代理支持系统代理的软件，可点「启用系统代理」。需要接管整机时，在「设置 → 连接」点 TUN。普通权限下会先提示申请 Windows 管理员授权。授权后本次会以管理员权限重开节点监控，连接会短暂中断。按提示重新确认连接和 TUN。取消授权会保留原连接。严格路由仍为可选项。
+4. 自查和监控共用当前组合的节点和分流规则。线路真正变化后，屏幕可保留标为「上次自查」的历史明细。请先重新自查，再依据新结果修复或导出。
+
 ## 配置与运行来源对不上时
 
 按 **Ctrl+4** 打开「连接与订阅」，查看 FlClash 保存的所有配置、当前选中项、独立的流量和到期日。点击其他卡片只会预览详情。**Ctrl+3** 打开「全部节点」，上方可选择配置查看详情，下方只显示控制器已加载的节点。一个运行配置可以同时带有额外的本地节点源，所以两边的名称和数量可能不同。
@@ -225,7 +232,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\installer\build_installer.
 打包后可在 PowerShell 静默检查便携版。此命令不会唤起已有实例、访问控制器或读取用户配置。退出码 0 表示通过。运行检查仅适用于自己构建或已确认来源的文件。
 
 ```powershell
-$check = Start-Process -FilePath .\release\FlClashMonitor-Portable-v4.3.1.exe -ArgumentList '--offline-check' -WindowStyle Hidden -Wait -PassThru
+$check = Start-Process -FilePath .\release\FlClashMonitor-Portable-v4.3.2.exe -ArgumentList '--offline-check' -WindowStyle Hidden -Wait -PassThru
 $check.ExitCode
 ```
 

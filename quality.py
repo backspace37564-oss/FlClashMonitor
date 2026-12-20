@@ -455,7 +455,7 @@ def probe_shard(settings, groups, proxies, valid, controller_cls, *, expected_si
             stop.set()
             return node, exc
 
-    limit = min(8, len(missing))
+    limit = min(5 if getattr(api,'independent_controller',False) is True else 8, len(missing))
     remaining = iter(missing)
     fallback_results, pending = {}, set()
     with ThreadPoolExecutor(max_workers=limit) as executor:

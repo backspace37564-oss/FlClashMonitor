@@ -3147,16 +3147,16 @@ class App:
         else:
             self.focus_route(slot)
 
-    def _render_diagnostic_text(self):
-        report = self.diagnostic_report
-        expanded = self._diagnostic_expanded
+    def _render_diagnostic_text(self, snapshot=None):
+        report = snapshot if snapshot is not None else self.diagnostic_report
+        expanded = snapshot is not None or self._diagnostic_expanded
         view = self.diagnostic_text
         if getattr(self, "closing", False) or not view.winfo_exists():
             return
         details = getattr(self, "diagnostic_details_btn", None)
         if details is not None and details.winfo_exists() and self._diagnostic_title_label.winfo_exists():
             details.pack_forget()
-            if report and (len(report.important_findings) < len(report.findings)
+            if snapshot is None and report and (len(report.important_findings) < len(report.findings)
                            or any(item.history for item in report.findings)):
                 details.set_text("收起明细 ▾" if expanded else f"展开 {len(report.findings)} 项 ▸")
                 details.pack(side="right", before=self._diagnostic_title_label)
@@ -3260,7 +3260,11 @@ class App:
             return
         key = fingerprint_config(self.runtime, self.live_rules, self.s.route_bindings, self.data)
         if self.leak_fingerprint and key != self.leak_fingerprint:
+            old = getattr(self,'diagnostic_report',None)
             self._invalidate_evidence("规则或节点已变化，请重新自查。")
+            if self.independent and old and not self.diagnostic_busy:
+                self.diagnostic_title.set("以下为上次自查 · 规则或节点已变化，请重新自查")
+                self._render_diagnostic_text(snapshot=old)
         self.leak_fingerprint = key
 
     def run_egress_check(self):
@@ -5356,7 +5360,7 @@ class App:
                     status, color, delay = "直连", "#219b67", "—"
                     if policy["monitor_enabled"]:
                         status = "直连监控"
-                        delay = "超时" if target in values and values[target] is None else metric(values.get(target))
+                        delay = ("未连通" if self.independent else "超时") if target in values and values[target] is None else metric(values.get(target))
                         color = latency_color(values, target, policy["threshold"])
                 else:
                     selected = set(self.s.domestic_domains).intersection(self.s.domestic_probe_domains)
@@ -5389,7 +5393,7 @@ class App:
             monitored = policy["monitor_enabled"]
             delay_key = target if group_type in AUTO_GROUP_TYPES else self.data[target].get("now")
             delay_value = values.get(delay_key)
-            delay = "超时" if delay_key in values and delay_value is None else metric(delay_value)
+            delay = ("未连通" if self.independent else "超时") if delay_key in values and delay_value is None else metric(delay_value)
             if delay_value and delay_key not in getattr(values, 'own', values):
                 delay = "参考 " + delay
             elif references and group_type == "selector" and delay_key not in values:
@@ -5548,6 +5552,8 @@ class App:
         self.runtime_status_var.set(
             f"核心模式：{mode_text}  ·  TUN：{tun_text}  ·  混合端口：{port}\n"
             f"Windows 系统代理 · {proxy_text}（{server}）"
+            + ("\n独立 TUN 需管理员权限。点击开关可申请本次授权。" if self.independent
+               and tun_on is False and getattr(self,'_requires_tun_admin',False) else "")
         )
 
     def refresh_runtime(self, manual=False):
@@ -6689,7 +6695,7 @@ class App:
         card_items = []
         for n in shown:
             delay = display_values.get(n)
-            label = metric(delay) if delay is not None else ("超时" if n in self.values else "暂无延迟")
+            label = metric(delay) if delay is not None else (("未连通" if self.independent else "超时") if n in self.values else "暂无延迟")
             if delay and (n in supplemental or n in getattr(self, '_reference_nodes', ())):
                 label = "参考 " + label
             color_key = latency_color(self.values, n, threshold)
@@ -7270,7 +7276,7 @@ class App:
             if references:
                 delay = references(self.s.group, self.current)
                 supplemental = bool(delay)
-        caption = "超时" if self.current in self.values and delay is None else metric(delay)
+        caption = ("未连通" if self.independent else "超时") if self.current in self.values and delay is None else metric(delay)
         prefix = "参考 " if supplemental or self.current in self._reference_nodes else ""
         self.hero_delay_var.set(prefix + caption)
 
@@ -7938,7 +7944,14 @@ class App:
                                    and previous.route_bindings.get(item.action) == self.s.route_bindings.get(item.action))))
                 stale = Finding("自查结果待更新", "warning", "检测期间配置或节点发生变化，请重新自查。",
                                 code="route.result_stale")
-                report = replace(report, findings=(stale, *limits), evidence="", private_names=())
+                if same_controller and self.independent:
+                    # Keep the readout visible without reusing stale actions, timers or evidence.
+                    details = tuple(replace(i,action='',retry_after=0) for i in report.findings
+                                    if i not in limits)
+                    report = replace(report,findings=(stale,*limits,*details),evidence='',
+                                     legacy_upgrade='',protection=None,review='仅供回顾，已停用修复和导出。')
+                else:
+                    report = replace(report, findings=(stale, *limits), evidence="", private_names=())
             if retry_repair:
                 self.show_diagnostics(report)
                 self.start_diagnostics(after_repair=True)

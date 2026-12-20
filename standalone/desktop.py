@@ -16,7 +16,8 @@ from recovery import StartupRegions
 from ui_kit import CardFrame, PillButton, NavRailItem, ScrollArea, FONT, FONT_SM, FONT_TITLE, FONT_HERO
 from .backend import Backend, detached
 from .policy_scope import plan_restore, tag_changes
-from .engine import install_local_controller
+from .engine import install_local_controller, LocalController
+from . import windows_tun
 from .flcache import choices
 from .sources import Problem, valid_link
 
@@ -28,6 +29,7 @@ class Desktop(main.App):
     def __init__(self, root, backend):
         install_local_controller()
         self.backend = backend
+        self._requires_tun_admin = not windows_tun.elevated()
         self.local_task = ''
         self.local_kind = ''
         self._after_start_page = None
@@ -711,6 +713,8 @@ class Desktop(main.App):
             options=self.s
             def start():
                 settings,data=self.backend.connect(options)
+                core=self.backend.core
+                core.external_tun=windows_tun.other_tun()
                 note=''
                 if system:
                     try:
@@ -724,6 +728,8 @@ class Desktop(main.App):
         if event[0]!='independent':
             return super()._handle_event(event)
         _,kind,result,error=event
+        if kind=='start' and error:
+            self._resume_tun=False
         destination = None
         if kind == 'start':
             destination = self._after_start_page
@@ -860,6 +866,7 @@ class Desktop(main.App):
             self._close_cache()
             self._import_message('')
             settings,data,warning=result
+            self._external_tun=getattr(self.backend.core,'external_tun',False) is True
             self.bind_source='本机独立内核'
             self._loading_form=True
             try:
@@ -890,6 +897,12 @@ class Desktop(main.App):
                              else '本机端口已就绪，可在「策略组」选点。')
             selection_note=getattr(self.backend.core,'selection_note','')
             text=(selection_note+'。'+base) if selection_note else base
+            if self._external_tun:
+                text=windows_tun.CONFLICT+' '+text
+            if getattr(self,'_resume_tun',False):
+                self._resume_tun=False
+                core=self.backend.core
+                self.root.after(500,lambda:self._offer_tun(core))
         if kind=='stop':
             if self.connection_loss:
                 text=self.connection_loss+' '+(result or '已断开，请重新连接。')
@@ -1200,6 +1213,75 @@ class Desktop(main.App):
             return super().quick_action()
         self.select_page(3 if self.backend.sources.active else 6)
 
+    def _diagnostic_options(self,scope=''):
+        # Default arguments bound while importing diagnostics still point to
+        # the classic controller. Resolve the same view as the live dashboard.
+        return dict(super()._diagnostic_options(scope), controller=LocalController)
+
+    def _request_runtime_change(self, kind, target):
+        enabling = (kind=='tun' and target is True) or (kind=='protection' and
+                    getattr(getattr(target,'target',None),'enabled',False) and not self._current_tun())
+        if not enabling or windows_tun.elevated():
+            return super()._request_runtime_change(kind,target)
+        if (not self._live() or self.closing or self._restore_blocked() or self.downloading_update
+                or self.updating or self.diagnostic_waiting or self.app_routes.writing
+                or self._has_inventory_draft() or self._has_domain_draft()
+                or getattr(getattr(self.inventory,'geo',None),'stop',None)):
+            self.display('请先完成当前操作并保存勾选，再申请 TUN 权限。','#deab22')
+            return
+        if self.config_read_failed or not self._commit_before_leaving():
+            self.display('请先确认设置已经保存。','#deab22')
+            return
+        core=self.backend.core
+        system=self.backend.lease.owns(core.port)
+        if getattr(self,'_external_tun',False) and windows_tun.other_tun():
+            messagebox.showwarning('请先关闭 FlClash 的 TUN',windows_tun.CONFLICT,parent=self.root)
+            return
+        if not messagebox.askyesno('独立 TUN 需要管理员权限',
+                'Windows 需要管理员权限才能创建虚拟网卡。将申请本次授权并重新启动节点监控，'
+                '现有连接会短暂中断。取消授权会保留当前连接。\n\n'
+                '重启后先核对订阅并确认连接，再单独确认开启 TUN。严格路由需另行确认。继续吗？',
+                parent=self.root,default='no'):
+            self.display('已取消，连接保持不变。','gray')
+            return
+        if self.backend.core is not core or not self._live() or self._restore_blocked() or self.closing:
+            self.display('连接已变化，请刷新后重试。','#deab22')
+            return
+        try:
+            windows_tun.request_restart(system)
+        except (OSError, Problem) as exc:
+            self.display(str(exc) if isinstance(exc,Problem) else '未能申请授权，原连接已保留。','#deab22')
+            return
+        self.exit_app()
+
+    def resume_tun(self,system):
+        self.select_page(6)
+        if not self.backend.sources.active or self.config_read_failed or not windows_tun.elevated():
+            self.display('请核对订阅和管理员权限，再连接本机代理。','#deab22')
+            return
+        if not system and not messagebox.askyesno('重新连接独立代理',
+                '已获得本次管理员权限。使用当前订阅连接本机端口，随后确认开启 TUN 吗？',
+                default='no',parent=self.root):
+            return
+        self._resume_tun=True
+        self._toggle(system=system)
+        if self.local_kind!='start' or not self.local_task:
+            self._resume_tun=False
+
+    def _offer_tun(self,core,attempt=0):
+        if self.closing or self.backend.core is not core:
+            return
+        if (not self._live() or self._home_failed_runtime or self.connection_stale
+                or not self.runtime or self._current_tun() is None or self.runtime_busy):
+            if attempt<35:
+                self.root.after(400, lambda:self._offer_tun(core,attempt+1))
+            else:
+                self.display('请在「设置 → 连接」核对当前 TUN 状态后再开启。','#deab22')
+            return
+        if self._current_tun() is False:
+            self.select_page(2,settings_section='connect')
+            self._request_runtime_change('tun',True)
+
     def start_diagnostics(self,*args,**kwargs):
         if self._live():
             return super().start_diagnostics(*args,**kwargs)
@@ -1281,13 +1363,16 @@ class Desktop(main.App):
         return super().exit_app(change_mode=change_mode)
 
 
-def run(folder):
+def run(folder,*,tun_resume=None):
     main.CONFIG_DIR=folder
     main.CONFIG=folder/'monitor.json'
     def create(root):
         backend=Backend(folder)
         flclash_setup.local_backend=backend
-        return Desktop(root,backend)
+        app=Desktop(root,backend)
+        if tun_resume in ('port','system'):
+            root.after(500,lambda:app.resume_tun(tun_resume=='system'))
+        return app
     try:
         return main.run_single(factory=create,event_name=r"Local\RouteWatchDesktop.4.5ED8409")
     finally:

@@ -841,6 +841,8 @@ class AllNodes:
                         probe = 'shared-success'
                     else:
                         delay = None
+                if self.local and delay==0:
+                    probe='failed'
                 if alias in readings:
                     delay, measured_group, probe = readings[alias]
                     probe = ('shared-' if measured_group != route else 'manual-') + probe
@@ -891,7 +893,7 @@ class AllNodes:
         if planning:
             hint = f'{gesture}预选，勾选管理范围。' if self._small else f'{gesture}节点，预选本组出口。勾选仅调整可用范围。'
         if seen and not self._tight and any(t.region.startswith('≈') for t in self.tokens.values()):
-            hint = '≈ 地区为名称推测。' + hint
+            hint = ('地区前的≈表示按名称推测。' + (f'{gesture}切换当前组。' if app.data else '勾选后点「应用选择」。'))
         if not seen:
             hint = empty
         elif len(self.shown)!=total:

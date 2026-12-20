@@ -1,5 +1,11 @@
 # 参考项目与来源记录
 
+## 2026-12-20 · 独立模式的控制器、TUN 和测速
+
+- 参照 [Mihomo TUN 配置](https://wiki.metacubex.one/en/config/inbound/tun/) 和 [Windows 应用启动接口](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shellexecutew)，核对虚拟网卡、协议栈与用户确认流程。虚拟机内复现普通用户创建虚拟网卡被拒绝，验证权限提示、取消后保留原连接与延迟回读。
+- 对照 [Mihomo DNS 配置](https://wiki.metacubex.one/en/config/dns/) 比较默认 DNS、系统解析和单独配置加密节点域名解析的结果。实测未稳定改善失败数量，保留原 DNS 默认值。
+- 同一控制器的原始规则数与独立模式视图不同。自查显式传入 LocalController，复核规则、节点、策略组和自查依据的一致性。回归入口见 test_independent_runtime.py。
+
 ## 2026-12-20 · Windows 出口识别与来源核对
 
 - 参考 [Cloudflare 的 /cdn-cgi/ 端点说明](https://developers.cloudflare.com/fundamentals/reference/cdn-cgi-endpoint/) 与 [Mihomo 入站监听配置](https://wiki.metacubex.one/en/config/inbound/listeners/)。对临时 HTTP 监听指定独立选择组，核对本机进程和当前节点，禁用环境代理与跳转，仅取 HTTPS 响应里的 loc 字段。出口地区无法证明物理机位置或账号可用性。

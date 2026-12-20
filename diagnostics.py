@@ -680,6 +680,15 @@ def run_diagnostics(settings, *, controller=Controller, windows_proxy=read_windo
                     f"runtime.mode_{mode}" if mode in ("global", "direct") else "runtime.unknown")
     findings.append(Finding("运行模式", "ok" if runtime_ok else "warning", detail,
                             "" if runtime_ok else "settings", runtime_code))
+    if getattr(api,'independent_controller',False) is True:
+        from standalone import windows_tun
+        if windows_tun.other_tun():
+            findings.append(Finding('另一套 TUN 正在运行','warning',windows_tun.CONFLICT,
+                                    'settings','independent.tun_conflict'))
+        if tun is False and not windows_tun.elevated():
+            findings.append(Finding('独立 TUN 权限','info',
+                '系统代理和测速可在普通权限下使用。需要 TUN 时，点设置中的开关申请本次管理员授权。',
+                code='independent.tun_permission'))
     findings.extend(_leak_findings(audit_mode(runtime, data)))
     protection = read_strict_route(api, runtime)
     findings.extend(_leak_findings(audit_capture(runtime, protection)))

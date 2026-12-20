@@ -45,6 +45,15 @@ def entry(args):
         base = mode.data_dir()
         guard(base/'classic' if args[0]=='--classic-proxy-guard' else base,int(args[1]),args[2])
         return 0
+    if (len(args)==3 and args[0]=='--tun-restart' and re.fullmatch('[0-9]{1,10}',args[1])
+            and args[2] in ('port','system')):
+        from standalone.windows_tun import wait_parent
+        if not wait_parent(int(args[1])) or not mode.independent_selected():
+            return 3
+        from standalone.desktop import run
+        if run(mode.data_dir(),tun_resume=args[2]) is True:
+            mode.relaunch()
+        return 0
     if args not in ([], ['--update-rolled-back'], ['--mode-changed']):
         return 2
     if mode.independent_selected():

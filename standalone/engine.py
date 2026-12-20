@@ -49,6 +49,7 @@ class PortBindProblem(Problem):
 
 class LocalController(Controller):
     """Controller snapshot for our private core whose nodes live in a provider."""
+    independent_controller = True
 
     @property
     def owner(self):
@@ -63,6 +64,33 @@ class LocalController(Controller):
                 key, wire = core.pools.wire(bank, name)
                 path = '/providers/proxies/'+key+'/'+quote(wire,safe='')+'/healthcheck'
         return super().request(method, path, **kwargs)
+
+    def patch_configs(self, payload):
+        core = self.owner
+        enabling = core and (payload.get('tun') or {}).get('enable') is True
+        if enabling:
+            from . import windows_tun
+            if not windows_tun.elevated():
+                raise ValueError('启用独立 TUN 需要管理员权限，请点 TUN 开关申请授权。')
+            if windows_tun.other_tun():
+                raise ValueError(windows_tun.CONFLICT)
+        data = super().patch_configs(payload)
+        if enabling and (data.get('tun') or {}).get('enable') is not True:
+            # Read again only. A second PATCH could undo another change.
+            for pause in (.15,.35,.55):
+                if self.owner is not core or not core.owned():
+                    raise ValueError('本机连接已变化，请重新检查 TUN 状态。')
+                time.sleep(pause)
+                data = self.configs()
+                if (data.get('tun') or {}).get('enable') is True:
+                    return data
+            raise ValueError(windows_tun.failure_message(core.root))
+        return data
+
+    def delay_result(self, name, *, url=None, timeout_ms=None, expected=None):
+        if self.owner and timeout_ms is None:
+            timeout_ms = max(6500,self.s.threshold)
+        return super().delay_result(name,url=url,timeout_ms=timeout_ms,expected=expected)
 
     def group_delay(self, group, **kwargs):
         core = self.owner
@@ -282,7 +310,8 @@ class Core:
         # resolvable public DoH servers, local bootstrap addresses and the
         # Microsoft connectivity probes exempted from fake-IP.
         config['dns'] = baseline_dns()
-        config['tun'] = {'enable':False,'auto-route':True,'auto-detect-interface':True,
+        config['tun'] = {'enable':False,'device':'RouteWatch','stack':'mixed',
+                         'auto-route':True,'auto-detect-interface':True,
                          'dns-hijack':['any:53','tcp://any:53']}
         config['find-process-mode'] = 'strict'
         self.pools = Pools(self, config)
@@ -381,7 +410,7 @@ class Core:
                 raise
         raise last_bind
 
-    def delay_map(self, url, *, timeout_ms=3500, bank=None, names=None):
+    def delay_map(self, url, *, timeout_ms=6500, bank=None, names=None):
         """Return a positive latency map for provider nodes through this core."""
         if not self.owned() or not self.nodes:
             raise Problem("本机内核未就绪，无法检测节点。")
@@ -417,8 +446,8 @@ class Core:
 
             remaining = iter(self.nodes if names is None else names)
             delays = {}
-            with ThreadPoolExecutor(max_workers=12) as executor:
-                pending = {executor.submit(probe, n) for n in islice(remaining, 12)}
+            with ThreadPoolExecutor(max_workers=6) as executor:
+                pending = {executor.submit(probe, n) for n in islice(remaining, 6)}
                 while pending:
                     done, pending = wait(pending, return_when=FIRST_COMPLETED)
                     for future in done:

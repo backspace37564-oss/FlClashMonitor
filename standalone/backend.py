@@ -344,6 +344,9 @@ class Backend:
                 not group_policy(settings,group).get('pinned_node') for group in GROUPS)
             delays = core.delay_map(settings.url) if probe else None
             if delays is not None and not delays:
+                from . import windows_tun
+                if windows_tun.other_tun():
+                    raise Problem("所有节点都未通过连通性检查，未启用代理。"+windows_tun.CONFLICT)
                 raise Problem("所有节点都未通过连通性检查，未启用代理。请更新订阅或检查网络。")
             if delays is not None:
                 core.health_delays = dict(delays)

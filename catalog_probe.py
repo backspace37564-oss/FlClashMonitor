@@ -34,6 +34,7 @@ class Job:
     identities: tuple | None = None
     path: tuple | None = None
     source: ControllerSource | None = None
+    advisory: str = ''
 
 
 def worker(events, job, settings, data, cancel):
@@ -67,6 +68,22 @@ def worker(events, job, settings, data, cancel):
         if job.source:
             job.source.controller(settings)
         result = {node:sample for (_,node),sample in rows.items() if node in job.names}
+        if (job.source and not protected and valid() and result
+                and all(r.status in ('failed','timeout') for r in result.values())):
+            from standalone import windows_tun
+            if windows_tun.other_tun():
+                job.advisory = windows_tun.CONFLICT
+            else:
+                # Sample the same URL under a lower load. Never report another target as a pass.
+                current = data.get(job.group,{}).get('now')
+                first = sorted(result,key=lambda n:(n!=current,n))[:3]
+                events.put(('inventory_probe',job,'retry',None))
+                retry = probe_shard(settings,((job.slot,job.group),),data,valid,factory,
+                                    expected_signature=job.signature,only_nodes=first,snapshot_guard=matches)
+                job.source.controller(settings)
+                result.update({n:v for (_,n),v in retry.items() if n in first and v.status=='success'})
+                if not any(v.status=='success' for v in result.values()):
+                    job.advisory='复测仍未连通。请检查订阅、测速网址和其他代理的 TUN。'
     except AppRuleError:
         status = 'unverified'
     except QualitySnapshotChanged:
@@ -245,6 +262,11 @@ class CatalogProbe:
         if self.job is not job:
             return
         pane, app = self.pane, self.pane.app
+        if kind=='retry':
+            if not job.stop.is_set() and job.generation==app.generation:
+                self.progress = '本轮未连通，正在降低并发抽样复测…'
+                pane.tell(self.progress)
+            return
         if kind=='progress':
             if (not job.stop.is_set() and job.generation==app.generation
                     and (job.context is None or job.context == self.context_of(app))):
@@ -300,6 +322,9 @@ class CatalogProbe:
             if skipped:
                 text += f'{skipped} 个无读数。'
             text += '仅供参考，保留至本组复测，最长 10 分钟。'
+            if getattr(job,'advisory',''):
+                text=job.advisory
+                app.status.set(text)
         if app.active_page==pane.index:
             pane.refresh(message=text)
         else:

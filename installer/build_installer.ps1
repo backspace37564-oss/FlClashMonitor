@@ -28,7 +28,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Regression tests failed." }
     & $Py standalone/build.py prepare-windows
     if ($LASTEXITCODE -ne 0) { throw "Preparing the pinned engine failed." }
-    & $Py -m unittest test_exit_regions test_node_card test_classic_inventory standalone.test_independent standalone.test_layout standalone.test_live standalone.test_update standalone.test_import installer.test_upgrade_wait test_upgrade_handoff standalone.test_policy_scope standalone.test_preflight installer.test_bundle_contract
+    & $Py -m unittest test_independent_runtime test_exit_regions test_node_card test_classic_inventory standalone.test_independent standalone.test_layout standalone.test_live standalone.test_update standalone.test_import installer.test_upgrade_wait test_upgrade_handoff standalone.test_policy_scope standalone.test_preflight installer.test_bundle_contract
     if ($LASTEXITCODE -ne 0) { throw "Independent mode or upgrade tests failed." }
 
     Write-Host "[2/3] 打包干净的 FlClashMonitor.exe..."
