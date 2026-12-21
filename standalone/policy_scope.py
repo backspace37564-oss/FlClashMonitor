@@ -3,8 +3,11 @@ from dataclasses import replace
 import hashlib
 import json
 
-from monitor import DEFAULT_ROUTE_BINDINGS, _pool_areas, group_policy, region, valid_snapshot_name
-from .poolset import outline
+from monitor import (DEFAULT_ROUTE_BINDINGS, _pool_areas, group_policy, region, route_cooldown_remaining,
+                     valid_snapshot_name)
+from source_priority import FIELD, FOLDS, RECONFIRM, migrate, resolve
+from .poolset import outline, source_label
+from .source_groups import presentation
 from .sources import Problem
 
 GROUPS = tuple(g for k, g in DEFAULT_ROUTE_BINDINGS.items() if k != 'domestic')
@@ -43,22 +46,27 @@ def tag_changes(previous, policies, sources, *, export=False):
     """Only a new explicit local choice may change an existing fingerprint."""
     result, tags = {}, None
     for name, raw in policies.items():
-        policy = result[name] = dict(raw)
+        policy = result[name] = dict(migrate(raw, presentation(sources).owners) if raw.get(FIELD) else raw)
         pin = raw.get('pinned_node')
         if not pin:
             policy.pop(STAMP, None)
             continue
         old = previous.group_policies.get(name, {})
         changed = old.get('pinned_node') != pin
-        if changed or (export and not raw.get(STAMP)):
+        if not changed and old.get(STAMP):
+            # An export or partial settings form may omit the old proof. Never
+            # replace it with a same-named node from today's selection.
+            policy[STAMP] = old[STAMP]
+        elif changed or export:
+            policy.pop(STAMP, None)
             if tags is None:
                 tags = fingerprints(sources)
             if pin in tags:
                 policy[STAMP] = tags[pin]
             elif changed:
                 raise ValueError('无法核对节点所属订阅，请刷新全部节点后再锁定。')
-        elif old.get(STAMP):
-            policy[STAMP] = old[STAMP]
+        else:
+            policy.pop(STAMP, None)
     return result
 
 
@@ -77,12 +85,72 @@ def _explicit_regions(settings, group, policy):
     return (group in settings.group_regions or 'regions' in raw) and not policy.get('awaiting_initial_regions')
 
 
-def connection_policy(settings, group, saved, candidates, areas_map=None):
+def target_sources(store, target, raw):
+    """Map only staged public members. A caption or node suffix is never a source id."""
+    if not isinstance(raw, list):
+        return {name: target['id'] for name in target.get('names', ())}
+    by_label = {source_label(row): row['id'] for row in store.items}
+    if len(by_label) != len(store.items):
+        raise Problem('来源编号重复，请刷新后重新应用勾选。')
+    result = {}
+    for label, names, _packet in raw:
+        if label not in by_label or result.keys() & names.keys():
+            raise Problem('来源或节点标识已变化，请刷新后重新应用勾选。')
+        result.update(dict.fromkeys(names, by_label.pop(label)))
+    return result
+
+
+def staged_groups(store, replacement=None):
+    """Compute the same verified groups that the new catalog will display."""
+    if replacement is None:
+        return presentation(store)
+    from .source_groups import SourceGroups, group_sources, wg_nodes
+    item, raw = replacement
+    rows = [item if row['id'] == item['id'] else row for row in store.items]
+    if not any(row.get('provider_key') for row in rows):
+        return SourceGroups()
+    evidence = {item['blob']: wg_nodes(raw, item.get('names', ()))}
+    cached = getattr(store, '_wg_evidence', {})
+    for row in rows:
+        blob = row['blob']
+        if blob in evidence:
+            continue
+        if blob in cached:
+            evidence[blob] = cached[blob]
+        else:
+            try:
+                evidence[blob] = wg_nodes(store.read(row)[1], row.get('names', ()))
+            except (OSError, Problem):
+                return SourceGroups()
+    return group_sources(rows, evidence)
+
+
+def source_owners(store, source_ids, groups=None):
+    """Rank folded copies together but keep their physical ids for selection fences."""
+    groups = groups or presentation(store)
+    return {name: groups.owner(key) for name, key in source_ids.items()}
+
+
+def selection_paused(settings, group, groups=None):
+    if groups is not None and resolve(settings.group_policies.get(group, {}), True, groups.owners).blocked:
+        return True
+    return settings.paused or any(route_cooldown_remaining(settings, slot)
+                                  for slot, bound in settings.known_bindings.items() if bound == group)
+
+
+def connection_policy(settings, group, saved, candidates, areas_map=None, *, groups=None):
     """A cleared pool allows retention, never automatic substitution."""
     policy = group_policy(settings, group)
-    if settings.paused and saved and not policy['pinned_node']:
+    state = resolve(policy, True, getattr(groups, 'owners', None))
+    if FIELD in policy:
+        policy[FIELD] = list(state.order)
+    if selection_paused(settings, group, groups) and not policy['pinned_node']:
         areas = _pool_areas(policy)
-        if saved not in candidates or (areas and region(saved,areas_map) not in areas):
+        if state.blocked and (saved not in candidates or (areas and region(saved, areas_map) not in areas)):
+            raise Problem(f'「{group}」' + RECONFIRM)
+        if not saved and (not settings.paused or policy.get(FIELD)):
+            raise Problem(f'「{group}」已暂停自动换点或正在冷却，没有可恢复的节点，请先预选节点。')
+        if saved and (saved not in candidates or (areas and region(saved,areas_map) not in areas)):
             raise Problem(f'「{group}」已暂停自动换点，上次节点不可用或不在所选地区。请先预选节点或恢复自动换点。')
     if (not policy['pinned_node'] and not _pool_areas(policy)
             and group in settings.known_bindings.values()
@@ -132,8 +200,32 @@ def plan_restore(current, incoming, sources):
     tags = fingerprints(sources)
     skipped = []
     revised = {}
+    known = {row['id'] for row in sources.items}
+    missing = []
+    foreign = []
+    split = []
     for group, raw in incoming.group_policies.items():
         policy = revised[group] = dict(raw)
+        if any(isinstance(key, str) for key in policy.get(FIELD, ())):
+            foreign.append(group)
+            local = current.group_policies.get(group, {})
+            policy[FIELD] = [key for key in local.get(FIELD, ()) if type(key) is int]
+            policy[FOLDS] = local.get(FOLDS, [])
+        if FIELD in policy:
+            original_order = policy[FIELD]
+            # Losing a parent is itself a split. Keep the old evidence so a
+            # remaining child cannot silently inherit a different priority.
+            parents = {parent for child, parent in policy.get(FOLDS, ()) if child in known}
+            policy[FIELD] = [key for key in original_order if key in known or key in parents]
+            if len(policy[FIELD]) != len(original_order):
+                missing.append(group)
+            if not policy[FIELD]:
+                policy.pop(FOLDS, None)
+            else:
+                owners = presentation(sources).owners
+                policy = revised[group] = migrate(policy, owners)
+                if resolve(policy, True, owners).blocked:
+                    split.append(group)
         pin = policy.get('pinned_node')
         if not pin:
             policy.pop(STAMP, None)
@@ -153,6 +245,12 @@ def plan_restore(current, incoming, sources):
             policy[STAMP] = original[STAMP]
         policy['auto_switch_enabled'] = False
         skipped.append(group)
+    if foreign:
+        warnings.append('以下组的备份来自监控模式，保留本机独立模式的主备顺序。\n' + '、'.join(foreign))
+    if split:
+        warnings.append(RECONFIRM + '\n' + '、'.join(split))
+    if missing:
+        warnings.append('以下组的部分主备来源不在本机目录中，已跳过对应来源。\n' + '、'.join(missing))
     if skipped:
         warnings.append('以下组无法核对备份中锁定的节点来源，将保留本机锁定状态并关闭自动换点。请重新选点确认。\n' +
                         '、'.join(skipped))

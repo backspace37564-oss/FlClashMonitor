@@ -17,6 +17,19 @@ OLD = tuple(d for d in DEFAULT_DOMESTIC_DOMAINS if d != MINIMAX_API)
 
 
 class DomesticApiTest(unittest.TestCase):
+    def test_spark_checks_the_api_entry_without_changing_the_direct_suffix(self):
+        target = "https://spark-api-open.xf-yun.com/v1/chat/completions"
+        self.assertIn("xf-yun.com", DEFAULT_DOMESTIC_DOMAINS)
+        self.assertEqual(domestic_probe_url("xf-yun.com"), target)
+        self.assertEqual(domestic_probe_url("spark-api-open.xf-yun.com"), target)
+        self.assertEqual(domestic_probe_url("xf-yun.com.example"), "https://xf-yun.com.example/")
+        api = Mock()
+        api.delay.return_value = 35
+        result = probe_domains(api, ["xf-yun.com"])
+        self.assertTrue(result["xf-yun.com"]["ok"])
+        self.assertEqual(api.delay.call_args.kwargs["url"], target)
+        self.assertEqual(api.delay.call_args.args, ("DIRECT",))
+
     def test_mini_reaches_api_hosts_without_keys_and_ignores_lookalikes(self):
         for domain in ("minimax.chat", "minimaxi.com", "minimax.cn"):
             host = "api." + domain

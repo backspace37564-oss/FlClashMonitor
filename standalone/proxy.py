@@ -13,6 +13,31 @@ KEY = r'Software\Microsoft\Windows\CurrentVersion\Internet Settings'
 NAMES = ('ProxyServer', 'ProxyOverride', 'ProxyEnable')
 
 
+def launch_network_rescue():
+    """Open the separate rescue tool. Returns immediately, raises Problem on launch failure."""
+    import subprocess
+    import sys
+
+    script = 'RouteWatchRescue.ps1'
+    if getattr(sys, 'frozen', False):
+        # A portable download may have an unrelated script sitting beside it.
+        path = (Path(sys._MEIPASS) / 'installer' / script if getattr(sys, '_MEIPASS', None)
+                else Path(sys.executable).parent / script)
+    else:
+        path = Path(__file__).resolve().parents[1] / 'installer' / script
+    if not path.is_file():
+        raise Problem('未找到独立网络急救工具，请使用完整安装包修复安装。')
+    try:
+        shell = Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
+        return subprocess.Popen(
+            [str(shell), '-NoLogo', '-NoProfile', '-NonInteractive', '-STA', '-WindowStyle', 'Hidden',
+             '-ExecutionPolicy', 'RemoteSigned', '-File', str(path)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NO_WINDOW, cwd=shell.parent)
+    except (KeyError, OSError) as exc:
+        raise Problem('无法启动网络急救工具，请检查 Windows PowerShell 是否可用。') from exc
+
+
 class WinInet:
     def read(self):
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, KEY) as key:
@@ -102,7 +127,9 @@ class Lease:
             return False
         current = self.registry.read()
         return (current.get('ProxyServer') == [f"127.0.0.1:{port}", winreg.REG_SZ]
-                and current.get('ProxyEnable') == [1, winreg.REG_DWORD])
+                and current.get('ProxyEnable') == [1, winreg.REG_DWORD]
+                and current.get('ProxyOverride') == ["localhost;127.*;[::1];<local>", winreg.REG_SZ]
+                and not (current.get('AutoConfigURL') or [''])[0])
 
     def release(self, expected_tag=None):
         if not self.path.exists():

@@ -11,7 +11,7 @@ import time
 import requests
 
 from standalone.sources import Problem, atomic, seal
-from monitor import NAMES, local_controller_port
+from monitor import NAMES, local_controller_port, measured_area
 
 TTL = 24 * 3600
 ENDPOINT = 'https://www.cloudflare.com/cdn-cgi/trace'
@@ -81,6 +81,48 @@ class Book:
         return None
 
 
+def local_reader(store, *, replacement=None, share=True):
+    """Read by physical token. Borrow only from a verified copy, never write it back."""
+    from standalone.policy_scope import staged_groups
+    from standalone.probe_copies import copy_key
+
+    book = getattr(store, 'areas', None)
+    if not getattr(book, 'entries', None):
+        return lambda token: None
+    items = {p['id']: p for p in store.items}
+    if replacement:
+        item, _ = replacement
+        items[item['id']] = item
+    keys = {i: local_key(p) for i, p in items.items()}
+
+    def direct(token):
+        return book.get(keys.get(token[0]), token[1])
+
+    if not share:
+        return direct
+    groups = staged_groups(store, replacement)
+    borrowed = {}
+    for owner, peers in groups.copies.items():
+        # A visual folder, source owner or matching caption is not a tunnel identity.
+        if any(copy_key(groups, token) != owner or token[0] not in keys for token in peers):
+            continue
+        readings = {token: {'_exit': direct(token)} for token in peers}
+        valid = {t: row['_exit'] for t, row in readings.items() if measured_area(t, readings)}
+        if len({v[0] for v in valid.values()}) != 1:
+            continue  # No positive reading or conflicting countries: retain only direct evidence.
+        latest = max(valid.values(), key=lambda v: v[1])
+        for token in readings.keys() - valid.keys():
+            borrowed[token] = latest
+
+    def read(token):
+        own = direct(token)
+        if token not in borrowed or measured_area(token, {token:{'_exit':own}}):
+            return own
+        return borrowed[token]
+
+    return read
+
+
 def selection(store, origins=None):
     """Return a public-name view, scoped to each original source and encrypted revision."""
     if not getattr(getattr(store,'areas',None),'entries',None):
@@ -93,28 +135,36 @@ def selection(store, origins=None):
             origins = outline(store.items,store.selected,store.mix.get('excluded',{}))[1]
         except Problem:
             return {}
-    keys = {p['id']:local_key(p) for p in store.items}
-    return {n:{'_exit':v} for n,(i,name) in origins.items()
-            if (v:=store.areas.get(keys.get(i),name))}
+    read = local_reader(store)
+    return {n:{'_exit':v} for n,token in origins.items() if (v:=read(token))}
 
 
 def target_areas(store, target, raw):
     if not getattr(getattr(store,'areas',None),'entries',None):
         return {}
     if not isinstance(raw,list):
-        key = local_key(target)
-        return {n:{'_exit':v} for n in target.get('names',()) if (v:=store.areas.get(key,n))}
+        replacement = (target, raw) if target not in store.items else None
+        read = local_reader(store, replacement=replacement)
+        return {n:{'_exit':v} for n in target.get('names',()) if (v:=read((target['id'], n)))}
     from standalone.poolset import source_label
     # A newly downloaded revision cannot inherit a replaced source's measurements.
     sources = {source_label(item):item for item in store.items}
-    result = {}
+    staged = target.get('_area_replacement')
+    if staged:
+        sources[source_label(staged)] = staged
+    origins = {}
+    replacement = None
+    share = True
     for label, names, packet in raw:
         item = sources.get(label)
         if item and store.read(item)[1] == packet:
-            key = local_key(item)
-            result.update({n:{'_exit':v} for n,original in names.items()
-                           if (v:=store.areas.get(key,original))})
-    return result
+            if item is staged:
+                replacement = item, packet
+            origins.update({n:(item['id'], original) for n,original in names.items()})
+        else:
+            share = False  # Unverified packet: old relationships may no longer hold.
+    read = local_reader(store, replacement=replacement, share=share)
+    return {n:{'_exit':v} for n,token in origins.items() if (v:=read(token))}
 
 
 def annotate(data, mapping):
@@ -204,7 +254,12 @@ def classic_catalog(settings):
     result = {}
     for opt in flcache.repair_choices():
         if opt.identity == active:
-            label = opt.label if isinstance(opt, flcache.FileSnapshot) else 'default'
+            label = opt.provider_name if isinstance(opt, flcache.FileSnapshot) else 'default'
+            if not label:
+                continue
+            if isinstance(opt, flcache.FileSnapshot) and label == 'default':
+                result[label] = None
+                continue
             if label not in result:
                 result[label] = opt
             else:
@@ -299,7 +354,7 @@ class Scan:
                 f'从本机缓存逐条测试当前显示的 {total} 个节点，向 Cloudflare 发送 HTTPS 请求。'
                 '对方会看到出口 IP，本机只保存地区结果 24 小时。\n\n'
                 '不改当前策略组或系统代理。测试会消耗少量流量，WireGuard 重复连接可能影响现有会话。'
-                '实测地区将用于筛选和后续自动换点。失败时保留有效实测，否则标为未识别。继续吗？',
+                '实测地区将用于筛选和后续自动换点。识别失败保留有效实测，没有实测时按名称暂选（≈）。继续吗？',
                 parent=app.root,default='no'):
             return
         if self.context()!=revision or app.closing or self.stop or getattr(app,'local_task',None):

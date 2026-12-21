@@ -592,6 +592,8 @@ class _ImagePool:
 class SoftCanvas(tk.Canvas):
     """Retain images for visible items even after eviction from the common cache."""
 
+    _stretch = False
+
     def __init__(self, master, **kw):
         super().__init__(master, **kw)
         root = self._root()
@@ -625,7 +627,10 @@ class SoftCanvas(tk.Canvas):
         if replacing:
             under = self.find_below(tag)
             self.delete(tag)
-        item = draw_rounded_rect(self, x1, y1, x2, y2, radius, fill=fill, outline=outline, tags=tag)
+        # Keep switches and small buttons as single in-place hover targets.
+        stretch = self._stretch and (x2-x1)*(y2-y1) >= 88_000
+        item = draw_rounded_rect(self, x1, y1, x2, y2, radius, fill=fill, outline=outline,
+                                 tags=tag, stretch=stretch)
         if replacing:
             if under:
                 self.tag_raise(tag, under[0])
@@ -689,20 +694,33 @@ def draw_rounded_rect(canvas, x1, y1, x2, y2, r, *, fill="", outline="", width=1
         return canvas.stamp(x, y, art.round_rect, w, h, radius, fill, outline, stroke, tags=tags)
     # Large, resizable panels only need four rasterized corners. No full-window
     # bitmap allocation during a resize and no half-pixel edges along the sides.
+    _panel_parts(canvas, x, y, w, h, radius, stroke, fill, outline, tags)
+    return None
+
+
+def _panel_parts(canvas, x, y, w, h, radius, stroke, fill, outline, tags, reuse=()):
     right, bottom = x+w, y+h
+    rects = []
     if fill:
-        canvas.create_rectangle(x, y+radius, right, bottom-radius, fill=fill, width=0, tags=tags)
-        canvas.create_rectangle(x+radius, y, right-radius, y+radius, fill=fill, width=0, tags=tags)
-        canvas.create_rectangle(x+radius, bottom-radius, right-radius, bottom, fill=fill, width=0, tags=tags)
+        rects.append((x, y+radius, right, bottom-radius))
+        rects.append((x+radius, y, right-radius, y+radius))
+        rects.append((x+radius, bottom-radius, right-radius, bottom))
+    filled = len(rects)
     if stroke:
         for a, b in ((x, x+stroke), (right-stroke, right)):
-            canvas.create_rectangle(a, y+radius, b, bottom-radius, fill=outline, width=0, tags=tags)
+            rects.append((a, y+radius, b, bottom-radius))
         for a, b in ((y, y+stroke), (bottom-stroke, bottom)):
-            canvas.create_rectangle(x+radius, a, right-radius, b, fill=outline, width=0, tags=tags)
-    for corner, (a, b) in enumerate(((x, y), (right-radius, y), (x, bottom-radius),
-                                       (right-radius, bottom-radius))):
-        canvas.stamp(a, b, art.corner, radius, stroke, fill, outline, corner, tags=tags)
-    return None
+            rects.append((x+radius, a, right-radius, b))
+    corners = ((x, y), (right-radius, y), (x, bottom-radius), (right-radius, bottom-radius))
+    if reuse:
+        for item, bounds in zip(reuse, (*rects, *corners), strict=True):
+            canvas.coords(item, *bounds)
+        return reuse
+    items = [canvas.create_rectangle(*bounds, fill=fill if i < filled else outline, width=0, tags=tags)
+             for i, bounds in enumerate(rects)]
+    for corner, (a, b) in enumerate(corners):
+        items.append(canvas.stamp(a, b, art.corner, radius, stroke, fill, outline, corner, tags=tags))
+    return items
 
 
 def draw_dot(canvas, x, y, radius, color, *, outline="", width=1, tags=(), item=None):
@@ -762,6 +780,7 @@ class RoundPanel(SoftCanvas):
         self._panel_key = None
         self._panel_focus = False
         self._panel_id = None
+        self._parts = ()
         self.bind("<Configure>", self._redraw_panel)
         self.bind("<FocusIn>", self._focus_in)
         self.bind("<FocusOut>", self._focus_out)
@@ -808,13 +827,23 @@ class RoundPanel(SoftCanvas):
         fill, edge, outside, focus = self._panel_style
         focused = bool(self._panel_focus and focus)
         outline = focus if focused else edge
-        key = w, h, fill, outline, focused
+        radius = min(w//2, h//2, round(self._radius*self._panel_scale))
+        key = w, h, fill, outline, focused, radius
         if self._panel_key == key or w < 3 or h < 3:
             return
-        self._panel_key = key
-        radius = min(w//2, h//2, round(self._radius*self._panel_scale))
+        previous, self._panel_key = self._panel_key, key
         border = 2 if focused else int(bool(outline))
-        if w*h < 88_000:
+        # Wide, shallow form cards resize on every drag. Keep only their
+        # corners as images, even when their height is below 224 pixels.
+        if self._stretch and w*h >= 20_000 and 0 < 2*radius < min(w, h):
+            if not self._parts or previous[2:] != key[2:]:
+                self.delete("all")
+                self._parts = ()
+                self._panel_id = None
+            self._parts = _panel_parts(self, 0, 0, w, h, radius, border, fill, outline, (), self._parts)
+            return
+        self._parts = ()
+        if w*h < 88_000 or self._stretch:
             if self._panel_id is None:
                 self.delete("all")
             self._panel_id = self.stamp(0, 0, art.round_rect, w, h, radius, fill, outline, border,
@@ -1474,6 +1503,8 @@ class NavRailItem(Motion, tk.Frame):
 class CardFrame(RoundPanel):
     """A grouped native form with antialiased outer corners."""
 
+    _stretch = True
+
     def __init__(self, master, padx=14, pady=12):
         super().__init__(master, radius=17)
         self.body = tk.Frame(self, bd=0)
@@ -1513,13 +1544,16 @@ def fit_text(measure, text, width, *, tail=False):
 class PaintSurface(SoftCanvas):
     """Coalesce layout changes. Repaint only visible widgets with new content."""
 
+    _resize_delay = 32
+
     def __init__(self, master, height, **kwargs):
         self.scale = max(1, master.winfo_fpixels("1i") / 96)
         super().__init__(master, width=1, height=round(height * self.scale), bd=0,
                          highlightthickness=0, **kwargs)
         self._palette = THEMES["dark"]
         self._scheduled = None
-        self._seen_size = None
+        self._painted_size = None
+        self._paint_dirty = True
         self._measures = {}
         self.bind("<Configure>", self._resized)
         self.bind("<Map>", self._schedule_paint)
@@ -1535,19 +1569,30 @@ class PaintSurface(SoftCanvas):
             self.after_cancel(self._scheduled)
             self._scheduled = None
 
-    def _resized(self, event):
-        if (event.width, event.height) != self._seen_size:
-            self._seen_size = (event.width, event.height)
-            self._schedule_paint(delay=32)
+    def _size_key(self, width, height):
+        return width, height
 
-    def _schedule_paint(self, _event=None, *, delay=0):
+    def _resized(self, event):
+        if self._size_key(event.width, event.height) != self._painted_size:
+            self._queue_paint(self._resize_delay)
+
+    def _schedule_paint(self, _event=None):
+        self._paint_dirty = True
+        self._queue_paint(0)
+
+    def _queue_paint(self, delay):
         if self._scheduled is None and self.winfo_ismapped():
             self._scheduled = self.after(delay, self._flush_paint) if delay else self.after_idle(self._flush_paint)
 
     def _flush_paint(self):
         self._scheduled = None
         if self.winfo_ismapped():
-            self.paint(self.winfo_width(), self.winfo_height())
+            width, height = self.winfo_width(), self.winfo_height()
+            size = self._size_key(width, height)
+            if self._paint_dirty or size != self._painted_size:
+                self._paint_dirty = False
+                self.paint(width, height)
+                self._painted_size = size
 
     def destroy(self):
         self._stop_pending()
@@ -1791,6 +1836,7 @@ class ScrollArea(tk.Frame):
         self._win_id = self.canvas.create_window(
             (0, 0), window=self.inner, anchor="nw", width=max(1, self.canvas.winfo_reqwidth()))
         self.inner.bind("<Configure>", self._sync_scrollregion)
+        self._inner_size = None
         self._scrollregion_job = None
         self._last_scrollregion = None
         self._pending_width = None
@@ -1809,7 +1855,13 @@ class ScrollArea(tk.Frame):
             return "break"
         combo.bind("<MouseWheel>", on_wheel)
 
-    def _sync_scrollregion(self, _=None):
+    def _sync_scrollregion(self, event=None):
+        # Scrolling moves the embedded window and also fires Configure.
+        if event is not None:
+            size = event.width, event.height
+            if size == self._inner_size:
+                return
+            self._inner_size = size
         if self._scrollregion_job is None:
             self._scrollregion_job = self.after_idle(self._apply_scrollregion)
 
@@ -1959,9 +2011,11 @@ class NodeCardGrid(tk.Frame):
         super().destroy()
 
     def _scroll(self, *args):
+        before = self.canvas.canvasy(0)
         self.canvas.yview(*args)
-        self._hover = -1
-        self.canvas.configure(cursor="")
+        if self.canvas.canvasy(0) == before and self._resize_job is None:
+            return
+        self._set_hover(-1)
         self._viewport_changed = True
         self._schedule_redraw()
 
@@ -1985,20 +2039,18 @@ class NodeCardGrid(tk.Frame):
         if self._resize_job is None:
             self._resize_job = self.after(32, self._apply_resize)
 
+    @staticmethod
+    def _columns(width):
+        return 1 if width < 480 else (2 if width < 860 else (4 if width >= 1500 else 3))
+
     def _apply_resize(self):
         self._resize_job = None
-        width = self.canvas.winfo_width() / max(1, getattr(self, "_scale", 1))
-        self._cols = 1 if width < 480 else (2 if width < 860 else (4 if width >= 1500 else 3))
+        self._cols = self._columns(self.canvas.winfo_width() / max(1, getattr(self, "_scale", 1)))
         self._schedule_redraw()
 
     def _schedule_redraw(self):
         if self._redraw_job is None:
             self._redraw_job = self.after_idle(self._redraw)
-
-    def _draw_job_reset(self):
-        if self._redraw_job is not None:
-            self.after_cancel(self._redraw_job)
-            self._redraw_job = None
 
     def _menu_action(self, callback):
         node, self._menu_node = self._menu_node, None
@@ -2047,7 +2099,7 @@ class NodeCardGrid(tk.Frame):
             self._item_context = context
             self._drawn_items = ()
             self._menu_node = None
-            self._hover = -1
+            self._set_hover(-1)
             self.canvas.yview_moveto(0)
         titles = getattr(self, 'sources', {})
         changed_titles = titles != getattr(self, '_source_titles', {})
@@ -2067,21 +2119,28 @@ class NodeCardGrid(tk.Frame):
         super().configure(bg=bg)
         self.canvas.configure(bg=bg)
         self.scrollbar.configure(style="Card.Vertical.TScrollbar" if self._bg_key == "card" else "Vertical.TScrollbar")
-        self._draw_job_reset()
-        self._redraw()
+        self._drawn_items = ()
+        self._schedule_redraw()
 
     def _fit_title(self, text, width):
         return fit_text(self._measure_title, text, width, tail=True)
 
+    @staticmethod
+    def row_metrics(scale):
+        scale = max(1, scale)
+        return round(5 * scale), round(7 * scale), round(64 * scale)
+
     def _geometry(self):
-        width = max(320, self.canvas.winfo_width())
-        height = max(120, self.canvas.winfo_height())
-        margin = 5
-        gap = 7
-        card_h = max(58, round(64 * self._scale))
+        width = self.canvas.winfo_width()
+        height = self.canvas.winfo_height()
+        # A real short viewport must be able to scroll to its last row.
+        # Only use fallback dimensions before Tk has allocated the canvas.
+        width = width if width > 1 else 320
+        height = height if height > 1 else 120
+        margin, gap, card_h = self.row_metrics(self._scale)
         stride = card_h + gap
-        cols = max(1, self._cols)
-        card_w = max(120, (width - margin * 2 - gap * (cols - 1)) / cols)
+        cols = self._columns(width / max(1, self._scale))
+        card_w = max(1, (width - margin * 2 - gap * (cols - 1)) / cols)
         rows = max(1, (len(self._items) + cols - 1) // cols)
         total_h = margin * 2 + rows * card_h + max(0, rows - 1) * gap
         return width, height, margin, gap, card_w, card_h, stride, cols, rows, total_h
@@ -2111,6 +2170,7 @@ class NodeCardGrid(tk.Frame):
         previous, self._hover = self._hover, index
         self.canvas.configure(cursor="hand2" if index >= 0 else "")
         if not self.canvas.restyle(previous, 0) or not self.canvas.restyle(index, 1):
+            self._drawn_items = ()
             self._schedule_redraw()
 
     def _on_motion(self, event):
@@ -2145,14 +2205,28 @@ class NodeCardGrid(tk.Frame):
         # repaint the visible band without waiting for a resize storm to end.
         if self._resize_job is not None and not self._viewport_changed:
             return
-        self._viewport_changed = False
-        self._drawn_rows = range(0)
+        old = self._drawn_items
+        old_rows, previous = self._drawn_rows, self._drawn_geometry
         p = self._palette
-        self.canvas.delete("all")
-        self._drawn_items = tuple(self._items)
-        self._drawn_geometry = self._geometry()
-        width, height, margin, gap, card_w, card_h, stride, cols, rows, total_h = self._drawn_geometry
-        self.canvas.configure(scrollregion=(0, 0, width, max(height, total_h)))
+        geometry = self._geometry()
+        width, height, margin, gap, card_w, card_h, stride, cols, rows, total_h = geometry
+        self._cols = cols
+        if previous != geometry:
+            top = self.canvas.canvasy(0)
+            self.canvas.configure(scrollregion=(0, 0, width, max(height, total_h)))
+            if old and previous and previous[7] != cols and not self._viewport_changed and top > margin:
+                row, offset = divmod(top - previous[2], previous[6])
+                first = int(row) * previous[7]
+                self.canvas.yview_moveto((margin + first // cols * stride + offset) / max(height, total_h))
+        self._viewport_changed = False
+        # set_items replaces its list. Keep that snapshot for hit testing
+        # without copying thousands of off-screen tuples on each wheel event.
+        self._drawn_items = self._items
+        self._drawn_geometry = geometry
+        if not old or not self._items or not previous or previous[2:8] != geometry[2:8]:
+            self.canvas.delete("all")
+            old_rows = self._drawn_rows = range(0)
+            self._set_hover(-1)
         if not self._items:
             self.canvas.create_text(
                 width / 2, 48,
@@ -2166,12 +2240,28 @@ class NodeCardGrid(tk.Frame):
         row_start = max(0, int((top - margin) // stride) - 1)
         row_end = min(rows - 1, int((bottom - margin) // stride) + 1)
         self._drawn_rows = range(row_start, row_end + 1)
+        # Tk scrolls existing canvas items. Remove only cells that left the
+        # buffered band or whose data changed since the previous frame.
+        retained = set()
+        for row in old_rows:
+            for index in range(row * cols, min(len(old), (row + 1) * cols)):
+                if row in self._drawn_rows and index < len(self._items) and old[index] == self._items[index]:
+                    retained.add(index)
+                    continue
+                self.canvas.delete(f"face/{index}", f"node/{index}")
+                self.canvas._faces.pop(index, None)
+                if index == self._hover and (row not in self._drawn_rows or index >= len(self._items)
+                                             or old[index][0] != self._items[index][0]):
+                    self._set_hover(-1)
         scale = max(1, self._scale)
         for row in self._drawn_rows:
             for col in range(cols):
                 index = row * cols + col
                 if index >= len(self._items):
                     break
+                if index in retained:
+                    continue
+                tag = f"node/{index}"
                 name, area, delay_text, color_key, state_text, is_active, quality_text, _quality_label = self._items[index]
                 x1 = margin + col * (card_w + gap)
                 y1 = margin + row * stride
@@ -2182,41 +2272,44 @@ class NodeCardGrid(tk.Frame):
                 self.canvas.face(index, (x1, y1, x2, y2), 14*scale, colors,
                                  outlines=borders, state=int(index == self._hover))
 
-                state_w = self._measure_state(state_text) + 12 if state_text else 0
+                pad = 12 * scale
+                state_w = self._measure_state(state_text) + pad if state_text else 0
                 source = getattr(self, 'sources', {}).get(name)
                 caption = (name + ' · ' + source) if source else name
-                title = self._fit_title(caption, max(20, card_w - 30 - state_w))
+                title = self._fit_title(caption, card_w - 30 * scale - state_w)
                 self.canvas.create_text(
-                    x1 + 12, y1 + 10 * scale, text=title, fill=p["text"],
-                    font=self._title_font, anchor="nw",
+                    x1 + pad, y1 + 10 * scale, text=title, fill=p["text"],
+                    font=self._title_font, anchor="nw", tags=tag,
                 )
                 if state_text:
                     bg_badge = p["active_badge_bg"] if is_active else p["card_alt"]
                     fg_badge = p["active_badge_fg"] if is_active else p["muted"]
                     draw_rounded_rect(
-                        self.canvas, x2 - 12 - state_w, y1 + 8 * scale,
-                        x2 - 12, y1 + 28 * scale, 8, fill=bg_badge, outline="",
+                        self.canvas, x2 - pad - state_w, y1 + 8 * scale,
+                        x2 - pad, y1 + 28 * scale, 8 * scale, fill=bg_badge, tags=tag,
                     )
                     self.canvas.create_text(
-                        x2 - 18, y1 + 18 * scale, text=state_text, fill=fg_badge,
-                        font=self._small_bold, anchor="e",
+                        x2 - 18 * scale, y1 + 18 * scale, text=state_text, fill=fg_badge,
+                        font=self._small_bold, anchor="e", tags=tag,
                     )
 
-                area_w = max(32, self._measure_area(area) + 12)
+                room = card_w - 32 * scale
+                area = fit_text(self._measure_area, area, max(20 * scale, room - self._measure_delay(delay_text) - pad))
+                area_w = max(32 * scale, self._measure_area(area) + pad)
                 draw_rounded_rect(
-                    self.canvas, x1 + 12, y2 - 26 * scale,
-                    x1 + 12 + area_w, y2 - 7 * scale, 8, fill=p["card_alt"], outline="",
+                    self.canvas, x1 + pad, y2 - 26 * scale,
+                    x1 + pad + area_w, y2 - 7 * scale, 8 * scale, fill=p["card_alt"], tags=tag,
                 )
                 self.canvas.create_text(
-                    x1 + 18, y2 - 16.5 * scale, text=area, fill=p["muted"],
-                    font=self._small_font, anchor="w",
+                    x1 + 18 * scale, y2 - 16.5 * scale, text=area, fill=p["muted"],
+                    font=self._small_font, anchor="w", tags=tag,
                 )
                 ink = p["status_inks"].get(color_key, p["muted"])
                 if quality_text:
                     combined = f"{quality_text} · {delay_text}"
-                    if self._measure_delay(combined) <= card_w - area_w - 32:
+                    if self._measure_delay(combined) <= room - area_w:
                         delay_text = combined
                 self.canvas.create_text(
-                    x2 - 12, y2 - 16.5 * scale, text=delay_text, fill=ink,
-                    font=self._delay_font, anchor="e",
+                    x2 - pad, y2 - 16.5 * scale, text=fit_text(self._measure_delay, delay_text, room - area_w),
+                    fill=ink, font=self._delay_font, anchor="e", tags=tag,
                 )

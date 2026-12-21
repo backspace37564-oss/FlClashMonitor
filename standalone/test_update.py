@@ -219,7 +219,26 @@ class ChannelTests(unittest.TestCase):
             app.exit_app.assert_not_called()
             app._has_domain_draft.return_value = False
             app.request_installer_exit()
-            app.exit_app.assert_called_once_with()
+            app.exit_app.assert_called_once()
+            self.assertIsInstance(app.exit_app.call_args.kwargs['installer_deadline'], float)
+
+    def test_expired_second_installer_confirmation_keeps_window_and_proxy(self):
+        app = object.__new__(Desktop)
+        app.closing = app.runtime_busy = app.downloading_update = app.config_read_failed = False
+        app._handoff_pending = True
+        app.local_task = ''
+        app.override_cancel = None
+        app.backend = SimpleNamespace(core=None)
+        app.root, app.display, app.proxy_bar = Mock(), Mock(), Mock()
+        app._has_domain_draft = Mock(return_value=False)
+        app._commit_before_leaving = Mock(return_value=True)
+        with patch('main.messagebox.askyesno', return_value=True) as ask, \
+                patch('main.time.monotonic', side_effect=[0, 1, 70]):
+            app.request_installer_exit()
+        self.assertEqual(ask.call_count, 2)
+        self.assertIn('等待时间已过', app.display.call_args.args[0])
+        app.root.destroy.assert_not_called()
+        app.proxy_bar.close.assert_not_called()
 
     def test_installer_request_leaves_active_proxy_running(self):
         app = object.__new__(Desktop)

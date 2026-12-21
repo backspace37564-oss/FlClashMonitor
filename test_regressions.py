@@ -4155,6 +4155,15 @@ class PanelIntegrationTest(unittest.TestCase):
             control.apply_theme(ui_kit.THEMES["light"])
             self.assertIsNone(control._animation_job)
 
+    def test_read_only_group_bind_does_not_advertise_an_active_speed_test(self):
+        app = self.app
+        group = app.s.group
+        policy = dict(group_policy(app.s, group), monitor_enabled=False,auto_switch_enabled=False)
+        app.s = replace(app.s, group_policies={**app.s.group_policies,group:policy})
+        app.accept(("bind_result", app.generation, example_data()))
+        self.assertIn("仅手动测速", app.summary.get())
+        self.assertNotIn("正在测速", app.status.get())
+
     def test_auto_bind_synchronizes_fields_and_each_route_without_external_access(self):
         app = self.app
         app.s = Settings()

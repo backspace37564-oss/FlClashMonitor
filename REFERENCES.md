@@ -1,5 +1,24 @@
 # 参考项目与来源记录
 
+## 2026-12-21 · Windows v4.4.1
+
+- 虚拟机临时使用 [Inno Setup 6.7.4 官方发布附件](https://github.com/jrsoftware/issrc/releases/expanded_assets/is-6_7_4)，SHA256 `a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c`。按[安装命令行文档](https://jrsoftware.org/inno-setup/documentation/topic_setupcmdline.htm)在隔离目录做实际覆盖测试，禁用自动关闭应用，核对产品自己的退出与等待逻辑。测试后卸载该编译器。
+- 回归入口为 `installer/test_upgrade_wait.py`、`installer/test_setup_flow.py`、`test_tun_resume.py`、`test_wake_watch.py`、`test_rescue_geometry.py`、`test_quality_batches.py` 和 `standalone/test_live.py`。实际观察和验收范围见 HANDOFF.md。
+
+## 2026-12-21 · Windows v4.4.0
+
+- 并行实测使用 [FlClash v0.9.5 发布页](https://github.com/concord-net/FlClash/releases/tag/v0.9.5) 的 Windows amd64 便携包。用发布附件列出的 SHA256 核对下载文件，值为 `22a8ea30a54240dd16722f2e3b02015e5758a0c5e200eb53632c468db88ab93c`。作为虚拟机内的实际交接对象，未打入本软件。
+- 独立版继续使用项目已固定的 [Mihomo v1.19.34](https://github.com/MetaCubeX/mihomo/releases/tag/v1.19.34)。`installer/verify_bundle.py` 核对打包内核与本机已校验副本、服务图标、覆写、急救脚本及 63 个程序模块。
+- 回归入口见 `standalone/test_local_sources.py`、`standalone/test_probe_copies.py`、`standalone/test_source_groups.py`、`test_capture_center.py`、`test_network_rescue.py` 和 `installer/test_network_rescue.py`。前者通过真实内核核对三份订阅与两份副本，使用回环地址和测试参数。真实订阅测试记录单列在 HANDOFF，不保存链接、地址、节点密钥或个人日志。
+
+## 2026-12-20 · Windows v4.3.3 双模式验证
+
+- 依据[讯飞开放平台的星火 HTTP 接口文档](https://www.xfyun.cn/doc/spark/HTTP%E8%B0%83%E7%94%A8%E6%96%87%E6%A1%A3.html)选择接口测速地址。虚拟机对裸域名发起 HTTPS 请求时 TLS 失败，官方 API 入口可完成握手并返回 403。该检查只表示网络可达，不验证鉴权或生成。
+
+- 对照 [FlClash v0.9.5](https://github.com/concord-net/FlClash/releases/tag/v0.9.5) 的便携版和 `lib/models/generated/clash_config.g.dart`，核对外部控制器选项。虚拟机经典模式使用回环 9090，测试后还原原配置。
+- 用同一授权订阅对比内核的整组延迟和逐节点健康检查。整组响应可能缺少失败节点的键，缺少键不能直接判定超时。见 `test_quality_batches.py`。
+- 回归入口包括 `test_recovery_identity.py`、`test_exit_regions.py`、`standalone/test_local_sources.py`、`test_capture_switch.py`、`test_report_lifecycle.py` 和 `test_resize_render.py`。测试数据不得包含真实订阅、控制器凭据或出口地址。
+
 ## 2026-12-20 · 独立模式的控制器、TUN 和测速
 
 - 参照 [Mihomo TUN 配置](https://wiki.metacubex.one/en/config/inbound/tun/) 和 [Windows 应用启动接口](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shellexecutew)，核对虚拟网卡、协议栈与用户确认流程。虚拟机内复现普通用户创建虚拟网卡被拒绝，验证权限提示、取消后保留原连接与延迟回读。

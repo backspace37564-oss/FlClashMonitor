@@ -151,19 +151,34 @@ class Handoff(unittest.TestCase):
         fixture = r"""
 function Get-FixtureProcess($Id, $ErrorAction) {}
 function Start-FixtureProcess($FilePath, $WorkingDirectory, $WindowStyle, [switch]$PassThru, $ArgumentList) {
+  if ($ArgumentList -eq '--update-rolled-back') {
+    if ($env:FLCLASHMONITOR_UPGRADE -or [IO.File]::ReadAllText($FilePath) -ne 'old') { throw 'bad rollback' }
+    Write-Host 'restored'
+    return
+  }
   if ($ArgumentList -or $env:FLCLASHMONITOR_UPGRADE -ne $Generation) { throw 'bad launch' }
   Write-Host 'attempt'
   if ($env:FIXTURE_CASE -eq 'changed') { [System.IO.File]::WriteAllText($Installer, 'other') }
   if ($FailLaunch) { throw 'fixture refused' }
-  return [pscustomobject]@{ ExitCode = 0 }
+  if ($env:FIXTURE_CASE -eq 'newer') {
+    Write-UpgradeState 'confirmed'
+    throw 'superseded'
+  }
+  $p = [pscustomobject]@{ ExitCode = 1 }
+  Add-Member -InputObject $p -MemberType ScriptMethod -Name WaitForExit -Value {
+    param($ms)
+    return $env:FIXTURE_CASE -eq 'crash'
+  }
+  return $p
 }
 """
         old = self.folder / 'prior.backup'
         old.write_bytes(b'prior')
         cache = self.folder / 'FlClashMonitor' / 'updates'
         cache.mkdir(parents=True)
-        for case in ('foreign', 'failed', 'managed', 'changed'):
+        for case in ('foreign', 'failed', 'crash', 'managed', 'changed', 'newer'):
             fail = case == 'failed'
+            rollback = case in ('failed', 'crash')
             managed = case in ('managed', 'changed')
             self.target.write_bytes(b'old')
             download = guard.download_dest(cache, 'fixture.exe') if managed else self.folder / 'download.bin'
@@ -181,8 +196,8 @@ function Start-FixtureProcess($FilePath, $WorkingDirectory, $WindowStyle, [switc
                          FLCLASHMONITOR_SCRIPT_SHA256=guard.sha256_file(ps),
                          FLCLASHMONITOR_DOWNLOAD=str(download)),
                 capture_output=True, timeout=15, creationflags=subprocess.CREATE_NO_WINDOW)
-            self.assertEqual(result.returncode, 5 if fail else 0, result.stderr)
-            self.assertEqual(result.stdout.strip(), b'attempt')
+            self.assertEqual(result.returncode, 3 if rollback else 5 if case == 'newer' else 0, result.stderr)
+            self.assertEqual(result.stdout.splitlines(), [b'attempt', b'restored'] if rollback else [b'attempt'])
             self.assertEqual(ps.exists(), not managed)
             if case == 'changed':
                 self.assertEqual(download.read_bytes(), b'other')
@@ -191,6 +206,14 @@ function Start-FixtureProcess($FilePath, $WorkingDirectory, $WindowStyle, [switc
             else:
                 self.assertEqual(download.read_bytes(), b'new')
             record = guard.read_upgrade_status(self.status)
+            if rollback:
+                self.assertEqual(record['state'], 'rolled-back')
+                self.assertEqual(self.target.read_bytes(), b'old')
+                continue
+            if case == 'newer':
+                self.assertEqual(record['state'], 'confirmed')
+                self.assertEqual(self.target.read_bytes(), b'new')
+                continue
             self.assertEqual(record['state'], 'unconfirmed')
             self.assertEqual((self.folder / record['detail']).read_bytes(), b'old')
             self.assertEqual(self.target.read_bytes(), b'new')

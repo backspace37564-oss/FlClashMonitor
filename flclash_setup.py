@@ -3,6 +3,7 @@
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import NamedTuple
 import csv
 import hashlib
 import ctypes
@@ -22,8 +23,9 @@ import yaml
 from app_rules import FileBatch
 from file_ops import atomic_write, retry_if_busy
 from monitor import (
-    NON_NODE_TYPES, PROTECTED_DEFAULT_GROUPS, ROUTE_SPECS, Controller, Settings, candidate_pool, group_policy,
-    local_controller_port, members, parse_yaml_controller, route_group_options,
+    PROTECTED_DEFAULT_GROUPS, ROUTE_SPECS, Controller, Settings, candidate_pool, group_policy,
+    local_controller_port, members, parse_yaml_controller, route_cooldown_remaining, route_domain_conflicts,
+    route_group_options,
 )
 
 
@@ -216,8 +218,12 @@ def require_other_group(settings, live):
         raise SetupError("当前订阅未找到可用的「其他流量」策略组。请刷新节点，在「设置 → 分流」重新选择已有组或 DIRECT。")
 
 
-def capture_selections(root, settings, expected_profile, *, controller=Controller):
-    """Capture only the existing dedicated exits. Never choose or probe a new one."""
+def capture_selections(root, settings, expected_profile, *, controller=Controller, seed_groups=None):
+    """Capture only the existing dedicated exits. Never choose or probe a new one.
+
+    The running monitor persists confirmed changes separately. Its override
+    worker may seed missing selections, never replace a conflicting native pick.
+    """
     policies = {group: group_policy(settings, group) for _, group in _selection_groups(settings)}
     if not any(policy["regions"] for policy in policies.values()):
         return None, ""
@@ -238,35 +244,45 @@ def capture_selections(root, settings, expected_profile, *, controller=Controlle
     except (OSError, ValueError, KeyError, TypeError, requests.RequestException):
         return None, "未读到覆写前的实际出口，未同步启动选点。"
     require_other_group(settings, live)
-    choices = {}
-    for group, policy in policies.items():
-        if str(live.get(group, {}).get("type", "")).lower() != "selector":
-            continue
-        pool = candidate_pool(live, group, policy)
-        if (pool.state == "inside" and live[pool.current].get("type")
-                and policy["pinned_node"] in ("", pool.current)):
-            choices[group] = pool.current
+    choices = {g: node for g, node in current_selection_choices(settings, live).items()
+               if g in policies and policies[g]["regions"]
+               and (seed_groups is None or (g in seed_groups and before.get(g) in (None, node)))}
     if not choices:
         return None, "当前节点未能确认为候选节点，未改写启动选点。"
     return SelectionSnapshot(expected_profile, stamp, choices,
                              {group: before.get(group) for group in choices}), ""
 
 
-def current_selection_choices(settings, live):
-    """Concrete selector nodes currently in use by the monitored bindings."""
+def current_selection_choices(settings, live, *, manual=None):
+    """A pause blocks passive memory writes, not a verified manual choice."""
+    if settings.paused and not manual:
+        return {}
     choices = {}
-    seen = set()
-    for slot, group in settings.known_bindings.items():
-        if slot == "domestic" or not group or group in seen or group in ("DIRECT", "GLOBAL"):
+    bindings = settings.known_bindings
+    conflicts = route_domain_conflicts(settings)
+    for slot, group in bindings.items():
+        if (slot == "domestic" or not group or group in ("DIRECT", "GLOBAL", "REJECT")
+                or list(bindings.values()).count(group) != 1 or slot in conflicts
+                or route_cooldown_remaining(settings, slot)):
             continue
-        seen.add(group)
         item = live.get(group)
         if not isinstance(item, dict) or str(item.get("type", "")).lower() != "selector":
             continue
         node = item.get("now")
+        if settings.paused and manual.get(group) != node:
+            continue
         node_info = live.get(node) if isinstance(node, str) else None
-        if (not isinstance(node_info, dict) or node not in (item.get("all") or ())
-                or str(node_info.get("type", "")).lower() in NON_NODE_TYPES):
+        if (not isinstance(node_info, dict) or not isinstance(node_info.get("type"), str) or not node_info["type"]
+                or not isinstance(item.get("all"), (list, tuple))):
+            continue
+        policy = group_policy(settings, group)
+        if policy.get("awaiting_initial_regions") or policy["pinned_node"] not in ("", node):
+            continue
+        pool = candidate_pool(live, group, policy)
+        # Legacy bindings without a region policy can still remember a direct
+        # selection. An explicitly emptied pool never inherits an exit.
+        if pool.state != "inside" and (pool.regions or group in settings.group_policies
+                                       or group in settings.group_regions or node not in pool.members):
             continue
         choices[group] = node
     return choices
@@ -282,25 +298,51 @@ def _selection_profile(settings, config, patch):
     return profile
 
 
+class _SelectionOrigin(NamedTuple):
+    root: Path
+    profile: int
+    revision: tuple
+    api: str
+    secret_digest: bytes
+    selected: dict
+
+    def __repr__(self):
+        return "<selection origin>"
+
+
+def _selection_identity(settings, root):
+    _, config, patch = read_preferences(root)
+    profile = _selection_profile(settings, config, patch)
+    return (root, profile, _profile_stamp(root, profile), settings.api,
+            hashlib.sha256(settings.secret.encode('utf-8')).digest())
+
+
 def selection_origin(settings, root=None):
     """Capture before the controller read and verify again inside the write transaction."""
     try:
         root = root or find_root()
-        _, config, patch = read_preferences(root)
-        profile = _selection_profile(settings, config, patch)
-        return (root, profile, _profile_stamp(root, profile), settings.api,
-                hashlib.sha256(settings.secret.encode('utf-8')).digest())
-    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        identity = _selection_identity(settings, root)
+        uri = (root / "database.sqlite").absolute().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=.08)) as db:
+            db.execute("PRAGMA trusted_schema = OFF")
+            before = _read_selections(db, identity[1])
+        if before is None:
+            return None
+        return _SelectionOrigin(*identity, {g: before.get(g) for g in settings.known_bindings.values()})
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, sqlite3.Error):
         return None
 
 
-def remember_current_selections(root, settings, live, *, expected=None):
+def remember_current_selections(root, settings, live, *, expected=None, groups=None, confirmed=(), manual=None):
     """Persist verified concrete picks into FlClash's native selected_map.
 
     FlClash disables core-side selection persistence; selected_map is its normal
     restart source. Best effort: a busy database never interrupts monitoring.
     """
-    choices = current_selection_choices(settings, live)
+    explicit = {g: n for g, n in (manual or {}).items() if expected is not None and g in confirmed}
+    choices = current_selection_choices(settings, live, manual=explicit)
+    if groups is not None:
+        choices = {g: n for g, n in choices.items() if g in groups}
     if not choices:
         return False
     try:
@@ -310,7 +352,7 @@ def remember_current_selections(root, settings, live, *, expected=None):
             db.execute("BEGIN IMMEDIATE")
             try:
                 if expected is not None:
-                    if selection_origin(settings, root) != expected:
+                    if _selection_identity(settings, root) != expected[:5]:
                         db.rollback()
                         return False
                     config = {"currentProfileId": expected[1]}
@@ -323,18 +365,30 @@ def remember_current_selections(root, settings, live, *, expected=None):
                     db.rollback()
                     return False
                 after = dict(before)
-                after.update(choices)
+                # The profile file stamp does not change on native manual picks.
+                # Compare each selector against its own pre-GET value while the
+                # database is locked. A passive GET may only fill a missing pick.
+                baseline = getattr(expected, "selected", {})
+                for group, node in choices.items():
+                    if expected is not None and (group not in baseline or before.get(group) != baseline[group]):
+                        continue
+                    if group not in before or (group in confirmed and group in baseline):
+                        after[group] = node
+                complete = all(after.get(g) == n for g, n in choices.items())
                 if after == before:
                     db.rollback()
-                    return True
+                    return complete
+                if expected is not None and _selection_identity(settings, root) != expected[:5]:
+                    db.rollback()
+                    return False
                 db.execute("UPDATE profiles SET selected_map=? WHERE id=?",
                            (json.dumps(after, ensure_ascii=True, separators=(",", ":")), profile))
                 db.commit()
-                return True
+                return complete
             except BaseException:
                 db.rollback()
                 raise
-    except (OSError, sqlite3.Error, SetupError, ValueError, TypeError, KeyError):
+    except (OSError, sqlite3.Error, SetupError, ValueError, TypeError, KeyError, OverflowError):
         return False
 
 

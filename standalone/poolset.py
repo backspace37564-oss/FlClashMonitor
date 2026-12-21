@@ -9,8 +9,13 @@ def source_label(item):
     return f"{item['name']} · {item['number']}"
 
 
-def source_captions(items):
+def source_captions(items, groups=None):
     """User-facing text only. Do not use captions in node identities or saved plans."""
+    if groups and groups.owners:
+        visible = groups.items(items)
+        labels = source_captions(visible)
+        owners = {p['id']: labels[source_label(p)] for p in visible}
+        return {source_label(p): owners[groups.owner(p['id'])] for p in items}
     counts = Counter(item['name'].strip().casefold() for item in items)
     labels = {}
     for item in items:
@@ -24,7 +29,8 @@ def source_captions(items):
 
 def outline(items, ids, excluded, *, previous=False):
     index = {p['id']:p for p in items}
-    if not ids or len(ids) != len(set(ids)) or set(ids) - set(index):
+    if (not ids or any(type(key) is not int for key in ids) or len(index) != len(items)
+            or len(ids) != len(set(ids)) or set(ids) - set(index)):
         raise Problem('请至少勾选一份有效订阅。')
     public, origins = {}, {}
     for position, key in enumerate(ids):
@@ -57,6 +63,10 @@ def refreshed_mix(sources, mix, replacement):
     old = next((p for p in sources.items if p['id'] == ident), None)
     if old is None or ident not in mix['ids']:
         raise Problem('组合来源已变化，请刷新后重新选择。')
+    if (tuple(mix['ids']) != sources.selected or any(
+            old[k] != replacement.get(k) for k in ('number', 'provider_key', 'profile_id', 'cache_root')
+            if k in old)):
+        raise Problem('更新不能更换组合的主订阅、顺序或本地来源。')
     key = str(ident)
     excluded = mix.get('excluded', {})
     blocked = set(excluded.get(key, ()))
@@ -86,6 +96,9 @@ def prepare(sources, mix, replacement=None):
     by_id = {p['id']:p for p in items}
     ids, excluded = mix['ids'], mix.get('excluded', {})
     layout, origins = outline(items, ids, excluded)
+    if replacement is not None:
+        _, before = outline(sources.items, sources.selected, sources.mix.get('excluded', {}), previous=True)
+        _check_picks(sources.picks, before, origins)
     packets, stamps = [], []
     for key, names in layout.items():
         item = by_id[key]
@@ -94,7 +107,15 @@ def prepare(sources, mix, replacement=None):
     fingerprint = hashlib.sha256(json.dumps(stamps, sort_keys=True).encode()).hexdigest()
     picks = {g:n for g,n in mix.get('picks', {}).items() if n in origins}
     target = dict(by_id[ids[0]], blob=fingerprint, count=len(origins), picks=picks)
+    if replacement is not None:
+        # The transient mix fingerprint cannot identify a staged member's area cache.
+        target['_area_replacement'] = replacement
     return target, packets
+
+
+def _check_picks(picks, before, after):
+    if any(n not in after or before.get(n) != after[n] for n in picks.values()):
+        raise Problem('更新会移除组合中正在使用的节点。已保留原订阅，请先切换节点再更新。')
 
 
 def validate_transition(sources, items, ids, excluded, settings, *, refresh=False):
@@ -120,8 +141,8 @@ def validate_transition(sources, items, ids, excluded, settings, *, refresh=Fals
                 raise Problem('锁定节点来源不符，请恢复原订阅和勾选顺序，或先解除锁定。')
         elif not target or before.get(name) != target:
             raise Problem('所选范围会移除或替换锁定节点，请先解除对应组的锁定。')
-    if refresh and any(n not in new or before.get(n) != new[n] for n in sources.picks.values()):
-        raise Problem('更新会移除组合中正在使用的节点。已保留原订阅，请先切换节点再更新。')
+    if refresh:
+        _check_picks(sources.picks, before, new)
     return before, new
 
 

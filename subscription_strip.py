@@ -15,18 +15,33 @@ class Tile:
 
 
 def tiles(source):
-    active = set(source.selected)
-    for item in source.items:
+    from standalone.poolset import source_captions, source_label
+    from standalone.source_groups import display
+    groups = display(source)
+    active = {groups.owner(k) for k in source.selected}
+    visible = groups.items(source.items)
+    captions = source_captions(visible)
+    for item in visible:
         usage, fraction, expires = usage_line(item)
         note = expires or ('未提供到期日' if item.get('web') else
                            'FlClash 副本' if item.get('cached_at') else '本地文件')
         if item.get('provider_key'):
             note = '本地节点 · FlClash 副本'
-        total = item['count']
-        excluded = set(source.mix.get('excluded', {}).get(str(item['id']), ()))
-        hidden = len(excluded.intersection(item.get('names', ()))) if item['id'] in active else 0
+        if any(groups.owner(k) == item['id'] for k,_ in groups.hosted):
+            note = '自建 · ' + note
+        if len(active) > 1 and item['id'] == groups.owner(source.selected[0]):
+            note = '主订阅 · ' + note
+        children = [p for p in source.items if groups.manual.get(p['id']) == item['id']]
+        total = item['count'] + sum(p['count'] for p in children)
+        excluded = source.mix.get('excluded', {})
+        hidden = sum(not any(k in source.selected and n not in excluded.get(str(k), ())
+                             for k,n in groups.members((item['id'], name)))
+                     for name in item.get('names', ())) if item['id'] in active else 0
+        if item['id'] in active:
+            hidden += sum(child['id'] not in source.selected or name in excluded.get(str(child['id']), ())
+                          for child in children for name in child.get('names', ()))
         count = f'{max(0,total-hidden)}/{total} 个节点' if hidden else f'{total} 个节点'
-        yield Tile(item['id'], f"{item['name']} · {item['number']}", item['id'] in active,
+        yield Tile(item['id'], captions[source_label(item)], item['id'] in active,
                    count + ('   ·   '+usage if item.get('web') or fraction is not None else ''),
                    note, fraction)
 
@@ -149,14 +164,22 @@ class SubscriptionStrip(PaintSurface):
             self.delete(*old)
 
 
+def _distinct_labels(labels):
+    from collections import Counter
+    counts = Counter(label.casefold() for label in labels)
+    return [f'#{i} {label}' if counts[label.casefold()] > 1 else label
+            for i, label in enumerate(labels, 1)]
+
+
 def profile_tiles(summary):
     current = getattr(summary,'current',None)
     if not current:
         return ()
     rows = []
-    for item in (current,*summary.others):
+    items = (current,*summary.others)
+    for item, label in zip(items, _distinct_labels([p.name for p in items])):
         used, fraction, expiry = usage_line(vars_for_usage(item))
-        rows.append(Tile(item.identity,item.name,item is current,
+        rows.append(Tile(item.identity,label,item is current,
                          used if not item.local else '本地配置',
                          expiry or ('本地文件' if item.local else '未提供到期日'),fraction))
     return tuple(rows)
@@ -242,7 +265,7 @@ class ClassicSources:
         self.refresh()
 
     def refresh(self):
-        from all_nodes import origin
+        from subscription_summary import _display_name
         from monitor import _proxy_node
         app=self.app
         connected=bool(app.data and not app.connection_stale)
@@ -251,8 +274,9 @@ class ClassicSources:
             self.reviewed=rows[0].identity if rows else None
         active=rows[0].label if rows else '待核对'
         nodes=[n for n in app.data if _proxy_node(app.data,n)] if connected else []
-        extra=sorted({origin(app,n) for n in nodes
-                      if app.data[n].get('provider-name') not in (None,'','default')})
+        providers=sorted({raw for n in nodes if isinstance(raw:=app.data[n].get('provider-name'),str)
+                          and raw and raw != 'default'})
+        extra=_distinct_labels([_display_name(raw,i,True) for i,raw in enumerate(providers,1)])
         state = (rows,self.reviewed,connected,len(nodes),tuple(extra))
         if state == self._state:
             return

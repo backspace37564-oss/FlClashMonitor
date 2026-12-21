@@ -1,6 +1,9 @@
 """Interactive Windows TUN startup. No service installation or persistent elevation."""
 import ctypes
 from ctypes import wintypes
+from dataclasses import dataclass, field
+import hashlib
+import json
 import os
 import sys
 
@@ -14,33 +17,116 @@ def elevated():
         return False
 
 
-def other_tun():
-    """Check only a verified local FlClash controller. Never change its routing."""
+@dataclass(frozen=True)
+class FlClash:
+    """Identity of one local runtime, without its controller credential."""
+    pid: int = 0
+    control: int = 0
+    tun: bool | None = False
+    ports: tuple = ()
+    verified: tuple = ()
+    identity: str = field(default='', repr=False)
+    born: int = field(default=0, repr=False)
+
+
+def _created(pid):
+    """Do not confuse a reused PID with the process the user confirmed."""
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    handle = kernel.OpenProcess(0x1000, False, pid)
+    if not handle:
+        raise OSError
+    try:
+        times = [wintypes.FILETIME() for _ in range(4)]
+        if not kernel.GetProcessTimes(handle, *(ctypes.byref(t) for t in times)):
+            raise OSError
+        return (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def _runtime():
     from egress_probe import _loopback_owners
     from monitor import Settings, local_controller_port
     import flclash_setup
     from .engine import Controller
+    tasks = flclash_setup._tasklist_pids()
+    names = ('flclashcore.exe', 'flclash-core.exe')
+    processes = set().union(*(tasks.get(name, ()) for name in names))
+    if not processes:
+        return FlClash(), None
+    if len(processes) != 1:
+        raise ValueError
+    pid = next(iter(processes))
+    born = _created(pid)
+    path = flclash_setup._process_path(pid)
+    exe = flclash_setup.find_executable()
+    if (not path or not exe or path.name.casefold() not in names
+            or not path.is_relative_to(exe.resolve().parent)):
+        raise ValueError
+    root = flclash_setup.find_client_root()
+    _, config, patch = flclash_setup.read_preferences(root)
+    address = patch.get('external-controller') or flclash_setup.CONTROLLER
+    port = local_controller_port('http://' + address)
+    if (not port or address not in (f'127.0.0.1:{port}', f'localhost:{port}')
+            or _loopback_owners({port}).get(port) != pid or _created(pid) != born):
+        raise ValueError
+    secret = patch.get('secret', '')
+    api = Controller(Settings(api=f'http://127.0.0.1:{port}', secret=secret))
+    data = api.request('GET', '/configs', timeout=1.5).json()
+    enabled = data.get('tun', {}).get('enable')
+    ports = tuple(sorted({p for p in (data.get('mixed-port'), data.get('port'))
+                          if type(p) is int and 0 < p <= 65535 and p != port}))
+    owners = _loopback_owners({port, *ports})
+    if type(enabled) is not bool or owners.get(port) != pid or _created(pid) != born:
+        raise ValueError
+    stamp = (str(path), pid, born, port, str(root), config.get('currentProfileId'), secret, ports)
+    identity = hashlib.sha256(json.dumps(stamp).encode()).hexdigest()
+    return FlClash(pid, port, enabled, ports, tuple(p for p in ports if owners.get(p) == pid), identity, born), api
+
+
+def inspect_flclash():
     try:
-        root = flclash_setup.find_client_root()
-        patch = flclash_setup.read_preferences(root)[2]
-        url = 'http://'+(patch.get('external-controller') or flclash_setup.CONTROLLER)
-        port = local_controller_port(url)
-        if not port:
-            return False
-        owner = _loopback_owners({port}).get(port)
-        if not owner or owner not in flclash_setup._tasklist_pids().get('flclashcore.exe',set()):
-            return False
-        api = Controller(Settings(api=url,secret=patch.get('secret','')))
-        response = api.request('GET','/configs',timeout=1.5)
-        return (response.json().get('tun',{}).get('enable') is True
-                and _loopback_owners({port}).get(port)==owner)
+        return _runtime()[0]
     except Exception:
-        # Absence of evidence cannot be presented as verified isolation.
-        return False
+        return FlClash(tun=None)
 
 
-CONFLICT = ('FlClash 的 TUN 仍在接管流量。两套代理可能相互影响，导致测速超时。'
-            '请先在 FlClash 关闭 TUN，再用独立模式复测。不会自动更改 FlClash。')
+def other_tun():
+    return inspect_flclash().tun
+
+
+def verify_listeners(peer):
+    """Recheck both endpoints after any intervening local controller reads."""
+    from egress_probe import _loopback_owners
+    ports = {peer.control, *peer.ports}
+    owners = _loopback_owners(ports)
+    if (not peer.pid or not peer.born or any(owners.get(p) != peer.pid for p in ports)
+            or _created(peer.pid) != peer.born):
+        raise Problem('FlClash 进程或端口已变化，请重新核对。')
+
+
+def _switch_external(expected, enabled, check):
+    """One runtime-only PATCH. Never retry a lost response or edit preferences."""
+    try:
+        current, api = _runtime()
+        if (not api or not current.identity or current != expected or not elevated()
+                or type(enabled) is not bool or current.tun is None or current.tun == enabled):
+            raise ValueError
+        check()
+        verify_listeners(current)
+        api.request('PATCH', '/configs', json={'tun': {'enable': enabled}}, timeout=4)
+    except Exception:
+        raise Problem('FlClash TUN 操作未确认，已停止交接。请重新检测。') from None
+
+
+UNKNOWN = '无法确认 FlClash 内核或 TUN 归属。已保留现有网络，请在接管中心重新检测。'
+
+
+CONFLICT = ('FlClash 的 TUN 仍在接管流量。可在接管中心选择保留、交接，或先在 FlClash 关闭 TUN 后复测。')
 
 
 def request_restart(system):
@@ -51,9 +137,60 @@ def request_restart(system):
     run.argtypes = (wintypes.HWND,)+(wintypes.LPCWSTR,)*4+(ctypes.c_int,)
     run.restype = ctypes.c_void_p
     args = f'--tun-restart {os.getpid()} '+('system' if system else 'port')
-    code = run(None,'runas',sys.executable,args,os.path.dirname(sys.executable),1)
-    if not code or code <= 32:
-        raise Problem('未获得 Windows 管理员授权，原连接已保留。')
+    # The elevated instance must be in the same user profile and able to
+    # decrypt the challenge. Do not release the old lease just for ShellExecute.
+    from .backend import _kernel
+    from .mode import data_dir
+    from .sources import atomic, seal
+    import secrets
+    kernel = _kernel()
+    token = secrets.token_hex(24)
+    path = data_dir()/f'tun-resume-{os.getpid()}.bin'
+    handle = kernel.CreateEventW(None, True, False, _handoff_event(token))
+    if not handle:
+        raise Problem('未能建立授权交接，原连接已保留。')
+    commit = kernel.CreateEventW(None, True, False, _handoff_event(token) + '.Commit')
+    if not commit:
+        kernel.CloseHandle(handle)
+        raise Problem('无法建立重启确认，原连接已保留。')
+    try:
+        atomic(path,seal(token.encode()))
+        code = run(None,'runas',sys.executable,args,os.path.dirname(sys.executable),1)
+        if not code or code <= 32:
+            raise Problem('未获得 Windows 管理员授权，原连接已保留。')
+        if kernel.WaitForSingleObject(handle,15000) != 0:
+            raise Problem('未收到同一 Windows 账户的授权回执，原连接已保留。')
+        # Acknowledging UAC is not permission to reconnect. The main thread
+        # must separately commit the shutdown after all exit guards pass.
+        decision = RestartDecision(kernel, commit)
+        commit = None
+        return decision
+    finally:
+        if commit:
+            kernel.CloseHandle(commit)
+        kernel.CloseHandle(handle)
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+class RestartDecision:
+    def __init__(self, kernel, handle):
+        self.kernel, self.handle = kernel, handle
+
+    def finish(self, accepted):
+        handle, self.handle = self.handle, None
+        if handle:
+            try:
+                if accepted is True:
+                    self.kernel.SetEvent(handle)
+            finally:
+                self.kernel.CloseHandle(handle)
+
+
+def _handoff_event(token):
+    return 'Local\\RouteWatch.TunReady.' + token
 
 
 def wait_parent(pid):
@@ -63,9 +200,38 @@ def wait_parent(pid):
     kernel = _kernel()
     handle = kernel.OpenProcess(0x00100000,False,pid)
     if not handle:
-        return ctypes.get_last_error()==87  # The caller already finished closing.
+        return False
+    from .mode import data_dir, independent_selected
+    from .sources import seal
+    import re
     try:
-        return kernel.WaitForSingleObject(handle,30000)==0
+        if not independent_selected():
+            return False
+        path = data_dir()/f'tun-resume-{pid}.bin'
+        with path.open('rb') as source:
+            challenge = source.read(4097)
+        if len(challenge)>4096:
+            return False
+        token = seal(challenge,decrypt=True).decode('ascii')
+        if not re.fullmatch('[0-9a-f]{48}',token):
+            return False
+        ready = kernel.OpenEventW(2,False,_handoff_event(token))
+        if not ready:
+            return False
+        commit = kernel.OpenEventW(0x00100000,False,_handoff_event(token) + '.Commit')
+        try:
+            if not commit or not kernel.SetEvent(ready):
+                return False
+            # A declined shutdown followed by an unrelated exit must not
+            # resurrect this privileged instance.
+            return (kernel.WaitForSingleObject(handle,30000) == 0 and
+                    kernel.WaitForSingleObject(commit,0) == 0)
+        finally:
+            if commit:
+                kernel.CloseHandle(commit)
+            kernel.CloseHandle(ready)
+    except (OSError,ValueError,Problem):
+        return False
     finally:
         kernel.CloseHandle(handle)
 

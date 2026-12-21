@@ -12,6 +12,7 @@ import re
 import secrets
 import socket
 import ssl
+import stat
 import tempfile
 import time
 from urllib.parse import urljoin, urlsplit
@@ -72,6 +73,31 @@ def atomic(path, data):
         os.replace(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)
+
+
+def _plain_stat(path):
+    """Check every component before following a file in a local import."""
+    from local_provider import plain_path
+    if not path.is_absolute() or not plain_path(Path(path.anchor), path):
+        raise ValueError
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError
+    return info
+
+
+def _read_checked(path, expected, limit=LIMIT):
+    from local_provider import stamp
+    if expected.st_size > limit or stamp(_plain_stat(path)) != stamp(expected):
+        raise ValueError
+    with path.open('rb') as stream:
+        opened = os.fstat(stream.fileno())
+        if opened.st_ino and stamp(opened) != stamp(expected):
+            raise ValueError
+        raw = stream.read(limit + 1)
+    if len(raw) != expected.st_size or stamp(_plain_stat(path)) != stamp(expected):
+        raise ValueError
+    return raw
 
 
 def valid_link(url):
@@ -196,6 +222,8 @@ class Sources:
         self.backup = self.folder / 'index.recovery.bin'
         self.sync_marker = self.folder / 'index.unsynced'
         self._legacy_digests = {}
+        self._wg_evidence = {}
+        self._groups_cache = None
         self.data = dict(active=None, items=[])
         self.recovery_required = False
         self.backup_warning = ''
@@ -218,6 +246,18 @@ class Sources:
                 self._cleanup_blob(dict(blob=key))
 
     def _current(self):
+        from local_provider import plain_path
+        folder = self.folder.absolute()
+        while not os.path.lexists(folder) and folder != folder.parent:
+            folder = folder.parent
+        if folder.anchor.startswith('\\\\') or (folder != folder.parent and not plain_path(Path(folder.anchor), folder)):
+            raise Problem('订阅目录不能使用链接或重定向路径。')
+        for path in (self.index, self.backup, self.sync_marker):
+            if os.path.lexists(path):
+                try:
+                    _plain_stat(path.absolute())
+                except ValueError:
+                    raise Problem('订阅索引不能使用链接或重定向路径。') from None
         try:
             return self.index.read_bytes()
         except FileNotFoundError:
@@ -244,6 +284,20 @@ class Sources:
             self.file(item)
             if 'blob_sha256' in item:
                 valid(isinstance(item['blob_sha256'], str) and re.fullmatch('[0-9a-f]{64}', item['blob_sha256']))
+            if 'rollback' in item:
+                previous = item['rollback']
+                valid(isinstance(previous, dict) and re.fullmatch('[0-9a-f]{64}', previous['sha256'])
+                      and mapping(previous['picks']))
+                Subscription(**previous['usage'])
+            if 'profile_id' in item:
+                valid(type(item['profile_id']) is int and 0 <= item['profile_id'] < 2**63)
+            for field in ('provider_key', 'cache_root'):
+                if field in item:
+                    valid(isinstance(item[field], str) and re.fullmatch('[0-9a-f]{64}', item[field]))
+            valid(not ('provider_key' in item and item['web']))
+            valid('cache_root' not in item or 'profile_id' in item)
+            if 'display_parent' in item:
+                valid(not item['web'] and type(item['display_parent']) is int and item['display_parent'] != item['id'])
             valid(type(item['id']) is int and item['id'] not in ids and
                   type(item['number']) is int and item['number'] > 0 and item['number'] not in labels
                   and item['blob'] not in blobs and isinstance(item['name'], str)
@@ -290,9 +344,20 @@ class Sources:
         self._unchanged()
         # If a crash or full disk leaves an older mirror with the same set of
         # files but obsolete choices, do not offer it as a complete recovery.
-        atomic(self.sync_marker, hashlib.sha256(raw).hexdigest().encode('ascii'))
-        self._unchanged()
-        atomic(self.index, raw)
+        marker = hashlib.sha256(raw).hexdigest().encode('ascii')
+        was_synced = not self.sync_marker.exists()
+        atomic(self.sync_marker, marker)
+        try:
+            self._unchanged()
+            atomic(self.index, raw)
+        except OSError:
+            # A rejected primary write must not invalidate a still-current mirror.
+            try:
+                if was_synced and self.sync_marker.read_bytes() == marker and self._unchanged() == self.backup.read_bytes():
+                    self.sync_marker.unlink()
+            except (OSError, Problem):
+                pass
+            raise
         self._stamp = hashlib.sha256(raw).digest()
         self.data = data
         self.recovery_required = False
@@ -369,6 +434,57 @@ class Sources:
         return self.data['items']
 
     @property
+    def source_groups(self):
+        from .source_groups import SourceGroups, group_sources, wg_nodes
+        rows = self.items
+        if self._groups_cache and self._groups_cache[0] is rows:
+            return self._groups_cache[1]
+        groups = SourceGroups()
+        if rows:
+            for p in rows:
+                if not p.get('names'):
+                    # A legacy row will be indexed later without a blob change.
+                    # Do not cache negative evidence before its names are known.
+                    continue
+                if p['blob'] in self._wg_evidence:
+                    continue
+                try:
+                    # Older indexes carry no configuration fingerprints. Never infer
+                    # that an unreadable copy belongs to a similarly named source.
+                    self._wg_evidence[p['blob']] = wg_nodes(self.read(p)[1], p.get('names', ()))
+                except (OSError, Problem):
+                    return SourceGroups()
+            groups = group_sources(rows, self._wg_evidence)
+        self._groups_cache = rows, groups
+        return groups
+
+    @property
+    def display_groups(self):
+        return self.source_groups.with_manual(self.items)
+
+    @property
+    def display_items(self):
+        return self.display_groups.items(self.items)
+
+    def group_provider(self, local, parent=None):
+        """Explicit, reversible grouping. Never modify a payload, mix or routing ID."""
+        if (local not in self.items or local['web']
+                or (not local.get('provider_key') and 'profile_id' in local)
+                or any(p.get('display_parent') == local['id'] for p in self.items)):
+            raise Problem('请选择尚未归组的本地来源。')
+        changed = dict(local)
+        if parent is None:
+            changed.pop('display_parent', None)
+        elif (parent not in self.items or parent == local or parent.get('provider_key')
+              or parent.get('display_parent') or local['id'] in self.source_groups.owners):
+            raise Problem('目标订阅或本地来源已变化，请重新选择。')
+        else:
+            changed['display_parent'] = parent['id']
+        if changed != local:
+            self.commit([changed if p == local else p for p in self.items], self.data['active'])
+        return changed
+
+    @property
     def active(self):
         return next((p for p in self.items if p['id'] == self.data['active']), None)
 
@@ -378,21 +494,29 @@ class Sources:
             raise Problem("订阅文件索引异常。")
         return self.folder / (key + '.source')
 
-    def _read_blob(self, item):
+    def _read_blob(self, item, *, previous=False):
         try:
-            encrypted = self.file(item).read_bytes()
-        except OSError:
+            path = self.file(item).absolute()
+            if previous:
+                path = path.with_suffix('.previous')
+            encrypted = _read_checked(path, _plain_stat(path), LIMIT + 65536)
+        except (OSError, ValueError, RuntimeError):
             raise Problem('无法读取订阅文件，请检查文件是否存在及访问权限。') from None
         digest = hashlib.sha256(encrypted).hexdigest()
-        if item.get('blob_sha256', digest) != digest:
+        expected = item['rollback']['sha256'] if previous else item.get('blob_sha256', digest)
+        if expected != digest:
             raise Problem('订阅文件与目录不匹配，请恢复对应文件或重新导入。')
         try:
             header, raw = seal(encrypted, decrypt=True).split(b'\0', 1)
             link = header.decode('utf8')
         except ValueError:
             raise Problem('订阅文件格式异常，请恢复原文件或重新导入。') from None
-        if not 8 <= len(raw) <= LIMIT or (link and not valid_link(link)):
+        if (not 8 <= len(raw) <= LIMIT or (link and not valid_link(link))
+                or item.get('web', bool(link)) != bool(link)):
             raise Problem('订阅文件内容无效，请恢复原文件或重新导入。')
+        # Older encrypted catalogs and recovery copies predate the import guard.
+        from .source_groups import check_aliases
+        check_aliases(raw)
         return link, raw, digest
 
     def read(self, item):
@@ -400,6 +524,29 @@ class Sources:
         if 'blob_sha256' not in item:
             self._legacy_digests[item['blob']] = digest
         return link, raw
+
+    def previous_version(self, item):
+        if item not in self.items or not item.get('rollback'):
+            raise Problem('此订阅没有可回退的上一版。')
+        self._unchanged()
+        link, raw, _ = self._read_blob(item, previous=True)
+        if link != self.read(item)[0]:
+            raise Problem('上一版来源不符，请重新核对。')
+        return raw
+
+    def _stage_previous(self, old, item, original):
+        path = self.file(old).absolute()
+        data = _read_checked(path, _plain_stat(path), LIMIT + 65536)
+        digest = hashlib.sha256(data).hexdigest()
+        if digest != old.get('blob_sha256', self._legacy_digests.get(old['blob'])):
+            raise Problem('原订阅已变化，未覆盖。')
+        meta = dict(sha256=digest, usage=old['usage'], picks=old['picks'])
+        if 'cached_at' in old:
+            meta['cached_at'] = old['cached_at']
+        item['rollback'] = meta
+        atomic(self.file(item).with_suffix('.previous'), data)
+        if self._read_blob(item, previous=True)[1] != original:
+            raise Problem('未通过上一版副本校验，已保留原订阅。')
 
     @property
     def mix(self):
@@ -478,7 +625,9 @@ class Sources:
         self.commit(rows, item['id'], mix={})
 
     def _cleanup_blob(self, item):
+        self._wg_evidence.pop(item['blob'], None)
         try:
+            self.file(item).with_suffix('.previous').unlink(missing_ok=True)
             self.file(item).unlink(missing_ok=True)
         except OSError:
             # The index commit already succeeded. A locked cache file is an
@@ -524,34 +673,80 @@ class Sources:
             raise Problem("请先在「全部节点」取消勾选这份订阅，再删除。")
         self._protect_origin(item, settings)
         items = [p for p in self.items if p != item]
+        items = [{k:v for k,v in p.items() if k != 'display_parent'}
+                 if p.get('display_parent') == item['id'] else p for p in items]
         active = self.active if item != self.active else (items or [None])[0]
         self.commit(items, active and active['id'])
         self._cleanup_blob(item)
 
-    def refresh_metadata(self, old, header):
+    @staticmethod
+    def _snapshot_metadata(item, snapshot):
+        item.update(cached_at=snapshot.modified, profile_id=snapshot.identity)
+        if snapshot.root_key:
+            item['cache_root'] = snapshot.root_key
+        if snapshot.usage:
+            item['usage'] = dict(snapshot.usage)
+        if getattr(snapshot, 'provider_key', None):
+            item['provider_key'] = snapshot.provider_key
+
+    def refresh_metadata(self, old, header, *, snapshot=None):
         """A byte-identical download needs no new identity or live group writes."""
         if old not in self.items:
             raise Problem("订阅已变化，请重新选择。")
         fresh = dict(old, updated=int(time.time()))
-        fresh.pop('cached_at', None)
+        if snapshot is None:
+            fresh.pop('cached_at', None)
+        elif snapshot.matches(old) and not old['web'] and not snapshot.online:
+            self._snapshot_metadata(fresh, snapshot)
+        else:
+            raise Problem('本地副本来源不符，已保留原订阅。')
         if (header or '').strip():
             fresh['usage'] = usage(header)
         self.commit([fresh if p == old else p for p in self.items], self.data['active'])
         return fresh
 
     def save(self, name, link, raw, header, inspect, old=None, *, snapshot=None,
-             activate=True, install=None, settings=None):
+             activate=True, install=None, settings=None, preview=False, rollback=False, review=None):
+        from .source_groups import check_aliases, wg_nodes
+        from .subscription_update import Review, review as build_review
         if self.recovery_required:
             raise Problem('请先恢复订阅目录。')
+        if (preview or rollback) and (not old or not old.get('names')):
+            raise Problem('请先刷新原订阅的节点列表。')
         if not 8 <= len(raw) <= LIMIT or '\0' in link:
             raise Problem("订阅为空或过大，请导入小于 8 MB 的节点列表。")
-        nodes = inspect(raw)
+        if (link and not valid_link(link)) or (snapshot is not None and snapshot.online != bool(link)):
+            raise Problem('订阅地址与来源不符，请重新核对。')
+        revision = self.revision
+        if old is not None:
+            if old not in self.items:
+                raise Problem('订阅已变化，请刷新后重新选择。')
+            original_link, original = self.read(old)
+            # Older callers omit an unchanged URL. Never erase it or accept a
+            # different one. A local snapshot may not supply online data.
+            if not link and snapshot is None:
+                link = original_link
+            bound = 'profile_id' in old or 'provider_key' in old
+            if rollback and (snapshot is not None or raw != self.previous_version(old)):
+                raise Problem('回退副本已变化，请重新核对。')
+            if (link != original_link or (not link and bound and snapshot is None and not rollback)
+                    or (snapshot is not None and (link or not snapshot.matches(old)))):
+                raise Problem('更新来源与原订阅不符，已保留原订阅。')
+            if not preview and snapshot is not None and raw == original and old.get('names') and old.get('blob_sha256'):
+                return self.refresh_metadata(old, '', snapshot=snapshot)
+        elif snapshot is not None and any(snapshot.matches(row) for row in self.items):
+            raise Problem('已保存此来源，请在「连接与订阅」选中原副本并更新。')
+        check_aliases(raw)
+        nodes = (list(old['names']) if preview and raw == original and old.get('blob_sha256')
+                 else list(inspect(raw) or ()))
         if not nodes:
             raise Problem("找不到可用节点。请使用包含 proxies 的 Clash 订阅或节点链接列表。")
         active_single = old is not None and not self.mix and old == self.active
         known = set(nodes)
-        if old is not None and old not in self.items:
-            raise Problem('订阅已变化，请刷新后重新选择。')
+        if len(known) != len(nodes):
+            raise Problem('同一来源内存在重复节点名，请先在原订阅中区分名称。')
+        if revision != self.revision:
+            raise Problem('校验期间订阅目录已变化，请重新确认。')
         if active_single and set(old['picks'].values()) - known:
             raise Problem('更新移除了选中的节点。已保留原订阅，请先切换节点再更新。')
         next_mix = None
@@ -563,15 +758,22 @@ class Sources:
         used = {p.get('number', i) for i, p in enumerate(self.items, 1)}
         number_tag = (old.get('number', self.items.index(old)+1) if old else
                       next(i for i in range(1, len(used)+2) if i not in used))
-        item = dict(names=list(nodes), number=number_tag, name=_display_name(name.strip(), len(self.items) + 1, not link), id=number,
+        item = dict(names=nodes, number=number_tag, name=old['name'] if old else _display_name(name.strip(), len(self.items) + 1, not link), id=number,
                     blob=secrets.token_hex(16), count=len(nodes), web=bool(link), usage=usage(header),
                     picks=old['picks'] if old else {}, updated=int(time.time()))
         if old is not None and not (header or '').strip():
             item['usage'] = dict(old['usage'])
+        if old is not None:
+            for key in ('profile_id', 'cache_root', 'provider_key', 'display_parent'):
+                if key in old:
+                    item[key] = old[key]
         if snapshot is not None:
-            item.update(cached_at=snapshot.modified, usage=snapshot.usage)
-            if getattr(snapshot, 'provider_key', None):
-                item['provider_key'] = snapshot.provider_key
+            self._snapshot_metadata(item, snapshot)
+        if rollback:
+            saved = old['rollback']
+            item['usage'] = dict(saved['usage'])
+            if 'cached_at' in saved:
+                item['cached_at'] = saved['cached_at']
         if old is None:
             items, active = [*self.items, item], number if (activate and not self.mix) or not self.active else self.active['id']
             if active == number and self.active and any(
@@ -583,34 +785,57 @@ class Sources:
             # Single-source history is dormant while another source or a mix is in use.
             if not active_single:
                 item['picks'] = {g: n for g, n in old['picks'].items() if n in known}
+                if rollback:
+                    item['picks'] = {**{g:n for g,n in saved['picks'].items() if n in known}, **item['picks']}
             if old['id'] in self.selected and (self.mix or old.get('names')):
                 from .poolset import refreshed_mix, validate_transition
                 next_mix = refreshed_mix(self, self.mix, item) if self.mix else {}
                 validate_transition(self, items, self.selected, next_mix.get('excluded', {}),
                                     settings, refresh=True)
+        self._unchanged()
+        evidence = wg_nodes(raw, nodes)
+        if preview:
+            return build_review(self, old, nodes, raw, header, wg_nodes(original, old['names']), evidence, rollback)
+        if review is not None:
+            if (type(review) is not Review or not old or review.rollback != rollback
+                    or review.unpack(self,old,names=nodes) != (raw,header)):
+                raise Problem('操作与已确认的预检不符。')
+        elif rollback or (old and old['web'] and set(old.get('names', ())) - known):
+            raise Problem('更新将移除原有节点，请先预检并确认。')
         path = self.file(item)
-        if os.path.lexists(path):
+        if os.path.lexists(path) or os.path.lexists(path.with_suffix('.previous')):
             raise Problem('本机已有同名文件，未写入。请重试。')
         encrypted = seal(link.encode('utf8') + b'\0' + raw)
         item['blob_sha256'] = hashlib.sha256(encrypted).hexdigest()
         atomic(path, encrypted)
+        published = False
         try:
+            if old is not None:
+                self._stage_previous(old, item, original)
+            # An installer may inspect a prospective catalog before publishing.
+            # Key the new evidence only by its fresh blob. Current readers still
+            # see the old rows, and _cleanup_blob drops it if staging fails.
+            self._wg_evidence[item['blob']] = evidence
             if install is None:
                 self.commit(items, active, mix=next_mix)
             else:
                 # Keep the previous encrypted blob until runtime AND index are confirmed.
                 def publish(picks):
+                    nonlocal published
+                    if published or revision != self.revision:
+                        raise Problem('订阅目录已变化，未覆盖新的选择。')
                     if next_mix:
                         self.commit(items, active, mix=dict(next_mix, picks=dict(picks)))
                     else:
                         item['picks'] = dict(picks)
                         self.commit(items, active)
+                    published = True
                 install(item, raw, publish)
+                if not published:
+                    raise Problem('未确认新节点已生效，已保留原订阅。')
         except Exception:
-            try:
-                path.unlink(missing_ok=True)
-            except OSError:
-                pass
+            if not published:
+                self._cleanup_blob(item)
             raise
         if old is not None:
             self._cleanup_blob(old)
@@ -631,9 +856,14 @@ class Sources:
             self.commit([dict(p, picks=dict(picks)) if p['id'] == key else p for p in rows], key)
 
     def summary(self):
+        from .poolset import source_captions, source_label
         snap = self.data
-        selected = set(snap.get('mix',{}).get('ids',()))
-        rows = [Profile(p['id'], p['name']+(' · 已勾选' if p['id'] in selected else ''),
-                        Subscription(**p['usage']), not p['web']) for p in snap['items']]
-        return Subscriptions(next((p for p in rows if p.identity == snap['active']), None),
-                             tuple(p for p in rows if p.identity != snap['active']))
+        groups = self.display_groups
+        visible = groups.items(snap['items'])
+        captions = source_captions(visible)
+        selected = {groups.owner(k) for k in snap.get('mix',{}).get('ids',())}
+        rows = [Profile(p['id'], captions[source_label(p)]+(' · 已勾选' if p['id'] in selected else ''),
+                        Subscription(**p['usage']), not p['web']) for p in visible]
+        active = groups.owner(snap['active'])
+        return Subscriptions(next((p for p in rows if p.identity == active), None),
+                             tuple(p for p in rows if p.identity != active))

@@ -16,9 +16,9 @@ from recovery import StartupRegions
 from ui_kit import CardFrame, PillButton, NavRailItem, ScrollArea, FONT, FONT_SM, FONT_TITLE, FONT_HERO
 from .backend import Backend, detached
 from .policy_scope import plan_restore, tag_changes
-from .engine import install_local_controller, LocalController
-from . import windows_tun
-from .flcache import choices
+from .engine import local_controller_scope, LocalController
+from . import windows_tun, takeover
+from .flcache import FileSnapshot, LocalFile, preview as preview_copy, repair_choices, select_file, update_choice
 from .sources import Problem, valid_link
 
 
@@ -27,8 +27,12 @@ class Desktop(main.App):
     _port_misses = 0
 
     def __init__(self, root, backend):
-        install_local_controller()
         self.backend = backend
+        self.advanced_capture = takeover.prefer_advanced(backend.root)
+        self._capture_state = None
+        self._capture_open = False
+        self._handoff_pending = takeover.handoff_pending(backend)
+        self._resume_proxy = self._resume_tun = False
         self._requires_tun_admin = not windows_tun.elevated()
         self.local_task = ''
         self.local_kind = ''
@@ -57,7 +61,9 @@ class Desktop(main.App):
         self.root.bind('<F5>', self._refresh_shortcut)
         self._offline_controls()
         warning = '\n'.join(filter(None, (self.startup_warning, backend.recovery_note,
-                                          backend.sources.backup_warning)))
+                                          backend.sources.backup_warning,
+                                          '有上次交接记录，请打开「接管中心」核对是否要还给 FlClash。'
+                                          if self._handoff_pending else '')))
         self.select_page(self._first_page() if backend.sources.active and not warning else 6)
         self._local_view(warning)
         self.status.set(warning or '关闭窗口将收起到托盘。')
@@ -130,12 +136,34 @@ class Desktop(main.App):
         self.source_card, self.add_card = source, add
         for card in (top,source,add):
             card.pack(fill='x',padx=(0,7),pady=(0,12))
-        self._label(top.body,'连接与订阅',FONT_SM,muted=True)
+        capture_head = tk.Frame(top.body, bd=0)
+        self._card_frames.append(capture_head)
+        capture_head.pack(fill='x')
+        self.center_btn = PillButton(capture_head, text='接管中心', command=self._toggle_capture_center,
+                                     variant='tonal', padx=12, pady=5)
+        self._themed_widgets.append(self.center_btn)
+        self.center_btn.pack(side='right')
+        self._label(capture_head,'连接与订阅',FONT_SM,muted=True)
         self.local_title=self._label(top.body,'尚未连接',FONT_HERO)
         self.local_info=self._label(top.body,'',FONT,muted=True)
-        self.connect_btn,self.proxy_btn,self.routes_btn=self._row(top.body,
+        self.capture_box = tk.Frame(top.body, bd=0)
+        self._card_frames.append(self.capture_box)
+        self.capture_detail = self._label(self.capture_box, '', FONT_SM)
+        self.capture_hint = self._label(self.capture_box, '', FONT_SM, muted=True)
+        self.center_port_btn, self.keep_btn, self.handoff_btn, self.capture_refresh_btn = self._row(self.capture_box,
+            ('仅本机端口', lambda: self._port_only() if self.backend.core else self._toggle(system=False), 'tonal'),
+            ('继续让 FlClash 管', lambda: self._capture_action('keep'), 'tonal'),
+            ('交给本软件', lambda: self._capture_action('handoff'), 'primary'),
+            ('重新核对', self._inspect_capture, 'tonal'))
+        self.archive_btn, = self._row(self.capture_box,
+            ('归档旧交接记录', lambda: self._capture_action('archive'), 'tonal'))
+        self.archive_btn.master.pack_forget()
+        self.connect_btn,self.proxy_btn,self.tun_btn,self.routes_btn=self._row(top.body,
              ('连接',self._toggle,'primary'),('启用系统代理',self._proxy,'tonal'),
-             ('策略组',lambda:self.select_page(0),'tonal'))
+             ('TUN 接管',self._tun_button,'tonal'),('策略组',lambda:self.select_page(0),'tonal'))
+        self.port_btn,self.advanced_btn,self.retry_lease_btn=self._row(top.body,
+             ('仅本机端口',self._port_only,'tonal'),('高级模式',self._advanced,'tonal'),
+             ('重新检测',self._recheck_capture,'tonal'))
         self.restore_btn,self.empty_btn=self._row(top.body,
             ('恢复订阅目录',self._restore_catalog,'primary'),
             ('另建空目录',lambda:self._restore_catalog(empty=True),'tonal'))
@@ -163,8 +191,10 @@ class Desktop(main.App):
         self.rename_entry.pack(fill='x',pady=(12,0))
         self.rename_entry.bind('<Return>',lambda _:self._rename())
         self.rename_entry.bind('<Escape>',lambda _:self._close_more())
-        self.rename_btn,self.delete_btn=self._row(self.more_area,
-            ('保存名称',self._rename,'primary'), ('删除此订阅',self._delete,'tonal'))
+        self.rename_btn,self.replace_file_btn,self.rollback_btn,self.delete_btn=self._row(self.more_area,
+            ('保存名称',self._rename,'primary'), ('从文件更新',self._update_file,'tonal'),
+            ('回退上一版',self._rollback_subscription,'tonal'),
+            ('删除此订阅',self._delete,'tonal'))
         self.rename_note=self._label(self.more_area,'',FONT_SM,muted=True)
         self._label(add.body,'添加订阅',FONT_TITLE)
         self._label(add.body,'可粘贴多条 HTTPS 链接，每行一条，也可多选 Clash 文件。连接中添加不会换线。',FONT_SM,muted=True)
@@ -188,7 +218,7 @@ class Desktop(main.App):
         self.cache_choice.pack(fill='x',pady=4)
         area.protect_combobox(self.cache_choice)
         self.cache_choice.bind('<<ComboboxSelected>>',self._cache_choice_changed)
-        self._label(self.cache_area,'只复制所选节点和订阅信息。有 HTTPS 地址时会加密保存，供以后更新。',FONT_SM,muted=True)
+        self._label(self.cache_area,'可选已保存的配置或当前配置的本地提供器。订阅地址和节点密钥仅加密保存在本机。',FONT_SM,muted=True)
         self.import_note=self._label(add.body,'',FONT_SM,muted=True)
         self.import_note.bind('<Configure>',self._wrap_import_message)
         self.link_btn,self.file_btn,self.cache_btn=self._row(
@@ -270,7 +300,8 @@ class Desktop(main.App):
     def _review_source(self, token):
         if self.local_task:
             return
-        for i, item in enumerate(self.backend.sources.items):
+        token = self.backend.sources.display_groups.owner(token)
+        for i, item in enumerate(self.backend.sources.display_items):
             if item['id'] == token:
                 self.profiles.current(i)
                 self._use()
@@ -278,7 +309,11 @@ class Desktop(main.App):
 
     def _review(self):
         source = self.backend.sources
-        return next((p for p in source.items if p['id']==self.review_id),source.active)
+        groups = source.display_groups
+        wanted = groups.owner(self.review_id)
+        active = groups.owner(source.data['active'])
+        visible = {p['id']:p for p in source.display_items}
+        return visible.get(wanted,visible.get(active))
 
     def _restore_catalog(self, *, empty=False):
         if self.local_task or not self.backend.sources.recovery_required:
@@ -319,7 +354,7 @@ class Desktop(main.App):
             self._local_view()
             return
         typed=self.link_entry.get().strip()
-        self._work('cache_list','正在读取本机订阅',lambda:choices(typed))
+        self._work('cache_list','正在读取本机订阅',lambda:repair_choices(typed))
 
     def _close_cache(self):
         if self.cache_options:
@@ -354,6 +389,8 @@ class Desktop(main.App):
             self._import_message('请先选择一份本机副本。不会修改 FlClash。')
         elif self.cache_options[idx].matched:
             self._import_message('已匹配所填链接。名称可在上方修改，确认后使用本机副本。','success')
+        elif isinstance(self.cache_options[idx], FileSnapshot):
+            self._import_message('将复制该提供器的节点和密钥。已有副本需要确认后才能更新。')
         else:
             self._import_message('导入时使用上方名称，留空则沿用所选副本的名称。')
         self._local_view()
@@ -370,6 +407,9 @@ class Desktop(main.App):
         interrupted=not inactive and (bool(self.connection_loss) or not core.alive()
                                        or bool(core.live and core.live.failed))
         owned=not inactive and not interrupted and self.backend.lease.owns(core.port)
+        tun = self._current_tun() if core and self.runtime and not self._home_failed_runtime else None
+        pending = self.backend.lease.path.exists()
+        advanced = self.advanced_capture
         # Keep the first import and its feedback in view, even on a small display.
         recovery = source.recovery_required
         show = (not item or self.show_import) and not recovery
@@ -397,7 +437,7 @@ class Desktop(main.App):
             if interrupted:
                 title='本机连接已中断'
             elif core:
-                title='系统代理已启用' if owned else '本机端口已就绪'
+                title=takeover.status_for(self,tun,owned,pending)
             self.local_title.configure(text=title)
         else:
             self.local_title.configure(text=self.local_task)
@@ -406,8 +446,12 @@ class Desktop(main.App):
                     '正在核对系统代理。' if self.local_task else (self.recovery_terminal or '稍后会自动重试，也可点击「重试断开」。'))
         elif core:
             detail=f"HTTP / SOCKS5    127.0.0.1:{core.port}   ·   {len(core.nodes)} 个节点"
-            if not owned:
-                detail+='   ·   仅使用此端口的应用会走代理'
+            if tun is False and not owned and not pending:
+                detail+='   ·   本软件只提供端口，不接管系统流量'
+            if tun and owned:
+                detail+='   ·   两种接管同时开启，请核对应用分流'
+            if getattr(core,'external_tun',False) is not False:
+                detail+='\n'+(windows_tun.CONFLICT if core.external_tun else windows_tun.UNKNOWN)
             if len(core.listeners)!=4:
                 detail+='\n部分专用端口未启用，请检查其他代理是否正在运行。'
         else:
@@ -415,14 +459,20 @@ class Desktop(main.App):
                     if item else '可粘贴链接、选择文件，或从 FlClash 复制已下载的订阅。导入后再选择是否启用系统代理。')
         if recovery:
             detail='目录丢失或无法读取。已暂停导入和连接，原订阅文件仍在本机。请先尝试恢复。'
+        handoff_pending = getattr(self, '_handoff_pending', False)
+        if handoff_pending:
+            detail += '\n' + takeover.HANDOFF_PENDING
         self.local_info.configure(text=detail)
+        self.render_capture_center()
         if message is not None:
             self.local_feedback.configure(text=message)
-        self.profiles['values']=[f"{i+1}    {p['name']}"+(('  ·  使用中' if core else '  ·  已选') if p['id'] in source.selected else '')
-                                 for i,p in enumerate(source.items)]
+        visible = source.display_items
+        active_sources = {source.display_groups.owner(k) for k in source.selected}
+        self.profiles['values']=[f"#{p['number']}    {p['name']}"+(('  ·  使用中' if core else '  ·  已选') if p['id'] in active_sources else '')
+                                 for p in visible]
         if item:
-            self.profiles.current(source.items.index(item))
-            line = '点卡片查看订阅。' if len(source.items)>1 else '订阅只保存在本机。'
+            self.profiles.current(visible.index(item))
+            line = '点卡片查看订阅。' if len(visible)>1 else '订阅只保存在本机。'
             if item.get('cached_at'):
                 try:
                     line='FlClash 副本 · '+datetime.fromtimestamp(item['cached_at']).strftime('%m-%d %H:%M')
@@ -440,7 +490,7 @@ class Desktop(main.App):
         self.strip.present(source,item and item['id'],not inactive and not interrupted,
                            bool(interrupted or self.local_task))
         if source.mix:
-            self.source_title.configure(text=f'已组合 {len(source.selected)} 份订阅' if len(source.selected)>1
+            self.source_title.configure(text=f'已组合 {len(active_sources)} 份订阅' if len(active_sources)>1
                                         else '已自选节点')
             line = '仅使用此订阅会改为选择它的全部节点。已保存的方案仍保留。'
         elif preview and inactive:
@@ -454,13 +504,31 @@ class Desktop(main.App):
         editable = not recovery and not interrupted and not self.local_task
         self.profiles.configure(state='readonly' if item and editable else 'disabled')
         self.connect_btn.configure(text='连接并启用系统代理' if inactive else '重试断开' if interrupted else '断开')
-        self.proxy_btn.configure(text='仅开本机端口' if inactive else '还原系统代理' if self.backend.lease.path.exists() else '启用系统代理')
+        self.proxy_btn.configure(text='仅开本机端口' if inactive else '解除本软件代理' if pending and handoff_pending else
+            '还原系统代理' if pending else '切到系统代理' if tun and not advanced else '启用系统代理')
+        self.tun_btn.set_text('关闭 TUN' if tun else '同时开启 TUN' if advanced and owned else
+                              '切到 TUN' if owned else 'TUN 接管')
+        self.tun_btn.set_variant('primary' if tun else 'tonal')
+        self.proxy_btn.set_variant('primary' if owned else 'tonal')
+        self.advanced_btn.set_text('高级模式 · 已开' if advanced else '高级模式 · 关')
+        self.advanced_btn.set_variant('primary' if advanced else 'tonal')
+        self.port_btn.set_text('接管方式说明' if inactive else '仅本机端口')
+        self.retry_lease_btn.set_text('重试还原' if inactive and pending else '重新检测')
+        if (item or pending) and not recovery:
+            if not self.port_btn.master.winfo_manager():
+                self.port_btn.master.pack(fill='x',pady=(10,0),before=self.local_feedback)
+        else:
+            self.port_btn.master.pack_forget()
         selected=not self.cache_options or self.cache_choice.current()>=0
         self.cache_choice.configure(state='readonly' if editable else 'disabled')
         self.cache_btn.set_text('返回链接' if self.cache_options else '导入已有副本')
         self.link_btn.set_text('导入中…' if self.local_kind in ('add','cached') else
                                '导入所选副本' if self.cache_options else '导入链接')
-        self.refresh_btn.set_text('更新中…' if self.local_kind=='refresh' else '更新订阅')
+        bound = item and not item['web'] and ('provider_key' in item or 'profile_id' in item)
+        copies = item and source.display_groups.children(source.items,item['id'])
+        self.replace_file_btn.set_text('管理本地副本' if copies else '从文件更新')
+        self.refresh_btn.set_text('更新中…' if self.local_kind in ('refresh','local_preview','review_update') else
+                                  '更新本地副本' if bound else '更新订阅')
         self.use_btn.set_text('切换中…' if self.local_kind=='switch' else
                               '单独使用此订阅' if source.mix else '使用此订阅' if preview else '使用中' if core else '已选择')
         self.add_btn.set_text('收起添加' if self.show_import else '添加订阅')
@@ -474,10 +542,16 @@ class Desktop(main.App):
         self.routes_btn.set_text('预选节点' if inactive else '策略组')
         self.rename_entry.configure(state='normal' if editable else 'disabled')
         for btn,usable in ((self.restore_btn,recovery),(self.empty_btn,recovery),
-                           (self.connect_btn,item),(self.proxy_btn,item and not interrupted),
+                           (self.connect_btn,item and (not inactive or not handoff_pending)),
+                           (self.proxy_btn,item and not interrupted and (inactive or pending or not handoff_pending)),
+                           (self.tun_btn,item and not interrupted and not self.runtime_busy and (tun or not handoff_pending)),
+                           (self.advanced_btn,not self.runtime_busy),(self.port_btn,item and not interrupted),
+                           (self.retry_lease_btn,not self.runtime_busy),
                            (self.more_btn,editable and item),(self.rename_btn,editable and item),
                            (self.routes_btn,item and editable),(self.use_btn,editable and preview),
-                           (self.refresh_btn,editable and item and item['web']),
+                           (self.refresh_btn,editable and item and (item['web'] or bound)),
+                           (self.rollback_btn,editable and item and item.get('rollback')),
+                           (self.replace_file_btn,editable and item and (copies or not item['web'] and not bound)),
                            (self.delete_btn,editable and item and not (item['id'] in source.selected and (core or source.mix))),
                            (self.add_btn,editable and item),(self.link_btn,editable and selected),
                            (self.file_btn,editable and not self.cache_options),(self.cache_btn,editable)):
@@ -502,18 +576,18 @@ class Desktop(main.App):
         if schedule:
             self.next_check=time.monotonic()+15
 
-    def _work(self,kind,title,action,*,auto_recovery=False):
+    def _work(self,kind,title,action,*,auto_recovery=False,refresh_target=None):
         scan = getattr(getattr(getattr(self, 'inventory', None), 'geo', None), 'stop', None)
         if isinstance(scan,threading.Event) and kind not in ('preflight','cache_list','index','stop','release'):
             note = '正在识别地区。请等待完成，或先到「全部节点」停止识别。'
             self.display(note,'#deab22')
             return
-        if self.config_read_failed and kind in ('select','switch','delete','refresh','mix','start','rules','take','preselect'):
+        if self.config_read_failed and kind in ('select','switch','delete','refresh','mix','start','rules','take','preselect','handoff'):
             note = '设置未读入。请先到「设置」重新读取配置，避免覆盖锁定和选点。'
             self._local_view(note)
             self.display(note,'#deab22')
             return
-        if self.backend.sources.recovery_required and kind not in ('catalog','stop','release'):
+        if self.backend.sources.recovery_required and kind not in ('catalog','stop','release','capture_check','keep'):
             note = '请先在「连接与订阅」恢复目录，原文件仍保留。'
             self._local_view(note)
             self.display(note,'#deab22')
@@ -526,14 +600,17 @@ class Desktop(main.App):
             return
         if self.local_task:
             return
-        if kind in ('select','delete','switch','refresh','add','cached','preselect') and self.inventory.dirty:
+        if kind in ('select','delete','switch','refresh','review_update','add','cached','preselect') and self.inventory.dirty:
             note = '「全部节点」有未保存的勾选，请先应用或撤销。'
             self.display(note,'#deab22')
             self._local_view(note)
             return
-        active_update = (kind=='refresh' and self.backend.core and self._review()['id'] in self.backend.sources.selected)
-        changing = bool(active_update or kind in ('switch','rules') or (kind=='mix' and self.backend.core))
-        active_blob = self._review()['blob'] if active_update else None
+        if kind == 'refresh' and refresh_target is None:
+            refresh_target = self._review()
+        active_update = (kind=='refresh' and self.backend.core and refresh_target['id'] in self.backend.sources.selected)
+        changing = bool(active_update or kind in ('switch','rules','take','port','release','handoff','keep','archive')
+                        or (kind=='mix' and self.backend.core))
+        active_blob = refresh_target['blob'] if active_update else None
         if changing:
             if self._restore_blocked() or self.app_routes.writing or self.diagnostic_waiting:
                 note = '另一项网络操作尚未完成，请稍后重试。'
@@ -575,7 +652,8 @@ class Desktop(main.App):
                     result=action()
             except Exception as exc:
                 info=str(exc) if isinstance(exc,Problem) else '操作未完成，请核对订阅、可用空间和本机端口。'
-                self.events.put(('independent',kind,None,info))
+                from .startup_review import NoConnection
+                self.events.put(('independent',kind,exc if isinstance(exc, NoConnection) else None,info))
             else:
                 self.events.put(('independent',kind,result,''))
         threading.Thread(target=run,name='independent-'+kind,daemon=True).start()
@@ -589,8 +667,17 @@ class Desktop(main.App):
                 self._import_message('请选择要导入的订阅。','warn')
                 return
             choice=self.cache_options[idx]
+            existing = [p for p in self.backend.sources.items if choice.matches(p)]
+            if existing:
+                if len(existing) == 1 and not choice.online and not existing[0]['web']:
+                    self._work('local_preview','正在核对本地来源',lambda:(existing[0],preview_copy(choice),True))
+                else:
+                    self._import_message('已保存此来源，请在上方选择原订阅并更新。','warn')
+                return
             name=self.name_entry.get().strip()
-            self._work('cached','正在校验本机副本',lambda:self.backend.import_snapshot(choice,name,keep_selection=True))
+            settings = self.s
+            self._work('cached','正在校验本机副本',lambda:self.backend.import_snapshot(
+                choice,name,keep_selection=True,settings=settings))
             return
         url=self.link_entry.get().strip()
         name=self.name_entry.get().strip()
@@ -641,9 +728,99 @@ class Desktop(main.App):
 
     def _update(self):
         p = self._review()
-        if p and p['web']:
-            settings = self.s
-            self._work('refresh','正在更新并核对订阅',lambda:self.backend.add(old=p,settings=settings))
+        if not p or self.local_task:
+            return
+        if p['web']:
+            self._review_update(p)
+        elif 'provider_key' in p or 'profile_id' in p:
+            self._work('local_preview','正在核对本地来源',lambda:(p,update_choice(p)))
+
+    def _update_file(self):
+        p = self._review()
+        if not p or self.local_task:
+            return
+        store = self.backend.sources
+        copies = store.display_groups.children(store.items,p['id'])
+        if copies:
+            # Folding a copy must not make its own update or rollback unreachable.
+            revision = store.revision
+            def choose(row, undo=False):
+                if self.local_task or revision != store.revision or self._review() != p:
+                    self._local_view('订阅已变化，请重新选择。')
+                elif undo:
+                    self._review_update(row,rollback=True)
+                elif 'provider_key' in row or 'profile_id' in row:
+                    self._work('local_preview','正在核对本地来源',lambda:(row,update_choice(row)))
+                else:
+                    self._choose_update_file(row)
+            anchor = self.replace_file_btn
+            previous = getattr(self,'_copy_menu',None)
+            if previous is not None:
+                previous.destroy()
+            self._copy_menu = menu = tk.Menu(anchor,tearoff=False)
+            if not p['web'] and 'profile_id' not in p:
+                menu.add_command(label='更新本组的原始文件',command=lambda:choose(p))
+            for child in copies:
+                label = f"#{child['number']} {child['name']}"
+                menu.add_command(label='更新副本 '+label,command=lambda row=child:choose(row))
+                if child.get('rollback'):
+                    menu.add_command(label='回退副本 '+label,command=lambda row=child:choose(row,True))
+            try:
+                menu.tk_popup(anchor.winfo_rootx(),anchor.winfo_rooty()+anchor.winfo_height())
+            finally:
+                menu.grab_release()
+        elif not p['web'] and 'provider_key' not in p and 'profile_id' not in p:
+            self._choose_update_file(p)
+
+    def _choose_update_file(self, p):
+        path = filedialog.askopenfilename(parent=self.root,title='选择同一来源的新节点文件',
+            filetypes=[('Clash 订阅','*.yaml *.yml *.txt *.json'),('所有文件','*.*')])
+        if path:
+            self._work('local_preview','正在核对节点文件',lambda:(p,select_file(path,preview_update=True)))
+
+    def _rollback_subscription(self):
+        item = self._review()
+        if item and item.get('rollback') and not self.local_task:
+            self._review_update(item,rollback=True)
+
+    def _review_update(self, item, choice=None, importing=False, *, rollback=False):
+        settings = self.s
+        self._work('review_update','正在预检上一版' if rollback else '正在预检订阅',
+                   lambda:(item,choice,importing,self.backend.preview_update(
+                       item,settings,choice=choice,rollback=rollback)))
+
+    def _confirm_local_update(self, item, choice, importing=False, review=None):
+        manual = isinstance(choice, LocalFile)
+        detail = ('请确认所选文件来自同一来源。' if manual else
+                  'FlClash · '+choice.caption() if choice else '')
+        prompt = review.describe(item) if review else f"更新 #{item['number']}「{item['name']}」的本地副本？"
+        if detail:
+            prompt = detail + '\n\n' + prompt
+        if self.backend.core and item['id'] in self.backend.sources.selected:
+            prompt += '\n此来源正在使用，将核验并应用新节点。'
+        title = '回退上一版' if review and review.rollback else '更新本地副本' if choice else '更新订阅'
+        confirm = choice or (review and (review.rollback or review.removed or review.changed_wg))
+        if confirm and not messagebox.askyesno(title,prompt,parent=self.root,default='no'):
+            return
+        store = self.backend.sources
+        if (self.local_task or item not in store.items or
+                (not importing and (self._review() or {}).get('id') != store.display_groups.owner(item['id']))):
+            self._local_view('订阅已变化，请重新选择。')
+            return
+        if importing:
+            self._review_source(item['id'])
+            self._close_cache()
+            self.show_import = False
+        settings = self.s
+        if review is not None:
+            self._work('refresh','正在回退上一版' if review.rollback else '正在应用已核对的订阅',
+                       lambda:self.backend.apply_update(item,review,settings,choice=choice),refresh_target=item)
+        elif manual:
+            self._work('refresh','正在核对节点文件',lambda:self.backend.add(
+                old=item,file=choice,settings=settings))
+        else:
+            self._work('refresh','正在更新本地副本',lambda:self.backend.import_snapshot(
+                choice,old=item,settings=settings))
 
     def _delete(self):
         p = self._review()
@@ -658,8 +835,8 @@ class Desktop(main.App):
     def _use(self,event=None):
         idx = self.profiles.current()
         source = self.backend.sources
-        if not self.local_task and 0 <= idx < len(source.items):
-            item = source.items[idx]
+        if not self.local_task and 0 <= idx < len(source.display_items):
+            item = source.display_items[idx]
             self.review_id = item['id']
             self._local_view('')
 
@@ -672,27 +849,227 @@ class Desktop(main.App):
             settings = self.s
             self._work('switch','正在验证新订阅和各组节点',lambda:self.backend.use(item,settings))
 
+    def _advanced(self):
+        if self.local_task or self._restore_blocked():
+            self.display('请等待当前网络操作完成。','#deab22')
+            return
+        core = self.backend.core
+        target = not self.advanced_capture
+        if not target and core and self.backend.lease.path.exists() and self._current_tun() is not False:
+            self._local_view('请先点「关闭 TUN」或「还原系统代理」保留其中一种，再关闭高级模式。')
+            return
+        try:
+            takeover.set_advanced(self.backend.root,target)
+        except OSError:
+            self._local_view('高级模式设置未保存，请检查目录权限。')
+            return
+        self.advanced_capture = target
+        if core:
+            core.capture.advanced = target
+        self._local_view('高级模式已开启。系统代理和 TUN 可以分别开关。当前网络未改变。' if target else
+                         '已恢复普通模式。下次切换时会自动解除本软件的另一种接管。')
+
+    def capture_status(self):
+        """Cached, redacted view for the rescue panel. Never do I/O on the UI thread."""
+        snapshot = getattr(self, '_capture_state', None)
+        core = self.backend.core
+        if snapshot and snapshot.session == (id(core) if core else 0):
+            result = snapshot.public()
+            if getattr(self, '_handoff_pending', False):
+                result.update(pending=True, can_handoff=False, blocker=takeover.HANDOFF_PENDING)
+            if self.local_task or self.runtime_busy or result['stale'] or (core and self._port_misses):
+                result.update(stale=True, can_handoff=False)
+            return result
+        return dict(summary='接管状态尚未核对', blocker='请打开接管中心重新核对。', stale=True,
+                    can_handoff=False, pending=getattr(self, '_handoff_pending', None), proxy='unknown', pac=None, owned=False,
+                    tun=None, external_tun=None, port=0, proxy_port=0, external_ports=(),
+                    verified_ports=(), admin=None, writable=None)
+
+    def _toggle_capture_center(self):
+        if not self._capture_open:
+            return self.open_capture_center()
+        self._capture_open = False
+        self.center_btn.set_text('接管中心')
+        self.capture_box.pack_forget()
+
+    def open_capture_center(self):
+        """Read-only entry point for the rescue panel, also available when disconnected."""
+        self.select_page(6)
+        if self.active_page != 6:
+            return
+        self._capture_open = True
+        self.center_btn.set_text('收起接管中心')
+        self.capture_box.pack(fill='x', pady=(6, 0), after=self.local_info)
+        self.local_area.canvas.yview_moveto(0)
+        self.render_capture_center()
+        self._inspect_capture()
+
+    def render_capture_center(self):
+        """Redraw an expanded panel from cache, without navigating or starting a probe."""
+        if not getattr(self, '_capture_open', False):
+            return
+        status = self.capture_status()
+        self.capture_detail.configure(text=status['summary'])
+        hint = ('正在核对接管状态…' if self.local_kind == 'capture_check' else
+                '请重新核对后再操作。' if status['stale'] else status['blocker'] or
+                '可保留 FlClash，也可交给本软件的系统代理。仅本机端口不接管系统流量。')
+        self.capture_hint.configure(text=hint)
+        ready = not status['stale'] and not self.local_task and not self.runtime_busy
+        self.center_port_btn.configure(state='normal' if ready and self.backend.sources.active else 'disabled')
+        keep = status['pending'] or status['external_tun'] or status['proxy'] == 'flclash'
+        self.keep_btn.set_text('还给 FlClash' if status['pending'] else '继续让 FlClash 管')
+        self.keep_btn.configure(state='normal' if ready and keep else 'disabled')
+        self.handoff_btn.configure(state='normal' if ready and status['can_handoff'] else 'disabled')
+        self.capture_refresh_btn.configure(state='disabled' if self.local_task or self.runtime_busy else 'normal')
+        if status['pending']:
+            self.archive_btn.master.pack(fill='x', pady=(8,0))
+            self.archive_btn.configure(state='normal' if ready and not self._capture_state.lease else 'disabled')
+        else:
+            self.archive_btn.master.pack_forget()
+
+    def _inspect_capture(self):
+        if self.local_task or self.runtime_busy or self.closing:
+            self._local_view('请等待当前操作完成后重新核对。')
+            return
+        self._work('capture_check','正在核对端口和接管状态',lambda:takeover.inspect_capture(self.backend))
+
+    def _capture_action(self, kind):
+        state = self._capture_state
+        if not state or self.capture_status()['stale']:
+            self._inspect_capture()
+            return
+        if self.backend.core and not self._live():
+            self._local_view('本机连接状态待核对，请先检查连接。')
+            return
+        if kind == 'handoff':
+            if state.blocker:
+                self._local_view(state.blocker)
+                return
+            changes = '、'.join(name for name, yes in (
+                ('FlClash 的运行中 TUN', state.external.tun), ('FlClash 的系统代理', state.proxy == 'flclash')) if yes)
+            title = '交给本软件'
+            detail = (f'将关闭{changes}，把当前账户的系统代理切到 127.0.0.1:{state.port}。'
+                      '不修改 FlClash 配置文件，不会重启 FlClash。切换期间可能短暂直连。'
+                      '断开只解除本软件接管。需要还原时，请在原 FlClash 内核运行期间点「还给 FlClash」。')
+            operation = takeover.handoff
+        elif kind == 'archive':
+            title = '归档旧交接记录'
+            detail = '仅在原客户端已更换或已自行恢复时使用。归档后无法再一键还原上次交接，当前网络不会改变。'
+            operation = takeover.archive_handoff
+        elif kind == 'keep':
+            title = '还给 FlClash' if state.record else '继续让 FlClash 管'
+            detail = ('将解除此次交接的系统代理，并按记录还原原 FlClash 的 TUN 或系统代理。'
+                      if state.record else '仅解除本软件的接管，保留本机端口和 FlClash 当前设置。')
+            detail += '切换期间可能短暂直连。不会启动或重启 FlClash。'
+            operation = takeover.keep_flclash
+        else:
+            return
+        if not messagebox.askyesno(title, state.summary+'\n\n'+detail+'继续吗？',parent=self.root,default='no'):
+            return
+        if (self._capture_state is not state or self._restore_blocked() or self.closing
+                or self.capture_status()['stale'] or (self.backend.core and not self._live())):
+            self._local_view('确认期间状态已变化，请重新核对。')
+            return
+
+        def change():
+            try:
+                note = operation(self.backend, state, confirmed=True)
+            except Problem as exc:
+                note = str(exc)
+            except Exception:
+                note = '操作未确认，请重新核对接管状态和恢复记录。'
+            return takeover.inspect_capture(self.backend), note
+        self._work(kind, '正在核对并执行「'+title+'」', change)
+
+    def _capture_blocked(self):
+        """Gate new capture only. Release, port-only and verified return remain available."""
+        if not getattr(self, '_handoff_pending', False) and not takeover.handoff_pending(self.backend):
+            return False
+        self._handoff_pending = True
+        self._resume_proxy = self._resume_tun = False
+        self.display(takeover.HANDOFF_PENDING, '#deab22')
+        self._local_view(takeover.HANDOFF_PENDING)
+        return True
+
+    def _recheck_capture(self):
+        if not self.backend.core and self.backend.lease.path.exists():
+            self._work('release','正在核对上次代理设置',self.backend.lease.release)
+            return
+        self.open_capture_center()
+
+    def _port_only(self):
+        core = self.backend.core
+        if not core:
+            self._local_view('仅端口只供指定应用使用。系统代理影响遵循 Windows 设置的应用。TUN 接管整机流量。'
+                             '高级模式允许双开，可能造成应用分流与预期不符。')
+        elif self._live() and not self._restore_blocked():
+            if self._current_tun() is False and not self.backend.lease.path.exists():
+                self._local_view('当前已是仅本机端口。')
+            elif messagebox.askyesno('切换到仅本机端口',
+                    '解除本软件的系统代理和 TUN 接管，保留本机端口。其他应用可能直连，继续吗？',
+                    parent=self.root,default='no') and self.backend.core is core:
+                self._work('port','正在解除接管',core.capture.port_only)
+        else:
+            self.display('请先核对当前连接，等待网络操作完成。','#deab22')
+
+    def _tun_button(self):
+        if self.local_task:
+            self.display('请等待本次连接操作完成，再切换 TUN。','#deab22')
+            return
+        if not self.backend.core:
+            if self._capture_blocked():
+                return
+            self._start_for_tun(False)
+        elif self._current_tun() is None or self._home_failed_runtime:
+            self.display('正在读取 TUN 状态，请在确认后重试。','#deab22')
+            self.refresh_runtime(manual=True)
+        else:
+            self._request_runtime_change('tun',not self._current_tun())
+
+    def apply_runtime(self, data, proxy, *, strict=None):
+        super().apply_runtime(data,proxy,strict=strict)
+        state = getattr(self, '_capture_state', None)
+        if state and (state.tun != self._current_tun() or state.pac != self._home_pac
+                      or self._home_proxy != (state.proxy not in ('off', 'unknown'))
+                      or (state.proxy_port and (proxy.get('server') or '').lower() not in
+                          (f'127.0.0.1:{state.proxy_port}', f'localhost:{state.proxy_port}'))):
+            self._capture_state = None
+        if self.ready and self.active_page==6 and not self.local_task:
+            self._local_view()
+
     def _proxy(self):
         core=self.backend.core
-        if self.local_task:
+        if self.local_task or self.runtime_busy:
+            self.display('请等待当前接管操作完成。','#deab22')
             return
         if not core:
             self._toggle(system=False)
             return
         if self.backend.lease.path.exists():
             self._work('release','正在还原系统代理',self.backend.release_proxy)
+        elif self._capture_blocked():
+            return
         elif self._port_misses:
+            self.display('正在核对端口归属，暂未启用系统代理。','#deab22')
             self.refresh()
             return
         elif not self._live():
             self.display('未确认端口归属，未启用系统代理。', '#deab22')
             return
-        elif messagebox.askyesno('启用系统代理',
-                f'将当前 Windows 账户的系统代理设为 127.0.0.1:{core.port}。使用系统代理的应用会切换线路。'
-                '断开或退出时自动还原。已有代理或 PAC 时不会覆盖。继续吗？',parent=self.root,default='no'):
-            self._work('take','正在启用系统代理',self.backend.take_proxy)
+        else:
+            before = self._current_tun()
+            if before is None or self._home_failed_runtime:
+                self.display('正在核对 TUN 状态，请稍后重试。','#deab22')
+                self.refresh_runtime(manual=True)
+                return
+            hint = ('高级模式下将同时开启 TUN 和系统代理，可能影响分流。' if self.advanced_capture else
+                    '将先关闭本软件的 TUN，切换期间可能短暂中断或直连。') if before else ''
+            if messagebox.askyesno('启用系统代理',hint+
+                    f'将当前 Windows 账户的系统代理设为 127.0.0.1:{core.port}。'
+                    '断开或退出时自动还原。已有代理或 PAC 时不会覆盖。继续吗？',parent=self.root,default='no'):
+                self._work('take','正在切换系统代理',lambda:core.capture.proxy(expected_tun=before))
 
-    def _toggle(self, system=True):
+    def _toggle(self, system=True, *, alternate='', individual=False):
         if self.local_task or (self.config_read_failed and not self.backend.core):
             self.display('请先完成当前任务或在设置中恢复配置。','#deab22')
             self._local_view('请先完成当前任务或在设置中恢复配置。')
@@ -704,32 +1081,52 @@ class Desktop(main.App):
             self.invalidate()
             self._reset_recovery()
             self._work('stop','正在断开',self.backend.disconnect)
+        elif system and self._capture_blocked():
+            return
         elif self.backend.sources.active and self._commit_before_leaving():
             if system and not messagebox.askyesno('连接并启用系统代理',
                     '连接后将当前 Windows 账户的系统代理设为本机代理端口，断开或退出时还原。'
                     '如果已有系统代理或 PAC，将仅启动本机端口。确认连接吗？',
                     parent=self.root,default='no'):
+                if getattr(self, '_resume_proxy', False):
+                    note = '已取消连接，未恢复系统代理，也未开启 TUN。应用可能直连。'
+                    self._local_view(note)
+                    self.display(note,'#deab22')
                 return
             options=self.s
             def start():
-                settings,data=self.backend.connect(options)
+                if individual:
+                    settings,data=self.backend.connect(options, individual=True)
+                elif alternate:
+                    settings,data=self.backend.connect(options, alternate=alternate)
+                else:
+                    settings,data=self.backend.connect(options)
                 core=self.backend.core
-                core.external_tun=windows_tun.other_tun()
-                note=''
+                note=(f'本次用 {alternate} 检查启动连通性。原测速设置未修改，请复查服务。' if alternate else '')
                 if system:
                     try:
-                        self.backend.take_proxy()
+                        core.capture.proxy(expected_tun=False)
                     except Exception as error:
                         note=str(error) if isinstance(error,Problem) else '系统代理未启用，请核对 Windows 设置。'
+                core.proxy_note = note if system else ''
+                core.capture_snapshot = takeover.inspect_capture(self.backend)
+                core.external_tun = core.capture_snapshot.external.tun
                 return settings,data,note
-            self._work('start','正在连接并检测可用节点',start)
+            self._work('start','正在逐个复测已选节点' if individual else '正在连接并检测可用节点',start)
 
     def _handle_event(self, event):
+        if event[0]=='local_diagnostic_checked':
+            return self._confirm_local_repair(*event[1:])
+        if event[0]=='local_diagnostic_applied':
+            return self._finish_local_repair(*event[1:])
         if event[0]!='independent':
             return super()._handle_event(event)
         _,kind,result,error=event
-        if kind=='start' and error:
-            self._resume_tun=False
+        if kind=='start':
+            # The request belongs to this start only, including failed saves or cancelled starts.
+            offer_tun = getattr(self,'_resume_tun',False)
+            resume_proxy = getattr(self,'_resume_proxy',False)
+            self._resume_proxy=self._resume_tun=False
         destination = None
         if kind == 'start':
             destination = self._after_start_page
@@ -748,6 +1145,41 @@ class Desktop(main.App):
             self.root.after_cancel(self.import_job)
             self.import_job=None
         err_text=str(error) if error else ''
+        if kind == 'elevate':
+            return self._elevation_ready(result, err_text)
+        if kind in ('local_preview','review_update'):
+            self._local_view(err_text)
+            if err_text and self.show_import:
+                self._import_message(err_text,'danger')
+            elif err_text:
+                self.usage_label.configure(text='预检未完成，已保留现有订阅。'+err_text)
+            elif kind == 'local_preview':
+                self._review_update(*result)
+            elif not err_text:
+                self._confirm_local_update(*result)
+            return
+        if kind in ('take','release','port'):
+            self.runtime_next_due=0
+            self.proxy_bar.refresh(True)
+        if kind in ('capture_check','handoff','keep','archive'):
+            snapshot, note = (result, '') if kind == 'capture_check' else (result or (None, ''))
+            core = self.backend.core
+            if snapshot and snapshot.session != (id(core) if core else 0):
+                snapshot, note = None, '连接已变化，请重新核对。'
+            self._capture_state = snapshot
+            if snapshot:
+                self._handoff_pending = bool(snapshot.record)
+            if core and snapshot:
+                core.external_tun = self._external_tun = snapshot.external.tun
+            self._local_view(err_text or note)
+            if err_text or note:
+                self.status.set(err_text or note)
+            self.proxy_bar.refresh(True)
+            if core:
+                self.refresh_runtime(manual=True)
+            return
+        if kind in ('start','stop','take','release','port'):
+            self._capture_state = None
         if kind == 'preflight':
             self._local_view()
             self.offline_check.finish(result or (), err_text)
@@ -774,6 +1206,8 @@ class Desktop(main.App):
             if kind == 'start' and self.backend.core is None:
                 self._offline_controls()
                 self.display(err_text, '#db4444')
+                if getattr(result, 'code', '') == 'no_connection' and hasattr(self, 'rescue'):
+                    self.rescue.start_failed(result)
             if kind == 'stop' and self.backend.core is not None:
                 self._set_rail_state('断开未完成', 'warn')
                 self.countdown.set('请重试断开')
@@ -834,8 +1268,10 @@ class Desktop(main.App):
               'select':'已切换订阅，点击连接即可使用。','delete':'已从本机删除订阅。',
               'stop':'已断开，专用端口已释放。','add':'校验通过，点击连接即可使用。',
               'cached':'已导入本机副本，点击连接即可使用。','refresh':'已更新订阅。'}.get(kind,'')
-        if kind in ('stop','release','catalog') and result:
+        if kind in ('stop','release','catalog','port') and result:
             text=result
+        if kind in ('stop','release','port') and getattr(self, '_handoff_pending', False):
+            text+=' 交接记录已保留。需要恢复原网络时，请到「接管中心」点「还给 FlClash」。'
         if kind in ('add','cached'):
             self.review_id = result['id']
             self.show_import = False
@@ -844,7 +1280,10 @@ class Desktop(main.App):
         if kind in ('catalog','add','cached','delete','refresh','metadata','select','mix'):
             self._reset_subscriptions(new_session=not self.backend.core and kind!='metadata')
         if changed:
-            if kind == 'metadata':
+            if kind in ('take','release','port'):
+                self.proxy_bar.refresh(True)
+                self.runtime_next_due = 0
+            elif kind == 'metadata':
                 text = '订阅已核对 · 节点内容未变化，已保留当前选点和测速。'
             elif kind == 'rules':
                 self.route_error = ''
@@ -866,7 +1305,17 @@ class Desktop(main.App):
             self._close_cache()
             self._import_message('')
             settings,data,warning=result
-            self._external_tun=getattr(self.backend.core,'external_tun',False) is True
+            self._external_tun=getattr(self.backend.core,'external_tun',False)
+            snapshot = getattr(self.backend.core, 'capture_snapshot', None)
+            if isinstance(snapshot, takeover.CaptureState):
+                self._capture_state = snapshot
+                self._handoff_pending = bool(snapshot.record)
+                if (self.active_page == 6 and not self._capture_open and
+                        (snapshot.record or snapshot.external.tun is not False or snapshot.pac is not False
+                         or snapshot.proxy not in ('off','ours'))):
+                    self._capture_open = True
+                    self.center_btn.set_text('收起接管中心')
+                    self.capture_box.pack(fill='x', pady=(6, 0), after=self.local_info)
             self.bind_source='本机独立内核'
             self._loading_form=True
             try:
@@ -897,13 +1346,13 @@ class Desktop(main.App):
                              else '本机端口已就绪，可在「策略组」选点。')
             selection_note=getattr(self.backend.core,'selection_note','')
             text=(selection_note+'。'+base) if selection_note else base
-            if self._external_tun:
-                text=windows_tun.CONFLICT+' '+text
-            if getattr(self,'_resume_tun',False):
-                self._resume_tun=False
+            if self._external_tun is not False:
+                text=(windows_tun.CONFLICT if self._external_tun else windows_tun.UNKNOWN)+' '+text
+            if offer_tun:
                 core=self.backend.core
-                self.root.after(500,lambda:self._offer_tun(core))
+                self.root.after(500,lambda:self._offer_tun(core,require_proxy=resume_proxy))
         if kind=='stop':
+            lost_core = bool(self.connection_loss)
             if self.connection_loss:
                 text=self.connection_loss+' '+(result or '已断开，请重新连接。')
                 self.connection_loss=''
@@ -921,6 +1370,9 @@ class Desktop(main.App):
             self.next_run=float('inf')
             self._show_page_header()
             self.display(text, '#deab22' if result else 'gray')
+            if lost_core and hasattr(self, 'rescue') and not self.closing:
+                self.rescue.close()
+                self.rescue.present(self.rescue.offline(), automatic=True)
         if kind=='add' and result.get('batch_note'):
             text=result['batch_note']
             self._import_message(text,'warn' if '失败' in text else 'success')
@@ -1218,11 +1670,148 @@ class Desktop(main.App):
         # the classic controller. Resolve the same view as the live dashboard.
         return dict(super()._diagnostic_options(scope), controller=LocalController)
 
+    def _local_repair_ready(self, core):
+        return (core is self.backend.core and self._live() and not self.connection_stale
+                and not self._home_failed_runtime and not self._repair_blocked()
+                and not self._repair_draft() and not self._has_inventory_draft()
+                and not self.app_routes.writing and not self.downloading_update
+                and not self.backend.sources.recovery_required
+                and not getattr(getattr(self.inventory, 'geo', None), 'stop', None))
+
+    def _prepare_diagnostic_repair(self, plan, report, previous):
+        core, settings = self.backend.core, self.s
+        if not self._local_repair_ready(core):
+            self.diagnostic_repairing = False
+            self.display('请确认独立内核已连接，完成当前任务并保存输入后再修复。', '#deab22')
+            return
+        self.local_task = '正在复核独立内核的规则和节点'
+        self.display(self.local_task + '…', 'gray')
+
+        def check():
+            candidate = None
+            try:
+                with self.switch_lock, core.live.lock:
+                    self._check_local_evidence(core, settings, report)
+                    target = main.with_minimax_rule(settings) if plan.kind == 'minimax' else settings
+                    candidate = main.validate_route_domains(main.validated(target))
+            except Exception:
+                # A controller/validation error can include private config values.
+                pass
+            self.events.put(('local_diagnostic_checked', core, plan, report, previous, candidate))
+
+        threading.Thread(target=check, name='independent-repair-check', daemon=True).start()
+
+    def _check_local_evidence(self, core, settings, report, revision=None):
+        def current():
+            return (self.backend.core is core and core.api.owner is core and core.owned()
+                    and not core.live.failed and not self.closing and not self.connection_loss
+                    and not self._port_misses and self.s == settings
+                    and (self.diagnostic_report is report if revision is None else self.evidence_revision == revision))
+        if not current():
+            raise ValueError
+        main.require_current_evidence(core.api, settings, report.evidence)
+        if not current():
+            raise ValueError
+
+    def _cancel_local_repair(self, message):
+        self._repair_comparison = None
+        self.diagnostic_repairing = self.diagnostic_waiting = False
+        self._invalidate_evidence(message)
+        self.display(message, '#deab22')
+
+    def _confirm_local_repair(self, core, plan, report, previous, candidate):
+        self.local_task = ''
+        if (candidate is None or not self._local_repair_ready(core) or self._repair_state() != previous
+                or self.diagnostic_report is not report or not self._shareable_diagnostics()):
+            self._cancel_local_repair('无法确认独立内核与自查时一致，未修改分流。请重新自查。')
+            return
+        if not self._confirm_diagnostic_repair(plan, report, previous):
+            return
+        if not self._local_repair_ready(core):
+            self._cancel_local_repair('确认期间连接或任务发生变化，未执行修复。请重新自查。')
+            return
+        # Use the private core's verified, rollback-capable hot update. Do not
+        # enter the classic override queue or relax the manual writer's guards.
+        self.invalidate()
+        self.runtime_revision += 1
+        self.runtime_busy = self.changing_live = True
+        self.local_task = '正在修复独立分流'
+        self._invalidate_evidence('正在修复独立分流，完成后自动复查。')
+        revision = self.evidence_revision
+        self._set_quick(text='修复并复查…', state='disabled')
+        self._set_diagnostic_selection_enabled(False)
+        self.display(self.local_task + '…', 'gray')
+        settings, token = self.s, self.cancel
+
+        def apply():
+            error = '规则、节点或连接已变化，未执行修复。请重新自查。'
+            try:
+                with self.switch_lock, core.live.lock:
+                    self._check_local_evidence(core, settings, report, revision)
+                    if not token.is_set():
+                        error = '独立内核未确认修改，请核对当前连接并重新自查。'
+                        if plan.kind == 'rule_mode':
+                            core.api.set_mode('rule')
+                        else:
+                            core.live.change(candidate)
+                        error = ''
+            except Exception:
+                if getattr(core.live, 'failed', False):
+                    error = '无法确认原分流已恢复，已暂停自动操作。请断开并重新连接独立内核。'
+            self.events.put(('local_diagnostic_applied', core, settings, candidate, report, token, revision, error))
+
+        threading.Thread(target=apply, name='independent-repair-apply', daemon=True).start()
+
+    def _finish_local_repair(self, core, settings, candidate, report, token, revision, error):
+        self.local_task = ''
+        self.runtime_busy = self.changing_live = False
+        self.runtime_next_due = self.next_node_sync = 0
+        self._set_quick(text='一键自查', state='normal')
+        self._set_diagnostic_selection_enabled(True)
+        if not error and (token.is_set() or self.s != settings or not self._local_repair_ready(core)
+                          or self.evidence_revision != revision or not self._repair_comparison):
+            error = '修复期间连接或设置已变化，未覆盖当前配置。请重新自查。'
+        if error:
+            self._cancel_local_repair(error)
+            return
+        comparison = self._repair_comparison
+        if comparison.kind == 'minimax':
+            # Already applied and verified. Desktop.save would schedule a second write.
+            if not super().save(domestic_domains=candidate.domestic_domains,
+                                applied_domestic_domains=candidate.domestic_domains,
+                                domestic_rules_verified=True):
+                self._cancel_local_repair('独立内核已应用直连规则，但未能保存。请核对本地清单并重新自查。')
+                return
+            self._loading_domains = True
+            try:
+                self.domestic_domains_var.set(', '.join(self.s.domestic_domains))
+            finally:
+                self._loading_domains = False
+            self._refresh_domestic_probe_vars()
+        if comparison.kind == 'override':
+            self._last_override_evidence = report.evidence
+        self.route_error = ''
+        self.update_domain_status()
+        self.start_diagnostics(after_repair=True)
+
     def _request_runtime_change(self, kind, target):
         enabling = (kind=='tun' and target is True) or (kind=='protection' and
                     getattr(getattr(target,'target',None),'enabled',False) and not self._current_tun())
+        if getattr(self,'local_task',''):
+            self.display('请先等待本机连接操作完成。','#deab22')
+            return
+        if enabling and self._capture_blocked() is True:
+            return
+        if enabling and not self._live():
+            self.display('本机连接已变化，请重新检测后再开启 TUN。','#deab22')
+            return
         if not enabling or windows_tun.elevated():
             return super()._request_runtime_change(kind,target)
+        if (getattr(self, 'override_cancel', None) is not None
+                or getattr(getattr(self, 'file_source', None), 'busy', False)
+                or getattr(getattr(self, 'proxy_bar', None), 'busy', False)):
+            self.display('分流、订阅或系统代理仍在处理中，请完成后再申请 TUN 权限。','#deab22')
+            return
         if (not self._live() or self.closing or self._restore_blocked() or self.downloading_update
                 or self.updating or self.diagnostic_waiting or self.app_routes.writing
                 or self._has_inventory_draft() or self._has_domain_draft()
@@ -1233,53 +1822,95 @@ class Desktop(main.App):
             self.display('请先确认设置已经保存。','#deab22')
             return
         core=self.backend.core
-        system=self.backend.lease.owns(core.port)
-        if getattr(self,'_external_tun',False) and windows_tun.other_tun():
-            messagebox.showwarning('请先关闭 FlClash 的 TUN',windows_tun.CONFLICT,parent=self.root)
+        if getattr(self,'_external_tun',False) is not False:
+            self.display('请在「连接与订阅」点「重新检测」，确认 FlClash 的 TUN 已关闭。','#deab22')
             return
         if not messagebox.askyesno('独立 TUN 需要管理员权限',
                 'Windows 需要管理员权限才能创建虚拟网卡。将申请本次授权并重新启动节点监控，'
                 '现有连接会短暂中断。取消授权会保留当前连接。\n\n'
-                '重启后先核对订阅并确认连接，再单独确认开启 TUN。严格路由需另行确认。继续吗？',
+                '重启后先确认连接。原来由本程序接管的系统代理会先请求恢复，再单独确认开启 TUN。'
+                '确认连接前应用可能直连。严格路由需另行确认。继续吗？',
                 parent=self.root,default='no'):
             self.display('已取消，连接保持不变。','gray')
             return
         if self.backend.core is not core or not self._live() or self._restore_blocked() or self.closing:
             self.display('连接已变化，请刷新后重试。','#deab22')
             return
+        def authorize():
+            try:
+                approval = windows_tun.request_restart(core.capture.before_elevation())
+            except Problem:
+                raise
+            except (OSError, ValueError, TypeError, KeyError):
+                raise Problem('授权或连接核对未完成，未主动断开原连接。') from None
+            return core, approval
+        self._work('elevate','正在核对 TUN 权限，请留意 Windows 授权提示',authorize)
+
+    def _elevation_ready(self, result, error):
+        core, approval = result if result else (None,None)
+        accepted = False
         try:
-            windows_tun.request_restart(system)
-        except (OSError, Problem) as exc:
-            self.display(str(exc) if isinstance(exc,Problem) else '未能申请授权，原连接已保留。','#deab22')
-            return
-        self.exit_app()
+            if error or self.backend.core is not core or not self._live() or self._restore_blocked() or self.closing:
+                note = error or '连接已变化，未进行权限交接。请重新检测。'
+            else:
+                self._local_view('授权已确认，正在核对是否可安全退出。')
+                self.exit_app()
+                accepted = self.closing is True
+                if accepted:
+                    return
+                note = '未能退出当前实例，已取消权限交接。请先完成当前操作并核对代理后再试。'
+            if not self.closing:
+                self._local_view(note)
+                self.display(note,'#deab22')
+        finally:
+            if approval is not None:
+                approval.finish(accepted)
 
     def resume_tun(self,system):
         self.select_page(6)
+        if self._capture_blocked():
+            return
         if not self.backend.sources.active or self.config_read_failed or not windows_tun.elevated():
             self.display('请核对订阅和管理员权限，再连接本机代理。','#deab22')
             return
-        if not system and not messagebox.askyesno('重新连接独立代理',
-                '已获得本次管理员权限。使用当前订阅连接本机端口，随后确认开启 TUN 吗？',
-                default='no',parent=self.root):
+        self._start_for_tun(bool(system))
+
+    def _start_for_tun(self, system):
+        # A late UAC callback must never turn an ordinary connection into a disconnect.
+        if self.closing or self.backend.core is not None or self.local_task:
+            self.display('连接已变化，请在接管中心核对后手动开启 TUN。','#deab22')
             return
         self._resume_tun=True
-        self._toggle(system=system)
-        if self.local_kind!='start' or not self.local_task:
-            self._resume_tun=False
+        self._resume_proxy=system
+        try:
+            # Reconnect the original transport first. Keep it through delayed reads,
+            # failed preflight and cancellation of the separate TUN confirmation.
+            self._toggle(system=system)
+        finally:
+            if self.local_kind!='start' or not self.local_task:
+                self._resume_proxy=self._resume_tun=False
 
-    def _offer_tun(self,core,attempt=0):
-        if self.closing or self.backend.core is not core:
+    def _offer_tun(self,core,attempt=0,*,require_proxy=False):
+        if self.closing or self.backend.core is not core or self._capture_blocked():
+            return
+        try:
+            owner_changed = require_proxy and not self.backend.lease.owns(core.port)
+        except (OSError, ValueError, Problem):
+            owner_changed = True
+        if self.local_task or owner_changed:
+            note = (getattr(core, 'proxy_note', '') if owner_changed else '') or '接管状态已变化。'
+            note += ' 未继续开启 TUN，请在接管中心核对当前系统代理。'
+            self._local_view(note)
+            self.display(note,'#deab22')
             return
         if (not self._live() or self._home_failed_runtime or self.connection_stale
                 or not self.runtime or self._current_tun() is None or self.runtime_busy):
             if attempt<35:
-                self.root.after(400, lambda:self._offer_tun(core,attempt+1))
+                self.root.after(400, lambda:self._offer_tun(core,attempt+1,require_proxy=require_proxy))
             else:
                 self.display('请在「设置 → 连接」核对当前 TUN 状态后再开启。','#deab22')
             return
         if self._current_tun() is False:
-            self.select_page(2,settings_section='connect')
             self._request_runtime_change('tun',True)
 
     def start_diagnostics(self,*args,**kwargs):
@@ -1291,6 +1922,9 @@ class Desktop(main.App):
         self.select_page(6)
 
     def configure_override(self,*args,**kwargs):
+        if kwargs.get('repair_evidence') is not None:
+            self.display('请从当前独立内核的自查结果发起修复。', '#deab22')
+            return
         if kwargs.get('apps') is not None:
             self.app_routes.summary.configure(text='应用规则未就绪，本次未写入。请重新连接并刷新应用分流。')
             return
@@ -1356,11 +1990,24 @@ class Desktop(main.App):
             self._apply_live_rules()
         return ok
 
-    def exit_app(self, *, change_mode=False):
-        if self.local_task:
+    def exit_app(self, *, change_mode=False, installer_deadline=None):
+        if self.local_task or getattr(self,'runtime_busy',False):
             self.display('请等待本机订阅或连接操作结束后退出。','#deab22')
             return
-        return super().exit_app(change_mode=change_mode)
+        if getattr(self, '_handoff_pending', False) or takeover.handoff_pending(self.backend):
+            self._handoff_pending = True
+            if not messagebox.askyesno('仍有 FlClash 交接记录',
+                    '退出会解除本软件的接管，不会自动恢复 FlClash，部分应用可能直连。\n\n'
+                    '选「否」打开「连接与订阅 → 接管中心」，可点「还给 FlClash」。'
+                    '选「是」保留加密记录并退出。下次进入独立模式仍可从这里恢复，'
+                    '恢复时需要原 FlClash 内核仍在运行。\n\n仍要退出吗？',
+                    parent=self.root, default='no'):
+                self.root.deiconify()
+                self.open_capture_center()
+                return False
+            if self.local_task or self.runtime_busy or self.closing:
+                return False
+        return super().exit_app(change_mode=change_mode, installer_deadline=installer_deadline)
 
 
 def run(folder,*,tun_resume=None):
@@ -1374,7 +2021,8 @@ def run(folder,*,tun_resume=None):
             root.after(500,lambda:app.resume_tun(tun_resume=='system'))
         return app
     try:
-        return main.run_single(factory=create,event_name=r"Local\RouteWatchDesktop.4.5ED8409")
+        with local_controller_scope():
+            return main.run_single(factory=create,event_name=r"Local\RouteWatchDesktop.4.5ED8409")
     finally:
         if flclash_setup.local_backend:
             flclash_setup.local_backend.disconnect()

@@ -290,7 +290,16 @@ class LocalViews(unittest.TestCase):
         with self.assertRaisesRegex(Problem, '至少选一个'):
             self.catalog.save('新', '', raw, '', lambda _:['UK-test'], old)
         self.assertTrue(self.catalog.file(old).exists())
-        changed = self.catalog.save('新', '', raw, '', lambda _:['UK-test','US-test'], old)
+        def update(**options):
+            return self.catalog.save('新', '', raw, '', lambda _:['UK-test','US-test'], old, **options)
+        before = self.catalog.index.read_bytes()
+        with self.assertRaisesRegex(Problem, '预检'):
+            update()
+        review = update(preview=True)
+        self.assertEqual((review.removed, review.added), (1, 0))
+        self.assertEqual(self.catalog.index.read_bytes(), before)
+        self.assertTrue(self.catalog.file(old).exists())
+        changed = update(review=review)
         self.assertEqual(changed['picks'], {})
         self.assertEqual(self.catalog.picks, {'g':'US-test 〔2〕'})
         self.assertIn('1/2', list(tiles(self.catalog))[1].detail)

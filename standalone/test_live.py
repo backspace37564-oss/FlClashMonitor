@@ -303,6 +303,47 @@ class Switching(unittest.TestCase):
         self.assertEqual(self.stream('lab.invalid')(),b'A')
         self.assertEqual(old(),b'A')
 
+    def test_per_member_recovery_reconnects_with_original_target(self):
+        self.b.disconnect()
+        from .engine import LocalController
+        original = LocalController.request
+        paths = []
+        def trace(controller, method, path, **kwargs):
+            if '/healthcheck' in path or path.endswith('/delay'):
+                paths.append((path,kwargs['params']['url']))
+            return original(controller,method,path,**kwargs)
+        with patch.object(LocalController, 'request', trace):
+            self.b.connect(self.s, individual=True)
+        self.assertEqual(len(paths),2)
+        self.assertTrue(all('/healthcheck' in p and url == self.s.url for p,url in paths))
+        self.assertEqual(len(self.b.core.health_delays),2)
+        self.assertFalse(self.b.lease.path.exists())
+
+    def test_locked_start_probes_only_pins_and_does_not_publish_failed_connection(self):
+        self.b.disconnect()
+        pinned = replace(self.s, group_policies={g:{'pinned_node':'UK-test'} for g in GROUPS})
+        # The lab's two loopback proxies record which one actually received a request.
+        seen = []
+        original = Echo.do_CONNECT
+        def record(handler):
+            seen.append(handler.server.tag)
+            return original(handler)
+        with patch.object(Echo, 'do_CONNECT', record):
+            self.b.connect(pinned)
+        self.assertEqual(set(seen), {b'A'})
+        self.assertEqual(set(self.b.core.health_delays), {'UK-test'})
+        self.assertEqual(set(self.b.core.picks().values()), {'UK-test'})
+        self.assertIn('锁定', self.b.core.selection_note)
+        self.b.disconnect()
+        before = dict(self.b.sources.active['picks'])
+        from .engine import Core
+        with patch.object(Core, 'delay_map', return_value={}) as check, self.assertRaisesRegex(Problem,'锁定'):
+            self.b.connect(pinned)
+        self.assertEqual(check.call_args.kwargs['names'], ('UK-test',))
+        self.assertIsNone(self.b.core)
+        self.assertFalse(self.b.lease.path.exists())
+        self.assertEqual(before,self.b.sources.active['picks'])
+
     def test_reload_domains_on_dedicated_codex_listener(self):
         self.b.disconnect()
         self.s,_ = self.b.connect(replace(self.s,group_policies={
@@ -406,6 +447,8 @@ class Switching(unittest.TestCase):
             root.withdraw()
             stack.callback(root.destroy)
             stack.callback(root.update_idletasks)
+            from .engine import local_controller_scope
+            self.enterContext(local_controller_scope())
             app = Desktop(root,self.b)
             stack.callback(app._release_variable_traces)
             app._handle_event(('independent','start',(self.s,self.core.api.proxies(),''),''))
@@ -475,8 +518,8 @@ class Switching(unittest.TestCase):
         import threading
         from catalog_probe import Job, worker
         from quality import subscription_signature
-        from .engine import LocalController, install_local_controller
-        install_local_controller()
+        from .engine import LocalController, local_controller_scope
+        self.enterContext(local_controller_scope())
         stream = self.stream()
         self.assertEqual(stream(), b'B')
         down,up,count = self.core.api.connection_totals()

@@ -12,6 +12,7 @@ a = Analysis(
     binaries=[],
     datas=[
         ('installer/FlClash双出站覆写脚本.js', 'installer'),
+        ('installer/RouteWatchRescue.ps1', 'installer'),
         (str(engine), 'standalone/bin'),
         ('standalone/assets/routes.json', 'standalone/assets'),
         ('standalone/assets/NOTICE.txt', 'standalone/assets'),

@@ -327,6 +327,7 @@ if (-not (Test-MonitorBinary $Target $OriginalSha256)) {
 $TempFile = $Target + '.' + [guid]::NewGuid().ToString('N') + '.new'
 $Backup = $Target + '.' + [guid]::NewGuid().ToString('N') + '.backup'
 $Replaced = $false
+$LaunchFailed = $false
 $Directory = Split-Path -Parent $Target
 try {
   Copy-Item -LiteralPath $Installer -Destination $TempFile
@@ -351,22 +352,37 @@ try {
     Write-UpgradeState 'unconfirmed' ([System.IO.Path]::GetFileName($Backup))
     $env:FLCLASHMONITOR_UPGRADE = $Generation
   }
-  $Process = Start-Process -FilePath $Target -WorkingDirectory $Directory -WindowStyle Hidden -PassThru
-  # Legacy callers have no status channel. Only a definite early failure can trigger recovery.
-  if (-not $StatePath -and $Process.WaitForExit(3500) -and $Process.ExitCode -ne 0) { throw 'Startup failed' }
+  try {
+    $Process = Start-Process -FilePath $Target -WorkingDirectory $Directory -WindowStyle Hidden -PassThru
+  } catch {
+    $LaunchFailed = $true
+    throw
+  }
+  # A live process, missing acknowledgement or unreadable exit status is not
+  # evidence of failure. Never replace its executable on that basis.
+  if ($Process.WaitForExit(3500) -and $null -ne $Process.ExitCode -and $Process.ExitCode -ne 0) {
+    $LaunchFailed = $true
+    throw 'Startup failed'
+  }
 } catch {
   if ($Replaced) {
+    if (-not $LaunchFailed) { exit 5 }
     if ($StatePath) {
-      Write-UpgradeState 'unconfirmed' ([System.IO.Path]::GetFileName($Backup))
-      exit 5
+      # A later attempt or the new app may already have confirmed this launch.
+      try { $State = Get-Content -LiteralPath $StatePath -Raw -Encoding UTF8 | ConvertFrom-Json }
+      catch { exit 5 }
+      if ($State.generation -cne $Generation -or $State.state -cne 'unconfirmed' -or
+          $State.target -ne $Target -or $State.detail -cne [System.IO.Path]::GetFileName($Backup)) { exit 5 }
     }
     if (-not (Test-MonitorBinary $Backup $OriginalSha256) -or
         -not (Test-MonitorBinary $Target $ExpectedSha256)) {
       exit 5
     }
-    [System.IO.File]::Replace($Backup, $Target, $TempFile)
+    try { [System.IO.File]::Replace($Backup, $Target, $TempFile) }
+    catch { exit 5 }
   }
   if (Test-MonitorBinary $Target $OriginalSha256) {
+    $env:FLCLASHMONITOR_UPGRADE = $null
     Write-UpgradeState 'rolled-back'
     Start-Process -FilePath $Target -ArgumentList '--update-rolled-back' -WorkingDirectory $Directory -WindowStyle Hidden
   } else {

@@ -10,7 +10,7 @@ from PyInstaller.archive.readers import CArchiveReader
 
 
 ROOT = Path(__file__).resolve().parents[1]
-MODULES = ("routewatch", "standalone.mode", "standalone.windows_tun", "standalone.backend", "standalone.engine", "standalone.live", "standalone.desktop",
+MODULES = ("routewatch", "standalone.mode", "standalone.windows_tun", "standalone.takeover", "standalone.backend", "standalone.engine", "standalone.live", "standalone.desktop",
            "standalone.sources", "standalone.flcache", "standalone.proxy", "main", "monitor", "app_rules", "app_routes", "app_routes_ui", "app_connections", "app_traffic", "traffic_watch",
            "diagnostics", "egress_probe", "leakguard", "quality", "all_nodes", "catalog_probe", "exit_regions",
            "desk_preferences", "inventory_grid", "landing", "local_provider", "standalone.poolset",
@@ -18,6 +18,9 @@ MODULES = ("routewatch", "standalone.mode", "standalone.windows_tun", "standalon
            "standalone.group_plan", "standalone.policy_scope", "standalone.offline_check", "standalone.preflight",
            "flclash_setup", "config_store", "update_guard", "ui_kit", "surface_art", "file_ops",
            "observations", "route_insights", "overview", "overview_state", "subscription_summary", "github_cli", "tun_policy", "network_care", "recovery")
+MODULES += ("network_rescue", "network_watch", "probe_recheck", "service_evidence", "source_priority",
+            "standalone.capture_center", "standalone.source_groups", "standalone.subscription_update",
+            "standalone.startup_review", "standalone.probe_copies")
 SCRIPT = "installer/FlClash双出站覆写脚本.js"
 
 
@@ -31,6 +34,9 @@ def verify_binary(binary):
         raise ValueError(f"Unexpected data files in executable: {len(unexpected)}")
     if archive.extract(members[SCRIPT]) != (ROOT / SCRIPT).read_bytes():
         raise ValueError("Bundled override differs from installer source")
+    rescue = "installer/RouteWatchRescue.ps1"
+    if archive.extract(members[rescue]) != (ROOT / rescue).read_bytes():
+        raise ValueError("Bundled rescue tool differs from installer source")
     for filename in ("google.png", "openai.png", "muse.png", "LICENSE-lobe-icons.txt"):
         asset = "assets/brands/" + filename
         if asset not in members or archive.extract(members[asset]) != (ROOT / asset).read_bytes():
@@ -63,11 +69,39 @@ def sha256(path):
     return digest.hexdigest()
 
 
+def setup_version(path):
+    # Read the fixed version of the setup EXE itself, without launching it.
+    import pefile
+    with pefile.PE(str(path), fast_load=True) as image:
+        image.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY['IMAGE_DIRECTORY_ENTRY_RESOURCE']])
+        info = getattr(image, 'VS_FIXEDFILEINFO', [])
+        if len(info) != 1:
+            raise ValueError("Missing or ambiguous setup version")
+        fixed = info[0]
+        ms, ls = fixed.ProductVersionMS, fixed.ProductVersionLS
+        if (ms, ls) != (fixed.FileVersionMS, fixed.FileVersionLS):
+            raise ValueError("Inconsistent setup file and product versions")
+        return ms >> 16, ms & 65535, ls >> 16, ls & 65535
+
+
+def check_versions(version, setup):
+    if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+        raise ValueError("Invalid release version")
+    # verify_binary already compared the packaged monitor module to this source.
+    source = (ROOT / "monitor.py").read_text(encoding="utf-8-sig")
+    versions = re.findall(r"""^APP_VERSION\s*=\s*["']([\d.]+)["']""", source, re.M)
+    if versions != [version]:
+        raise ValueError("Release version differs from monitor.APP_VERSION")
+    if setup_version(setup) != (*map(int, version.split(".")), 0):
+        raise ValueError("Setup EXE version differs from release")
+
+
 def verify_release(binary, version):
     if not re.fullmatch(r"\d+\.\d+\.\d+", version):
         raise ValueError("Invalid release version")
     release = ROOT / "release"
     artifacts = [release / f"FlClashMonitor-{kind}-v{version}.exe" for kind in ("Setup", "Portable")]
+    check_versions(version, artifacts[0])
     digests = [sha256(path) for path in artifacts]
     if digests[1] != sha256(binary) or digests[0] == digests[1]:
         raise ValueError("Incorrect release artifact pairing")

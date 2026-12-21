@@ -1,7 +1,7 @@
 """Progressive probe execution and privacy-bounded node quality history."""
 
-from collections import deque
-from dataclasses import dataclass
+from collections import Counter, deque
+from dataclasses import dataclass, field
 import hashlib
 import json
 import math
@@ -13,6 +13,7 @@ import time
 from urllib.parse import urlsplit, urlunsplit
 
 from file_ops import atomic_write
+from standalone import probe_copies
 
 
 @dataclass(frozen=True)
@@ -20,7 +21,7 @@ class ProbeResult:
     status: str
     delay: int | None
     source: str
-    url: str
+    url: str = field(repr=False)
 
 
 @lru_cache(maxsize=64)
@@ -28,6 +29,69 @@ def probe_url_hash(url):
     parsed = urlsplit(str(url or ""))
     safe = urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
     return hashlib.sha256(safe.encode("utf-8")).hexdigest()[:16]
+
+
+def quality_url_hash(url):
+    """A query can select a different service. Fragments never reach it."""
+    target = str(url or "").partition("#")[0]
+    return hashlib.sha256(target.encode("utf-8")).hexdigest()[:16]
+
+
+def probe_policy(policy):
+    return quality_url_hash(policy["probe_url"]), policy["threshold"]
+
+
+def _history_label(label):
+    # Provider and node captions can themselves be pasted subscription links.
+    if any(marker in label for marker in ("://", "?", "@", "=", "\x1f")):
+        return "#" + hashlib.sha256(label.encode("utf-8")).hexdigest()[:32]
+    return label
+
+
+_PROTOCOLS = {name.lower(): name for name in (
+    "HTTP", "HTTPS", "SOCKS5", "SS", "SSR", "Shadowsocks", "ShadowsocksR",
+    "VMess", "VLESS", "Trojan", "Hysteria", "Hysteria2", "TUIC", "WireGuard",
+    "Snell", "SSH", "AnyTLS", "Mieru", "Naive", "MASQUE", "TrustTunnel",
+)}
+
+
+@dataclass
+class ProbeSummary:
+    """Only counts, allowlisted protocols and local ordinals leave the probe."""
+    counts: Counter
+    protocols: dict
+    sources: dict
+
+    def text(self):
+        def breakdown(groups):
+            rows = sorted(groups.items(), key=lambda entry: -sum(entry[1].values()))
+            parts = [f"{label} {counts['success']}/{sum(counts.values())}" for label, counts in rows[:4]]
+            if len(rows) > 4:
+                parts.append(f"等 {len(rows)} 类")
+            return "、".join(parts)
+
+        c = self.counts
+        text = (f"成功 {c['success']}，超时 {c['timeout']}，未连通 {c['failed']}，"
+                f"跳过 {c['skipped']}，控制器限流 {c['throttled']}")
+        if c['unreported']:
+            text += f"，整组未返回 {c['unreported']}（可在全部节点单测）"
+        if self.protocols:
+            text += f" · 协议（成功/总数）{breakdown(self.protocols)} · 来源 {breakdown(self.sources)}"
+        return text
+
+
+def probe_summary(statuses, data):
+    counts, protocols, sources = Counter(), {}, {}
+    labels = {}
+    for name, status in statuses.items():
+        meta = data.get(name, {})
+        protocol = _PROTOCOLS.get(str(meta.get("type", "")).lower(), "其他")
+        source = meta.get("rw-source") or meta.get("provider-name") or meta.get("provider") or ""
+        label = labels.setdefault(str(source), f"#{len(labels) + 1}")
+        counts[status] += 1
+        protocols.setdefault(protocol, Counter())[status] += 1
+        sources.setdefault(label, Counter())[status] += 1
+    return ProbeSummary(counts, protocols, sources)
 
 
 def grade_for_score(score):
@@ -40,12 +104,14 @@ def grade_for_score(score):
     return "D", "较差"
 
 
-def node_fingerprint(item):
+def node_fingerprint(item, *, runtime=True):
     return {
         "server": item.get("server", ""),
         "port": item.get("port", ""),
         "type": item.get("type", ""),
-        "provider": item.get("provider-name", item.get("provider", "")),
+        "provider": item.get("provider-name") or item.get("provider") or "",
+        **({"id": item["id"]} if runtime and item.get("id") is not None else {}),
+        **{k: item[k] for k in ("rw-source", "rw-original") if item.get(k)},
         **({"revision": item["rw-revision"]} if item.get("rw-revision") else {}),
     }
 
@@ -62,6 +128,10 @@ def _identity(fingerprint):
                                      separators=(",", ":")))
 
 
+def node_identity(item):
+    return _identity(node_fingerprint(item))
+
+
 class QualitySnapshotChanged(ValueError):
     def __init__(self, snapshot):
         super().__init__("订阅节点已变化，已丢弃本批结果，稍后重新评估。")
@@ -76,7 +146,8 @@ def subscription_layout(proxies, bindings):
         if "all" in item:
             groups[name] = list(item.get("all") or [])
         else:
-            nodes[name] = node_fingerprint(item) | {"testUrl": item.get("testUrl", "")}
+            # A live ID fences a node's own samples, not the entire subscription.
+            nodes[name] = node_fingerprint(item, runtime=False) | {"testUrl": item.get("testUrl", "")}
     return {"groups": groups, "nodes": nodes, "bindings": dict(bindings)}
 
 
@@ -94,15 +165,91 @@ STALE_AFTER = 7200
 CLOCK_SKEW = 60
 
 
-def quality_score(samples, threshold, now=None):
-    """Score full-scan samples with robust median/MAD and confidence gates."""
-    values = list(samples)
+def _evidence(samples, now):
+    # Transport errors, skipped requests and diagnostic controls say nothing
+    # about reachability. Rows without a source are legacy full samples.
+    values = [item for item in samples if isinstance(item, dict)
+              and item.get("source", "full") == "full"
+              and (item.get("status") in ("timeout", "failed") or
+                   (item.get("status") == "success" and type(item.get("delay")) is int
+                    and 0 < item["delay"] <= 600000))]
     stale = False
     if now is not None and values:
         # Twenty hourly scans fit in one day. Do not revive much older history
         # with a single new sample, or let a bad system clock keep it current.
-        values = [item for item in values if now - HISTORY_WINDOW <= item.get("time", 0) <= now + CLOCK_SKEW]
-        stale = not values or max(item.get("time", 0) for item in values) < now - STALE_AFTER
+        values = [item for item in values if type(item.get("time")) in (int, float)
+                  and now - HISTORY_WINDOW <= item["time"] <= now + CLOCK_SKEW]
+        stale = not values or max(item["time"] for item in values) < now - STALE_AFTER
+    if all(type(item.get("time")) in (int, float) for item in values):
+        values.sort(key=lambda item: item["time"])
+    return values, stale
+
+
+def _assessment(values, threshold, stale, score):
+    """Assess observed connectivity only. No inference about bandwidth, IP or accounts."""
+    count = len(values)
+    delays = [item['delay'] if item['status'] == 'success' else None for item in values]
+    good = [delay for delay in delays if delay is not None]
+    ok = len(good)
+    rate = ok / count if count and not stale else None
+    center = median(good) if good and not stale else None
+    jitter = median(abs(x - center) for x in good) if center is not None and ok >= 3 else None
+    stability = None
+    if count >= 5 and jitter is not None:
+        # Both adjacent probes must succeed with a difference within 25% of
+        # the median (20 ms floor for short paths).
+        tolerance = max(20, center / 4)
+        stability = sum(a is not None and b is not None and abs(a-b) <= tolerance
+                        for a, b in zip(delays, delays[1:])) / (count - 1)
+
+    label = '数据过期' if stale else '观察中' if count < 5 else '已评估'
+    purposes = dict.fromkeys(('browsing', 'interactive', 'continuous'), label)
+    if stale:
+        text = '数据过期，请重新评估。'
+    elif count < 5:
+        text = f'观察中 · 可达 {ok}/{count}，满 5 轮再评估用途。' if count else '观察中 · 暂无有效样本。'
+    else:
+        # Display-only suitability rules, never used to select a node.
+        browsing = rate >= .8 and center <= 2 * threshold
+        interactive = (rate >= .9 and center <= min(300, threshold)
+                       and jitter <= 60 and stability >= .75)
+        continuous = rate >= .95 and stability >= .8 and center <= 2 * threshold
+        purposes = {k: '较适合' if v else '需留意' for k, v in (
+            ('browsing', browsing), ('interactive', interactive), ('continuous', continuous))}
+        if not ok:
+            purposes = dict.fromkeys(purposes, '未连通')
+        text = f'可达 {ok}/{count}'
+        if center is not None:
+            text += f' · 中位 {center:g} ms'
+        if jitter is not None:
+            text += f' · 波动 MAD {jitter:g} ms · 相邻稳定 {stability:.0%}'
+        else:
+            text += ' · 成功样本不足，暂不判断波动'
+        text += (f"。网页浏览{purposes['browsing']}，实时交互{purposes['interactive']}，"
+                 f"持续会话{purposes['continuous']}。")
+    return dict(label=label, text=text, count=count, successes=ok, reachability=rate,
+                median_ms=center, jitter_ms=jitter, stability=stability, purposes=purposes,
+                score=score if count >= 5 and not stale else None)
+
+
+def assess_quality(samples, threshold, now=None):
+    """Return purpose hints and observed ratios (0..1) for one node and target.
+
+    Pass QualityStore.samples(...) and now=time.time() for persisted data.
+    Unavailable measurements are None. Five valid full rounds unlock verdicts.
+    """
+    return quality_score(samples, threshold, now)['assessment']
+
+
+def quality_score(samples, threshold, now=None):
+    """Keep tentative scoring at three rounds and unlock purpose ratings at five."""
+    values, stale = _evidence(samples, now)
+    result = _score(values, threshold, stale)
+    result['assessment'] = _assessment(values, threshold, stale, result['score'])
+    return result
+
+
+def _score(values, threshold, stale):
     count = len(values)
     if stale:
         return {"score": None, "grade": "—", "label": "数据过期", "count": count,
@@ -120,7 +267,7 @@ def quality_score(samples, threshold, now=None):
     deviations = [abs(value - center) for value in successful]
     mad = median(deviations)
     latency_ratio = max(0.0, min(1.0, 1 - center / (max(1, threshold) * 2)))
-    stability_ratio = 0.5 if len(successful) < 5 else max(0.0, min(1.0, 1 - mad / center))
+    stability_ratio = max(0.0, 1 - mad / center) if len(successful) >= 3 else 0
     score = round(50 * success_ratio + 30 * latency_ratio + 20 * stability_ratio)
     recommend = success_ratio >= 0.8 and center <= threshold * 2
     if score >= 85:
@@ -139,6 +286,11 @@ def quality_score(samples, threshold, now=None):
         grade = "D"
     return {"score": score, "grade": grade, "label": label, "count": count,
             "recommend": recommend and not stale, "stale": stale, "median": round(center, 1)}
+
+
+def _copy_score(result):
+    assessment = result['assessment']
+    return {**result, 'assessment': {**assessment, 'purposes': assessment['purposes'].copy()}}
 
 
 def _pack_sample(item, anchor):
@@ -247,10 +399,12 @@ class QualityStore:
 
     @staticmethod
     def key(route, provider, node, url):
-        return "\u001f".join((route, provider or "", node, probe_url_hash(url)))
+        return "\u001f".join((route, _history_label(provider or ""), _history_label(node), quality_url_hash(url)))
 
     def record(self, route, provider, node, url, result, signature, fingerprint, source="full"):
-        if result.status not in {"success", "failed", "timeout"}:
+        if (result.status not in {"success", "failed", "timeout"}
+                or (result.status == "success" and (type(result.delay) is not int or not 0 < result.delay <= 600000))
+                or (result.url and quality_url_hash(result.url) != quality_url_hash(url))):
             return
         key = self.key(route, provider, node, url)
         self._display_cache.pop(key, None)
@@ -295,7 +449,7 @@ class QualityStore:
             start, end, limit, sig, identity, result = cached
             if (start <= now <= end and threshold == limit and signature == sig
                     and identity == fingerprint):
-                return result.copy()
+                return _copy_score(result)
         samples = self.samples(route, provider, node, url, signature, fingerprint)
         result = quality_score(samples, threshold, now)
         end = now + 30
@@ -307,7 +461,7 @@ class QualityStore:
                 end = min(end, stamp + STALE_AFTER)
             elif stamp + HISTORY_WINDOW >= now:
                 end = min(end, stamp + HISTORY_WINDOW)
-        self._display_cache[key] = (now, end, threshold, signature, dict(fingerprint), result.copy())
+        self._display_cache[key] = (now, end, threshold, signature, dict(fingerprint), _copy_score(result))
         return result
 
     def prune(self, valid_keys, *, pending_routes=()):
@@ -376,13 +530,28 @@ class QualityStore:
 
 
 def probe_shard(settings, groups, proxies, valid, controller_cls, *, expected_signature=None, skip_nodes=(),
-                only_nodes=None, report=None, snapshot_guard=None):
-    """Probe one URL union with one group request when possible, then fill gaps."""
-    from monitor import ProbeUnavailable, bind_probe_snapshot, members, settings_for_group
+                only_nodes=None, report=None, snapshot_guard=None, review_timeout_ms=None):
+    """Share a request only within a single target and timeout policy."""
+    from monitor import (ControllerHTTPError, ProbeUnavailable, RELIABILITY_ROUTES,
+                         bind_probe_snapshot, group_policy, members, settings_for_group)
 
     groups = tuple(groups)
     if not groups:
         return {}
+    if review_timeout_ms is not None:
+        if (len(groups) != 1 or expected_signature is None or only_nodes is None
+                or not 1 <= len(only_nodes) <= 3 or type(review_timeout_ms) is not int
+                or not 1 <= review_timeout_ms <= 8000):
+            raise ValueError("复核仅允许在已核验的分组内小范围抽样。")
+    if len({probe_policy(group_policy(settings, group)) for _, group in groups}) != 1:
+        raise ValueError("不同测速目标或阈值须分批评估。")
+    protected = {settings.route_bindings.get(slot) for slot in RELIABILITY_ROUTES}
+    for slot, group in groups:
+        if slot in RELIABILITY_ROUTES or group in protected:
+            if (review_timeout_ms is not None or len(groups) != 1 or only_nodes is None
+                    or snapshot_guard is None or expected_signature is None
+                    or set(only_nodes) != {proxies.get(group, {}).get("now")}):
+                raise ValueError("该组仅允许核对当前节点。")
     skip_nodes = set(skip_nodes)
     by_group = {group: set(members(proxies, group)).difference(skip_nodes) for _route, group in groups}
     if only_nodes is not None:
@@ -401,30 +570,46 @@ def probe_shard(settings, groups, proxies, valid, controller_cls, *, expected_si
     api = controller_cls(settings_for_group(settings, best_group))
     bind_probe_snapshot(api, proxies)
     url = api.s.url
+    identities = {n: proxies.get(n, {}).get('id') for n in union | skip_nodes}
 
     def check_snapshot():
         if expected_signature is not None and valid():
             fresh = api.proxies()
             if (subscription_signature(fresh, settings.route_bindings) != expected_signature
-                    or any(fresh.get(n, {}).get('id') != proxies.get(n, {}).get('id')
-                           for n in union | skip_nodes)
+                    or any(fresh.get(n, {}).get('id') != ident for n, ident in identities.items())
                     or (snapshot_guard is not None and not snapshot_guard(fresh))):
                 raise QualitySnapshotChanged(fresh)
 
     check_snapshot()
     if not valid():
         return {}
+    copies = probe_copies.runtime_keys(api, proxies)
+    if review_timeout_ms is not None:
+        # Serial checks preserve the representative order. A refused or limited
+        # request aborts immediately, including any remaining snapshot reads.
+        route = groups[0][0]
+        reviewed = {}
+        ordered = (n for n in dict.fromkeys(only_nodes) if n in union)
+        for name, peers in probe_copies.batches(ordered, copies).items():
+            if not valid():
+                return {}
+            sample = api.delay_result(name, url=url, timeout_ms=review_timeout_ms)
+            if isinstance(sample, ProbeResult) and sample.url == url:
+                for peer in peers:
+                    reviewed[route, peer] = sample
+        check_snapshot()
+        return reviewed if valid() else {}
     found = {}
     try:
         response = api.group_delay(
             best_group, url=url, timeout_ms=min(45000, max(15000, api.s.threshold * 2 + 10000))
-        ) if safe_groups and only_nodes is None else {}
+        ) if safe_groups and only_nodes is None and union.isdisjoint(copies) else {}
         if not isinstance(response, dict):
             raise ValueError("invalid group delay response")
         for node, delay in response.items():
-            if node in union and type(delay) is int and delay > 0:
+            if node in by_group[best_group] and type(delay) is int and delay > 0:
                 found[node] = ProbeResult("success", delay, "group", url)
-    except ProbeUnavailable:
+    except (ProbeUnavailable, ControllerHTTPError):
         raise
     except (OSError, ValueError, TypeError, KeyError):
         found = {}
@@ -437,7 +622,7 @@ def probe_shard(settings, groups, proxies, valid, controller_cls, *, expected_si
                 results[(route, node)] = found[node]
     if not missing or not valid():
         check_snapshot()
-        return results
+        return results if valid() else {}
 
     from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
     stop = threading.Event()
@@ -449,14 +634,21 @@ def probe_shard(settings, groups, proxies, valid, controller_cls, *, expected_si
             # Browsing a large inventory should remain cancellable even with
             # a two-minute policy threshold. Do not change scheduled checks.
             if only_nodes is not None and api.s.threshold > 8000:
-                return node, api.delay_result(node, url=url, timeout_ms=8000)
-            return node, api.delay_result(node, url=url)
-        except ProbeUnavailable as exc:
+                sample = api.delay_result(node, url=url, timeout_ms=8000)
+            else:
+                sample = api.delay_result(node, url=url)
+            if not isinstance(sample, ProbeResult) or sample.url != url:
+                sample = ProbeResult("skipped", None, "node", url)
+            return node, sample
+        except (ProbeUnavailable, ControllerHTTPError) as exc:
             stop.set()
             return node, exc
 
-    limit = min(5 if getattr(api,'independent_controller',False) is True else 8, len(missing))
-    remaining = iter(missing)
+    preferred = [group_policy(settings, group).get('pinned_node') for _,group in groups]
+    preferred.extend(proxies.get(group, {}).get('now') for _,group in groups)
+    requests_by_name = probe_copies.batches(missing, copies, preferred)
+    limit = min(5 if getattr(api,'independent_controller',False) is True else 8, len(requests_by_name))
+    remaining = iter(requests_by_name)
     fallback_results, pending = {}, set()
     with ThreadPoolExecutor(max_workers=limit) as executor:
         while True:
@@ -472,15 +664,18 @@ def probe_shard(settings, groups, proxies, valid, controller_cls, *, expected_si
                 if task.cancelled():
                     continue
                 name, value = task.result()
-                fallback_results[name] = value
+                fallback_results.update(dict.fromkeys(requests_by_name[name], value))
                 if report is not None and not stop.is_set() and valid():
                     report(len(fallback_results), len(missing))
             if stop.is_set() or not valid():
                 stop.set()
                 for task in pending:
                     task.cancel()
-    errors = [value for value in fallback_results.values() if isinstance(value, ProbeUnavailable)]
-    error = max(errors, key=lambda exc: exc.retry_after or 0, default=None)
+    errors = {n: value for n, value in fallback_results.items()
+              if isinstance(value, (ProbeUnavailable, ControllerHTTPError))}
+    error = max(errors.values(), key=lambda exc: exc.retry_after or 0, default=None)
+    if error is not None:
+        error.blocked_nodes = tuple(errors)
     try:
         check_snapshot()
     except Exception as exc:
@@ -488,9 +683,10 @@ def probe_shard(settings, groups, proxies, valid, controller_cls, *, expected_si
             raise
         # A final snapshot failure invalidates all samples, not the server's
         # Retry-After. Preserve the larger backoff if that read also failed.
-        if isinstance(exc, ProbeUnavailable) and (exc.retry_after or 0) > (error.retry_after or 0):
+        if isinstance(exc, (ProbeUnavailable, ControllerHTTPError)) and (exc.retry_after or 0) > (error.retry_after or 0):
             error = exc
         error.partial_results = {}
+        error.unverified = True
         raise error from None
     if not valid():
         if error is not None:

@@ -78,11 +78,22 @@ class Runtime(unittest.TestCase):
         app._live.return_value=True
         for field in ('_restore_blocked','_has_inventory_draft','_has_domain_draft'):
             getattr(app,field).return_value=False
+        app.override_cancel=None
+        app.file_source.busy=app.proxy_bar.busy=False
         app.inventory.geo.stop=None
         app.app_routes.writing=False
         app._external_tun=app.closing=app.updating=app.downloading_update=False
         app.diagnostic_waiting=app.config_read_failed=False
-        app.backend.lease.owns.return_value=True
+        app.local_task=''
+        app.backend.core.capture.before_elevation.return_value=True
+        def complete(kind, title, action):
+            self.assertEqual(kind, 'elevate')
+            try:
+                core, error = action(), ''
+            except Problem as exc:
+                core, error = None, str(exc)
+            Desktop._elevation_ready(app,core,error)
+        app._work.side_effect = complete
         with patch.object(windows_tun,'elevated',return_value=False), \
              patch('tkinter.messagebox.askyesno',side_effect=[False,True,True]), \
              patch.object(windows_tun,'request_restart',side_effect=[Problem('cancelled'),None]) as restart:

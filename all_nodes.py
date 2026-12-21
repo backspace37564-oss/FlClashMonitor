@@ -10,13 +10,14 @@ from tkinter import messagebox
 from desk_preferences import CHOICES, capture, restore, star_key as _star_key
 from inventory_grid import Entry, CardBrowser
 from standalone.sources import Problem
+from standalone.source_groups import display as display_sources, SourceGroups
 from ui_kit import SegmentedControl, wheel_units, NodeTableLayout
-from monitor import (members, region, region_label, match_node, group_policy, route_group_options, local_controller_port,
-                     _proxy_node, _pool_areas)
+from monitor import (members, region, region_details, region_label, region_query, match_node, group_policy,
+                     route_group_options, local_controller_port, _proxy_node, _pool_areas)
 from ui_kit import CardFrame, FONT_TITLE, FONT_SM, FONT_BOLD, PillButton, NavRailItem
 
 
-from exit_regions import Scan, local_key
+from exit_regions import Scan, local_reader
 star_key = lru_cache(maxsize=8192)(_star_key)
 
 
@@ -68,7 +69,8 @@ def source_titles(app):
     if not app.independent:
         return {}
     from standalone.poolset import source_captions
-    return source_captions(app.backend.sources.items)
+    store = app.backend.sources
+    return source_captions(store.items, display_sources(store))
 
 
 def node_source_titles(app, names):
@@ -202,6 +204,9 @@ class AllNodes:
         self.order.pack_configure(side='right',padx=(6,0))
         self.order.current(CHOICES['sort'].index(app.views.values['sort']))
         self.entry.pack(side='left',fill='x',expand=True,pady=2)
+        if self.local:
+            from source_priority import SourcePriorityPanel
+            self.source_priority = SourcePriorityPanel(body, app, group=self._route, on_saved=self.render)
         actions = self.actions = row()
         self.scope_seg = SegmentedControl(actions, [('all','全部'), ('on','已选' if self.local else '本组'),
                                                     ('fav','收藏')],value='all',command=self.set_scope)
@@ -210,6 +215,7 @@ class AllNodes:
         if self.local:
             self.none_btn = button(actions,'取消所示',lambda:self.mark(False))
             self.all_btn = button(actions,'勾选所示',lambda:self.mark(True))
+            self.group_btn = button(actions,'归组',self.group_menu)
         self.geo_btn = button(actions,'识别地区',self.geo.press)
         self.source = combo(actions, ('所有来源',), 11, self.filter_changed)
         self.source.pack_configure(fill='x',expand=True)
@@ -482,7 +488,7 @@ class AllNodes:
 
     def _reveal(self, token, message):
         opened = self.search_open if self.query.get().strip() else self.opened
-        opened[token[0]] = True
+        opened[getattr(self, '_groups_view', SourceGroups()).owner(token[0])] = True
         self.render(message)
         self._position_token(token, focus=True)
 
@@ -616,6 +622,57 @@ class AllNodes:
         if self.app.active_page == self.index:
             self.refresh()
 
+    def group_menu(self):
+        """Only alter display grouping. Keep the original source behind each checkbox."""
+        app, store = self.app, self.app.backend.sources
+        if app.local_task or self.dirty or store.recovery_required:
+            self.tell('请先完成当前操作、应用勾选或恢复订阅目录。')
+            return
+        revision = store.revision
+        def apply(local, parent):
+            if app.local_task or self.dirty or revision != store.revision:
+                self.tell('目录或勾选已变更，请重新选择。')
+                return
+            try:
+                store.group_provider(local,parent)
+            except (OSError,Problem) as exc:
+                self.tell(str(exc) if isinstance(exc,Problem) else '保存归组失败，原配置已保留。')
+                return
+            self._source_key = None
+            app._reset_subscriptions(new_session=False)
+            app._local_view()
+            self.refresh(message='已更改显示分组，原节点、勾选和主备顺序均未改变。')
+        previous = getattr(self, '_source_menu', None)
+        if previous is not None:
+            previous.destroy()
+        self._source_menu = menu = tk.Menu(self.group_btn, tearoff=False)
+        menu.add_command(label='仅调整显示分组，保留每个节点及其配置', state='disabled')
+        menu.add_separator()
+        view = store.display_groups
+        for local in store.items:
+            if (local['web'] or ('profile_id' in local and not local.get('provider_key'))
+                    or local['id'] in view.manual.values()
+                    or local['id'] in store.source_groups.owners and 'display_parent' not in local):
+                continue
+            child = tk.Menu(menu, tearoff=False)
+            if 'display_parent' in local:
+                child.add_command(label='取消手动归组', command=lambda p=local:apply(p,None))
+            for parent in store.display_items:
+                if parent != local and not parent.get('provider_key'):
+                    child.add_command(label=f"归入 #{parent['number']} {parent['name']}",
+                                      command=lambda p=local,t=parent:apply(p,t))
+            if child.index('end') is not None:
+                menu.add_cascade(label=f"#{local['number']} {local['name']}", menu=child)
+        if menu.index('end') == 1:
+            menu.destroy()
+            self._source_menu = None
+            self.tell('没有可手动归组的本地来源。完整配置一致的自建节点会自动归组。')
+            return
+        try:
+            menu.tk_popup(self.group_btn.winfo_rootx(), self.group_btn.winfo_rooty()+self.group_btn.winfo_height())
+        finally:
+            menu.grab_release()
+
     def repair_sources(self, expected=''):
         from standalone import flcache, mode
         app = self.app
@@ -698,10 +755,20 @@ class AllNodes:
     def render(self,message=''):
         app = self.app
         query = self.query.get().strip().casefold()
-        places = set(query[3:].split('、')) if query.startswith(('地区:', '地区：')) else None
+        places = None
+        if query.startswith(('地区:', '地区：')):
+            places = {region_query(part) or part.strip() for part in query[3:].split('、')}
         order = app.views.values['sort']
         route = self._route()
         planning = self._offline() and bool(app.backend.sources.active)
+        panel = getattr(self, 'source_priority', None)
+        if panel is not None:
+            if planning:
+                panel.refresh()
+                if not panel.winfo_manager():
+                    panel.pack(fill='x', pady=(0, 5), before=self.actions)
+            elif panel.winfo_manager():
+                panel.pack_forget()
         self._preselect_stamp = app.backend.preselection_stamp(app.s, route) if planning else None
         self._preferred_token = None
         self._plan_groups = ()
@@ -733,7 +800,9 @@ class AllNodes:
         pinned = policy.get('pinned_node') or ''
         live = {(origin(app,n),meta.get('rw-original',n)):n for n,meta in app.data.items()
                 if 'all' not in meta and meta.get('type') not in ('Direct','Reject','Pass')} if self.local else {}
-        keys = tuple(k for k,_,_ in self.groups)
+        view = self._groups_view = display_sources(app.backend.sources) if self.local else SourceGroups()
+        keys = tuple(k for k,_,_ in self.groups if k not in view.owners)
+        self._source_key = view.owner(self._source_key)
         if self._source_key not in keys:
             self._source_key = None
         self._keys = keys
@@ -742,7 +811,8 @@ class AllNodes:
             titles = {label: label + (' · 附加节点源' if all(
                 app.data[n].get('provider-name') not in (None, '', 'default') for n in names)
                 else ' · 配置节点') for _, label, names in self.groups}
-        self.source.configure(values=('所有来源' if self.local else '运行来源', *(titles.get(label, label) for _, label, _ in self.groups)))
+        self.source.configure(values=('所有来源' if self.local else '运行来源',
+                                      *(titles.get(label, label) for k, label, _ in self.groups if k not in view.owners)))
         self.source.current(0 if self._source_key is None else 1+keys.index(self._source_key))
         filters = query, self.scope, self._source_key, order
         follow = False
@@ -755,7 +825,7 @@ class AllNodes:
         if filters != self._last_filters or (self._id_context and self._id_context[:2] != (app.generation,route)):
             self._notice = ''
         geo = getattr(self,'geo',None)
-        area_keys = {p['id']:local_key(p) for p in app.backend.sources.items} if self.local and geo else {}
+        read_area = local_reader(app.backend.sources) if self.local and geo else None
         readings = self.probe.labels(app)
         current_results = getattr(app.route_results.get(route), 'values', None)
         own = getattr(current_results, 'own', None)
@@ -769,37 +839,50 @@ class AllNodes:
         sections = []
         total = chosen = added = removed = 0
         before = set(app.backend.sources.selected) if self.local else set()
-        for key,label,names in self.groups:
-            caption = titles.get(label, label)
-            enabled = not self.local or key in self.ids
-            ignored = self.skip.get(str(key),set())
-            initial = self.baseline_skip.get(str(key),set())
-            total += len(names)
+        preferred = [self._preferred_token]
+        if view.aliases and not planning:
+            preferred.extend((k,n) for k,label,names in self.groups for n in names
+                             if live.get((label,n)) in (app.current,pinned) and live.get((label,n)))
+        hidden = view.hidden(self.ids, self.skip, preferred) if self.local else set()
+        sections_by_id = {k:[] for k in keys}
+        numbers = {p['id']:p['number'] for p in app.backend.sources.items} if view.manual else {}
+        for k,origin_label,names in self.groups:
+            sections_by_id[view.owner(k)].extend((k,n,origin_label) for n in names if (k,n) not in hidden)
+        for section,section_label,_ in self.groups:
+            if section not in sections_by_id:
+                continue
+            caption = titles.get(section_label, section_label)
             rows = []
-            for name in names:
+            for key,name,label in sections_by_id[section]:
+                total += 1
+                enabled = not self.local or key in self.ids
+                ignored = self.skip.get(str(key),())
+                initial = self.baseline_skip.get(str(key),())
                 token = (key,name)
                 active = enabled and name not in ignored
                 chosen += int(active)
                 previous = not self.local or (key in before and name not in initial)
                 added += int(active and not previous)
                 removed += int(previous and not active)
-                if self._source_key is not None and self._source_key != key:
+                if self._source_key is not None and self._source_key != section:
                     continue
-                if self.local and geo:
-                    value = geo.book.get(area_keys.get(key),name)
+                if read_area:
+                    value = read_area(token)
                     geo_data = {name:{'_exit':value}} if value else {}
                 else:
                     geo_data = app.data
-                place = region(name,geo_data)
-                place_label = region_label(name,geo_data)
+                place, place_label = region_details(name, geo_data)
                 if places is not None:
-                    if place.casefold() not in places:
+                    if place.casefold() not in places and place_label.casefold() not in places:
                         continue
-                elif query and not match_node(name,query,geo_data,label):
+                elif query and not match_node(name,query,geo_data,
+                        section_label + (' 自建' if token in view.hosted else '')):
                     continue
                 alias = live.get((label,name)) if self.local else name
                 scope = favorite_scope(app, key, name)
                 star = scope is not None and star_key(scope,name) in app.views.stars
+                if self.local and not star and token in view.hosted:
+                    star = any(star_key(*t) in app.views.stars for t in view.members(token))
                 if self.scope == 'fav' and not star:
                     continue
                 if self.scope == 'on' and not (active if self.local else alias in nodes):
@@ -847,6 +930,8 @@ class AllNodes:
                     delay, measured_group, probe = readings[alias]
                     probe = ('shared-' if measured_group != route else 'manual-') + probe
                 row = Entry(token,name,label,place_label,delay,state,active,star,current,probe=probe,
+                            self_hosted=token in view.hosted,
+                            local_number=numbers.get(key) if key in view.manual else None,
                             plan=badges.get(token, ()) if planning else None,
                             verified=(place_label==place and place not in ('未识别','其他')))
                 rows.append(row)
@@ -856,14 +941,14 @@ class AllNodes:
             if order == 'name':
                 rows.sort(key=lambda e:e.name.casefold())
             elif order == 'region':
-                rows.sort(key=lambda e:e.region.lstrip('≈'))
+                rows.sort(key=lambda e:(e.region.lstrip('≈'), not e.verified))
             elif order == 'delay':
                 rows.sort(key=lambda e:(not e.delay,e.delay is None,e.delay or 0))
             self.shown.extend(row.token for row in rows)
             count = sum(row.active for row in rows)
             amount = f'{count}/{len(rows)}' if self.local else str(len(rows))
-            opened = (self.opened.get(key,True) if not query else self.search_open.get(key,True))
-            head = Entry((key,None),caption,amount+' 个','',None,'open' if opened else 'folded',
+            opened = (self.opened.get(section,True) if not query else self.search_open.get(section,True))
+            head = Entry((section,None),caption,amount+' 个','',None,'open' if opened else 'folded',
                          count==len(rows),False,False,0<count<len(rows))
             sections.append((head,tuple(rows)))
         seen = len(self.shown)
@@ -875,7 +960,7 @@ class AllNodes:
         self._present_rows(sections, empty, filters)
         if reveal is not None:
             self._position_token(reveal, focus=False)
-        self._stats = f'来源 {len(self.ids)}/{len(self.groups)} · 节点 {chosen}/{total}' if self.local else f'{len(self.groups)} 个运行来源 · {total} 个'
+        self._stats = f'来源 {len({view.owner(k) for k in self.ids})}/{len(keys)} · 节点 {chosen}/{total}' if self.local else f'{len(self.groups)} 个运行来源 · {total} 个'
         self._abbr = f'{chosen}/{total}' if self.local else f'{total} 个'
         filtered = query or self.scope != 'all' or self._source_key is not None
         self._filter_count = f'筛选 {seen}/{total}' if filtered else ''
@@ -941,7 +1026,7 @@ class AllNodes:
 
     def _row_caption(self, iid):
         item = self.tokens.get(self.lookup.get(iid))
-        return (item.name, '') if item else None
+        return (item.caption, '') if item else None
 
     def _render_table(self,sections,reset):
         t = self.table
@@ -971,7 +1056,7 @@ class AllNodes:
             for row in rows:
                 prefix = ('☑' if row.active else '☐') if self.local else ''
                 iid = t.insert(parent,'end',text=prefix,
-                               values=(row.name,head.name,row.region,row.display_meter,row.display_state,
+                               values=(row.caption,head.name,row.region,row.display_meter,row.display_state,
                                        '★' if row.star else '☆'),
                                tags=('current',) if row.current else ('inactive',) if not row.active else ())
                 self.lookup[iid] = row.token
@@ -1002,7 +1087,8 @@ class AllNodes:
         if self.job is not None:
             self.refresh()
         if token[1] is None:
-            return any(t[0] == token[0] for t in self.shown)
+            view = getattr(self, '_groups_view', SourceGroups())
+            return any(view.owner(t[0]) == token[0] for t in self.shown)
         return token in self.tokens
 
     def _visible_focus(self):
@@ -1054,7 +1140,11 @@ class AllNodes:
             self.tell('尚未确认订阅来源。请确认 FlClash 已选配置，刷新后再收藏。')
             return
         try:
-            self.app.views.toggle_star(star_key(scope, token[1]))
+            star = star_key(scope, token[1])
+            if self.local and self.tokens[token].star:
+                view = getattr(self, '_groups_view', SourceGroups())
+                star = next((star_key(*t) for t in view.members(token) if star_key(*t) in self.app.views.stars), star)
+            self.app.views.toggle_star(star)
         except Problem as exc:
             self.hint.configure(text=str(exc))
             return
@@ -1069,6 +1159,9 @@ class AllNodes:
             excluded.discard(name)
         else:
             excluded.add(name)
+            for other, raw in getattr(self, '_groups_view', SourceGroups()).members((k,name)):
+                if other in self.ids:
+                    self.skip.setdefault(str(other),set()).add(raw)
 
     def normalize(self):
         self._notice = ''
@@ -1100,7 +1193,8 @@ class AllNodes:
             return 'break'
         key,name = row
         if name is None:
-            subset = [t for t in self.shown if t[0]==key]
+            view = getattr(self, '_groups_view', SourceGroups())
+            subset = [t for t in self.shown if view.owner(t[0])==key]
             enabled = any(not self.tokens[t].active for t in subset)
             for t in subset:
                 self.set_member(*t, enabled)
@@ -1216,7 +1310,7 @@ class AllNodes:
             if policy['mode'] == '稳住 IP' and policy['regions']:
                 self.tell(f"稳住 IP 仅使用「{policy['regions'][0]}」，请到「策略组」调整候选地区。")
             else:
-                self.tell(f'「{region(alias,app.data)}」不在「{app.s.group}」的候选地区内，请到「策略组」调整。')
+                self.tell(f'「{region_label(alias,app.data)}」不在「{app.s.group}」的候选地区内，请到「策略组」调整。')
         elif pin and pin != alias:
             if messagebox.askyesno('更换锁定节点',
                     f'「{app.s.group}」已锁定「{pin}」。切换成功后将改为锁定「{alias}」。继续吗？',

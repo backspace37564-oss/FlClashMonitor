@@ -1,4 +1,5 @@
 """Viewport-only, DPI-aware node cards. Rows live in the inventory, never in Tk state."""
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 from math import ceil
 from tkinter import ttk
@@ -21,6 +22,17 @@ class Entry:
     probe: str = ''
     plan: tuple | None = None
     verified: bool = False
+    self_hosted: bool = False
+    local_number: int | None = None
+
+    @property
+    def badge(self):
+        text = '自建' if self.self_hosted else ''
+        return f"{text or '本地'} #{self.local_number}" if self.local_number else text
+
+    @property
+    def caption(self):
+        return (self.badge+' · ' if self.badge else '') + self.name
 
     @property
     def meter(self):
@@ -43,20 +55,28 @@ class Entry:
         return self.token[1] is None
 
 
-def positions(sections, width, compact):
-    """Whole rows only. Header and short last row keep the same column geometry."""
-    gutter, gap = 4, 8
+GAP = 8
+
+
+def _columns(width, compact):
+    gutter, gap = 4, GAP
     cols = max(1, min(8, int((width-2*gutter+gap) / (188 if compact else 222))))
     cell = (width-2*gutter+gap) / cols
+    return tuple((gutter+j*cell, gutter+(j+1)*cell-gap) for j in range(cols))
+
+
+def positions(sections, width, compact):
+    """Whole rows only. Header and short last row keep the same column geometry."""
+    columns = _columns(width, compact)
+    cols = len(columns)
     rows, y = [], 1
     for header, nodes in sections:
-        rows.append((y, y+38, ((header, gutter, width-gutter),)))
+        rows.append((y, y+38, ((header, columns[0][0], columns[-1][1]),)))
         y += 40
         for i in range(0, len(nodes), cols):
             height = (60 if compact else 66) if nodes[i].plan is not None else (68 if compact else 76)
-            members = tuple((item, gutter+j*cell, gutter+(j+1)*cell-gap)
-                            for j, item in enumerate(nodes[i:i+cols]))
-            rows.append((y,y+height-gap,members))
+            members = tuple((item, *columns[j]) for j, item in enumerate(nodes[i:i+cols]))
+            rows.append((y,y+height-GAP,members))
             y += height
         y += 5
     return rows, y
@@ -72,9 +92,10 @@ class CardBrowser(PaintSurface):
         self._positions = {}
         self.cursor_token = self.hover = self.down = self._context = None
         self._layout_key = self._last_click = None
+        self._row_shape = self._painted_band = None
         self._locate = None
         self.single = False
-        self._compact = self._short = False
+        self._compact = False
         self._keyboard = False
         self.empty = ''
         self.bind('<MouseWheel>', self._wheel)
@@ -264,14 +285,29 @@ class CardBrowser(PaintSurface):
             return
         p,s = self._palette,self.scale
         w = width/s
+        short = self._compact or height/s < 138
+        columns = _columns(w, short)
         if self._layout_key != (width,height):
-            self._short = self._compact or height/s < 138
-            self.rows,self._extent = positions(self.sections,w,self._short)
-            self._positions = {node.token:(i,j) for i,(_,_,row) in enumerate(self.rows)
-                               for j,(node,_,_) in enumerate(row)}
-            if self.cursor_token not in self._positions:
-                self.cursor_token = None
+            # A drag inside one column breakpoint only changes horizontal
+            # bounds. Keep row membership and the keyboard index intact.
+            shape = len(columns), short
+            anchor = None
+            if self._layout_key is None or self._row_shape != shape:
+                if self._layout_key and self.rows and self.canvasy(0) > 0:
+                    y = self.canvasy(0)/s
+                    i = min(len(self.rows)-1, bisect_left(self.rows, y, key=lambda row: row[1]))
+                    anchor = self.rows[i][2][0][0].token, y - self.rows[i][0]
+                self.rows,self._extent = positions(self.sections,w,short)
+                self._positions = {node.token:(i,j) for i,(_,_,row) in enumerate(self.rows)
+                                   for j,(node,_,_) in enumerate(row)}
+                self._row_shape = shape
+                self._painted_band = None
+                if self.cursor_token not in self._positions:
+                    self.cursor_token = None
             self.configure(scrollregion=(0,0,width,max(height,ceil(s*self._extent))))
+            if anchor and anchor[0] in self._positions and self._locate is None:
+                row = self._positions[anchor[0]][0]
+                self.yview_moveto(max(0, self.rows[row][0]+anchor[1])/self._extent)
             self._layout_key = (width,height)
         if self._locate is not None:
             token, self._locate = self._locate, None
@@ -280,21 +316,28 @@ class CardBrowser(PaintSurface):
                 top, bottom, _ = self.rows[i]
                 self.yview_moveto(max(0., (top + bottom - height/s) / 2) / max(1,self._extent))
                 self.cursor_token, self._keyboard = token, True
-                self.down = self._last_click = self.hover = None
+                self.down = self._last_click = None
+                self._over(None)
+        y = self.canvasy(0)/s
+        first = bisect_left(self.rows, y-3, key=lambda row: row[1])
+        stop = bisect_right(self.rows, y+height/s+3, key=lambda row: row[0])
+        band = (width, height if not self.rows else None, first, stop, p,
+                self.cursor_token if self._keyboard else None)
+        if self._painted_band == band:
+            return
         old = self.find_all()
         self.targets, self._tags, self._faces = {}, {}, {}
-        y = self.canvasy(0)/s
         if not self.rows:
             self.label(width/2,min(height/2,73*s),self.empty,width-30,FONT_BOLD,p['muted'],anchor='center')
-        for top,bottom,row in self.rows:
-            if top>y+height/s+3:
-                break
-            if bottom<y-3:
-                continue
-            for node,left,right in row:
+        for top,bottom,row in self.rows[first:stop]:
+            for j,(node,_,_) in enumerate(row):
+                left, right = (columns[0][0], columns[-1][1]) if node.header else columns[j]
                 self._tile(node,left,top,right,bottom)
         if old:
             self.delete(*old)
+        if self.hover is not None and self.hover not in self.targets:
+            self._over(None)
+        self._painted_band = band
 
     def _tile(self,e,x,y,r,b):
         s,p = self.scale,self._palette
@@ -335,6 +378,8 @@ class CardBrowser(PaintSurface):
             label(a+21, y+19, title, room-used, 'text', FONT_BOLD, tail=True)
             return
         ink = 'on_primary_container' if e.current else 'text' if e.active else 'muted'
+        if e.badge:
+            a += label(a, center, e.badge, min(78,r-a-78), 'primary', FONT_SM) + 5
         label(a, center, e.name, r-a-38, ink, FONT_BOLD, tail=True)
         icon('starred' if e.star else 'star',r-28,center,p['warn' if e.star else 'subtle'])
         if plain:

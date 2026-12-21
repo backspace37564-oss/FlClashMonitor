@@ -13,8 +13,10 @@ from pathlib import Path
 import socket
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+from urllib.parse import unquote
 
 import app_routes
 import flclash_setup
@@ -22,8 +24,132 @@ from monitor import Settings, DEFAULT_ROUTE_BINDINGS, members, direct_member
 from subscription_summary import read_subscriptions
 from .backend import Backend, guard, _kernel, _ready_name
 from .engine import Core, GROUPS, ROUTES, LocalController, PortBindProblem, baseline_dns, inspect
+from .live import PREFIX, Pools
 from .proxy import Lease
 from .sources import Problem, Sources, fetch, seal
+
+
+class ColdStartHealth(unittest.TestCase):
+    """Run the real delay parser, policy, readback and commit gate without starting a core."""
+
+    def setUp(self):
+        self.settings = Settings(url='https://check.invalid/original?q=1', secret='offline')
+        self.backend = b = Backend.__new__(Backend)
+        b.core, b.root, b.selection_cancel = None, Path('unused'), threading.Event()
+        b._connection_lock = threading.Lock()
+        self.saved = dict.fromkeys(GROUPS, 'B')
+        item = dict(id=1, picks=self.saved, blob='one', names=list('ABCDEF'))
+        b.sources = SimpleNamespace(active=item, items=[item], mix={},
+                                    read=Mock(return_value=(item, b'')), remember=Mock())
+        self.core = core = Core(b.root, self.settings)
+        core.nodes = tuple(item['names'])
+        core.pools = Pools.__new__(Pools)
+        core.pools.bank, core.pools.layouts = 'nodes', {'nodes': {}}
+        core.start, core.close, core.owned = Mock(), Mock(), Mock(return_value=True)
+        self.data = {g: dict(now='B', all=list(core.nodes)) for g in GROUPS}
+        core.choose = lambda group, name: self.data[group].update(now=name)
+        self.api = core.api = Mock()
+        self.api.proxies.return_value = self.data
+        self.api.request.side_effect = self.request
+        self.batch, self.single, self.calls = {'A': 10}, {'B': 90}, []
+        self.enterContext(patch('standalone.backend.Core', return_value=core))
+        self.enterContext(patch('standalone.takeover.Capture'))
+        self.enterContext(patch('standalone.windows_tun.other_tun', return_value=False))
+        self.enterContext(patch.dict('monitor._provider_wait', {}, clear=True))
+
+    def request(self, method, path, **kwargs):
+        self.assertEqual(method, 'GET')
+        self.assertEqual(kwargs['params']['url'], self.settings.url)
+        prefix = PREFIX['nodes']
+        if path.startswith('/group/'):
+            self.calls.append('batch')
+            body = {prefix + name: ms for name, ms in self.batch.items()}
+        else:
+            self.assertTrue(path.endswith('/healthcheck'))
+            name = unquote(path.split('/')[-2]).removeprefix(prefix)
+            self.calls.append(name)
+            body = {'delay': self.single[name]}
+        return SimpleNamespace(status_code=200, json=lambda: body)
+
+    def test_five_saved_choices_recheck_one_omitted_member_and_keep_it(self):
+        self.backend.connect(self.settings)
+        self.assertEqual(self.calls, ['batch', 'B'])
+        self.assertEqual(self.core.health_delays, {'A': 10, 'B': 90})
+        self.backend.sources.remember.assert_called_once_with(dict.fromkeys(GROUPS, 'B'))
+        self.assertIs(self.core.api, self.api)
+
+    def test_partial_pin_rechecks_only_missing_candidate_not_explicit_failure(self):
+        self.settings.group_policies[GROUPS[0]] = {'pinned_node': 'C'}
+        self.batch['B'] = 0
+        self.single = {'C': 80}
+        self.backend.connect(self.settings)
+        self.assertEqual(self.calls, ['batch', 'C'])
+        self.assertEqual(self.core.health_delays, {'A': 10, 'C': 80})
+        expected = dict.fromkeys(GROUPS, 'A')
+        expected[GROUPS[0]] = 'C'
+        self.backend.sources.remember.assert_called_once_with(expected)
+
+    def test_negative_recheck_allows_fallback(self):
+        self.single['B'] = 0
+        self.backend.connect(self.settings)
+        self.assertEqual(self.calls, ['batch', 'B'])
+        self.assertEqual(self.core.health_delays, {'A': 10})
+        self.backend.sources.remember.assert_called_once_with(dict.fromkeys(GROUPS, 'A'))
+
+    def test_five_different_choices_use_bounded_scoped_checks(self):
+        self.saved.update(zip(GROUPS, 'BCDEF'))
+        self.single = dict.fromkeys('BCDEF', 75)
+        with patch.object(self.core, 'delay_map', wraps=self.core.delay_map) as probe:
+            self.backend.connect(self.settings)
+        scopes = [call.kwargs['names'] for call in probe.call_args_list[1:]]
+        self.assertTrue(all(0 < len(scope) <= 3 for scope in scopes))
+        self.assertCountEqual(self.calls, ['batch', *'BCDEF'])
+        self.backend.sources.remember.assert_called_once_with(self.saved)
+
+    def test_explicit_results_are_not_retried_and_missing_set_is_per_call(self):
+        self.batch.update(B=20, C=0, D=True)
+        self.backend.connect(self.settings)
+        self.assertEqual(self.calls, ['batch'])
+        self.assertEqual(self.core.health_unreported, frozenset('EF'))
+        self.core.delay_map(self.settings.url, names=('B',))
+        self.assertEqual(self.core.health_unreported, frozenset())
+
+    def test_throttled_recheck_does_not_commit_the_batch_winner(self):
+        def limited(method, path, **kwargs):
+            if path.endswith('/healthcheck'):
+                return SimpleNamespace(status_code=429, headers={'Retry-After': '12'})
+            return self.request(method, path, **kwargs)
+        self.api.request.side_effect = limited
+        with self.assertRaises(Problem) as caught:
+            self.backend.connect(self.settings)
+        self.assertEqual(caught.exception.status, 429)
+        self.assertFalse(self.core.health_unreported)
+        self.backend.sources.remember.assert_not_called()
+        self.core.close.assert_called_once()
+
+    def test_cancellation_stops_next_batch_and_preserves_history(self):
+        self.saved.update(zip(GROUPS, 'BCDEF'))
+        self.single = dict.fromkeys('BCDEF', 75)
+        def cancel(method, path, **kwargs):
+            if path.endswith('/healthcheck'):
+                self.backend.selection_cancel.set()
+            return self.request(method, path, **kwargs)
+        self.api.request.side_effect = cancel
+        with self.assertRaisesRegex(Problem, '取消'):
+            self.backend.connect(self.settings)
+        self.assertLessEqual(len(self.calls) - 1, 3)
+        self.backend.sources.remember.assert_not_called()
+        self.core.close.assert_called_once()
+
+    def test_wholly_unreported_group_still_requires_explicit_recovery(self):
+        from .startup_review import NoConnection
+        self.batch.clear()
+        with self.assertRaises(NoConnection) as caught:
+            self.backend.connect(self.settings)
+        self.assertTrue(caught.exception.unreported)
+        self.assertEqual(self.calls, ['batch'])
+        self.backend.sources.remember.assert_not_called()
+        self.core.close.assert_called_once()
 
 
 class Registry:

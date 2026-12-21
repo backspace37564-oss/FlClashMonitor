@@ -1,4 +1,13 @@
-# Windows v4.3.2 · 2026-12-20
+# Windows v4.4.1 · 2026-12-21
+
+本次 Windows 正式版合并自 v4.3.2 以来的选点恢复、订阅管理、网络急救和升级改动。两种模式沿用原设置，安卓仍为 4.2 预览版。项目操作说明见 installer/使用说明.md，外部资料见 REFERENCES.md。
+
+- 经典模式按当前 FlClash 订阅及版本核对记忆。检查暂停手选、订阅更换和启动顺序可运行 test_recovery_identity.py 与 test_source_priority.py。
+- 独立模式按来源和真实节点身份核对，只有完整参数一致、归属唯一的 WireGuard 副本才可共享测速与地区。参考 standalone/test_live.py、test_exit_regions.py 和 standalone/test_probe_copies.py。
+- 网络问题可用 Ctrl+F8 核对。独立模式的接管与归还见 standalone/capture_center.py。普通权限已验证拒绝提权时保留原状态，仍需在管理员测试环境复查 TUN、严格路由和 DNS 的实际切换，并在物理设备验证跨网唤醒。
+- 虚拟机使用一份授权订阅实测，验证原测速目标失败时的对照判断、五组锁定和退出后代理状态。已测试旧安装版与另一模式并行时的更新重启，保留暂停、主题和间隔。便携版验证明确失败时回退，未确认时保留备份。当前构建未签名。
+
+## Windows v4.3.2 · 2026-12-20
 
 独立模式使用 LocalController 做自查，避免与原始控制器视图混用。Windows TUN 检查、交互授权及退出交接见 standalone/windows_tun.py。测速增加等待预算和全失败抽查，保留原阈值和指定探测目标。虚拟机实测使用隔离测试目录，未在主机启停网络服务。
 

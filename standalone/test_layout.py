@@ -123,6 +123,8 @@ class Layout(unittest.TestCase):
             br=tk.Tk()
             br.withdraw()
             try:
+                from .engine import local_controller_scope
+                self.enterContext(local_controller_scope())
                 app=Desktop(br,b)
                 self.assertEqual(app.active_page,6)
                 self.assertEqual(len(app.nav_items),len(app.pages))

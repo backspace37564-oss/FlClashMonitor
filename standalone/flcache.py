@@ -1,13 +1,20 @@
 """An explicit, read-only import from the user's FlClash. No controller or network calls."""
-from dataclasses import asdict, dataclass
+from collections import Counter
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 import hashlib
+import os
 from pathlib import Path
 import sqlite3
 
 import flclash_setup
 from subscription_summary import _display_name, _profile_reader, parse_subscription, PROFILE_LIMIT
-from .sources import LIMIT, Problem, valid_link
+from .sources import LIMIT, Problem, _plain_stat, _read_checked, valid_link
+from .source_groups import UniqueLoader
+
+
+def _root_key(root):
+    return hashlib.sha256(os.path.normcase(str(root)).encode('utf8')).hexdigest()
 
 
 @dataclass(frozen=True, repr=False)
@@ -19,6 +26,8 @@ class Snapshot:
     signature: bytes
     usage: dict
     matched: bool
+    root_key: str = field(default='', kw_only=True)
+    confirmed_digest: bytes = field(default=b'', kw_only=True, compare=False)
 
     @property
     def modified(self):
@@ -34,6 +43,10 @@ class Snapshot:
             date = "未知日期"
         kind = "可在线更新" if self.online else "仅本地"
         return "  ·  ".join((self.label, date, kind))
+
+    def matches(self, item):
+        return (not item.get('provider_key') and item.get('profile_id') == self.identity
+                and item.get('cache_root', self.root_key) == self.root_key)
 
 
 class CacheChoices(list):
@@ -57,6 +70,13 @@ def _field(value, name):
 
 
 def _profiles(root, typed_link, selected=None, skipped=None):
+    from local_provider import stamp
+    _plain_stat(root/'database.sqlite')
+    for suffix in ('-wal', '-shm', '-journal'):
+        sidecar = root/('database.sqlite'+suffix)
+        if os.path.lexists(sidecar):
+            _plain_stat(sidecar)
+    root_key = _root_key(root)
     with _profile_reader(root) as db:
         cols = {row[1] for row in db.execute("PRAGMA table_info(profiles)")}
         if "id" not in cols:
@@ -69,11 +89,12 @@ def _profiles(root, typed_link, selected=None, skipped=None):
         order = '"order", id' if 'order' in cols else "id"
         rows = db.execute("SELECT " + ", ".join(fields) + f" FROM profiles ORDER BY {order} LIMIT ?",
                           (PROFILE_LIMIT,)).fetchall()
+        counts = Counter(row[0] for row in rows if type(row[0]) is int)
         for number, (identity, label, url, info) in enumerate(rows, 1):
             if selected is not None and type(identity) is int and identity != selected.identity:
                 continue
             try:
-                if type(identity) is not int or not 0 <= identity <= 2**63 - 1:
+                if type(identity) is not int or not 0 <= identity <= 2**63 - 1 or counts[identity] != 1:
                     raise Problem("FlClash 缓存中的订阅编号损坏，请刷新订阅列表或选择文件。")
                 if selected is not None and identity != selected.identity:
                     continue
@@ -82,21 +103,19 @@ def _profiles(root, typed_link, selected=None, skipped=None):
                 info = _field(info, "订阅信息")
                 path = root/"profiles"/f"{identity}.yaml"
                 try:
-                    if (not path.is_file() or path.is_symlink()
-                            or path.resolve().parent != root.resolve()/"profiles"):
-                        raise Problem("所选副本路径无效。请重新展开 FlClash 订阅列表。")
-                    metadata = path.stat()
-                except (OSError, RuntimeError):
+                    metadata = _plain_stat(path)
+                except (OSError, RuntimeError, ValueError):
                     raise Problem("无法读取所选副本。请重新展开 FlClash 订阅列表。") from None
                 if not 8 <= metadata.st_size <= LIMIT:
                     raise Problem("所选副本为空或过大。请重新展开 FlClash 订阅列表。")
                 link = url.strip() if isinstance(url, str) and len(url) <= 8192 and valid_link(url.strip()) else ""
                 name = _display_name(label, number, not link)
-                stamp = (identity, name, link, metadata.st_mtime_ns, metadata.st_size, metadata.st_ino)
-                key = hashlib.sha256(repr(stamp).encode("utf8")).digest()
+                version = (root_key, identity, name, link, stamp(metadata))
+                key = hashlib.sha256(repr(version).encode("utf8")).digest()
                 item = Snapshot(identity, name, bool(link), metadata.st_mtime_ns, key,
-                                asdict(parse_subscription(info)), bool(link) and link == typed_link)
-                yield item, path, link, metadata.st_size
+                                asdict(parse_subscription(info)), bool(link) and link == typed_link,
+                                root_key=root_key)
+                yield item, path, link, metadata
             except (TypeError, UnicodeError, OverflowError, ValueError, OSError, RuntimeError):
                 if selected is not None:
                     raise Problem("所选 FlClash 缓存记录已损坏。请刷新订阅列表或选择文件。") from None
@@ -136,47 +155,56 @@ def choices(typed_link=""):
 class FileSnapshot(Snapshot):
     provider_key: str
     filename: str
+    provider_name: str = ''
 
     def path(self, root):
         return root/'profiles'/'providers'/str(self.identity)/'proxies'/self.filename
 
+    def matches(self, item):
+        # Older indexes already store the hash of (profile, unmodified provider name).
+        return (self.provider_key == item.get('provider_key')
+                and item.get('profile_id', self.identity) == self.identity
+                and item.get('cache_root', self.root_key) == self.root_key)
+
+    def caption(self):
+        return '本地提供器 · ' + super().caption()
+
 
 def file_choices(root, profile):
     """Use only the active FlClash File cache, never arbitrary paths from an override."""
-    from local_provider import plain_path, stamp
+    from local_provider import stamp
     import re
     import yaml
     result = CacheChoices()
     path = root/'config.yaml'
-    if type(profile) is not int or profile < 0 or not path.is_file():
+    if type(profile) is not int or not 0 <= profile <= 2**63 - 1 or not os.path.lexists(path):
         return result
-    if not plain_path(root, path) or path.stat().st_size > 16*1024*1024:
-        raise Problem('运行配置路径异常，无法核对本地来源。')
     try:
-        config = yaml.safe_load(path.read_text('utf-8-sig'))
-    except (yaml.YAMLError, RecursionError, ValueError, OSError):
+        config = yaml.load(_read_checked(path, _plain_stat(path), 16*1024*1024).decode('utf-8-sig'),
+                           Loader=UniqueLoader)
+    except (yaml.YAMLError, RecursionError, ValueError, TypeError, OSError):
         raise Problem('无法解析本机运行配置，请在 FlClash 核对当前配置。') from None
     providers = config.get('proxy-providers') if isinstance(config, dict) else None
     if not isinstance(providers, dict):
         return result
     folder = root/'profiles'/'providers'/str(profile)/'proxies'
+    root_key = _root_key(root)
     for title, item in providers.items():
         if not isinstance(item, dict) or item.get('type') != 'file' or item.get('url'):
             continue
         try:
-            if not isinstance(title, str) or not isinstance(item.get('path'), str):
+            if not isinstance(title, str) or not title.strip() or not isinstance(item.get('path'), str):
                 raise ValueError
             cache = root/item['path']
-            if (cache.parent != folder or not re.fullmatch('[0-9a-fA-F]{32}',cache.name)
-                    or not plain_path(root,cache) or not cache.is_file()):
+            if cache.parent != folder or not re.fullmatch('[0-9a-fA-F]{32}',cache.name):
                 raise ValueError
-            info = cache.stat()
+            info = _plain_stat(cache)
             if not 8 <= info.st_size <= LIMIT:
                 raise ValueError
             key = hashlib.sha256(repr((profile,title)).encode()).hexdigest()
-            sig = hashlib.sha256(repr((key,cache.name,stamp(info))).encode()).digest()
+            sig = hashlib.sha256(repr((root_key,key,cache.name,stamp(info))).encode()).digest()
             result.append(FileSnapshot(profile, _display_name(title,len(result)+1,True), False,
-                                       info.st_mtime_ns,sig,{},False,key,cache.name))
+                                       info.st_mtime_ns,sig,{},False,key,cache.name,title,root_key=root_key))
         except (OSError, ValueError, RuntimeError):
             result.skipped += 1
     return result
@@ -184,20 +212,23 @@ def file_choices(root, profile):
 
 def active_profile(root):
     try:
+        prefs = root/'shared_preferences.json'
+        if os.path.lexists(prefs):
+            _plain_stat(prefs)
         value = flclash_setup.read_preferences(root)[1].get('currentProfileId')
         return value if type(value) is int else None
     except (flclash_setup.SetupError, OSError, AttributeError, KeyError, TypeError, ValueError):
         return None
 
 
-def repair_choices():
+def repair_choices(typed_link=''):
     root = _root()
     try:
         local = file_choices(root, active_profile(root))
     except (OSError, Problem, ValueError, RuntimeError):
         local = CacheChoices(skipped=1)
     try:
-        options = choices()
+        options = choices(typed_link) if typed_link else choices()
     except Problem:
         if not local:
             raise
@@ -207,35 +238,54 @@ def repair_choices():
     return options
 
 
+def update_choice(item):
+    """Resolve only a previously bound local copy. Never guess from a caption."""
+    if item.get('web'):
+        raise Problem('在线订阅请使用原链接更新。')
+    if item.get('provider_key'):
+        root = _root()
+        options = file_choices(root, active_profile(root))
+    elif 'profile_id' in item:
+        options = choices()
+    else:
+        raise Problem('此副本没有来源记录，请手动选择文件。')
+    matches = [p for p in options if not p.online and p.matches(item)]
+    if len(matches) != 1:
+        raise Problem('未找到唯一对应的本地副本。请核对 FlClash 当前配置和提供器，原订阅已保留。')
+    return preview(matches[0])
+
+
+def preview(choice):
+    """Bind an overwrite confirmation to content even if size and mtime are reused."""
+    raw = read(choice)[2]
+    return replace(choice, confirmed_digest=hashlib.sha256(raw).digest())
+
+
 def read_file(selected):
     """Re-derive the path on each read. File IDs cannot be supplied by the UI."""
     import yaml
-    from local_provider import plain_path, stamp
+    from local_provider import stamp
     root = _root()
     profile = active_profile(root)
     if profile != selected.identity or selected not in file_choices(root, profile):
         raise Problem('本地节点来源已变化，请重新确认。')
-    folder = root/'profiles'/'providers'/str(profile)/'proxies'
     try:
-        for path in (selected.path(root),):
-            if not plain_path(root,path) or not path.is_file():
-                continue
-            info = path.stat()
-            token = hashlib.sha256(repr((selected.provider_key,path.name,stamp(info))).encode()).digest()
-            if token != selected.signature:
-                continue
-            with path.open('rb') as stream:
-                raw = stream.read(LIMIT+1)
-            if len(raw) != info.st_size or stamp(path.stat()) != stamp(info):
-                break
-            obj = yaml.safe_load(raw)
-            nodes = obj.get('proxies') if isinstance(obj,dict) else None
-            if not isinstance(nodes,list) or not nodes or not all(isinstance(n,dict) for n in nodes):
-                break
-            if set(obj) != {'proxies'}:
-                # Do not import scripts, controller settings, listeners or unrelated rules.
-                raw = yaml.safe_dump({'proxies':nodes}, allow_unicode=True).encode()
-            return selected, '', raw
+        path = selected.path(root)
+        info = _plain_stat(path)
+        version = (_root_key(root), selected.provider_key, path.name, stamp(info))
+        if hashlib.sha256(repr(version).encode()).digest() != selected.signature:
+            raise ValueError
+        raw = _read_checked(path, info)
+        obj = yaml.load(raw, Loader=UniqueLoader)
+        nodes = obj.get('proxies') if isinstance(obj,dict) else None
+        if not isinstance(nodes,list) or not nodes or not all(isinstance(n,dict) for n in nodes):
+            raise ValueError
+        if set(obj) != {'proxies'}:
+            # Do not import scripts, controller settings, listeners or unrelated rules.
+            raw = yaml.safe_dump({'proxies':nodes}, allow_unicode=True).encode()
+        if active_profile(root) != profile or selected not in file_choices(root, profile):
+            raise ValueError
+        return selected, '', raw
     except (OSError, TypeError, ValueError, RecursionError, yaml.YAMLError):
         pass
     raise Problem('本地节点文件发生变化或无法解析，请刷新后重试。')
@@ -246,46 +296,88 @@ def batch_key(options):
     return hashlib.sha256(b''.join(p.signature for p in options)).hexdigest()
 
 
+@dataclass(frozen=True, repr=False)
+class LocalFile:
+    path: Path
+    version: tuple
+    confirmed_digest: bytes = b''
+
+
+def select_file(path, *, preview_update=False):
+    """Bind a file-dialog choice to the version shown before confirmation."""
+    from local_provider import stamp
+    try:
+        path = Path(path).absolute()
+        info = _plain_stat(path)
+        digest = hashlib.sha256(_read_checked(path, info)).digest() if preview_update else b''
+        return LocalFile(path, stamp(info), digest)
+    except (OSError, ValueError, RuntimeError):
+        raise Problem('请选择本机普通文件，不支持链接或重定向目录。') from None
+
+
+def read_local(choice):
+    from local_provider import stamp
+    if not isinstance(choice, LocalFile):
+        choice = select_file(choice)
+    try:
+        info = _plain_stat(choice.path)
+        if stamp(info) == choice.version:
+            raw = _read_checked(choice.path, info)
+            if not choice.confirmed_digest or choice.confirmed_digest == hashlib.sha256(raw).digest():
+                return raw
+    except (OSError, ValueError, RuntimeError):
+        pass
+    raise Problem('文件已变化、不可读或超过 8 MB，请重新选择。')
+
+
 def fill_missing(backend, options):
     """Copy only missing snapshots. No activation, update, controller writes or fetch."""
     from .engine import inspect
     store = backend.sources
     if store.recovery_required:
         raise Problem('请先在「连接与订阅」恢复订阅目录。')
-    known = set()
-    origins = {p.get('provider_key') for p in store.items if p.get('provider_key')}
-    def key(link, raw):
-        return ('url', link) if link else ('file', hashlib.sha256(raw).digest())
-    for item in store.items:
-        known.add(key(*store.read(item)))
-    added = existing = 0
-    failed = []
+    # A legacy URL can account for one profile only. Unbound files (even
+    # byte-identical ones) are never evidence of a specific local provider.
     ordered = list(options)
+    legacy = Counter(store.read(p)[0] for p in store.items
+                     if p.get('web') and 'profile_id' not in p) if any(p.online for p in ordered) else {}
+    added = existing = 0
+    changed = []
+    failed = []
     if not store.items:
         # A first import must not choose the first row merely because it sorts first.
-        try:
-            active = flclash_setup.read_preferences(_root())[1].get('currentProfileId')
-        except (flclash_setup.SetupError, Problem, OSError, AttributeError, ValueError, KeyError, TypeError):
-            active = None
+        active = active_profile(_root())
         if type(active) is int:
             ordered.sort(key=lambda p: (isinstance(p, FileSnapshot), p.identity != active))
     for option in ordered:
         try:
             current, link, raw = read(option)
-            marker = key(link, raw)
-            if marker in known:
+            matches = [p for p in store.items if current.matches(p)]
+            if matches:
+                if len(matches) != 1:
+                    raise Problem('来源不唯一。')
+                previous, data = store.read(matches[0])
+                if previous != link:
+                    raise Problem('订阅地址已变化。')
+                if not link and data != raw:
+                    changed.append(f"#{matches[0]['number']}")
                 existing += 1
                 continue
-            if isinstance(current, FileSnapshot) and current.provider_key in origins:
-                failed.append(current.label + ' 已有不同版本')
+            if link and legacy[link]:
+                legacy[link] -= 1
+                existing += 1
                 continue
             store.save(current.label, link, raw, '', lambda data: inspect(data, backend.root),
                        snapshot=current, activate=False)
-            known.add(marker)
             added += 1
         except (Problem, OSError, ValueError, RuntimeError):
             failed.append(option.label)
     note = f'新增 {added} 份 · 已有 {existing} 份'
+    groups = store.source_groups
+    if groups.owners:
+        note += f' · 合并显示为 {len(store.display_items)} 份来源（含 {len(groups.copies)} 个自建节点）'
+    if changed:
+        note += f' · {len(changed)} 份本地副本有变化（{"、".join(changed[:5])}），请在「连接与订阅」逐份确认更新'
     if failed:
         note += f' · 失败 {len(failed)} 份（' + '、'.join(failed[:3]) + '），请更新缓存后重试'
     if getattr(options, 'skipped', 0):
@@ -295,17 +387,20 @@ def fill_missing(backend, options):
 
 def read(selected):
     if isinstance(selected, FileSnapshot):
-        return read_file(selected)
+        current, link, raw = read_file(selected)
+    else:
+        current, link, raw = _read_profile(selected)
+    if selected.confirmed_digest and selected.confirmed_digest != hashlib.sha256(raw).digest():
+        raise Problem('确认后本地副本内容已变化，请重新核对。')
+    return current, link, raw
+
+
+def _read_profile(selected):
     try:
-        for current, path, link, size in _profiles(_root(), "", selected):
+        for current, path, link, info in _profiles(_root(), "", selected):
             if current.signature != selected.signature:
                 break
-            with path.open("rb") as stream:
-                raw = stream.read(LIMIT + 1)
-            stat = path.stat()
-            if len(raw) != size or stat.st_size != size or stat.st_mtime_ns != current.modified_ns:
-                break
-            return current, link, raw
+            return current, link, _read_checked(path, info)
     except Problem:
         raise
     except (sqlite3.Error, OSError, ValueError, TypeError, UnicodeError, OverflowError):

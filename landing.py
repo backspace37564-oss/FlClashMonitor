@@ -6,6 +6,7 @@ from functools import lru_cache
 from math import cos, pi, sin
 
 from PIL import Image, ImageDraw
+from exit_regions import local_reader
 from monitor import region
 from ui_kit import mix_color
 
@@ -28,6 +29,7 @@ class Launch:
     interrupted: bool
     draft: bool
     recovery: bool = False
+    capture_label: str = ''
 
 
 def usage_line(item):
@@ -56,6 +58,7 @@ def snapshot(app):
     total = count = 0
     regions = Counter()
     stamp = []
+    read_area = local_reader(store) if getattr(getattr(store, 'areas', None), 'entries', None) else None
     for item in store.items:
         key = item['id']
         total += item['count']
@@ -66,10 +69,8 @@ def snapshot(app):
         if item.get('names'):
             names = tuple(n for n in item['names'] if n not in ignore)
             count += len(names)
-            if getattr(getattr(store,'areas',None),'entries',None):
-                from exit_regions import local_key
-                scope = local_key(item)
-                regions.update((store.areas.get(scope,n) or (region(n),))[0] for n in names)
+            if read_area:
+                regions.update(region(n, {n: {'_exit': read_area((key,n))}}) for n in names)
             else:
                 regions.update(dict(_regions(names)))
         else:
@@ -81,11 +82,17 @@ def snapshot(app):
         name = f'{name} 等 {len(active)} 份订阅'
         usage, fraction, expires = '分别查看各订阅的流量与到期日', None, ''
     interrupted = bool(app.connection_loss or (core and (not core.alive() or core.live and core.live.failed)))
+    owned = bool(core and not interrupted and app.backend.lease.owns(core.port))
+    capture_label = ''
+    if core and not interrupted and hasattr(app, '_current_tun'):
+        from standalone.takeover import status_for
+        tun = None if getattr(app, '_home_failed_runtime', False) else app._current_tun()
+        capture_label = status_for(app, tun, owned, app.backend.lease.path.exists())
     return Launch(tuple(stamp), len(store.items), total, count, tuple(regions.most_common()),
                   name, usage, fraction, expires, app.local_task, bool(core), core.port if core else 0,
-                  bool(core and not interrupted and app.backend.lease.owns(core.port)), interrupted,
+                  owned, interrupted,
                   bool(getattr(getattr(app, 'inventory', None), 'dirty', False)),
-                  bool(getattr(store,'recovery_required',False)))
+                  bool(getattr(store,'recovery_required',False)), capture_label)
 
 
 @lru_cache(maxsize=12)
@@ -138,6 +145,7 @@ def offline(surface, w, pad, d):
                       round(art*surface.scale), p['chart'], p['card'])
     surface._icon('power', pad, 24, 19, p['chart'])
     text(pad+27, 34, '独立代理', 90, 10, 'on_primary_container', True)
+    surface._button('rescue', w-pad-102, 34, 102, '网络急救', dark=True)
     title = '导入第一份订阅' if not d.sources else '代理未连接'
     note = '可使用订阅链接、本地文件或 FlClash 已下载的副本。'
     if d.recovery:

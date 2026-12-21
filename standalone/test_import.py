@@ -445,6 +445,8 @@ class ImportChecks(unittest.TestCase):
         win=tk.Tk()
         win.withdraw()
         self.addCleanup(win.destroy)
+        from .engine import local_controller_scope
+        self.enterContext(local_controller_scope())
         app=Desktop(win,self.b)
         self.addCleanup(app._release_variable_traces)
         app._import_link()

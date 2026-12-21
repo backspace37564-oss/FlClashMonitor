@@ -10,7 +10,8 @@ dist/
 release/
 *.spec
 !FlClashMonitor.spec
-/work/standalone/
+/work/
+/.agent-harness/
 *.p12
 *.jks
 *.keystore
@@ -28,7 +29,6 @@ quality_history.tmp
 
 # IDE / 代理 / 系统杂项
 .codex-attachments/
-/work/design330/
 .tmp.driveupload/
 NVIDIA Corporation/
 .vscode/

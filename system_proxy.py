@@ -133,10 +133,15 @@ class ProxyBar:
         if action == 'release' and self.release_failures:
             label = '重试还原' if self.release_failures >= 3 else '待还原'
         self.button.set_text('系统代理 · '+label)
-        if state.get('enabled') != app._home_proxy:
-            app._home_proxy = state.get('enabled')
+        marker = (state.get('enabled'), bool(state.get('pac')), action, label)
+        if marker != getattr(self, '_displayed_proxy', None):
+            self._displayed_proxy = marker
+            app._home_proxy, app._home_pac = marker[:2]
             if getattr(app,'active_page',None)==5:
                 app._refresh_home()
+            elif (app.independent and getattr(app,'active_page',None)==6
+                  and getattr(app, 'ready', False) and not app.local_task):
+                app._local_view()
         if (not force and not app.independent and action=='release' and self.guard is not None
                 and not app.runtime_busy and self.release_failures < 3 and time.monotonic() >= self.retry_at):
             if getattr(self, 'rollback_pending', False):
@@ -258,8 +263,9 @@ class ProxyBar:
             if self.app.independent:
                 if self.app.local_task or getattr(self.app.app_routes, 'writing', False):
                     return False
-                self.app.backend.release_proxy()
+                self.app.backend.release_before_shutdown()
             elif self.lease_tag:
+                # The classic controller remains alive after our window closes.
                 self.lease.release(self.lease_tag)
                 if self.guard:
                     self.guard.wait(timeout=3)

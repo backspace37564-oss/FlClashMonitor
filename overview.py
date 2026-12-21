@@ -5,6 +5,7 @@ import unicodedata
 
 import surface_art as art
 from monitor import ROUTE_ORDER
+from service_evidence import Check
 from ui_kit import (
     FONT_FAMILY,
     PaintSurface,
@@ -25,9 +26,11 @@ PROFILE_PAGE_SIZE = 4
 
 
 class HomePage(ScrollArea):
-    def __init__(self, master, command):
+    def __init__(self, master, command, *, open_rescue=None):
         super().__init__(master)
-        self.surface = Dashboard(self.inner, command, self.canvas)
+        if open_rescue is None:
+            open_rescue = getattr(getattr(command, "__self__", None), "open_rescue", None)
+        self.surface = Dashboard(self.inner, command, self.canvas, open_rescue=open_rescue)
         self.surface.pack(fill="x")
 
     def apply_theme(self, palette):
@@ -41,9 +44,19 @@ class HomePage(ScrollArea):
 class Dashboard(PaintSurface):
     """A single, responsive, keyboard-operable drawing surface in logical pixels."""
 
-    def __init__(self, parent, command, viewport=None):
+    # ScrollArea already throttles width changes. The content height is an
+    # output of paint(), so its Configure must not trigger a second frame.
+    _resize_delay = 0
+    _stretch = True
+
+    def _size_key(self, width, height):
+        return width
+
+    def __init__(self, parent, command, viewport=None, *, open_rescue=None):
         super().__init__(parent, 660, takefocus=True)
         self.command = command
+        self.open_rescue = open_rescue
+        self.service_checks = {}
         self.remember = None
         self.view = viewport
         self.model = None
@@ -52,6 +65,7 @@ class Dashboard(PaintSurface):
         from traffic_panel import Reading
         self.traffic_mode = 'off'
         self.traffic = Reading()
+        self._reading_layout = None
         self.slot = "claude"
         self.expanded = False
         self._profiles_open = False
@@ -83,6 +97,7 @@ class Dashboard(PaintSurface):
         self.bind("<Shift-Tab>", self._key)
 
     def apply_theme(self, palette):
+        self._reading_layout = None
         self._stop_slide()
         self._stop_switch()
         super().apply_theme(palette)
@@ -91,6 +106,7 @@ class Dashboard(PaintSurface):
     def set_animation_enabled(self, enabled):
         self._animate = bool(enabled)
         if not enabled:
+            self._reading_layout = None
             self._stop_slide()
             self._stop_switch()
 
@@ -140,6 +156,7 @@ class Dashboard(PaintSurface):
         self._reveal = ""
 
     def _unmap(self, _):
+        self._reading_layout = None
         self._stop_reveal()
         self._stop_slide()
         self._stop_switch()
@@ -151,7 +168,7 @@ class Dashboard(PaintSurface):
         self._stop_reveal()
         self._stop_slide()
         self._stop_switch()
-        self.remember = self.command = self.view = None
+        self.remember = self.command = self.view = self.open_rescue = None
         super().destroy()
 
     def _hit(self, event):
@@ -193,6 +210,8 @@ class Dashboard(PaintSurface):
         if not self.model:
             return None
         row = self.model.line(self.slot)
+        if key == "rescue":
+            return key
         if key.startswith('traffic-'):
             return key, self.traffic_mode, self.model.connected
         if key.startswith("desk-"):
@@ -323,6 +342,12 @@ class Dashboard(PaintSurface):
     def activate(self, key):
         if not self.model:
             return
+        if key == "rescue":
+            if self.open_rescue:
+                self.open_rescue()
+            elif self.command:
+                self.command(key, self.slot)
+            return
         previous = self.slot
         if key.startswith("pick/"):
             slot = key.partition("/")[2]
@@ -361,6 +386,9 @@ class Dashboard(PaintSurface):
         elif key == "applications":
             if self.model.connected and self.command:
                 self.command("manage", "other")
+        elif key == "desk-profile":
+            if self.command:
+                self.command("desk-sources", self.slot)
         elif key == "entry":
             if self.command and self.model.line(self.slot).action == "entry":
                 self.command("desk-sources", self.slot)
@@ -485,7 +513,7 @@ class Dashboard(PaintSurface):
             options.append((row.node, "text", True))
         if row.metric:
             options.append((row.metric, row.tone, False))
-        if end-x >= 332 or not options:
+        if not options:
             options.append((row.rule, "muted", False))
         widths = []
         for title, tone, _ in options:
@@ -581,16 +609,15 @@ class Dashboard(PaintSurface):
         self.stamp(round((w-1)*s)-art_width, s, art.header, art_width, round((162+extra)*s),
                    round(22*s), p["name"] == "dark")
         link = p["success" if d.connected else ("danger" if row.tone == "danger" else "muted")]
-        pill = 112 if d.connected else max(78, min(135, self.measure(d.connection, FONT_BADGE)/s+37))
+        end = w - (136 if small else 181)
+        pill = min(end-pad-91, 112 if d.connected else max(78, min(135, self.measure(d.connection, FONT_BADGE)/s+37)))
         self._box(pad, 20, pad+pill, 46, 13, mix_color(p["card"], link, .11))
         self._dot(pad+15, 33, 3.5, link)
-        self._text(pad+26, 33, d.connection, pill-30, 9, link, True)
-        end = w - (136 if small else 181)
+        connection = "已连接" if d.connected and pill < 106 else d.connection
+        self._text(pad+26, 33, connection, pill-30, 9, link, True)
         count = len(d.issues)
-        left = pad+pill+14
-        if d.connected and end-left >= 267:
-            self._text(left, 33, "程序已运行 " + d.uptime, 161, 9, "muted")
-            left += 166
+        self._button("rescue", pad+pill+8, 33, min(102, end-pad-pill-8), "网络急救", dark=True)
+        left = pad+pill+122
         if d.connected:
             if count and end-left >= 60:
                 room = min(112, end-left)
@@ -601,10 +628,6 @@ class Dashboard(PaintSurface):
                 hot = self._hot("attention", left, 17, left+room, 49)
                 self._text(left+2, 33, summary, room-2, 9, "text" if hot else "warn", True,
                            tags="hint-attention")
-            elif not count and d.ready and end-left >= 82:
-                self._text(left, 33, f"{d.ready} 路测速通过", end-left, 9, "muted")
-        elif end-left > 110:
-            self._text(left, 33, "独立模式" if d.independent else "FlClash 节点监控", end-left, 10, "muted")
         self._power(w, small)
         size = 25 if w >= 720 else (21 if w >= 490 else 17)
         heading = pad
@@ -654,7 +677,9 @@ class Dashboard(PaintSurface):
             self._text(edge-20, y+24, text, 92, 9, "on_primary_container", True, "e")
             self._icon("up" if self._profiles_open else "down", edge-15, y+16, 16, p["on_primary_container"])
         elif d.connected and current and (self.launch or current.local):
-            action = "desk-sources" if self.launch else "library"
+            # The toolbar already owns desk-sources. Sharing its face key
+            # would erase that button and overwrite its click rectangle.
+            action = "desk-profile" if self.launch else "library"
             self._face(action, 1, y, width-1, y+114, 19, p["card"], p["card_hover"])
             self._text(edge-18, y+24, "管理订阅" if self.launch else "查看节点", 68, 9, "on_primary_container", True, "e")
             self._icon("next", edge-15, y+16, 15, p["on_primary_container"])
@@ -924,7 +949,7 @@ class Dashboard(PaintSurface):
         ]
         if row.slot in ("claude", "muse"):
             records.append(("出口 IP", d.exit_note or "可在「一键自查」核对"))
-        height = 205 + (48 if narrow else 0)
+        height = 187 + (48 if narrow else 0)
         opened = self.tools and row.controls
         controls_height = 145 if w < 550 else 108
         if opened:
@@ -932,17 +957,24 @@ class Dashboard(PaintSurface):
         horizontal = (w >= 760 and all(self.measure(val, FONT_BADGE)/self.scale <
                       (w-2*pad)/len(records)-32 for _, val in records))
         if self.expanded:
-            height += 73 if horizontal else 12+len(records)*36
+            height += 52 + (73 if horizontal else 12+len(records)*36)
         self._box(1, y+2, w-1, y+height+2, 21, p["shade"])
         self._box(1, y, w-1, y+height, 21, p["card"])
-        accent = p[row.tone]
-        self._dot(pad+15, y+37, 15, mix_color(p["card"], accent, .115))
-        self._icon("check" if row.tone == "success" else "info", pad+6, y+28, 18, accent)
-        self._sections["route"] = (y, y+205+(48 if narrow else 0))
-        label = f"{row.name} · {row.status}" if d.connected else "连接检查"
-        self._text(pad+41, y+36, label, w-2*pad-144, 13, "text", True)
-        self._button("quick", w-pad-98, y+36, 98, d.quick, dark=True)
-        note = row.reason
+        self._sections["route"] = (y, y+187+(48 if narrow else 0))
+        label = f"{row.name} · {row.rule}" if d.connected else "连接检查"
+        self._text(pad, y+31, label, w-2*pad-104, 11, "text", True)
+        self._button("quick", w-pad-98, y+31, 98, d.quick)
+        check = self.service_checks.get(row.slot, Check()) if d.connected else Check()
+        model = check.model if row.slot != "other" else "按应用查看实际去向"
+        for offset, name, value, color in ((65, "服务入口", check.entry, check.tone),
+                                           (90, "模型证据" if row.slot != "other" else "应用分流",
+                                            model, check.model_tone)):
+            self._text(pad, y+offset, name, 68, 9, "muted")
+            self._text(pad+73, y+offset, value, w-2*pad-73, 9, color, True)
+        note = ("同域中转无法按模型名区分流量。" if row.slot != "other" else
+                "切换后仍有旧连接时，可在应用分流中核对。")
+        if not d.connected:
+            note = "连接后运行自查，核对服务入口。"
         if row.action == "entry":
             local = self.launch
             if (d.independent and local and local.live and not local.interrupted
@@ -950,16 +982,13 @@ class Dashboard(PaintSurface):
                 note = f"请核对应用代理 127.0.0.1:{local.port}，再试访问。"
             else:
                 note = "系统代理和 TUN 均关闭，请检查应用代理设置。"
-        self._text(pad, y+76, note, w-2*pad, 9 if w < 385 else 10, "muted")
-        self._path(w, pad, y+116, row)
-        if w < 640:
-            self._rule(pad, y+137, w-pad)
+        self._text(pad, y+116, note, w-2*pad, 9, "muted")
         x = pad
         size = min(105, (w-2*pad-16)/max(1, len(actions))) if narrow else 103
         for key, title in actions:
-            self._button(key, x, y+171, size, title)
+            self._button(key, x, y+153, size, title)
             x += size + 8
-        y += 171 + (48 if narrow else 0)
+        y += 153 + (48 if narrow else 0)
         if row.controls:
             mode = {"manual": "手动", "monitor": "仅测速", "auto": "自动切换"}[row.controls.mode]
             if row.controls.locked:
@@ -978,7 +1007,9 @@ class Dashboard(PaintSurface):
             self._controls(w, pad, y+31, row)
             y += controls_height
         if self.expanded:
-            self._sections["details"] = (y+26, y+(92 if horizontal else 30+len(records)*36))
+            self._sections["details"] = (y+26, y+52+(92 if horizontal else 30+len(records)*36))
+            self._path(w, pad, y+51, row)
+            y += 52
             self._rule(pad, y+26, right)
             for i, (name, value) in enumerate(records):
                 if horizontal:
@@ -998,14 +1029,25 @@ class Dashboard(PaintSurface):
     def paint(self, width, height):
         if not self.model or width < 32:
             return
+        w = width / self.scale
+        pad = 24 if w >= 720 else (18 if w >= 490 else 12)
+        layout = (width, self.scale, self.model, self.launch, self.slot, self.traffic_mode, self.service_checks,
+                  self.route_first, self.tools, self.expanded, self._profiles_open, self._profile_page)
+        if (self._reading_layout == layout and not self._reveal
+                and self._shown_reading != self.traffic):
+            from traffic_panel import draw_reading
+            self.delete("traffic-reading")
+            draw_reading(self, w, pad, self._reading_top)
+            self._shown_reading = self.traffic
+            return
+        self._reading_layout = None
         # Keep the last frame attached until shared Tk image handles acquire
         # their new owners. Detaching every image first recreates native pixmaps.
         prior = self.find_all()
         self._faces.clear()
         self.hits = {}
         self._sections = {}
-        self._content_width = w = width / self.scale
-        pad = 24 if w >= 720 else (18 if w >= 490 else 12)
+        self._content_width = w
         row = self.model.line(self.slot)
         if self.launch and not self.launch.live:
             from landing import offline
@@ -1014,7 +1056,11 @@ class Dashboard(PaintSurface):
         else:
             top = self._hero(w, pad, row)
             from traffic_panel import draw
-            top = draw(self,w,pad,top)
+            top, reading_top = draw(self, w, pad, top)
+            if reading_top is not None:
+                self._reading_top = reading_top
+                self._shown_reading = self.traffic
+                self._reading_layout = layout
             if self.route_first:
                 bottom = self._metrics(w, top+26+self._detail(w, pad, top+13, row))
             else:
@@ -1022,6 +1068,14 @@ class Dashboard(PaintSurface):
                 bottom += 13+self._detail(w, pad, bottom+13, row)
         if prior:
             self.delete(*prior)
+        if self.hover and self.hover not in self.hits:
+            self.hover = ""
+            self.configure(cursor="")
+        if self.pressed and (self.pressed not in self.hits
+                             or self._pressed_view != self._action_identity(self.pressed)):
+            previous, self.pressed = self.pressed, ""
+            self._pressed_view = None
+            self._highlight(previous)
         if self.focus_key in ("subscriptions", "profiles-next", "profiles-back") and self.focus_key not in self.hits:
             self.focus_key = next((key for key in ("profiles-next", "profiles-back", "subscriptions")
                                    if key in self.hits), "pick/" + self.slot)

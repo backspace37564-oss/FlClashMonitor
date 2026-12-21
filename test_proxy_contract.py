@@ -20,7 +20,7 @@ class ProxyContract(unittest.TestCase):
         self.b = b = Backend.__new__(Backend)
         b.lease = Mock()
         b._lease_tag = None
-        b.engine_root = Path('fixture')
+        b.root = b.engine_root = Path('fixture')
         b.core = c = Core.__new__(Core)
         c.child = NS(pid=42, poll=Mock(return_value=None))
         c.control, c.port = 9090, 7890
@@ -124,6 +124,40 @@ class ProxyContract(unittest.TestCase):
                 self.assertRaises(sp.Problem):
             sp.change(None, lease, 'enable', 7890, state, Mock(), tag='old')
         lease.release.assert_called_once_with('new')
+
+    def test_owned_port_survives_replaced_lease(self):
+        b = self.b
+        b._lease_tag = 'old'
+        b.lease.path.exists.return_value = True
+        b.lease.release.return_value = ''
+        b.lease.registry.read.return_value = {'ProxyServer':['127.0.0.1:7890',1], 'ProxyEnable':[1,4]}
+        bar = sp.ProxyBar.__new__(sp.ProxyBar)
+        bar.app = NS(independent=True, local_task='', app_routes=NS(writing=False), backend=b)
+        bar.busy = False
+        self.assertFalse(bar.close())
+        with self.assertRaises(sp.Problem):
+            b._disconnect()
+        self.assertIsNotNone(b.core)
+        b.lease.registry.read.return_value = {'ProxyServer':['127.0.0.1:8890',1], 'ProxyEnable':[1,4]}
+        self.assertTrue(bar.close())
+        b.lease.release.assert_called_once_with('old')
+
+    def test_timeout_preserves_process_and_runtime_for_retry(self):
+        from subprocess import TimeoutExpired
+        core = self.b.core
+        core.job = Mock()
+        core.clear_runtime = Mock()
+        core.child.terminate, core.child.kill = Mock(), Mock()
+        core.child.wait = Mock(side_effect=TimeoutExpired('core',4))
+        with self.assertRaises(sp.Problem):
+            core.close()
+        self.assertTrue(core.alive())
+        core.job.assert_not_called()
+        core.clear_runtime.assert_not_called()
+        core.child.poll.return_value = 0
+        core.close()
+        core.clear_runtime.assert_called_once()
+        self.assertIsNone(core.child)
 
     def test_exit_keeps_window_until_restored(self):
         a = desktop.Desktop.__new__(desktop.Desktop)

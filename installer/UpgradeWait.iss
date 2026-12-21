@@ -1,5 +1,11 @@
 ﻿{ This runs before Inno's files-in-use check, including on a 3.x /AUTORUN=1 upgrade.
-  Never terminate a process by name. Probe only the EXE being replaced, without writing. }
+  Never terminate a process by name. Check the whole payload before asking for exit. }
+const
+  MonitorReady = 0;
+  MonitorBusy = 1;
+  MonitorBlocked = 2;
+  MonitorWaitTicks = 240;
+
 function OpenMonitorEvent(Access: Cardinal; Inherit: Boolean; Name: String): Integer;
   external 'OpenEventW@kernel32.dll stdcall';
 function SignalMonitorEvent(Event: Integer): Boolean;
@@ -9,17 +15,80 @@ function MonitorOpenFile(Name: String; Access, Share: Cardinal; Security: Intege
   external 'CreateFileW@kernel32.dll stdcall';
 function MonitorCloseHandle(Handle: Integer): Boolean;
   external 'CloseHandle@kernel32.dll stdcall';
+function MonitorAttributes(Name: String): Integer;
+  external 'GetFileAttributesW@kernel32.dll stdcall';
 
-function MonitorFileReady(Exe: String): Boolean;
+function ProbeMonitorFile(Path: String; var Reason: String): Integer;
 var
-  H: Integer;
+  Attr, H, Code: Integer;
 begin
-  Result := True;
-  if not FileExists(Exe) then Exit;
-  { GENERIC_WRITE, exclusive, OPEN_EXISTING. A mapped image denies this open. }
-  H := MonitorOpenFile(Exe, $40000000, 0, 0, 3, $80, 0);
-  Result := H <> -1;
-  if Result then MonitorCloseHandle(H);
+  Result := MonitorBlocked;
+  Attr := MonitorAttributes(Path);
+  if Attr = -1 then
+  begin
+    Code := DLLGetLastError;
+    { FileExists also returns False for directories and inaccessible files. }
+    if (Code = 2) or (Code = 3) then
+      Result := MonitorReady
+    else
+      Reason := '无法检查目标文件，Windows 错误 ' + IntToStr(Code) + '。';
+    Exit;
+  end;
+  if (Attr and $10) <> 0 then
+    Reason := '目标文件名已被目录使用，请检查安装路径。'
+  else if (Attr and $400) <> 0 then
+    Reason := '目标是链接或重解析点，请检查安装路径。'
+  else if (Attr and 1) <> 0 then
+    Reason := '目标文件为只读，请检查文件属性。'
+  else
+  begin
+    { GENERIC_WRITE + DELETE, share read/write/delete, OPEN_EXISTING.
+      A reader which permits replacement need not close. Never write or truncate. }
+    H := MonitorOpenFile(Path, $40010000, 7, 0, 3, $80, 0);
+    if H <> -1 then
+    begin
+      MonitorCloseHandle(H);
+      Result := MonitorReady;
+      Exit;
+    end;
+    Code := DLLGetLastError;
+    if (Code = 2) or (Code = 3) then
+      Result := MonitorReady
+    else if (Code = 32) or (Code = 33) or (Code = 1224) then
+    begin
+      Result := MonitorBusy;
+      Reason := '文件被占用，Windows 错误 ' + IntToStr(Code) + '。';
+    end
+    else if Code = 5 then
+    begin
+      { A mapped image can also return ACCESS_DENIED. }
+      Result := MonitorBusy;
+      Reason := 'Windows 拒绝访问，请检查文件占用和修改权限（错误 5）。';
+    end
+    else
+      Reason := '无法替换目标文件，Windows 错误 ' + IntToStr(Code) + '。';
+  end;
+end;
+
+function ProbeMonitorPayload(const Files: TArrayOfString;
+  var Pending: Integer; var Detail: String): Integer;
+var
+  I, State: Integer;
+  Reason: String;
+begin
+  Result := MonitorReady;
+  for I := 0 to GetArrayLength(Files) - 1 do
+  begin
+    State := ProbeMonitorFile(Files[I], Reason);
+    if State <> MonitorReady then
+    begin
+      { Prefer a blocked companion file over requesting an unnecessary exit. }
+      Pending := I;
+      Detail := Reason + #13#10 + Files[I];
+      Result := State;
+      if State = MonitorBlocked then Exit;
+    end;
+  end;
 end;
 
 function RequestMonitorExit(Exe: String): Boolean;
@@ -41,45 +110,79 @@ end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  Exe, Detail: String;
+  Files: TArrayOfString;
+  Detail, Hint, Previous: String;
   Progress: TOutputProgressWizardPage;
-  Attempt, MaxAttempts: Integer;
+  Attempt, MaxAttempts, Pending, State: Integer;
+  AutoRun, Requested: Boolean;
 begin
   Result := '';
-  Exe := ExpandConstant('{app}\{#MyAppExeName}');
-  if MonitorFileReady(Exe) then Exit;
-  MaxAttempts := 40;
-  Detail := '请从右下角托盘右键节点监控，选择「退出」。关闭窗口只会收起程序。';
-  if ExpandConstant('{param:AUTORUN|0}') = '1' then
+  SetArrayLength(Files, 4);
+  Files[0] := ExpandConstant('{app}\{#MyAppExeName}');
+  Files[1] := ExpandConstant('{app}\FlClash双出站覆写脚本.js');
+  Files[2] := ExpandConstant('{app}\使用说明.md');
+  Files[3] := ExpandConstant('{app}\RouteWatchRescue.ps1');
+  State := ProbeMonitorPayload(Files, Pending, Detail);
+  if State = MonitorReady then Exit;
+  if State = MonitorBlocked then
   begin
-    { In-app upgrades have already requested a clean shutdown. }
-    MaxAttempts := 240;
-    Detail := '正在等待监控器保存设置并退出，无需关闭 FlClash。';
-  end
-  else if RequestMonitorExit(Exe) then
-  begin
-    MaxAttempts := 240;
-    Detail := '请在节点监控中确认退出。如已连接独立代理，请先断开。';
+    Log(Detail);
+    Result := Detail;
+    Exit;
   end;
-  Log('Waiting for the monitor executable to be released.');
-  Progress := CreateOutputProgressPage('正在准备升级', '仅等待当前安装目录下的节点监控');
-  Progress.SetText(Detail, '');
+
+  AutoRun := ExpandConstant('{param:AUTORUN|0}') = '1';
+  Requested := False;
+  Attempt := 0;
+  MaxAttempts := MonitorWaitTicks;
+  Previous := '';
+  Log('Waiting for monitor installation files.');
+  Progress := CreateOutputProgressPage('正在准备升级', '仅等待所选目录中的安装文件，无需退出 FlClash。');
   Progress.Show;
   try
-    for Attempt := 1 to MaxAttempts do
+    while (State = MonitorBusy) and (Attempt < MaxAttempts) do
     begin
+      if Pending <> 0 then
+        Hint := '请关闭占用此文件的应用，或检查文件权限。'
+      else if AutoRun then
+        Hint := '正在等待节点监控保存设置并退出。'
+      else
+      begin
+        { The one-file bootloader locks the EXE before Python creates the event.
+          Retry discovery, never resend after a refusal or during in-app shutdown. }
+        if not Requested then
+          if RequestMonitorExit(Files[0]) then
+          begin
+            Requested := True;
+            MaxAttempts := Attempt + MonitorWaitTicks;
+            Log('Requested monitor exit for the selected executable.');
+          end;
+        if Requested then
+          Hint := '请切换到节点监控确认退出。如有独立代理连接，请先断开。'
+        else
+          Hint := '如旧版仍在运行，请右键托盘中的节点监控，选择「退出」。关闭窗口只会收起程序。';
+      end;
+      if Previous <> Hint + Detail then
+      begin
+        Log(Hint + ' ' + Detail);
+        Progress.SetText(Hint, Detail);
+        Previous := Hint + Detail;
+      end;
+      Attempt := Attempt + 1;
       Progress.SetProgress(Attempt, MaxAttempts);
       Sleep(250);
-      if MonitorFileReady(Exe) then
-      begin
-        Log('Monitor executable released.');
-        Exit;
-      end;
+      State := ProbeMonitorPayload(Files, Pending, Detail);
     end;
-    Result := '节点监控程序文件仍被占用，或安装目录没有写入权限。' + #13#10 +
-      '请在托盘右键节点监控并选择「退出」，等待片刻后重试。无需退出 FlClash。' + #13#10 + Exe;
-    Log('Monitor upgrade paused before file replacement.');
   finally
     Progress.Hide;
+  end;
+  if State = MonitorReady then
+    Log('Monitor installation files released.')
+  else
+  begin
+    Result := Detail;
+    if (State = MonitorBusy) and (Pending = 0) then
+      Result := Result + #13#10 + '如该目录的节点监控仍在运行，请从托盘选择「退出」后重试。无需退出 FlClash。';
+    Log('Monitor upgrade paused before file replacement. ' + Result);
   end;
 end;

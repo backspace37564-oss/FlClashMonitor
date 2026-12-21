@@ -2,7 +2,7 @@
 from dataclasses import dataclass, field
 
 from monitor import (RELIABILITY_ROUTES, ROUTE_ORDER, candidate_pool, group_policy, route_cooldown_remaining,
-                     route_policy_support, StartupCheck, startup_pool_state, startup_region)
+                     route_policy_support, StartupCheck, startup_pool_state, startup_region, startup_saved_node)
 from quality import node_fingerprint
 
 
@@ -19,8 +19,11 @@ class _StartGroup:
     attempts: int = 0
     edited_at: float | None = None
     retry_current: str = ""
+    provisional: str = ""
+    last_inside: str = ""
 
     # These distances only schedule reads. No deadline retires a missing group.
+    READY = ("outside", "preferred")
     RECHECKS = (1, 2, 4, 8, 4)
     RESTORE_CHECKS = (1, 2)
     BACKOFF = (2, 4, 8)
@@ -28,7 +31,7 @@ class _StartGroup:
     def wait(self, now, state="loading"):
         # Other groups can cause extra reads. Never defer this group's own
         # recheck just because a sibling is being loaded or re-measured.
-        self.observed = now if state == "outside" else None
+        self.observed = now if state in self.READY else None
         self.confirmations = 0
         if self.state != state:
             self.misses = 0
@@ -72,7 +75,7 @@ class StartupRegions:
         self.profile = None
         self.profile_wait = require_profile
         self._local_source = False
-        self.defer_memory = False
+        self._deferred = set()
 
     def region_edit(self, settings, group, now):
         """One deliberate edit, one group. A newer edit cancels any unissued work."""
@@ -98,15 +101,16 @@ class StartupRegions:
         if previous is None:
             return ""
         if previous.identity != source.identity:
-            self.defer_memory = True
+            self._deferred.update(self._groups)
+            self._deferred.update(self._inflight)
             for group in tuple(self._groups) + tuple(self._inflight):
                 self.cancel(group)
             return "已切换订阅，原订阅的启动选点已取消。"
         cancelled = 0
-        for group, entry in tuple(self._groups.items()):
+        for group, entry in {**self._groups, **self._inflight}.items():
             if previous.selected.get(group) != source.selected.get(group):
                 # An explicit selection in the native client takes precedence.
-                self.defer_memory = True
+                self._deferred.add(group)
                 self.cancel(group)
                 cancelled += 1
             elif previous.revision != source.revision:
@@ -119,12 +123,19 @@ class StartupRegions:
 
     @property
     def pending(self):
-        return {g for g, entry in self._groups.items() if entry.state == "outside"}
+        return {g for g, entry in self._groups.items() if entry.state in entry.READY}
+
+    @property
+    def memory_blocked(self):
+        """A late sibling must not prevent remembering a confirmed choice."""
+        return self._deferred.union(self._groups, self._inflight)
 
     @property
     def reserved(self):
         # A daily sweep must not race the native client's restore or the startup write.
-        return {g for g, entry in self._groups.items() if entry.state in ("restoring", "outside") or entry.edited_at is not None}
+        waiting = {g for g, entry in self._groups.items()
+                   if entry.state in ("loading", "profile", "restoring") or entry.edited_at is not None}
+        return waiting.union(self.pending, self._inflight)
 
     @property
     def next_read(self):
@@ -149,6 +160,7 @@ class StartupRegions:
 
     def observe(self, settings, data, now, findings=None):
         self.keep_unchanged(settings)
+        settled = {}
         for group, entry in tuple(self._groups.items()):
             slot = entry.goal[0]
             if entry.edited_at is not None and now < entry.edited_at + .65:
@@ -163,30 +175,51 @@ class StartupRegions:
                     entry.wait(now)
                 continue
             pool = candidate_pool(data, group, group_policy(settings, group))
-            if entry.retry_current and pool.current and pool.current != entry.retry_current:
-                self.defer_memory = True
+            saved = self.profile.selected.get(group) if self.profile else None
+            origin = getattr(data, "origin", None)
+            before = getattr(origin, "selected", None)
+            if self.profile and origin and origin[1:3] != (self.profile.identity, self.profile.revision):
+                entry.wait(now, "profile")
+                continue
+            if ((before is not None and before.get(group) != saved)
+                    or (entry.retry_current and pool.current and pool.current != entry.retry_current)
+                    or (entry.provisional and pool.current and pool.current not in (entry.provisional, saved))):
+                # A newer native selection or an intervening manual switch wins.
+                self._deferred.add(group)
                 self.cancel(group)
                 continue
-            state = startup_pool_state(data, group, pool, slot)
+            preferred = startup_saved_node(data, self.profile, group) if entry.edited_at is None else None
+            state = startup_pool_state(data, group, pool, slot, preferred=preferred)
             if entry.edited_at is not None and state != 'outside':
                 self.cancel(group)
                 continue
-            if state == "outside":
+            if state in entry.READY:
                 # FlClash applies the group list before its saved selection. A
                 # different, still-valid selection may be about to replace this
                 # provisional exit. Let it settle before spending the single PUT.
-                saved = self.profile.selected.get(group) if self.profile else None
+                if state == "preferred":
+                    entry.provisional = pool.current
                 if (saved and saved != pool.current and saved in data[group].get("all", ())
-                        and entry.state != "outside"
+                        and entry.state not in entry.READY
                         and not entry.sampled(now, "restoring", entry.RESTORE_CHECKS)):
                     continue
-                entry.wait(now, "outside")
+                entry.wait(now, state)
             elif state != "inside":
                 entry.wait(now, "members")
             elif findings is not None and getattr(findings.get(slot), "level", None) != "ok":
                 entry.wait(now, "rules")
-            elif entry.sampled(now, "confirming", entry.RECHECKS):
-                self.cancel(group)
+            else:
+                if entry.last_inside != pool.current:
+                    entry.last_inside = pool.current
+                    entry.state = "loading"
+                if entry.sampled(now, "confirming", entry.RECHECKS):
+                    # A stable, directly verified in-pool exit can replace an
+                    # old out-of-area pick. Missing metadata is not disproof.
+                    if (pool.state == "inside" and preferred in pool.members and preferred not in pool.nodes
+                            and data[preferred].get("type") and findings is not None):
+                        settled[group] = pool.current
+                    self.cancel(group)
+        return settled
 
     def rules_ready(self, now, findings):
         """A runtime response may arrive after the first proxy list. Read the group again."""
@@ -200,6 +233,7 @@ class StartupRegions:
             "loading": "等待读取策略组", "members": "等待可核验的本组出口和地区候选",
             "profile": "等待核实当前订阅和选点记录", "rules": "等待核验分流规则",
             "restoring": "等待 FlClash 恢复订阅选点",
+            "preferred": "当前出口已在候选地区，等待核对上次选点",
             "outside": "已发现地区不符，等待核验和测速", "confirming": "已在所选地区，正在复核",
         }
         result = {(e.goal[0], g): labels[e.state] for g, e in self._groups.items()}
@@ -213,7 +247,7 @@ class StartupRegions:
         self.keep_unchanged(settings)
         ready = []
         for group, entry in tuple(self._groups.items()):
-            if entry.state != "outside":
+            if entry.state not in entry.READY:
                 continue
             if retry_until.get(group, 0) > now:
                 self.cancel(group)
@@ -230,9 +264,16 @@ class StartupRegions:
         if self.batch or not groups or self.profile_wait:
             return None
         self.keep_unchanged(current_settings())
-        if not set(groups) <= self.pending or any(
-                now - self._groups[group].observed > self.FRESH_FOR for group in groups):
+        if not set(groups) <= self.pending:
             return None
+        for group in groups:
+            entry = self._groups[group]
+            if now - entry.observed > self.FRESH_FOR:
+                return None
+            if entry.state == "preferred" and (
+                    not classic or read_profile is None or not startup_saved_node(data, self.profile, group)
+                    or data.get(group, {}).get("now") != entry.provisional):
+                return None
         classic_groups = {g for g in groups if self._groups[g].edited_at is None} if classic else ()
         self.batch = StartupCheck(data, now + self.ATTEMPT_SECONDS, groups, current_settings,
                                   profile=self.profile, read_profile=read_profile,

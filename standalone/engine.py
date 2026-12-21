@@ -1,5 +1,6 @@
 """Mihomo as an owned child. A subscription is a file provider, never a root config."""
 import ctypes
+from contextlib import contextmanager
 from ctypes import wintypes as wt
 from dataclasses import replace
 import hashlib
@@ -16,11 +17,13 @@ import requests
 import app_routes
 import app_rules
 from egress_probe import _loopback_owners
-from monitor import (Controller, DEFAULT_ROUTE_BINDINGS, Settings, _pool_areas, region,
-                     controller_backoff,
+from monitor import (Controller, DEFAULT_ROUTE_BINDINGS, Settings, _pool_areas, region_candidates,
+                     controller_backoff, group_policy, region_label,
                      retry_after_seconds, valid_snapshot_name)
 from .live import CONNECTIONS, LiveRules, Pools, PREFIX, HEALTH, ProviderPending
-from .policy_scope import connection_policy
+from source_priority import FIELD, LOCAL_ID, LOCAL_OWNER, ranked
+from .policy_scope import connection_policy, selection_paused, source_owners, staged_groups
+from . import probe_copies
 from .sources import Problem, atomic
 
 BASE = Path(__file__).resolve().parent
@@ -60,30 +63,67 @@ class LocalController(Controller):
         if core and method == 'GET' and path.startswith('/proxies/') and path.endswith('/delay'):
             name = unquote(path[len('/proxies/'):-len('/delay')])
             if name in core.nodes:
-                bank = core.pools.bank
-                key, wire = core.pools.wire(bank, name)
+                pools = core.pools
+                bank = pools.bank
+                key, wire = pools.wire(bank, name)
                 path = '/providers/proxies/'+key+'/'+quote(wire,safe='')+'/healthcheck'
+                groups = getattr(core, 'source_groups', None)
+                if getattr(groups, 'signatures', None) and name in core.source_ids:
+                    from monitor import ProbeUnavailable
+                    layout = pools.layouts.get(bank) or {}
+                    token = probe_copies.layout_token(core.source_ids, layout, name)
+                    revision = pools.revision
+                    observed = self._probe_snapshot.get(name, {})
+                    def verify_bank():
+                        if (self.owner is not core or core.pools is not pools or pools.bank != bank
+                                or pools.revision != revision or observed.get('rw-revision', revision) != revision
+                                or (layout and pools.layouts.get(bank) is not layout)):
+                            raise ProbeUnavailable('测速期间订阅已变化，本轮结果已丢弃。')
+                    with probe_copies.guard(groups, token):
+                        verify_bank()
+                        response = super().request(method, path, **kwargs)
+                        verify_bank()
+                        return response
         return super().request(method, path, **kwargs)
 
     def patch_configs(self, payload):
         core = self.owner
-        enabling = core and (payload.get('tun') or {}).get('enable') is True
+        target = (payload.get('tun') or {}).get('enable')
+        if isinstance(payload.get('tun'), dict) and (core is None or not core.owned()):
+            raise ValueError('无法确认独立内核归属，未更改 TUN。请重新检测。')
+        enabling = core and target is True
         if enabling:
             from . import windows_tun
             if not windows_tun.elevated():
                 raise ValueError('启用独立 TUN 需要管理员权限，请点 TUN 开关申请授权。')
-            if windows_tun.other_tun():
-                raise ValueError(windows_tun.CONFLICT)
+            external = windows_tun.other_tun()
+            if external is not False:
+                raise ValueError(windows_tun.CONFLICT if external else windows_tun.UNKNOWN)
+            from .takeover import Capture
+            capture = getattr(core, 'capture', None)
+            if isinstance(capture, Capture):
+                with capture.enabling_tun():
+                    return self._patch_checked(payload, core, target)
+        return self._patch_checked(payload, core, target)
+
+    def _patch_checked(self, payload, core, target):
+        from . import windows_tun
+        if type(target) is bool and (self.owner is not core or core is None or not core.owned()):
+            raise ValueError('独立内核已变化，未更改 TUN。')
         data = super().patch_configs(payload)
-        if enabling and (data.get('tun') or {}).get('enable') is not True:
+        if type(target) is bool and (self.owner is not core or not core.owned()):
+            raise ValueError('独立内核已变化，无法核实 TUN 结果。')
+        if core and type(target) is bool and (data.get('tun') or {}).get('enable') is not target:
             # Read again only. A second PATCH could undo another change.
             for pause in (.15,.35,.55):
                 if self.owner is not core or not core.owned():
                     raise ValueError('本机连接已变化，请重新检查 TUN 状态。')
                 time.sleep(pause)
                 data = self.configs()
-                if (data.get('tun') or {}).get('enable') is True:
+                if (data.get('tun') or {}).get('enable') is target:
                     return data
+            if not target:
+                raise ValueError('内核未确认 TUN 关闭，未开启系统代理。请重新检测。')
             raise ValueError(windows_tun.failure_message(core.root))
         return data
 
@@ -132,20 +172,46 @@ class LocalController(Controller):
         with core.live.lock:
             data = self._monitor_snapshot()
             providers = self.request('GET', '/providers/proxies', timeout=3).json()['providers']
-            from exit_regions import annotate
-            return annotate(core.pools.present(data, providers, valid_snapshot_name),
-                            getattr(core,'exit_map',{}))
+            from exit_regions import annotate, selection
+            visible = core.pools.present(data, providers, valid_snapshot_name)
+            physical = getattr(core, "source_ids", {})
+            store = getattr(core, "source_store", None)
+            if store is not None:
+                # A catalog-only update can also change a verified fold.
+                groups = staged_groups(store)
+                if groups.copies or getattr(core.source_groups, 'copies', None):
+                    # Re-evaluate expiring evidence and drop any borrow on a split.
+                    core.exit_map = selection(store)
+                if groups is not core.source_groups:
+                    core.source_owners = source_owners(store, physical, groups)
+                    core.source_groups = groups
+            owners = getattr(core, "source_owners", {})
+            for name, row in visible.items():
+                row.pop(LOCAL_ID, None)
+                row.pop(LOCAL_OWNER, None)
+                if name in physical:
+                    row[LOCAL_ID] = physical[name]
+                    row[LOCAL_OWNER] = owners.get(name, physical[name])
+            return annotate(visible, getattr(core,'exit_map',{}))
 
 
-def install_local_controller():
-    """Only independent mode translates bank-prefixed provider names."""
+@contextmanager
+def local_controller_scope():
+    """Translate bank-prefixed names only during the independent app lifetime."""
     import main
     import monitor
     import egress_probe
     import flclash_setup
-    for module in (monitor, main, egress_probe, flclash_setup):
-        if hasattr(module, 'Controller'):
+    modules = (monitor, main, egress_probe, flclash_setup)
+    previous = [(m, m.Controller) for m in modules if hasattr(m, 'Controller')]
+    try:
+        for module, _ in previous:
             module.Controller = LocalController
+        yield
+    finally:
+        for module, original in previous:
+            if module.Controller is LocalController:
+                module.Controller = original
 
 
 def _bind_failure(log, ports):
@@ -227,7 +293,42 @@ def protect(process):
     return lambda: kernel.CloseHandle(job)
 
 
-def startup_preference(policy, nodes, saved, initial, areas_map=None):
+def connection_choice(nodes, areas, areas_map, saved, *, paused, initial=None, delays=None,
+                      source_order=(), sources=None):
+    """Choose among unpinned nodes, using only this provider's positive probes."""
+    if paused and source_order and not saved:
+        return None
+    if paused and saved:
+        nodes = (saved,) if saved in nodes else ()
+    if delays is not None:
+        nodes = [name for name in nodes if type(ms := delays.get(name)) is int and ms > 0]
+    if areas:
+        nodes = region_candidates(nodes, areas, areas_map, best_only=True)
+    if not nodes:
+        return None
+    if saved in nodes:
+        return saved
+    nodes = ranked(nodes, source_order, sources, best_only=True)
+    if not nodes:
+        return None
+    if delays is not None:
+        return min(nodes, key=delays.get)
+    return initial if initial in nodes else nodes[0]
+
+
+def selection_region_note(settings, picks, areas_map):
+    """Mark name-based regional choices without implying a lock was automatic."""
+    guesses = []
+    for group, name in picks.items():
+        policy = group_policy(settings, group)
+        if not policy['pinned_node'] and _pool_areas(policy):
+            label = region_label(name, areas_map)
+            if label.startswith('≈') and label not in guesses:
+                guesses.append(label)
+    return '、'.join(guesses) + ' · 按名称暂选，待核验' if guesses else ''
+
+
+def startup_preference(policy, nodes, saved, initial, areas_map=None, *, paused=False, sources=None):
     """Choose only a valid first selector; a stale preference is not a lock."""
     pin = policy.get('pinned_node')
     if pin:
@@ -235,11 +336,8 @@ def startup_preference(policy, nodes, saved, initial, areas_map=None):
             raise Problem("订阅没有已锁定的节点，请在「策略组」核对锁定或恢复原订阅。")
         return pin
     areas = _pool_areas(policy)
-    if saved in nodes and (not areas or region(saved,areas_map) in areas):
-        return saved
-    if not areas or region(initial,areas_map) in areas:
-        return initial
-    match = next((name for name in nodes if region(name,areas_map) in areas), None)
+    match = connection_choice(nodes, areas, areas_map, saved, paused=paused, initial=initial,
+                              source_order=policy.get(FIELD, ()), sources=sources)
     if match is None:
         raise Problem("勾选的节点中没有" + "、".join(areas) + "线路。请到「策略组」调整地区或补选节点。")
     return match
@@ -257,6 +355,12 @@ class Core:
         self.nodes = ()
         self.selection_note = ''
         self.exit_map = {}
+        self.source_ids = {}
+        self.source_owners = {}
+        self.source_groups = None
+        self.staged_source_groups = None
+        self.staged_source_ids = None
+        self.staged_probe_pins = ()
         self.health_delays = {}
         self.live = self.pools = None
 
@@ -378,8 +482,11 @@ class Core:
             planned = {}
             for group in GROUPS:
                 saved = (picks or {}).get(group)
-                policy = connection_policy(self.settings, group, saved, self.nodes, self.exit_map)
-                planned[group] = startup_preference(policy, self.nodes, saved, initial, self.exit_map)
+                policy = connection_policy(self.settings, group, saved, self.nodes, self.exit_map,
+                                           groups=self.source_groups)
+                planned[group] = startup_preference(policy, self.nodes, saved, initial, self.exit_map,
+                                                    paused=selection_paused(self.settings, group, self.source_groups),
+                                                    sources=self.source_owners)
             for group, name in planned.items():
                 if check_selection:
                     check_selection()
@@ -412,74 +519,160 @@ class Core:
 
     def delay_map(self, url, *, timeout_ms=6500, bank=None, names=None):
         """Return a positive latency map for provider nodes through this core."""
+        from monitor import ControllerHTTPError, ProbeUnavailable
+        from quality import probe_summary
+
+        self.health_summary = None
+        self.health_unreported = frozenset()
         if not self.owned() or not self.nodes:
             raise Problem("本机内核未就绪，无法检测节点。")
-        if self.pools and self.pools.layouts.get(bank or self.pools.bank):
+        pools = self.pools
+        chosen = (bank or pools.bank) if pools else None
+        layout = pools.layouts.get(chosen) if pools else None
+        revision = getattr(pools, 'revision', None)
+        statuses = dict.fromkeys(self.nodes if names is None else names, 'skipped')
+        delays, metadata = {}, {}
+
+        def finish(error=None):
+            self.health_summary = probe_summary(statuses, metadata)
+            if error:
+                raise Problem(f'{error} {self.health_summary.text()}。', status=error.status,
+                              retry_after=error.retry_after) from None
+            if self.pools is not pools or (pools and (
+                    revision != getattr(pools, 'revision', None) or (not bank and chosen != pools.bank)
+                    or layout is not pools.layouts.get(chosen))):
+                self.health_summary = None
+                raise Problem('测速期间订阅已变化，已丢弃结果。')
+            self.health_unreported = frozenset(n for n, status in statuses.items() if status == 'unreported')
+            return delays
+
+        def limited(seconds):
+            retry = controller_backoff(self.settings, 'health', seconds or 60)
+            return Problem(f'内核限流，请在 {retry} 秒后重试。', status=429, retry_after=retry)
+
+        retry = controller_backoff(self.settings, 'health')
+        if retry:
+            statuses = dict.fromkeys(statuses, 'throttled')
+            return finish(Problem(f'内核限流，请在 {retry} 秒后重试。', status=429, retry_after=retry))
+
+        # LocalController exposes protocol and source for the active bank only.
+        # Never attach active metadata to a staged provider with the same names.
+        if pools and chosen == pools.bank:
+            try:
+                snapshot = self.api.proxies()
+                if isinstance(snapshot, dict):
+                    metadata = snapshot
+            except (ControllerHTTPError, ProbeUnavailable) as exc:
+                if getattr(exc, 'status_code', None) == 429 or exc.retry_after:
+                    statuses = dict.fromkeys(statuses, 'throttled')
+                    return finish(limited(exc.retry_after))
+                return finish(Problem('内核暂时无法核对节点，请稍后重试。'))
+            except (requests.RequestException, ValueError, KeyError, TypeError, Problem):
+                return finish(Problem('内核暂时无法核对节点，请稍后重试。'))
+        elif layout:
+            metadata = {n: {'rw-source': row[0]} for n, row in layout.items()}
+
+        def request(path):
+            try:
+                response = self.api.request('GET', path, params={'url':url, 'timeout':timeout_ms},
+                                            timeout=(2, timeout_ms/1000+2), allow_error=True)
+                status = response.status_code
+                if status in (503, 504):
+                    return 'timeout' if status == 504 else 'failed', None
+                if status == 429:
+                    raise limited(retry_after_seconds(getattr(response, 'headers', {})))
+                if status != 200:
+                    raise Problem(f'内核健康检查返回 HTTP {status}，已取消本次操作。', status=status)
+                body = response.json()
+            except requests.Timeout:
+                raise Problem('内核健康检查请求超时，请稍后重试。', code='timeout') from None
+            except (requests.RequestException, ValueError, KeyError, TypeError):
+                raise Problem('内核健康检查未完成，请检查连接后重试。') from None
+            if not isinstance(body, dict):
+                raise Problem('内核健康检查返回了无效结果。')
+            return 'success', body
+
+        if layout or (pools and names is not None):
+            # Even in a single-profile bank a scoped check must not probe the entire group.
             from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
             from itertools import islice
-            chosen = bank or self.pools.bank
-            retry = controller_backoff(self.settings, 'health')
-            if retry:
-                raise Problem(f'内核限流，请在 {retry} 秒后重试。', status=429, retry_after=retry)
+
+            staged = chosen != pools.bank
+            groups = getattr(self, 'staged_source_groups' if staged else 'source_groups', None)
+            physical = getattr(self, 'staged_source_ids' if staged else 'source_ids', None) or {}
+            tokens = {n:probe_copies.layout_token(physical, layout, n) for n in statuses}
+            keys = {n:key for n, token in tokens.items()
+                    if (key := probe_copies.copy_key(groups, token)) is not None
+                    and str(metadata.get(n, {}).get('type','wireguard')).lower() == 'wireguard'}
+            pins = (getattr(self, 'staged_probe_pins', ()) if staged else
+                    (p.get('pinned_node') for p in self.settings.group_policies.values()))
+            requests_by_name = probe_copies.batches(statuses, keys, pins)
 
             def probe(name):
-                key, wire = self.pools.wire(chosen, name)
+                key, wire = pools.wire(chosen, name)
                 path = '/providers/proxies/'+key+'/'+quote(wire,safe='')+'/healthcheck'
-                try:
-                    response = self.api.request('GET', path, params={'url':url, 'timeout':timeout_ms},
-                                                timeout=(2, timeout_ms/1000+2), allow_error=True)
-                    status = response.status_code
-                    if status in (503, 504):
-                        return None
-                    if status == 429:
-                        seconds = retry_after_seconds(getattr(response, 'headers', {})) or 60
-                        retry = controller_backoff(self.settings, 'health', seconds)
-                        raise Problem(f'内核限流，请在 {retry} 秒后重试。', status=429, retry_after=retry)
-                    if status != 200:
-                        raise Problem(f'内核健康检查返回 HTTP {status}，已取消本次操作。', status=status)
-                    value = response.json()['delay']
-                except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
-                    raise Problem('内核健康检查未完成，请检查连接后重试。') from exc
+                with probe_copies.guard(groups, tokens[name]):
+                    if (pools.layouts.get(chosen) is not layout
+                            or getattr(pools, 'revision', None) != revision):
+                        raise Problem('测速期间订阅已变化，已丢弃结果。')
+                    status, body = request(path)
+                if body is None:
+                    return status, None
+                value = body.get('delay')
                 if type(value) is not int or value < 0:
                     raise Problem('内核返回的延迟无效，已取消本次操作。')
-                return (name, value) if value else None
+                return ('success', value) if value else ('failed', None)
 
-            remaining = iter(self.nodes if names is None else names)
-            delays = {}
+            remaining = iter(requests_by_name)
+            errors = []
             with ThreadPoolExecutor(max_workers=6) as executor:
-                pending = {executor.submit(probe, n) for n in islice(remaining, 6)}
+                pending = {executor.submit(probe, n): n for n in islice(remaining, 6)}
                 while pending:
-                    done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                    done, _ = wait(pending, return_when=FIRST_COMPLETED)
                     for future in done:
-                        row = future.result()
-                        if row:
-                            delays[row[0]] = row[1]
-                    pending.update(executor.submit(probe, n) for n in islice(remaining, len(done)))
-            return delays
-        group = HEALTH[bank or self.pools.bank] if self.pools else GROUPS[0]
+                        name = pending.pop(future)
+                        try:
+                            status, delay = future.result()
+                        except Problem as exc:
+                            errors.append(exc)
+                            status = ('throttled' if exc.status == 429 else
+                                      'timeout' if exc.code == 'timeout' else 'skipped')
+                            delay = None
+                        for member in requests_by_name[name]:
+                            statuses[member] = status
+                            if delay:
+                                delays[member] = delay
+                    if not errors:
+                        pending.update((executor.submit(probe, n), n) for n in islice(remaining, len(done)))
+            # A controller failure invalidates the map even when other probes succeeded.
+            return finish(max(errors, key=lambda exc: exc.retry_after or 0, default=None))
+        group = HEALTH[chosen] if pools else GROUPS[0]
         path = '/group/' + quote(group, safe='') + '/delay'
         try:
-            response = self.api.request('GET', path,
-                                        params={'timeout': timeout_ms, 'url': url},
-                                        timeout=(2, timeout_ms / 1000 + 2), allow_error=True)
-        except requests.RequestException:
-            raise Problem("节点健康检查未完成，未启用代理。请检查本机网络后重试。")
-        if response.status_code in (503, 504):
-            return {}
-        if response.status_code != 200:
-            raise Problem("节点健康检查暂不可用，未启用代理。请稍后重试。")
-        try:
-            body = response.json()
-        except ValueError:
-            raise Problem("节点健康检查返回了无效结果，未启用代理。")
-        if not isinstance(body, dict):
-            raise Problem("节点健康检查返回了无效结果，未启用代理。")
-        if self.pools:
-            prefix = PREFIX[bank or self.pools.bank]
-            body = {k[len(prefix):]:v for k,v in body.items() if k.startswith(prefix)}
-        available = set(self.nodes if names is None else names)
-        return {name:milliseconds for name,milliseconds in body.items()
-                if name in available and type(milliseconds) is int and milliseconds > 0}
+            status, body = request(path)
+        except Problem as exc:
+            if exc.code == 'timeout':
+                # The controller timed out once. No member-level verdict was received.
+                statuses = dict.fromkeys(statuses, 'unreported')
+                return finish()
+            if exc.status == 429:
+                statuses = dict.fromkeys(statuses, 'throttled')
+            return finish(exc)
+        if body is None:
+            statuses = dict.fromkeys(statuses, 'unreported')
+            return finish()
+        prefix = PREFIX[chosen] if pools else ''
+        for name in statuses:
+            if prefix + name not in body:
+                # A partial group reply carries no timeout or error code per missing member.
+                statuses[name] = 'unreported'
+                continue
+            delay = body.get(prefix + name)
+            if type(delay) is int and delay >= 0:
+                statuses[name] = 'success' if delay else 'failed'
+                if delay:
+                    delays[name] = delay
+        return finish()
 
     def choose(self, group, node):
         if node not in self.nodes or group not in GROUPS or not self.owned():
@@ -520,22 +713,25 @@ class Core:
             (self.root/name).unlink(missing_ok=True)
 
     def close(self):
-        try:
-            if self.alive():
+        if self.alive():
+            try:
                 self.child.terminate()
                 try:
                     self.child.wait(4)
                 except subprocess.TimeoutExpired:
                     self.child.kill()
                     self.child.wait(4)
-        finally:
-            if self.live:
-                CONNECTIONS.pop((self.settings.api,self.settings.secret), None)
-                self.live = self.pools = None
-            if self.job:
-                self.job()
-            self.job = self.child = None
-            self.clear_runtime()
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                if self.alive():
+                    # Retain both process and job handles for a later retry.
+                    raise Problem('未确认内核已经退出，已保留会话。请重试断开。') from exc
+        if self.live:
+            CONNECTIONS.pop((self.settings.api,self.settings.secret), None)
+            self.live = self.pools = None
+        if self.job:
+            self.job()
+        self.job = self.child = None
+        self.clear_runtime()
 
 
 def inspect(raw, root):
