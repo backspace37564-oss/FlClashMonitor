@@ -18,9 +18,15 @@ class Echo(lab.Proxy):
         self.end_headers()
         try:
             if self.path.startswith("check.invalid:"):
-                self.rfile.readline()
+                request = self.rfile.readline().split()
                 while self.rfile.readline().strip():
                     pass
+                if len(request) >= 2 and request[1].startswith(b'/probe-'):
+                    import time
+                    self.server.seen.append(request[1])
+                    if request[1] == b'/probe-off':
+                        return
+                    time.sleep(.04)  # Ensure a measurable response even on loopback.
                 self.wfile.write(b'HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n')
             else:
                 while self.rfile.read(1):
@@ -74,6 +80,67 @@ class Switching(unittest.TestCase):
         pools=self.core.pools
         with self.assertRaisesRegex(Problem,'冲突'):
             original(pools,{HEALTH['nodes']:{'all':['RW-A:DIRECT']}},'nodes')
+
+    def test_hot_stage_repeats_only_the_interrupted_read(self):
+        import requests
+        from .live import Pools
+        pools = self.core.pools
+        api = self.core.live.raw
+        old = self.stream()
+        self.assertEqual(old(), b'B')
+        write, read = Pools.write, api.raw_proxies
+        writes, interrupted = [], []
+
+        def stage(bank, raw, *, refresh):
+            write(pools, bank, raw, refresh=refresh)
+            writes.append(bank)
+
+        def readback():
+            if writes and not interrupted:
+                interrupted.append(True)
+                raise requests.ConnectionError('transient local read failure')
+            return read()
+
+        pid = self.core.child.pid
+        with patch.object(pools, 'write', stage), patch.object(api, 'raw_proxies', readback):
+            self.b.use(self.bitem, replace(self.s, group_regions={GROUPS[0]: ['美国']}))
+        self.assertEqual(len(writes), 1)
+        self.assertEqual(interrupted, [True])
+        self.assertEqual(self.core.child.pid, pid)
+        self.assertEqual(self.b.sources.active['id'], self.bitem['id'])
+        self.assertEqual(old(), b'B')
+        self.assertEqual(self.stream()(), b'A')
+
+    def test_hot_stage_stops_after_unconfirmed_reads_and_keeps_the_live_route(self):
+        import requests
+        from monitor import ControllerHTTPError
+        pools = self.core.pools
+        api = self.core.live.raw
+        before = self.core.picks()
+        start = pools.bank
+        for error, limit in ((requests.Timeout('secret-url'), 3), (ControllerHTTPError(403), 1)):
+            write, read = pools.write, api.raw_proxies
+            writes, failed = [], []
+
+            def stage(bank, raw, *, refresh):
+                write(bank, raw, refresh=refresh)
+                writes.append(bank)
+
+            def readback():
+                if writes:
+                    failed.append(True)
+                    raise error
+                return read()
+
+            with self.subTest(error=type(error).__name__), patch.object(pools, 'write', stage), \
+                    patch.object(api, 'raw_proxies', readback), self.assertRaises((Problem, ControllerHTTPError)):
+                self.b.use(self.bitem, self.s)
+            self.assertEqual(len(failed), limit)
+            self.assertEqual(len(writes), 1)
+            self.assertEqual(self.core.picks(), before)
+            self.assertEqual(self.b.sources.active['id'], self.a['id'])
+            self.assertEqual(start, pools.bank)
+            self.assertEqual(self.stream()(), b'B')
 
     def test_incomplete_first_confirmation_cannot_overwrite_previous_session(self):
         self.b.disconnect()
@@ -346,13 +413,19 @@ class Switching(unittest.TestCase):
 
     def test_reload_domains_on_dedicated_codex_listener(self):
         self.b.disconnect()
+        from .engine import PORTS, available
+        if not available(PORTS['codex']):
+            # A running desktop can own 17891. Exercise the same real listener
+            # on an ephemeral loopback port, without disturbing that instance.
+            port = available()
+            self.assertTrue(port)
+            self.enterContext(patch.dict(PORTS, codex=port))
         self.s,_ = self.b.connect(replace(self.s,group_policies={
             name:{'pinned_node':'UK-test'} for name in GROUPS}))
         self.core = self.b.core
         self.core.choose(GROUPS[0],'US-test')
         port = next((p['port'] for p in self.core.listeners if p['name']=='codex'),None)
-        if not port:
-            self.skipTest('Codex listener unavailable')
+        self.assertIsNotNone(port)
         old = self.stream('googleapis.com',port)
         self.assertEqual(old(),b'B')
         new = replace(self.s,codex_domains=(*self.s.codex_domains,'googleapis.com'))
@@ -478,6 +551,7 @@ class Switching(unittest.TestCase):
                 self.assertTrue(app.changing_live)
                 self.assertTrue(app.use_btn._disabled)
                 finish('switch')
+                self.assertIn('已核验各组节点', self.core.selection_note)
                 self.assertEqual(self.b.sources.active['id'],target['id'])
                 self.assertEqual(app.source_title.cget('text'),'正在使用的订阅')
                 self.assertEqual(app.data[GROUPS[0]]['now'],self.core.picks()[GROUPS[0]])
@@ -492,6 +566,28 @@ class Switching(unittest.TestCase):
             self.assertIn('US-test 〔2〕',app.data)
             self.assertIn('B · 2',app.data['US-test 〔2〕']['rw-source'])
             app.select_page(6)
+            # A single missed UI snapshot after a verified commit must not
+            # show the old cards or invite the user to apply the change again.
+            original = self.core.api.proxies
+            published = False
+            def returning():
+                nonlocal published
+                self.b.mix_sources((self.a['id'],), {}, app.s)
+                published = True
+            def readback():
+                if published:
+                    raise OSError('temporary readback failure')
+                return original()
+            with patch.object(self.core.api, 'proxies', side_effect=readback), patch.object(app, 'display') as display:
+                app._work('mix', '正在应用勾选', returning)
+                finish('mix')
+                self.assertTrue(any('无需重复应用' in call.args[0] for call in display.call_args_list if call.args))
+            self.assertEqual(tuple(self.b.sources.selected), (self.a['id'],))
+            self.assertTrue(app.connection_stale)
+            self.assertFalse(app.data)
+            app.apply_node_snapshot(original())
+            self.assertNotIn('US-test 〔2〕', app.data)
+            self.assertEqual(app.data[GROUPS[0]]['now'], self.core.picks()[GROUPS[0]])
             self.assertTrue(app.save(codex_domains=(*app.s.codex_domains,'lab.invalid')))
             finish('rules')
             self.assertIn('lab.invalid',self.core.live.settings.codex_domains)
@@ -555,6 +651,22 @@ class Switching(unittest.TestCase):
         after_down,after_up,_ = self.core.api.connection_totals()
         self.assertGreaterEqual(after_down,down)
         self.assertGreaterEqual(after_up,up)
+
+    def test_provider_uses_the_requested_url_even_after_a_success(self):
+        from .engine import local_controller_scope
+        self.enterContext(local_controller_scope())
+        before = self.core.picks()
+        for path, success in (('/probe-off',False),('/probe-on',True),('/probe-off',False)):
+            with self.subTest(path=path):
+                seen = self.proxies[1].seen
+                seen.clear()
+                result = self.core.api.delay_result('US-test', url='http://check.invalid'+path,
+                                                    timeout_ms=2500)
+                self.assertEqual(set(seen), {path.encode()})
+                self.assertEqual(result.status == 'success', success)
+                if not success:
+                    self.assertIsNone(result.delay)
+        self.assertEqual(self.core.picks(), before)
 
     def test_shared_values_on_real_provider_snapshot(self):
         data = self.core.api.proxies()

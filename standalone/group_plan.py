@@ -4,12 +4,14 @@ from functools import partial
 import tkinter as tk
 
 from exit_regions import selection
-from monitor import ROUTE_ORDER, group_policy, region, _pool_areas
+from monitor import ROUTE_ORDER, group_policy, region, region_candidates, _pool_areas
 from overview_state import NAMES
+from source_priority import resolve
 from ui_kit import (FONT_BOLD, FONT_SM, FONT_HERO, PaintSurface, PillButton,
                     ScrollArea, FilterChip, stroke_icon, service_icon_ink)
-from .policy_scope import GROUPS, fingerprint, preselection_policy
+from .policy_scope import GROUPS, STAMP, fingerprint, preselection_policy, selection_paused, staged_groups
 from .poolset import outline, source_label, source_captions
+from .preflight import needs_preselection
 from .sources import Problem
 
 
@@ -29,7 +31,7 @@ def identities(source):
         return {}
 
 
-def preferred(settings, source, group, origins):
+def preferred(settings, source, group, origins, *, area_map=None):
     """An offline preference is neither a live connection nor a successful probe."""
     policy = group_policy(settings, group)
     pin = policy.get('pinned_node')
@@ -37,10 +39,14 @@ def preferred(settings, source, group, origins):
     pair = origins.get(name)
     if not pair:
         return ''
-    if pin and policy.get('pinned_origin') not in ('', None, fingerprint(name, pair)):
+    if pin and STAMP in policy and policy[STAMP] != fingerprint(name, pair):
         return ''
-    if not pin and _pool_areas(policy) and region(name,selection(source,origins)) not in _pool_areas(policy):
-        return ''
+    areas = _pool_areas(policy)
+    if not pin and areas:
+        if area_map is None:
+            area_map = selection(source, origins)
+        if region(name, area_map) not in areas:
+            return ''
     return name
 
 
@@ -109,7 +115,8 @@ class PlanRow:
 
 def rows(settings, source):
     origins = identities(source)
-    area_map = selection(source,origins)
+    groups = staged_groups(source)
+    area_map = selection(source, origins, groups=groups)
     titles = source_captions(source.items)
     labels = {item['id']:titles[source_label(item)] for item in source.items}
     bindings = settings.route_bindings
@@ -122,31 +129,46 @@ def rows(settings, source):
             yield PlanRow(slot, '', '请核对分流设置', '此组未绑定本机通道', '')
             continue
         policy = group_policy(settings, group)
-        selected = preferred(settings, source, group, origins)
+        areas = _pool_areas(policy)
+        selected = preferred(settings, source, group, origins, area_map=area_map)
         pin = bool(policy.get('pinned_node'))
         peers = [NAMES[k] for k in ROUTE_ORDER if k != slot and bindings.get(k) == group]
         if selected:
             key, title = origins[selected]
-            note = ('已锁定' if pin else '优先使用') + '  ·  ' + labels[key]
+            # Keep the saved identity for locating it even when it ranks behind measured exits.
+            priority = '已锁定' if pin else '优先使用'
+            if (not pin and areas and area_map
+                    and selected not in region_candidates(origins, areas, area_map, best_only=True)
+                    and not selection_paused(settings, group, groups)):
+                priority = '实测优先，按名称候补'
+            note = priority + '  ·  ' + labels[key]
         elif pin:
             title, note = '锁定节点待核对', '请检查订阅和节点来源'
         elif not origins:
             title, note = '待读取节点', '打开全部节点以更新目录'
         else:
             title = '连接时自动选点'
-            areas = _pool_areas(policy)
             explicit = preselection_policy(settings, group)[-1]
             note = '、'.join(areas) if areas else '未选地区 · 请检查' if explicit else '不限地区'
             if explicit and not areas:
                 title = '先选择候选地区'
+            elif needs_preselection(settings, group, source.picks.get(group), origins, area_map, groups=groups):
+                title = '请先预选节点'
+                note = ('来源归属已变化' if resolve(policy, True, groups.owners).blocked else
+                        '自动切换已暂停' if settings.paused else '通道冷却中') + ' · ' + note
             elif settings.paused:
-                title = '请重新预选节点' if source.picks.get(group) else '首次连接时选择'
+                title = '首次连接时选择'
                 note = '自动切换已暂停 · ' + note
             if areas and not any(region(name,area_map) in areas for name in origins):
                 title, note = '没有符合地区的节点', '、'.join(areas) + '  ·  请调整地区或勾选节点'
+        paired = bool(policy.get('ssh_pair'))
+        if paired:
+            note = '同机备用 · 连接时核验' + (' · ' + labels[key] if selected else '')
+            if not selected:
+                title = '请核对主备线路'
         if peers:
             note = '与' + '、'.join(peers) + '共用  ·  ' + note
-        yield PlanRow(slot, group, title, note, '查看' if pin else '更换' if selected else '预选')
+        yield PlanRow(slot, group, title, note, '查看' if pin or paired else '更换' if selected else '预选')
 
 
 class RouteLabel(PaintSurface):
@@ -305,12 +327,12 @@ class GroupPlan(ScrollArea):
         return group
 
     def unlock(self):
-        group = self.context()
+        group = self._checked_group()
         if group and group_policy(self.app.s, group)['pinned_node']:
             self.app.toggle_route_node_lock(self.editing)
             self.present()
 
-    def change(self, key):
+    def _checked_group(self):
         app = self.app
         group = self.context()
         if not group:
@@ -321,6 +343,13 @@ class GroupPlan(ScrollArea):
         if self.edit_stamp != self.stamp(group):
             self.present()
             app.status.set('订阅或策略已变化，请核对后重选。')
+            return
+        return group
+
+    def change(self, key):
+        app = self.app
+        group = self._checked_group()
+        if not group:
             return
         try:
             edits = region_change(app.s, group, key, self.chips, original=self.original)
@@ -409,7 +438,7 @@ class GroupPlan(ScrollArea):
         state = 'disabled' if app.local_task else 'normal'
         self.note.configure(text=app.local_task or (
             '有待应用的节点勾选。请先到「全部节点」应用或撤销。' if app.inventory.dirty else
-            '未连接。可分别预选节点，连接时优先使用通过检测的选择。'))
+            '未连接。按地区选点时实测优先，同等条件下保留可用的预选节点。'))
         for (label, button, areas), row in zip(self.rows, rows(app.s, app.backend.sources)):
             label.present(row)
             if row.action:

@@ -19,7 +19,7 @@ from urllib.parse import quote, urljoin, urlsplit
 
 import requests
 import source_priority
-from standalone import probe_copies
+from standalone import pair_policy, probe_copies
 from file_ops import replace_staged
 from github_cli import query_account
 from quality import ProbeResult, grade_for_score, node_fingerprint, quality_score as robust_quality_score
@@ -28,7 +28,7 @@ from update_guard import (MAX_UPDATE_BYTES, normalize_digest, release_kind, rele
                           validate_download_url, validate_release_asset, verify_file_digest)
 
 
-APP_VERSION = "4.4.1"
+APP_VERSION = "4.5.0"
 DEFAULT_UPDATE_REPO = "backspace37564-oss/FlClashMonitor"
 CORE_MODES = ("rule", "global", "direct")
 CORE_MODE_LABELS = {"rule": "规则", "global": "全局", "direct": "直连"}
@@ -309,6 +309,10 @@ def _validate_policy_fields(group, policy):
         raise ValueError(f"「{group}」的候选地区需为非空文本组成的列表")
     if not isinstance(policy.get("pinned_node", ""), str):
         raise ValueError(f"「{group}」的锁定节点需为文本")
+    if pair_policy.FIELD in policy:
+        ref = policy[pair_policy.FIELD]
+        if type(ref) is not str or not re.fullmatch("[a-f0-9]{64}", ref):
+            raise ValueError(f"「{group}」的同机备用标记无效，请重新核对主备。")
     if not isinstance(policy.get("probe_url", ""), str):
         raise ValueError("策略组测速地址格式错误")
     if source_priority.FIELD in policy:
@@ -1002,9 +1006,13 @@ def _remember_github_limit(response):
         _GITHUB_API_RETRY_AT = time.monotonic() + min(86400, delay or 60)
 
 
-def _latest_web_tag(repo, timeout):
+def _latest_web_tag(repo, timeout, *, refresh=False):
     # Read the single GitHub redirect, not the release notes or arbitrary links.
     url = f"{releases_page(repo)}/latest"
+    # The startup redirect may still be cached when the user checks after a release.
+    # Refresh its cache key at most once a minute without retrying the REST API.
+    if refresh:
+        url += f"?check={int(time.time() // 60)}"
     resp = _github_get(url, timeout=timeout, allow_redirects=False)
     if resp.status_code in (301, 302, 303, 307, 308):
         location = resp.headers.get("Location") or ""
@@ -1081,7 +1089,7 @@ def _release_info(repo, tag, assets, prefer_installer, notes="", *, supplement_t
 
 
 def _check_github_web_fallback(repo, current_version, timeout, *, prefer_installer=None, notice_only=False):
-    tag = _latest_web_tag(repo, timeout)
+    tag = _latest_web_tag(repo, timeout, refresh=not notice_only)
     if not is_newer_version(tag, current_version):
         return None
     if notice_only:
@@ -1206,7 +1214,7 @@ def download_update(url, dest, progress=None, cancel=None, timeout=20, expected_
 # 匹配英文代码时允许紧邻数字、中文及分隔符。
 ALIASES = {
     "HK": "香港|Hong ?Kong|HKG", "JP": "日本|东京|東京|大阪|横滨|札幌|名古屋|福冈|Japan|Tokyo|Osaka|NRT|KIX",
-    "US": r"美国|美國|洛杉矶|洛杉磯|圣何塞|USA|U\.S\.A\.?|U\.S\.|America|United ?States|Los ?Angeles|San ?Jose|LAX|SJC|纽约|西雅图|硅谷|达拉斯|芝加哥|弗吉尼亚|New ?York|Seattle|Silicon ?Valley|Dallas|Chicago|Virginia|NYC|SEA|DFW|ORD",
+    "US": r"美国|美國|洛杉矶|洛杉磯|圣何塞|USA|U\.S\.A\.?|U\.S\.|America|United ?States|Los ?Angeles|San ?Jose|LAX|SJC|纽约|西雅图|硅谷|达拉斯|芝加哥|弗吉尼亚|New ?York|Seattle|Silicon ?Valley|Dallas|Chicago|Virginia|俄勒冈|俄勒岡|俄勒崗|Oregon|波特兰|Portland|PDX|NYC|SEA|DFW|ORD",
     "SG": "新加坡|狮城|Singapore|SIN", "TW": "台湾|台灣|台北|臺北|高雄|Taiwan|Taipei|TPE",
     "KR": "韩国|韓國|首尔|首爾|Korea|Seoul|ICN", "GB": r"英国|英國|伦敦|倫敦|UK|U\.K\.|United ?Kingdom|Britain|London|LHR",
     "DE": "德国|德國|法兰克福|法蘭克福|慕尼黑|柏林|Germany|Frankfurt|FRA", "IN": "印度|India|Mumbai|BOM",
@@ -1362,6 +1370,10 @@ class ProbeUnavailable(ValueError):
         super().__init__(message)
         self.retry_after = retry_after
         self.partial_results = {}
+
+
+class ProbeScopeChanged(ProbeUnavailable):
+    """The original source went away. No rate limit has been observed."""
 
 
 def runtime_node_identity(item):
@@ -1846,6 +1858,76 @@ def members(proxies, group):
             if _proxy_node(proxies, n)]
 
 
+def nested_choices(data, group, settings):
+    """Read one level of manual submenus, never flatten them into writable nodes.
+
+    A parent is allowed to select a child label, never that child's SSH session.
+    Reject mixed selectors, ambiguous aliases, partial menus and sensitive routes.
+    """
+    slots = [key for key, target in settings.known_bindings.items() if target == group]
+    if len(slots) != 1 or slots[0] not in ("google", "codex", "other") or group == "GLOBAL":
+        return {}
+    root = data.get(group, {})
+    names = root.get("all")
+    if (str(root.get("type", "")).lower() != "selector" or not isinstance(names, (tuple, list))
+            or not names or any(not valid_snapshot_name(n) for n in names)
+            or len(set(names)) != len(names) or root.get("now") not in names):
+        return {}
+    bound = set(settings.known_bindings.values()) | {"GLOBAL", "DIRECT", "REJECT"}
+    valid = {}
+    for child in names:
+        row = data.get(child, {})
+        options = row.get("all")
+        if (child in bound or str(row.get("type", "")).lower() != "selector"
+                or not isinstance(options, (list, tuple))):
+            return {}
+        node = row.get("now")
+        if (not valid_snapshot_name(node) or node in bound or node in names
+                or options.count(node) != 1):
+            continue
+        target = data.get(node, {})
+        kind = str(target.get("type") or "").lower().replace("-", "")
+        if (not kind or kind in NON_NODE_TYPES or kind in ("smart", "rejectdrop", "passrule")
+                or "all" in target or target.get("now")):
+            continue
+        valid[child] = node
+    return valid
+
+
+def nested_members(data, branches):
+    """Direct leaves of validated submenus for display only. Never an automatic pool."""
+    return {name: child for child in branches for name in members(data, child)}
+
+
+def nested_node(data, group, settings):
+    """Actual leaf of the currently selected manual submenu, for observation only."""
+    current = data.get(group, {}).get("now")
+    if not isinstance(current, str) or "all" not in data.get(current, {}):
+        return ""
+    return nested_choices(data, group, settings).get(current, "")
+
+
+def nested_stamp(data, group, child, settings):
+    leaf = nested_choices(data, group, settings).get(child)
+    if not leaf:
+        return ()
+    return (group, tuple(data[group]["all"]), child, tuple(data[child]["all"]),
+            leaf, runtime_node_identity(data[leaf]))
+
+
+def measurement_members(data, group, settings):
+    """Check only the current path in a menu, never hidden standby connections."""
+    active = nested_node(data, group, settings)
+    if active:
+        return [active]
+    nodes = members(data, group)
+    if tag := settings.group_policies.get(group, {}).get(pair_policy.FIELD):
+        current = data.get(group, {}).get('now')
+        allowed = pair_policy.observed(data, current, tag)
+        return [n for n in nodes if n in allowed]
+    return nodes
+
+
 def effective_group_chain(proxies, group, max_depth=5):
     chain = []
     name = group
@@ -2062,15 +2144,18 @@ def candidate_pool(proxies, group, policy):
     # must not inherit whichever proxy the client selected while restarting.
     areas = _pool_areas(policy)
     available = tuple(members(proxies, group))
-    return CandidatePool(
-        proxies.get(group, {}).get("now") or "", available, areas,
-        region_candidates(available, areas, proxies),
-    )
+    current = proxies.get(group, {}).get("now") or ""
+    candidates = region_candidates(available, areas, proxies)
+    if tag := policy.get(pair_policy.FIELD):
+        observed = pair_policy.observed(proxies, current, tag)
+        if observed:
+            candidates = tuple(n for n in candidates if n in observed)
+    return CandidatePool(current, available, areas, candidates)
 
 
 def check(api, proxies, valid, progress, probe_all: bool = True, delay=None, *, allow_switch=True,
           remeasure=None, before_switch=None, write_lock=None, current_only=False, probe_workers=10,
-          startup: StartupCheck | None = None):
+          startup: StartupCheck | None = None, write_valid=None):
     s = api.s
     policy = group_policy(s, s.group)
     selection = candidate_pool(proxies, s.group, policy)
@@ -2081,12 +2166,36 @@ def check(api, proxies, valid, progress, probe_all: bool = True, delay=None, *, 
         return CheckResult(current, {}, None)
     if not current or current not in proxies:
         raise ProbeUnavailable("当前节点尚未加载，请刷新策略组")
+    nested = nested_node(proxies, s.group, s)
+    if nested:
+        # This is a hand-picked region/service. Its own controller owns A/B.
+        # In particular a stale startup pool must never displace the menu.
+        values = {} if startup else {nested: (delay or api.delay)(nested)}
+        return CheckResult(current, values, None)
+    if str(proxies[current].get("type", "")).lower() == "selector":
+        raise ProbeUnavailable("当前选择属于子组，线路结构尚未核对。保留选点，请刷新策略组。")
     dedicated = any(s.route_bindings.get(key) == s.group for key in ("google", "codex", *RELIABILITY_ROUTES))
     if dedicated and current not in selection.members:
         raise ProbeUnavailable("当前出口不是独立代理节点，已跳过探测。请先选择组内节点。")
     # Capture the subscription before even the first delay probe. The same
     # provider and node names can reappear immediately after a profile reload.
     independent = getattr(api, "independent_controller", False) is True
+    fixed_pair = policy.get(pair_policy.FIELD)
+    if fixed_pair:
+        # The independent connection transaction validates these separately.
+        # Never let a restored setting authorize a classic startup write.
+        if startup:
+            return CheckResult(current, {}, None)
+        pair = pair_policy.scoped(getattr(getattr(api, "owner", None), "session_pairs", None),
+                                  current, s, s.group, policy, pool) if independent else ()
+        if not pair:
+            if current_only or s.paused or not allow_switch:
+                return CheckResult(current, {current: (delay or api.delay)(current)}, None)
+            raise ProbeUnavailable(pair_policy.REVIEW)
+        pool = pair
+        mode = "同机备用"
+        allow_switch = (allow_switch and policy["monitor_enabled"] and policy["auto_switch_enabled"]
+                        and not policy["pinned_node"])
     origin = getattr(proxies, "origin", None)
     groups = getattr(getattr(api, "owner", None), "source_groups", None) if independent else None
     priority = source_priority.resolve(policy, independent, getattr(groups, "owners", None))
@@ -2125,12 +2234,16 @@ def check(api, proxies, valid, progress, probe_all: bool = True, delay=None, *, 
         # Startup accepts a reachable exit above the daily group threshold.
         return bool(startup) or mode != "阈值切换" or value <= policy["threshold"]
 
+    if fixed_pair and healthy(current):
+        return CheckResult(current, values, None)
     if healthy(current) and current in pool and not probe_all and mode != "速度优先":
         return CheckResult(current, values, None)
 
     if not startup and not healthy(current) and valid():
         progress("当前节点复测中")
         values[current] = (remeasure or probe_delay)(current)
+        if fixed_pair and (healthy(current) or not allow_switch or s.paused):
+            return CheckResult(current, values, None)
         if healthy(current) and current in pool and not probe_all and mode != "速度优先":
             return CheckResult(current, values, None)
 
@@ -2243,7 +2356,11 @@ def check(api, proxies, valid, progress, probe_all: bool = True, delay=None, *, 
         actual = live_group.get("now", "")
         live_policy = group_policy(api.s, s.group)
         live_pool = candidate_pool(live, s.group, live_policy)
-        if order and any(route_cooldown_remaining(api.s, slot) for slot, bound in api.s.known_bindings.items()
+        if fixed_pair and pair_policy.scoped(
+                getattr(getattr(api, "owner", None), "session_pairs", None),
+                actual, api.s, s.group, live_policy, live_pool.nodes) != pair:
+            raise ProbeUnavailable(pair_policy.REVIEW)
+        if (order or fixed_pair) and any(route_cooldown_remaining(api.s, slot) for slot, bound in api.s.known_bindings.items()
                          if bound == s.group):
             return CheckResult(actual, values, None)
         if order and source_priority.snapshot_sources(
@@ -2282,6 +2399,8 @@ def check(api, proxies, valid, progress, probe_all: bool = True, delay=None, *, 
             startup.check_policy(s.group, commit=True)
         if not valid():
             return CheckResult(current, values, None)
+        if write_valid is not None and (not write_valid() or not valid()):
+            raise ProbeUnavailable("设置已变化或暂不可读，本轮未换点。")
         api.switch(target)
         latest, confirmed = confirm_manual_selection(api, s.group, target, live, valid=valid)
     if not valid():
@@ -2296,7 +2415,7 @@ def check(api, proxies, valid, progress, probe_all: bool = True, delay=None, *, 
 
 def check_groups(settings, groups, proxies, valid, progress, probe_all=True,
                  coordinator=None, max_workers=4, *, allow_switch=True, before_switch=None, write_lock=None,
-                 current_only=False, startup: StartupCheck | None = None):
+                 current_only=False, startup: StartupCheck | None = None, write_valid=None):
     """Probe and switch independently managed groups without sharing failures."""
     coordinator = coordinator or ProbeCoordinator()
     copy_round = probe_copies.ProbeRound()
@@ -2311,7 +2430,7 @@ def check_groups(settings, groups, proxies, valid, progress, probe_all=True,
 
     def measure(api, node, *, fresh=False, copy=None, retry=False):
         item = proxies.get(node, {})
-        identity = json.dumps((item.get("id"),node_fingerprint(item)), ensure_ascii=False, sort_keys=True)
+        identity = json.dumps(_display_identity(proxies, node), sort_keys=True, ensure_ascii=False, default=str)
         # A user may allow minutes for routine checks. Startup cannot block on one such probe.
         if copy is not None:
             timeout = 5000 if startup and api.s.threshold > 5000 else None
@@ -2376,7 +2495,7 @@ def check_groups(settings, groups, proxies, valid, progress, probe_all=True,
                     (node == item.get("now") and api.s.interval <= coordinator.ttl)),
                 remeasure=lambda node: measure(api, node, fresh=True, copy=copies.get(node), retry=True),
                 allow_switch=allow_switch, before_switch=before_switch, write_lock=write_lock,
-                current_only=current_only, probe_workers=probe_workers, startup=startup,
+                current_only=current_only, probe_workers=probe_workers, startup=startup, write_valid=write_valid,
             )
             return GroupCheckResult(group, result.current, result.values, result.switch, "")
         except SwitchVerificationError as exc:
@@ -2430,7 +2549,7 @@ def _selection_confirmed(proxies, group, target, identity):
             and target in members(proxies, group) and runtime_node_identity(proxies[target]) == identity)
 
 
-def confirm_manual_selection(api, group, target, previous, retry_wait=time.sleep, *, valid=None):
+def confirm_manual_selection(api, group, target, previous, retry_wait=time.sleep, *, valid=None, submenu=()):
     """Read back the same selector member after one write. Never repeat the write."""
     latest = previous
     identity = runtime_node_identity(previous.get(target, {}))
@@ -2450,12 +2569,16 @@ def confirm_manual_selection(api, group, target, previous, retry_wait=time.sleep
         if not isinstance(snapshot, dict):
             continue
         latest = snapshot
-        if _selection_confirmed(latest, group, target, identity):
+        if submenu:
+            if (latest.get(group, {}).get("now") == target
+                    and nested_stamp(latest, group, target, api.s) == submenu):
+                return latest, True
+        elif _selection_confirmed(latest, group, target, identity):
             return latest, True
     return latest, False
 
 
-def checked_group_results(before, after, results):
+def checked_group_results(before, after, results, *, snapshot_error=False):
     """Keep other routes usable if a subscription changes during one probe."""
     checked = {}
     for group, result in results.items():
@@ -2464,6 +2587,14 @@ def checked_group_results(before, after, results):
                    or initial.get("all") != latest.get("all")
                    or any(runtime_node_identity(before.get(node, {})) != runtime_node_identity(after.get(node, {}))
                           for node in result.values))
+        # A live standby can rotate while the *parent* name remains unchanged.
+        # Its old leaf must not supply a reading to the newly selected path.
+        branch = initial.get("now")
+        child = before.get(branch, {})
+        if "all" in child and child.get("now") in result.values and not direct_member(before, group, child.get("now")):
+            fresh = after.get(branch, {})
+            changed |= (bool(snapshot_error) or latest.get("now") != branch or any(
+                fresh.get(key) != child.get(key) for key in ("type", "now", "all")))
         superseded = result.switch and latest.get("now") != result.switch.new
         if changed or superseded:
             result = result._replace(current=latest.get("now", ""), values={}, switch=None, pending=None,
@@ -2471,15 +2602,138 @@ def checked_group_results(before, after, results):
         elif result.pending and result.pending.confirmed(after, group):
             # The final snapshot of the same operation can be the first positive acknowledgement.
             result = result._replace(current=latest["now"], switch=result.pending.switch, pending=None, error="")
+
+        # An automatic route can rotate below an unchanged selector.
+        # Only filter when this group's own selection did not change and no switch
+        # was acknowledged; keep confirmed switches and _DisplaySamples metadata intact.
+        if (
+            result.values
+            and result.switch is None
+            and before.get(group, {}).get("now") == after.get(group, {}).get("now")
+        ):
+            before_identity = _display_keyer(before, group, {})
+            after_identity = _display_keyer(after, group, {})
+            stable = {
+                name: delay
+                for name, delay in result.values.items()
+                if before_identity(name) == after_identity(name)
+            }
+            if len(stable) != len(result.values):
+                if isinstance(result.values, _DisplaySamples):
+                    kept_own = {n: delay for n, delay in stable.items() if n in result.values.own}
+                    kept_borrowed = {n: delay for n, delay in stable.items() if n not in kept_own}
+                    kept_deadlines = {n: d for n, d in result.values.deadlines.items() if n in kept_own}
+                    stable = _DisplaySamples(
+                        after_identity, kept_own, kept_borrowed,
+                        kept_deadlines, result.values.expires, result.values.scope,
+                    )
+                result = result._replace(values=stable)
+
         checked[group] = result
     return checked
 
 
+def _display_group(item):
+    """Recognize routing groups without changing pool or policy semantics."""
+    if not isinstance(item, dict):
+        return False
+    kind = str(item.get("type", "")).lower()
+    return (
+        "all" in item
+        or kind in AUTO_GROUP_TYPES
+        or kind in ("selector", "select")
+    )
+
+
+def _display_route(proxies, name):
+    """Return the complete active route for ephemeral display identity."""
+    route = []
+    seen = set()
+    target = name
+
+    while isinstance(target, str) and target:
+        if target in seen:
+            route.append((target, "<cycle>", None, None, None))
+            break
+
+        seen.add(target)
+        item = proxies.get(target)
+
+        if not isinstance(item, dict):
+            route.append((target, "<missing>", None, None, None))
+            break
+
+        kind = str(item.get("type", "")).lower()
+        selected = item.get("now") if _display_group(item) else None
+
+        if not isinstance(selected, str) or not selected:
+            selected = None
+
+        route.append((
+            target,
+            kind,
+            item.get("id"),
+            runtime_node_identity(item),
+            selected,
+        ))
+
+        target = selected
+
+    return tuple(route)
+
+
 def _display_identity(proxies, name):
-    # File providers often omit server/port. A live ID is valid for this
-    # snapshot only, so keep it out of the persisted quality history.
-    item = proxies.get(name, {})
-    return (name, json.dumps((item.get("id"), node_fingerprint(item)), sort_keys=True))
+    # Live IDs and selected routes are ephemeral display identities.
+    # Never persist them in node quality history.
+    item = proxies.get(name)
+
+    if not isinstance(item, dict):
+        return (name, json.dumps(("<missing>",), sort_keys=True))
+
+    if _display_group(item):
+        return (name, json.dumps(_display_route(proxies, name), sort_keys=True))
+
+    # Preserve the 12-24 identity contract for ordinary leaf nodes.
+    return (name, json.dumps(runtime_node_identity(item), sort_keys=True))
+
+
+def _display_keyer(proxies, group, cache):
+    """Bind active nested samples to their owning route.
+
+    Ordinary direct siblings keep their independent node identities.
+    This affects display retention only, never the measurement pool.
+    """
+    def base(name):
+        if name not in cache:
+            cache[name] = _display_identity(proxies, name)
+        return cache[name]
+
+    item = proxies.get(group)
+    if not isinstance(item, dict):
+        return base
+
+    branch = item.get("now")
+    kind = str(item.get("type", "")).lower()
+
+    if kind not in AUTO_GROUP_TYPES and not (
+        isinstance(branch, str) and _display_group(proxies.get(branch))
+    ):
+        return base
+
+    route = _display_route(proxies, group)
+    stamp = json.dumps(route, sort_keys=True)
+    cache[group] = (group, stamp)
+    active = frozenset(part[0] for part in route)
+    direct_members = frozenset(item.get("all", ()))
+
+    def identity(name):
+        # Bind active routing groups and nested-only submenu leaves to the owning route,
+        # while keeping direct leaf siblings of the group independent of sibling auto rotations.
+        if name in active and (_display_group(proxies.get(name)) or name not in direct_members):
+            return (name, stamp)
+        return base(name)
+
+    return identity
 
 
 REFERENCE_LIFETIME = 600  # seconds, for cross-service display only
@@ -2487,7 +2741,8 @@ REFERENCE_LIFETIME = 600  # seconds, for cross-service display only
 
 class _DisplaySamples(dict):
     """Borrowed values never become the receiving group's own measurements."""
-    def __init__(self, identity, own, borrowed, deadlines, expires):
+    def __init__(self, identity, own, borrowed, deadlines, expires, scope=None):
+        self.scope = scope
         self.deadlines = deadlines
         self.expires = expires
         super().__init__(borrowed)
@@ -2506,13 +2761,14 @@ def reconcile_group_measurements(proxies, previous, updates, *, current_only=Fal
     check_groups() from each group's own fresh probe.
     """
     identities = {}
-    def identity(name):
-        if name not in identities:
-            identities[name] = _display_identity(proxies, name)
-        return identities[name]
 
-    def measured(values):
-        return values.measured(identity) if isinstance(values, _DisplaySamples) else values
+    protected = {settings.route_bindings.get(k) for k in RELIABILITY_ROUTES} if settings else set()
+    bound = set(settings.known_bindings.values()) if settings is not None else set()
+
+    def measured(values, scope, identity):
+        if isinstance(values, _DisplaySamples):
+            return values.measured(identity) if values.scope == scope else {}
+        return values
 
     # First establish authoritative samples, then distribute them. An empty
     # retest or a removed group must retire its old samples in the same frame.
@@ -2531,15 +2787,51 @@ def reconcile_group_measurements(proxies, previous, updates, *, current_only=Fal
             continue
         item = proxies[group]
         current = item.get("now", "") or (group if group == "DIRECT" else "")
-        group_type = item.get("type", "").lower()
-        if group_type in AUTO_GROUP_TYPES and result.current != current:
-            continue
+        group_type = str(item.get("type", "")).lower()
+        automatic = group_type in AUTO_GROUP_TYPES
+        identity = _display_keyer(proxies, group, identities)
+        if automatic and result.current != current:
+            if group not in bound or group in ("DIRECT", "GLOBAL", "REJECT"):
+                continue
+            # This result belongs to a different automatic exit.
+            # Retire obsolete measurements and switch notifications.
+            # A pending operation must survive until explicitly confirmed.
+            pending = result.pending
+            error = result.error
+            prior_result = previous.get(group)
+            if (
+                pending is None
+                and result.switch is None
+                and group in updates
+                and prior_result is not None
+                and prior_result.pending is not None
+            ):
+                pending = prior_result.pending
+                error = error or prior_result.error
+            if pending is None and group not in updates:
+                error = ""
+            result = result._replace(
+                current=current,
+                values={},
+                switch=None,
+                pending=pending,
+                error=error,
+            )
         available = set(item.get("all", ())) | {current, group}
+        if settings and not automatic and (leaf := nested_node(proxies, group, settings)):
+            available = {leaf}
         if group not in updates and result.pending and result.pending.confirmed(proxies, group):
             # A later sync proves the actual exit. Clear just this stale warning;
             # don't replay an old switch notification or overwrite another error.
             result = result._replace(error="", pending=None)
-        samples = measured(result.values)
+        # A hint is valid for the same service target and measurement policy only.
+        # Protected services never donate or consume references.
+        scope = None
+        if settings:
+            policy = group_policy(settings, group)
+            # Ephemeral only. Compare directly instead of rehashing URLs on each idle sync.
+            scope = (policy["probe_url"].partition("#")[0], policy["threshold"], group in protected)
+        samples = measured(result.values, scope, identity)
         updated = set(samples) if group in updates else set()
         prior = previous.get(group)
         # A dashboard retest touches one exit. Preserve its siblings for display
@@ -2548,35 +2840,53 @@ def reconcile_group_measurements(proxies, previous, updates, *, current_only=Fal
                 and item.get("type", "").lower() == "selector"
                 and prior.current == current == result.current and set(samples) == {current}
                 and not (prior.error or result.error or result.switch)):
-            samples = {**measured(prior.values), **samples}
+            samples = {**measured(prior.values, scope, identity), **samples}
+        if group in protected:
+            available = {current, group}
         own = {name: delay for name, delay in samples.items() if name in available}
         # Snapshot refreshes and partial retests must not renew old references.
         past = getattr(prior.values, "deadlines", {}) if prior else {}
         deadlines = {n: now + REFERENCE_LIFETIME if n in updated else past.get(n, now + REFERENCE_LIFETIME)
                      for n in own}
-        eligible[group] = (result, current, own, deadlines,
-                           (current,) if group_type in AUTO_GROUP_TYPES else available)
+        reference_nodes = (current,) if automatic and current else (() if automatic else available)
+        eligible[group] = (result, current, own, deadlines, scope, reference_nodes, identity)
+        if (
+            group in protected
+            or result.error
+            or (automatic and result.pending is not None)
+            or group in ("GLOBAL", "DIRECT", "REJECT")
+        ):
+            continue
         for name, delay in own.items():
-            if type(delay) is not int or delay <= 0 or deadlines[name] <= now or not _proxy_node(proxies, name):
+            if deadlines[name] <= now or not _proxy_node(proxies, name):
                 continue
-            if name not in shared or deadlines[name] > shared[name][2] or (
-                    deadlines[name] == shared[name][2] and name in updated):
-                shared[name] = (group, delay, deadlines[name])
+            key = (scope, name)
+            # A newer timeout withdraws an older positive reference. Never
+            # distribute a timeout to peers, even on the same target.
+            value = delay if type(delay) is int and delay > 0 else None
+            if key not in shared or deadlines[name] > shared[key][2] or (
+                    deadlines[name] == shared[key][2] and value is None):
+                shared[key] = (group, value, deadlines[name])
 
-    for group, (result, current, own, deadlines, available) in eligible.items():
+    for group, (result, current, own, deadlines, scope, available, identity) in eligible.items():
         borrowed, expires = {}, float("inf")
         # The current poll can refresh one node without measuring its siblings.
         # Populate their hints in this same frame, exactly as an idle sync would.
         # An explicit timeout is present in own and always wins over a peer.
-        if group not in ("GLOBAL", "DIRECT", "REJECT") and not result.error:
-            automatic = proxies[group].get("type", "").lower() in AUTO_GROUP_TYPES
+        automatic = str(proxies[group].get("type", "")).lower() in AUTO_GROUP_TYPES
+        if (
+            group not in ("GLOBAL", "DIRECT", "REJECT")
+            and group not in protected
+            and not result.error
+            and not (automatic and result.pending is not None)
+        ):
             for name in available:
-                sample = shared.get(name)
+                sample = shared.get((scope, name))
                 key = group if automatic else name
-                if sample and sample[0] != group and key not in own:
+                if sample and sample[1] is not None and sample[0] != group and key not in own:
                     borrowed[key] = sample[1]
                     expires = min(expires, sample[2])
-        values = _DisplaySamples(identity, own, borrowed, deadlines, expires)
+        values = _DisplaySamples(identity, own, borrowed, deadlines, expires, scope)
         resolved[group] = result._replace(current=current, values=values)
     return resolved
 

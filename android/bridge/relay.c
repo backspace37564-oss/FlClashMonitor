@@ -5,6 +5,7 @@
 #define _GNU_SOURCE
 #include <sys/types.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <sys/prctl.h>
 #include <stddef.h>
@@ -14,20 +15,32 @@
 #include <fcntl.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <errno.h>
+#include <limits.h>
 
 int main(int argc, char **argv) {
     if (argc != 5 || !argv[1][0] || argv[2][0]!='/' || argv[3][0]!='/') return 21;
-    pid_t parent = (pid_t)atoi(argv[4]);
-    if (parent < 2 || prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) || getppid() != parent) return 22;
+    char *end;
+    errno = 0;
+    long value = strtol(argv[4], &end, 10);
+    if (errno || argv[4][0] < '0' || argv[4][0] > '9' || *end || value < 2 || value > INT_MAX) return 22;
+    pid_t parent = (pid_t)value;
+    if (prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) || getppid() != parent) return 22;
     struct sockaddr_un addr = { .sun_family = AF_UNIX };
     size_t len = strlen(argv[1]);
     if (len >= sizeof(addr.sun_path)) return 23;
     memcpy(addr.sun_path + 1, argv[1], len);
     int sock = socket(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0);
-    if (sock < 0 || connect(sock,(struct sockaddr *)&addr,offsetof(struct sockaddr_un,sun_path)+len+1)) return 24;
+    /* Bound both operations even if the Java handoff timer stops progressing. */
+    const struct timeval timeout = { .tv_sec = 4 };
+    if (sock < 0 ||
+        setsockopt(sock,SOL_SOCKET,SO_SNDTIMEO,&timeout,sizeof(timeout)) ||
+        setsockopt(sock,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout)) ||
+        connect(sock,(struct sockaddr *)&addr,offsetof(struct sockaddr_un,sun_path)+len+1)) return 24;
     struct ucred peer;
     socklen_t size = sizeof(peer);
-    if (getsockopt(sock,SOL_SOCKET,SO_PEERCRED,&peer,&size) || peer.uid != getuid() || peer.pid != parent) return 25;
+    if (getsockopt(sock,SOL_SOCKET,SO_PEERCRED,&peer,&size) || size != sizeof(peer) ||
+        peer.uid != getuid() || peer.pid != parent) return 25;
     char data = 0;
     union { char buf[CMSG_SPACE(sizeof(int))]; struct cmsghdr align; } aux;
     struct iovec iov = { &data, 1 };

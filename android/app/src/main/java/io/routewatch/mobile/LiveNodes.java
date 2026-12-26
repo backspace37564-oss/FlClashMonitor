@@ -16,6 +16,10 @@ final class LiveNodes {
         JSONObject call(String path,String method,JSONObject body,int timeout) throws Exception;
     }
     interface Commit { void save() throws Exception; }
+    static final class RollbackFailure extends Engine.Problem {
+        private static final long serialVersionUID=1L;
+        RollbackFailure(){super("线路回退失败，已请求停止 VPN，请核对后重新连接");}
+    }
     private final Api api;
     private final File home;
     private final JSONObject groups;
@@ -76,6 +80,64 @@ final class LiveNodes {
         if(!value.equals(selectedRaw(key)))throw new IOException("selection mismatch");
     }
     void select(String key,String name)throws Exception{set(key,TAG[active]+name);}
+
+    // Keep controller names verbatim. A guard such as REJECT has no bank prefix
+    // and cannot be restored through select(), which always adds one.
+    int repair(JSONObject chosen,List<String> names,java.util.function.BooleanSupplier current,
+               Runnable unsafe)throws Exception{
+        return apply("all",chosen,names,"",current,()->{},unsafe);
+    }
+    int apply(String scope,JSONObject chosen,List<String> names,String expected,
+              java.util.function.BooleanSupplier current,Commit commit,Runnable unsafe)throws Exception{
+        Map<String,String> old=new LinkedHashMap<>(),wanted=new LinkedHashMap<>();
+        int bank=active;
+        for(String key:keys){
+            if("domestic".equals(key)||(!"all".equals(scope)&&!scope.equals(key)))continue;
+            if(!current.getAsBoolean())throw new Engine.Problem("连接状态已改变，请重试");
+            String name=chosen.optString(key),target=TAG[bank]+name;
+            if(!names.contains(name)||Engine.infoNode(name))throw new Engine.Problem("保存的节点已失效，请重新自查");
+            JSONObject group=get("/proxies/"+path(groups.getString(key)));
+            String now=group.getString("now");
+            if(expected!=null&&!expected.isEmpty()&&!expected.equals(logical(now,bank)))
+                throw new Engine.Problem("线路已被手动更改，已取消自动切换");
+            JSONArray members=group.getJSONArray("all");
+            boolean canRestore=false,canSelect=false;
+            for(int i=0;i<members.length();i++){
+                String option=members.getString(i);
+                canRestore|=now.equals(option);
+                canSelect|=target.equals(option);
+            }
+            if(now.isEmpty()||!canRestore||!canSelect)
+                throw new Engine.Problem("线路选项已变化，无法安全回退，请断开后修复");
+            if(!now.equals(target)){old.put(key,now);wanted.put(key,target);}
+        }
+        List<String> changed=new ArrayList<>();
+        try{
+            for(String key:old.keySet()){
+                if(!old.get(key).equals(selectedRaw(key))||active!=bank||!current.getAsBoolean())
+                    throw new IOException("selection changed");
+                changed.add(key); // A lost PUT response may still mean the change took effect.
+                set(key,wanted.get(key));
+            }
+            if(active!=bank||!current.getAsBoolean())throw new IOException("session changed");
+            commit.save();
+            return changed.size();
+        }catch(Exception failure){
+            if(!restore(changed,old)){
+                unsafe.run();
+                throw new RollbackFailure();
+            }
+            throw new Engine.Problem("操作未完成，已保留原线路，请重新自查");
+        }
+    }
+    private boolean restore(List<String> changed,Map<String,String> old){
+        boolean ok=true;
+        Collections.reverse(changed);
+        for(String key:changed){
+            try{set(key,old.get(key));}catch(Exception failed){ok=false;}
+        }
+        return ok;
+    }
     int delay(String node,int timeout)throws Exception{
         return delay(active,node,timeout);
     }
@@ -102,9 +164,17 @@ final class LiveNodes {
         }finally{
             // The next provider update always writes a fresh copy. Clear the
             // inactive plaintext file after both success and failed validation.
-            try{clear(1-active);}catch(IOException ignored){}
-            new File(home,"next.tmp").delete();
+            try{clear(1-active);}
+            catch(IOException|RuntimeException failure){
+                Engine.cleanupLog("inactive bank",failure);
+                remove(new File(home,STORE[1-active]+".yaml"));
+            }
+            remove(new File(home,"next.tmp"));
         }
+    }
+    private static void remove(File file){
+        try{Files.deleteIfExists(file.toPath());}
+        catch(IOException|RuntimeException failure){Engine.cleanupLog("provider stage",failure);}
     }
     private void install(byte[] raw,List<String> expected,JSONObject chosen,Commit commit,Runnable unsafe)throws Exception{
         int next=1-active;
@@ -149,12 +219,10 @@ final class LiveNodes {
             commit.save();
         }catch(Exception failure){
             active=previous;
-            boolean ok=true;
-            Collections.reverse(changed);
-            for(String key:changed){
-                try{set(key,old.get(key));}catch(Exception ignored){ok=false;}
+            if(!restore(changed,old)){
+                unsafe.run();
+                throw new RollbackFailure();
             }
-            if(!ok)unsafe.run();
             throw failure;
         }
     }

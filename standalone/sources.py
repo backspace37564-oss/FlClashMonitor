@@ -1,5 +1,6 @@
 """Local-only Windows subscription storage. Never log source strings or response bodies."""
 import ctypes
+from contextlib import contextmanager
 from ctypes import wintypes as wt
 from datetime import timezone
 from email.utils import parsedate_to_datetime
@@ -14,14 +15,31 @@ import socket
 import ssl
 import stat
 import tempfile
+from threading import RLock
 import time
 from urllib.parse import urljoin, urlsplit
 
 import requests
 
+from file_ops import replace_staged, retry_if_busy
 from subscription_summary import Profile, Subscription, Subscriptions, _display_name
 
 LIMIT = 8 * 1024 * 1024
+_CATALOG_LOCK = RLock()
+_UNSET = object()
+
+
+@contextmanager
+def catalog_guard(store, expected):
+    """Compare and publish under one lock, including for two views of the same index.
+
+    Do not hold this lock across downloads, controller calls or UI callbacks.
+    The on-disk stamp is still checked in _publish for independent store instances.
+    """
+    with _CATALOG_LOCK:
+        if expected is not _UNSET and getattr(store, 'revision', None) != expected:
+            raise Problem('订阅目录已变化，未覆盖新的选择。请刷新后重试。')
+        yield
 
 
 class Problem(Exception):
@@ -70,9 +88,9 @@ def atomic(path, data):
             tmp.unlink(missing_ok=True)
             raise
     try:
-        os.replace(tmp, path)
+        replace_staged(tmp, path)
     finally:
-        tmp.unlink(missing_ok=True)
+        retry_if_busy(lambda: tmp.unlink(missing_ok=True))
 
 
 def _plain_stat(path):
@@ -100,6 +118,38 @@ def _read_checked(path, expected, limit=LIMIT):
     return raw
 
 
+def _is_local_or_private_host(host):
+    import ipaddress
+    low = (host or '').rstrip('.').lower()
+    if not low or low == 'localhost' or low.endswith(('.localhost', '.local')):
+        return True
+    try:
+        ip = ipaddress.ip_address(low)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return (ip.is_loopback or ip.is_private or ip.is_link_local
+            or ip.is_multicast or ip.is_reserved or ip.is_unspecified)
+
+
+def checked_redirect(current, location):
+    if not isinstance(location, str) or not location:
+        raise Problem("订阅跳转地址无效。")
+    if any(c.isspace() or ord(c) < 32 or c == '\\' for c in location):
+        raise Problem("订阅跳转地址无效。")
+    try:
+        target = urljoin(current, location)
+        if not valid_link(target):
+            raise ValueError
+        host = urlsplit(target).hostname
+        if _is_local_or_private_host(host):
+            raise ValueError
+        return target
+    except (ValueError, TypeError, UnicodeError):
+        raise Problem("订阅跳转地址不受允许（拒绝明文、异常字符或本机/内网地址）。") from None
+
+
 def valid_link(url):
     try:
         parts = urlsplit(url)
@@ -116,9 +166,9 @@ def _parse_retry_after(value, *, now=None):
     text = str(value).strip()
     if not text:
         return None
-    if re.fullmatch(r'\d+', text):
-        seconds = int(text)
-        return min(seconds, 3600) if seconds > 0 else 0
+    if re.fullmatch(r'[0-9]+', text):
+        digits = text.lstrip('0') or '0'
+        return 3600 if len(digits) > 4 else min(int(digits), 3600)
     try:
         dt = parsedate_to_datetime(text)
     except (TypeError, ValueError, OverflowError):
@@ -128,7 +178,10 @@ def _parse_retry_after(value, *, now=None):
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     current = time.time() if now is None else now
-    delta = math.ceil(dt.timestamp() - current)
+    try:
+        delta = math.ceil(dt.timestamp() - current)
+    except (OverflowError, OSError, ValueError):
+        return None
     return min(delta, 3600) if delta > 0 else 0
 
 
@@ -169,7 +222,7 @@ def fetch(link):
                 with client.get(url, stream=True, timeout=(9, 15), allow_redirects=False,
                                 headers={'User-Agent': 'clash.meta/1.19.34', 'Accept-Encoding': 'identity'}) as res:
                     if res.is_redirect:
-                        url = urljoin(url, res.headers['Location'])
+                        url = checked_redirect(url, res.headers.get('Location', ''))
                         continue
                     if res.status_code != 200:
                         status = res.status_code
@@ -186,6 +239,18 @@ def fetch(link):
                                 f"服务暂时不可用，{wait_hint}" if status >= 500 else "请核对链接。")
                         raise Problem(f"订阅服务器返回 HTTP {status}。{hint}",
                                       code=code, status=status, retry_after=retry_after, retryable=retryable)
+                    # iter_content yields decoded bytes. Compare only an identity
+                    # response with a wire length, including on older urllib3.
+                    length = res.headers.get('Content-Length')
+                    expected = None
+                    if (isinstance(length, str) and not res.headers.get('Transfer-Encoding')
+                            and res.headers.get('Content-Encoding', '').strip().lower() in ('', 'identity')):
+                        if not re.fullmatch('[0-9]+', length.strip()):
+                            raise Problem("订阅响应长度无效，已停止下载。")
+                        digits = length.strip().lstrip('0') or '0'
+                        if len(digits) > len(str(LIMIT)) or int(digits) > LIMIT:
+                            raise Problem("订阅不能超过 8 MB。")
+                        expected = int(digits)
                     raw = bytearray()
                     started = time.monotonic()
                     for part in res.iter_content(32768):
@@ -194,6 +259,8 @@ def fetch(link):
                         if len(raw) + len(part) > LIMIT:
                             raise Problem("订阅不能超过 8 MB。")
                         raw.extend(part)
+                    if expected is not None and len(raw) != expected:
+                        raise Problem("订阅下载不完整，请重试。", code='download_error', retryable=True)
                     if not raw:
                         raise Problem("服务器返回了空订阅，请核对链接和有效期。")
                     if raw[:256].lstrip().lower().startswith((b'<!doctype html', b'<html')):
@@ -228,6 +295,10 @@ class Sources:
         self.recovery_required = False
         self.backup_warning = ''
         self._stamp = None
+        with _CATALOG_LOCK:
+            self._load()
+
+    def _load(self):
         try:
             raw = self._current()
             if raw is None:
@@ -309,12 +380,15 @@ class Sources:
             ids.add(item['id'])
             blobs.add(item['blob'])
             labels.add(item['number'])
-        valid(data['active'] in ids if ids else data['active'] is None)
+        # All fallback blobs may be unavailable. Keep the remaining rows
+        # manageable without implicitly selecting a damaged subscription.
+        valid(data['active'] is None or type(data['active']) is int and data['active'] in ids)
         mix = data.get('mix', {})
         valid(isinstance(mix, dict))
         if mix:
             selected = mix['ids']
-            valid(isinstance(selected, list) and selected and len(set(selected)) == len(selected)
+            valid(isinstance(selected, list) and selected and all(type(i) is int for i in selected)
+                  and len(set(selected)) == len(selected)
                   and selected[0] == data['active'] and not set(selected) - ids
                   and mapping(mix.get('picks', {})) and isinstance(mix.get('excluded', {}), dict))
             for field in ('excluded', 'missing_selected'):
@@ -418,13 +492,14 @@ class Sources:
                                   web=bool(link), usage=usage(''),
                                   picks={}, updated=0))
             data = dict(items=items, active=items[0]['id'])
-        if plan != self.recovery_plan():
-            raise Problem('核对时文件发生变化，请重新恢复。')
-        for name, raw in [('index', self._unchanged()),
-                          ('recovery', self.backup.read_bytes() if plan[1] is not None else None)]:
-            if raw is not None:
-                atomic(self.folder / f'{name}-{secrets.token_hex(8)}.bak', raw)
-        self._publish(data)
+        with _CATALOG_LOCK:
+            if plan != self.recovery_plan():
+                raise Problem('核对时文件发生变化，请重新恢复。')
+            for name, raw in [('index', self._unchanged()),
+                              ('recovery', self.backup.read_bytes() if plan[1] is not None else None)]:
+                if raw is not None:
+                    atomic(self.folder / f'{name}-{secrets.token_hex(8)}.bak', raw)
+            self._publish(data)
         if empty:
             return '已建立空目录，旧文件仍保留在本机。可重新导入订阅。'
         return f"已恢复 {len(self.items)} 份订阅。请先核对选择，再连接。"
@@ -466,8 +541,9 @@ class Sources:
     def display_items(self):
         return self.display_groups.items(self.items)
 
-    def group_provider(self, local, parent=None):
+    def group_provider(self, local, parent=None, *, settings=None):
         """Explicit, reversible grouping. Never modify a payload, mix or routing ID."""
+        revision = self.revision
         if (local not in self.items or local['web']
                 or (not local.get('provider_key') and 'profile_id' in local)
                 or any(p.get('display_parent') == local['id'] for p in self.items)):
@@ -481,7 +557,10 @@ class Sources:
         else:
             changed['display_parent'] = parent['id']
         if changed != local:
-            self.commit([changed if p == local else p for p in self.items], self.data['active'])
+            from .pair_policy import verify_catalog
+            rows = [changed if p == local else p for p in self.items]
+            verify_catalog(settings, self, rows, self.selected, self.mix.get('excluded', {}), self.picks)
+            self.commit(rows, self.data['active'], expected=revision)
         return changed
 
     @property
@@ -554,7 +633,8 @@ class Sources:
 
     @property
     def revision(self):
-        return self._stamp
+        with _CATALOG_LOCK:
+            return getattr(self, '_stamp', None)
 
     def verify_node(self, source_id, name, inspect):
         item = next((p for p in self.items if p['id'] == source_id), None)
@@ -578,13 +658,22 @@ class Sources:
     def picks(self):
         return self.mix.get('picks', {}) if self.mix else (self.active or {}).get('picks', {})
 
-    def commit(self, items, active, *, mix=None):
+    def commit(self, items, active, *, mix=None, expected=_UNSET):
+        with catalog_guard(self, expected):
+            self._commit(items, active, mix)
+
+    def _commit(self, items, active, mix):
+        ids = {p['id'] for p in items}
+        if (len(ids) != len(items) or any(type(i) is not int for i in ids)
+                or active is not None and (type(active) is not int or active not in ids)):
+            raise Problem('订阅目录已变化，请重新选择。')
         data = dict(items=items, active=active)
         if mix is None:
             mix = self.mix if active == self.data['active'] else {}
         if mix:
-            if (not mix['ids'] or active != mix['ids'][0]
-                    or set(mix['ids']) - {p['id'] for p in items}):
+            if (not mix.get('ids') or any(type(i) is not int for i in mix['ids'])
+                    or active != mix['ids'][0] or len(set(mix['ids'])) != len(mix['ids'])
+                    or set(mix['ids']) - ids):
                 raise Problem("请先在「全部节点」取消勾选这份订阅，再删除。")
             selected = {str(i) for i in mix['ids']}
             data['mix'] = dict(mix, excluded={k:v for k,v in mix.get('excluded', {}).items()
@@ -600,9 +689,10 @@ class Sources:
             data['retired'] = sorted(retired)
         self._publish(data)
 
-    def select(self, item, *, inspect=None, settings=None):
+    def select(self, item, *, inspect=None, settings=None, check=None):
         from copy import copy
         from .poolset import validate_transition
+        revision = self.revision
         if item not in self.items:
             raise Problem("订阅已变动，请重新选择。")
 
@@ -621,8 +711,15 @@ class Sources:
         rows = [checked(row) for row in self.items]
         previous = copy(self)
         previous.data = dict(self.data, items=rows)
-        validate_transition(previous, rows, [item['id']], {}, settings)
-        self.commit(rows, item['id'], mix={})
+        from .poolset import returning_picks
+        from .pair_policy import verify_catalog
+        before, after = validate_transition(previous, rows, [item['id']], {}, settings)
+        picks = returning_picks(previous, item, before, after, settings)
+        verify_catalog(settings, previous, rows, [item['id']], {}, picks)
+        rows = [dict(p, picks=picks) if p['id']==item['id'] else p for p in rows]
+        if check:
+            check()
+        self.commit(rows, item['id'], mix={}, expected=revision)
 
     def _cleanup_blob(self, item):
         self._wg_evidence.pop(item['blob'], None)
@@ -638,6 +735,7 @@ class Sources:
 
     def rename(self, item, name):
         """Only change the catalog caption. Never rewrite the underlying provider."""
+        revision = self.revision
         if item not in self.items:
             raise Problem('订阅已变化，请重新选择。')
         clean = ' '.join(name.split())
@@ -646,7 +744,7 @@ class Sources:
         if clean == item['name']:
             return item
         renamed = dict(item, name=clean)
-        self.commit([renamed if p == item else p for p in self.items], self.data['active'])
+        self.commit([renamed if p == item else p for p in self.items], self.data['active'], expected=revision)
         return renamed
 
     @staticmethod
@@ -663,9 +761,13 @@ class Sources:
                 if raw not in remaining and proof == fingerprint(pin, (item['id'], raw)):
                     raise Problem('此订阅包含原先锁定的节点，请先核对来源或解除锁定。')
 
-    def delete(self, item, *, settings=None):
+    def delete(self, item, *, settings=None, check=None):
+        revision = self.revision
         if item not in self.items:
             raise Problem('订阅已变化，请重新选择。')
+        from .pair_policy import bindings
+        if item == self.active and bindings(settings):
+            raise Problem('当前订阅有同机备用。请先解除对应组的绑定，再删除订阅。')
         if item == self.active and any(policy.get('pinned_node') for policy in
                                        getattr(settings, 'group_policies', {}).values()):
             raise Problem('当前订阅含锁定节点。请先解除对应组的锁定，再删除。')
@@ -675,8 +777,26 @@ class Sources:
         items = [p for p in self.items if p != item]
         items = [{k:v for k,v in p.items() if k != 'display_parent'}
                  if p.get('display_parent') == item['id'] else p for p in items]
-        active = self.active if item != self.active else (items or [None])[0]
-        self.commit(items, active and active['id'])
+        active = self.active
+        if item == active:
+            active = None
+            for candidate in items:
+                try:
+                    self.read(candidate)
+                    names = candidate.get('names')
+                    if names is not None:
+                        if not names:
+                            continue
+                        picks = candidate.get('picks') or {}
+                        if any(isinstance(v, str) and v and v not in names for v in picks.values()):
+                            continue
+                except (Problem, OSError, ValueError, KeyError, TypeError):
+                    continue
+                active = candidate
+                break
+        if check:
+            check()
+        self.commit(items, active and active['id'], expected=revision)
         self._cleanup_blob(item)
 
     @staticmethod
@@ -689,8 +809,9 @@ class Sources:
         if getattr(snapshot, 'provider_key', None):
             item['provider_key'] = snapshot.provider_key
 
-    def refresh_metadata(self, old, header, *, snapshot=None):
+    def refresh_metadata(self, old, header, *, snapshot=None, check=None, expected=_UNSET):
         """A byte-identical download needs no new identity or live group writes."""
+        revision = self.revision if expected is _UNSET else expected
         if old not in self.items:
             raise Problem("订阅已变化，请重新选择。")
         fresh = dict(old, updated=int(time.time()))
@@ -702,15 +823,20 @@ class Sources:
             raise Problem('本地副本来源不符，已保留原订阅。')
         if (header or '').strip():
             fresh['usage'] = usage(header)
-        self.commit([fresh if p == old else p for p in self.items], self.data['active'])
+        if check:
+            check()
+        self.commit([fresh if p == old else p for p in self.items], self.data['active'], expected=revision)
         return fresh
 
     def save(self, name, link, raw, header, inspect, old=None, *, snapshot=None,
-             activate=True, install=None, settings=None, preview=False, rollback=False, review=None):
+             activate=True, install=None, settings=None, preview=False, rollback=False, review=None,
+             check=None):
         from .source_groups import check_aliases, wg_nodes
-        from .subscription_update import Review, review as build_review
+        from .subscription_update import Review, review as build_review, ssh_changes
         if self.recovery_required:
             raise Problem('请先恢复订阅目录。')
+        if review is not None and (preview or type(review) is not Review or not old or review.rollback != rollback):
+            raise Problem('操作与已确认的预检不符。')
         if (preview or rollback) and (not old or not old.get('names')):
             raise Problem('请先刷新原订阅的节点列表。')
         if not 8 <= len(raw) <= LIMIT or '\0' in link:
@@ -733,7 +859,10 @@ class Sources:
                     or (snapshot is not None and (link or not snapshot.matches(old)))):
                 raise Problem('更新来源与原订阅不符，已保留原订阅。')
             if not preview and snapshot is not None and raw == original and old.get('names') and old.get('blob_sha256'):
-                return self.refresh_metadata(old, '', snapshot=snapshot)
+                if review is not None and review.unpack(
+                        self, old, names=old['names'], original=original) != (raw, header):
+                    raise Problem('操作与已确认的预检不符。')
+                return self.refresh_metadata(old, '', snapshot=snapshot, check=check, expected=revision)
         elif snapshot is not None and any(snapshot.matches(row) for row in self.items):
             raise Problem('已保存此来源，请在「连接与订阅」选中原副本并更新。')
         check_aliases(raw)
@@ -793,15 +922,34 @@ class Sources:
                 validate_transition(self, items, self.selected, next_mix.get('excluded', {}),
                                     settings, refresh=True)
         self._unchanged()
-        evidence = wg_nodes(raw, nodes)
+        try:
+            evidence = wg_nodes(raw, nodes)
+            if preview or (old and not review and old.get('names')):
+                before_wg = wg_nodes(original, old['names'])
+        except (LookupError, AttributeError):
+            # Malformed explicit YAML tags can raise exceptions containing a
+            # scalar even before the SSH check runs on a mixed subscription.
+            raise Problem('无法安全核对节点配置，请检查订阅内容。') from None
         if preview:
-            return build_review(self, old, nodes, raw, header, wg_nodes(original, old['names']), evidence, rollback)
+            return build_review(self, old, nodes, raw, header, before_wg, evidence, rollback,
+                                original=original)
         if review is not None:
-            if (type(review) is not Review or not old or review.rollback != rollback
-                    or review.unpack(self,old,names=nodes) != (raw,header)):
+            if review.unpack(self, old, names=nodes, original=original) != (raw, header):
                 raise Problem('操作与已确认的预检不符。')
         elif rollback or (old and old['web'] and set(old.get('names', ())) - known):
             raise Problem('更新将移除原有节点，请先预检并确认。')
+        elif old and old.get('names') and any(before_wg.get(n) != evidence.get(n)
+                                              for n in known.intersection(old['names'])):
+            raise Problem('同名 WireGuard 节点发生变化，请先预检并确认。')
+        elif old and ssh_changes(original, raw, old.get('names'), known)['changed_ssh']:
+            raise Problem('同名 SSH 节点发生变化，请先预检并确认。')
+        from .pair_policy import bindings, verify_catalog
+        if bindings(settings):
+            mix = next_mix if next_mix is not None else self.mix
+            primary = next(r for r in items if r['id'] == active)
+            verify_catalog(settings, self, items, mix.get('ids') or [active],
+                           mix.get('excluded', {}), mix.get('picks', {}) if mix else primary['picks'],
+                           replacement=(item, raw))
         path = self.file(item)
         if os.path.lexists(path) or os.path.lexists(path.with_suffix('.previous')):
             raise Problem('本机已有同名文件，未写入。请重试。')
@@ -817,7 +965,9 @@ class Sources:
             # see the old rows, and _cleanup_blob drops it if staging fails.
             self._wg_evidence[item['blob']] = evidence
             if install is None:
-                self.commit(items, active, mix=next_mix)
+                if check:
+                    check()
+                self.commit(items, active, mix=next_mix, expected=revision)
             else:
                 # Keep the previous encrypted blob until runtime AND index are confirmed.
                 def publish(picks):
@@ -825,10 +975,10 @@ class Sources:
                     if published or revision != self.revision:
                         raise Problem('订阅目录已变化，未覆盖新的选择。')
                     if next_mix:
-                        self.commit(items, active, mix=dict(next_mix, picks=dict(picks)))
+                        self.commit(items, active, mix=dict(next_mix, picks=dict(picks)), expected=revision)
                     else:
                         item['picks'] = dict(picks)
-                        self.commit(items, active)
+                        self.commit(items, active, expected=revision)
                     published = True
                 install(item, raw, publish)
                 if not published:
@@ -843,6 +993,7 @@ class Sources:
 
     def remember(self, picks):
         # Attach legacy digests only to the selection confirmed by the core.
+        revision = self.revision
         selected = set(self.selected)
         rows = [dict(p, blob_sha256=self._legacy_digests[p['blob']])
                 if p['id'] in selected and 'blob_sha256' not in p and p['blob'] in self._legacy_digests
@@ -851,9 +1002,9 @@ class Sources:
             return
         key = self.data['active']
         if self.mix:
-            self.commit(rows, key, mix=dict(self.mix, picks=dict(picks)))
+            self.commit(rows, key, mix=dict(self.mix, picks=dict(picks)), expected=revision)
         else:
-            self.commit([dict(p, picks=dict(picks)) if p['id'] == key else p for p in rows], key)
+            self.commit([dict(p, picks=dict(picks)) if p['id'] == key else p for p in rows], key, expected=revision)
 
     def summary(self):
         from .poolset import source_captions, source_label
@@ -862,8 +1013,18 @@ class Sources:
         visible = groups.items(snap['items'])
         captions = source_captions(visible)
         selected = {groups.owner(k) for k in snap.get('mix',{}).get('ids',())}
-        rows = [Profile(p['id'], captions[source_label(p)]+(' · 已勾选' if p['id'] in selected else ''),
-                        Subscription(**p['usage']), not p['web']) for p in visible]
         active = groups.owner(snap['active'])
+        # The home date list is not a provider inventory. Keep each real
+        # subscription with its own timestamp, and summarize file providers once.
+        files = [p for p in visible if p.get('provider_key')]
+        rows = [Profile(p['id'], captions[source_label(p)]+(' · 已勾选' if p['id'] in selected else ''),
+                        Subscription(**p['usage']), not p['web']) for p in visible if not p.get('provider_key')]
+        if files:
+            ids = {p['id'] for p in files}
+            picked = len(ids & (selected or {active}))
+            label = (captions[source_label(files[0])] if len(files) == 1 else f'{len(files)} 个本地来源')
+            if picked:
+                label += f' · 已选 {picked} 个'
+            rows.append(Profile(active if active in ids else files[0]['id'], label, Subscription(), True))
         return Subscriptions(next((p for p in rows if p.identity == active), None),
                              tuple(p for p in rows if p.identity != active))

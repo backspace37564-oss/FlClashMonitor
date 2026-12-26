@@ -13,7 +13,8 @@ from standalone.sources import Problem
 from standalone.source_groups import display as display_sources, SourceGroups
 from ui_kit import SegmentedControl, wheel_units, NodeTableLayout
 from monitor import (members, region, region_details, region_label, region_query, match_node, group_policy,
-                     route_group_options, local_controller_port, _proxy_node, _pool_areas)
+                     route_group_options, local_controller_port, _proxy_node, _pool_areas,
+                     nested_choices, nested_members, nested_node)
 from ui_kit import CardFrame, FONT_TITLE, FONT_SM, FONT_BOLD, PillButton, NavRailItem
 
 
@@ -418,8 +419,18 @@ class AllNodes:
         self._source_key = None
         self.scope = 'on'
         self.scope_seg.set('on')
-        self.query.set('地区:'+'、'.join(places))
+        self.query.set('地区:'+'、'.join(places) if places else '')
         self.app.select_page(self.index)
+        self.refresh()
+
+    def pick_live(self):
+        """Reveal explicit choices without manufacturing an automatic pool."""
+        self._source_key = None
+        self.scope = 'on'
+        self.scope_seg.set('on')
+        self.query.set('')
+        self.app.select_page(self.index)
+        self.refresh(message='双击切换当前组。不会添加候选地区或开启自动切换。')
 
     def clear_filters(self):
         self.query.set('')
@@ -471,16 +482,17 @@ class AllNodes:
             return
         if self.job is not None:
             self.refresh()
-        if app.current not in self.live.values():
-            meta = app.data.get(app.current)
-            if (not meta or not _proxy_node(app.data,app.current) or not any(
-                    label == origin(app,app.current)
-                    and (meta.get('rw-original',app.current) if self.local else app.current) in names
+        current = nested_node(app.data, app.s.group, app.s) or app.current
+        if current not in self.live.values():
+            meta = app.data.get(current)
+            if (not meta or not _proxy_node(app.data,current) or not any(
+                    label == origin(app,current)
+                    and (meta.get('rw-original',current) if self.local else current) in names
                     for _,label,names in self.groups)):
                 self.tell('当前是嵌套策略组、系统规则或未载入的节点。已保留筛选。')
                 return
             self.clear_filters()
-        token = next((t for t,n in self.live.items() if n == app.current), None)
+        token = next((t for t,n in self.live.items() if n == current), None)
         if not token:
             self.tell('当前是嵌套策略组或系统规则，没有可定位的节点。')
             return
@@ -634,7 +646,7 @@ class AllNodes:
                 self.tell('目录或勾选已变更，请重新选择。')
                 return
             try:
-                store.group_provider(local,parent)
+                store.group_provider(local, parent, settings=getattr(app, 's', None))
             except (OSError,Problem) as exc:
                 self.tell(str(exc) if isinstance(exc,Problem) else '保存归组失败，原配置已保留。')
                 return
@@ -713,7 +725,9 @@ class AllNodes:
                 mode.repair_digest = digest
             return
         self.tell('正在检查 FlClash 缓存并补齐订阅…')
-        app._work('fill_sources', '正在补齐订阅', lambda: flcache.fill_missing(app.backend, options))
+        settings = getattr(app, 's', None)
+        app._work('fill_sources', '正在补齐订阅',
+                  lambda: flcache.fill_missing(app.backend, options, settings=settings))
 
     def refresh(self, reset=False, message=''):
         if self.job is not None:
@@ -794,7 +808,15 @@ class AllNodes:
             self.target.set(route if options else '连接后选组' if self._small else '连接后可切换')
         self.locate_btn.set_text('定位' if self._small else '定位预选' if planning else '定位当前')
         nodes = set(members(app.data,route))
+        branches = nested_choices(app.data, route, app.s) if not self.local and not nodes else {}
+        children = nested_members(app.data, branches)
+        selected_node = branches.get(app.current, app.current)
         policy = group_policy(app.s,route)
+        pair_tag = policy.get('ssh_pair')
+        bound = ()
+        if self.local and pair_tag and not planning:
+            from standalone.pair_policy import observed
+            bound = observed(app.data, app.data.get(route, {}).get('now'), pair_tag)
         allowed = set(_pool_areas(policy))
         empty_plan = planning and not allowed and preselection_policy(app.s, route)[-1]
         pinned = policy.get('pinned_node') or ''
@@ -846,12 +868,18 @@ class AllNodes:
         hidden = view.hidden(self.ids, self.skip, preferred) if self.local else set()
         sections_by_id = {k:[] for k in keys}
         numbers = {p['id']:p['number'] for p in app.backend.sources.items} if view.manual else {}
+        # Only a genuine one-node provider can replace its header with a card
+        # caption. A filtered multi-node subscription must keep its own controls.
+        singles = {p['id'] for p in app.backend.sources.items if p.get('provider_key')
+                   and not p.get('web') and p.get('count') == 1} if self.local else set()
         for k,origin_label,names in self.groups:
             sections_by_id[view.owner(k)].extend((k,n,origin_label) for n in names if (k,n) not in hidden)
         for section,section_label,_ in self.groups:
             if section not in sections_by_id:
                 continue
             caption = titles.get(section_label, section_label)
+            inline_source = ('本地 · ' + caption if section in singles
+                             and len(sections_by_id[section]) == 1 else '')
             rows = []
             for key,name,label in sections_by_id[section]:
                 total += 1
@@ -885,12 +913,12 @@ class AllNodes:
                     star = any(star_key(*t) in app.views.stars for t in view.members(token))
                 if self.scope == 'fav' and not star:
                     continue
-                if self.scope == 'on' and not (active if self.local else alias in nodes):
+                if self.scope == 'on' and not (active if self.local else alias in nodes or alias in children):
                     continue
                 if alias:
                     self.live[token] = alias
                     self._node_stamps[token] = node_stamp(app.data, alias)
-                current = (token == self._preferred_token) if planning else bool(alias and app.current == alias)
+                current = (token == self._preferred_token) if planning else bool(alias and selected_node == alias)
                 if follow and current:
                     reveal = token
                     expansion = self.search_open if query else self.opened
@@ -901,7 +929,7 @@ class AllNodes:
                     state = '未启用'
                 elif planning:
                     state = ('已锁定' if pinned else '优先使用') if current else (
-                        '本组锁定' if pinned else '未选地区' if empty_plan else
+                        '本组锁定' if pinned else '同机限定' if pair_tag else '未选地区' if empty_plan else
                         '池外' if allowed and place not in allowed else '可预选')
                 elif not alias:
                     state = '未加载'
@@ -909,10 +937,16 @@ class AllNodes:
                     state = '上次读取'
                 elif current:
                     state = '当前节点'
+                elif alias in children:
+                    state = '子组管理'
                 elif alias not in nodes:
                     state = '其他组'
+                elif self.local and pair_tag and alias not in bound:
+                    state = '非主备' if bound else '主备待核对'
                 elif pinned and alias != pinned:
                     state = '本组锁定'
+                elif not allowed and not policy['auto_switch_enabled']:
+                    state = '手动可选'
                 elif place not in allowed:
                     state = '池外'
                 else:
@@ -931,6 +965,7 @@ class AllNodes:
                     probe = ('shared-' if measured_group != route else 'manual-') + probe
                 row = Entry(token,name,label,place_label,delay,state,active,star,current,probe=probe,
                             self_hosted=token in view.hosted,
+                            inline_source=inline_source,
                             local_number=numbers.get(key) if key in view.manual else None,
                             plan=badges.get(token, ()) if planning else None,
                             verified=(place_label==place and place not in ('未识别','其他')))
@@ -991,6 +1026,8 @@ class AllNodes:
                 hint = '≈ 延迟来自其他组，≈ 地区按名称推测。'
             elif readings:
                 hint = '手测仅供参考，本组复测后更新，最长保留 10 分钟。'
+        if branches and seen:
+            hint = f'本组 {len(children)} 个节点。选点请先在左上角选择对应子组。'
         if self._tight and self.dirty:
             hint = f'新增 {added}，移除 {removed}。' if chosen else '至少保留一个节点。'
         if app.data or self.probe.job:
@@ -1287,6 +1324,8 @@ class AllNodes:
                 self.tell('请先选择策略组。')
             elif self._preferred_token == row:
                 self.tell('本组已优先使用此节点，连接时会再次检测。')
+            elif group_policy(app.s, self._route()).get('ssh_pair'):
+                self.tell('本组已限定同机备用。更换预选前，请在上方「主备来源」解除。')
             else:
                 route, settings, stamp = self._route(), app.s, self._preselect_stamp
                 if app.downloading_update or app.config_read_failed:
@@ -1303,9 +1342,16 @@ class AllNodes:
         if self.dirty or not alias or app.connection_stale or (self.local and not app._live()):
             self.hint.configure(text='请先应用勾选并连接，再切换节点。' if self.local else '请先刷新 FlClash 状态。')
         elif alias not in members(app.data,app.s.group):
-            self.hint.configure(text='当前组不包含这个节点，请在左上角选择对应策略组。')
+            children = nested_members(app.data, nested_choices(app.data, app.s.group, app.s))
+            if alias in children:
+                self.tell(f'此节点由「{children[alias]}」管理。请在左上角选择该子组后再切换。')
+            else:
+                self.hint.configure(text='当前组不包含这个节点，请在左上角选择对应策略组。')
         elif self.local and pin and pin != alias:
             self.hint.configure(text='当前组已锁定其他节点，请在设置中解除锁定。')
+        elif (not _pool_areas(policy) and not pin and not policy['auto_switch_enabled']
+              and self._id_context[1] == app.s.group):
+            app.manual_node(alias, inventory_group=app.s.group)
         elif region(alias,app.data) not in _pool_areas(policy):
             if policy['mode'] == '稳住 IP' and policy['regions']:
                 self.tell(f"稳住 IP 仅使用「{policy['regions'][0]}」，请到「策略组」调整候选地区。")

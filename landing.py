@@ -1,13 +1,13 @@
-"""Offline independent home. All counts come from the local, encrypted catalog."""
+"""Shared independent home. All counts come from the local, encrypted catalog."""
 from collections import Counter
 from dataclasses import dataclass
-from datetime import datetime
 from functools import lru_cache
 from math import cos, pi, sin
 
 from PIL import Image, ImageDraw
 from exit_regions import local_reader
 from monitor import region
+from subscription_summary import Subscription
 from ui_kit import mix_color
 
 
@@ -30,20 +30,12 @@ class Launch:
     draft: bool
     recovery: bool = False
     capture_label: str = ''
+    source_label: str = ''
+    has_local_sources: bool = False
 
 
 def usage_line(item):
-    info = item.get('usage') or {}
-    expires = ''
-    try:
-        if info.get('expires'):
-            expires = datetime.fromtimestamp(info['expires']).strftime('%Y-%m-%d') + ' 到期'
-    except (OverflowError, ValueError, OSError, TypeError):
-        pass
-    total, used = info.get('total'), info.get('used')
-    if not isinstance(total, (float, int)) or total <= 0 or not isinstance(used, (float, int)) or used < 0:
-        return '暂无流量信息' if item.get('web') else '本地文件', None, expires
-    return f'已用 {used/2**30:.1f} / {total/2**30:.1f} GB', min(1., used/total), expires
+    return Subscription.from_item(item).compact(web=item.get('web'))
 
 
 @lru_cache(maxsize=64)
@@ -52,9 +44,15 @@ def _regions(names):
 
 
 def snapshot(app):
+    from standalone.source_groups import display, source_count
     store, core = app.backend.sources, app.backend.core
     active = set(store.selected)
     skip = store.mix.get('excluded', {})
+    groups = display(store)
+    visible = groups.items(store.items)
+    owners = {groups.owner(key) for key in active}
+    selected = [p for p in visible if p['id'] in owners]
+    hidden = groups.hidden(active, skip)
     total = count = 0
     regions = Counter()
     stamp = []
@@ -62,12 +60,14 @@ def snapshot(app):
     for item in store.items:
         key = item['id']
         total += item['count']
+        if hidden and item.get('names'):
+            total -= sum((key,n) in hidden for n in item['names'])
         if key not in active:
             continue
         ignore = frozenset(skip.get(str(key), ()))
         stamp.append((key, item['blob'], ignore))
         if item.get('names'):
-            names = tuple(n for n in item['names'] if n not in ignore)
+            names = tuple(n for n in item['names'] if n not in ignore and (key,n) not in hidden)
             count += len(names)
             if read_area:
                 regions.update(region(n, {n: {'_exit': read_area((key,n))}}) for n in names)
@@ -76,23 +76,31 @@ def snapshot(app):
         else:
             count += item['count']
     active_item = store.active or {}
+    if len(selected) == 1:
+        active_item = selected[0]
     usage, fraction, expires = usage_line(active_item)
     name = active_item.get('name', '暂无订阅')
-    if len(active) > 1:
-        name = f'{name} 等 {len(active)} 份订阅'
-        usage, fraction, expires = '分别查看各订阅的流量与到期日', None, ''
+    local = any(p.get('provider_key') for p in selected)
+    if len(selected) > 1:
+        name = source_count(selected) if local else f'{name} 等 {len(selected)} 份订阅'
+        usage = ('本地来源不计订阅日期' if local else '按订阅查看用量和日期')
+        fraction, expires = None, ''
+    elif local:
+        usage, fraction, expires = '本地节点 · 无订阅日期', None, ''
     interrupted = bool(app.connection_loss or (core and (not core.alive() or core.live and core.live.failed)))
-    owned = bool(core and not interrupted and app.backend.lease.owns(core.port))
+    from standalone.takeover import display_ownership
+    owned = bool(core and not interrupted and display_ownership(app.backend.lease, core.port))
     capture_label = ''
     if core and not interrupted and hasattr(app, '_current_tun'):
         from standalone.takeover import status_for
         tun = None if getattr(app, '_home_failed_runtime', False) else app._current_tun()
         capture_label = status_for(app, tun, owned, app.backend.lease.path.exists())
-    return Launch(tuple(stamp), len(store.items), total, count, tuple(regions.most_common()),
+    return Launch(tuple(stamp), len(visible), total, count, tuple(regions.most_common()),
                   name, usage, fraction, expires, app.local_task, bool(core), core.port if core else 0,
                   owned, interrupted,
                   bool(getattr(getattr(app, 'inventory', None), 'dirty', False)),
-                  bool(getattr(store,'recovery_required',False)), capture_label)
+                  bool(getattr(store,'recovery_required',False)), capture_label,
+                  source_count(visible), local)
 
 
 @lru_cache(maxsize=12)
@@ -130,19 +138,32 @@ def globe(edge, ink, background):
     return img.resize((edge,edge), Image.Resampling.LANCZOS)
 
 
+def globe_size(w, *, live):
+    """Use fixed raster sizes during a resize, leaving room for the live controls."""
+    if w < 580:
+        return 0
+    if live:
+        return 148 if w >= 720 else 104
+    return 214 if w >= 700 else 172
+
+
+def draw_globe(surface, x, y, edge):
+    p, s = surface._palette, surface.scale
+    surface.stamp(x*s, y*s, globe, round(edge*s), p['chart'], p['card'])
+
+
 def offline(surface, w, pad, d):
     """The same two explicitly scoped connect actions as the subscription page."""
     p = surface._palette
     text, box = surface._text, surface._box
     wide = w >= 580
     small = w < 450
-    art = 214 if w >= 700 else 172 if wide else 0
+    art = globe_size(w, live=False)
     end = w-pad-art
     bottom = 222 if not small else 255
     box(1, 1, w-1, bottom, 21, p['card'], p['border'])
     if art:
-        surface.stamp((w-art-16)*surface.scale, (bottom-art)*surface.scale/2, globe,
-                      round(art*surface.scale), p['chart'], p['card'])
+        draw_globe(surface, w-art-16, (bottom-art)/2, art)
     surface._icon('power', pad, 24, 19, p['chart'])
     text(pad+27, 34, '独立代理', 90, 10, 'on_primary_container', True)
     surface._button('rescue', w-pad-102, 34, 102, '网络急救', dark=True)
@@ -174,7 +195,8 @@ def offline(surface, w, pad, d):
         surface._face('desk-'+key, x, top, x+width, top+144, 18, p['card'], p['card_hover'], p['border'])
         left, room = x+20, width-40
         surface._icon('sources' if source else 'library', left, top+18, 18, p['chart'])
-        text(left+26,top+27,'订阅与用量' if source else '全部节点',room-48,10,'muted',True)
+        label = '节点来源' if d.has_local_sources else '订阅与用量'
+        text(left+26,top+27,label if source else '全部节点',room-48,10,'muted',True)
         surface._icon('next', x+width-32,top+19,16,p['muted'])
         text(left,top+62,d.name if source else count,room,15,'text',True)
         if source:
@@ -186,36 +208,70 @@ def offline(surface, w, pad, d):
                         p['warn'] if d.fraction >= .9 else p['chart'])
             text(left,top+128,d.expires or '管理订阅',room,9,'muted')
         else:
-            text(left,top+93, f'共收录 {d.sources} 份订阅' + ('，有待应用的勾选' if d.draft else ''),room,10,'muted')
+            total_label = d.source_label or f'{d.sources} 份订阅'
+            text(left,top+93, f'共收录 {total_label}' + ('，有待应用的勾选' if d.draft else ''),room,10,'muted')
             text(left,top+123,'勾选节点与保存方案',room,9,'on_primary_container',True)
     half = (w-14)/2 if wide else w-2
     first, second = ('nodes','sources') if surface.route_first else ('sources','nodes')
     summary(first,1,y,half)
     summary(second,half+13 if wide else 1,y if wide else y+156,half)
-    y += 158 if wide else 314
-    box(1,y,w-1,y+117,18,p['card'],p['border'])
-    text(pad,y+29,'已选节点分布',w-2*pad-115,11,'text',True)
-    surface._button('desk-groups',w-pad-109,y+29,109,'分组预选')
-    surface.region_links = {}
-    if d.regions:
-        limit = max(2,min(6,int((w-2*pad)/111)))
-        visible = list(d.regions[:limit])
-        if len(d.regions)>limit:
-            visible[-1] = ('其余', sum(v for _,v in d.regions[limit-1:]))
-        left, room = pad, w-2*pad
-        for i,(region_name, amount) in enumerate(visible):
-            ink = (p['chart'],p['success'],p['warn'],'#9472D8','#308CA9',p['muted'])[i]
-            length = room*amount/max(d.selected,1)
-            if length > 1:
-                box(left,y+60,left+max(1,length-2),y+68,4,ink)
-            left += length
-            cell = room/len(visible)
-            x = pad+i*cell
-            surface._face(f'desk-region/{i}',x-4,y+75,x+cell-5,y+109,10,p['card'],p['card_hover'])
-            surface._dot(x+8,y+92,3.5,ink)
-            text(x+20,y+92,f'{region_name}  {amount}',cell-28,9,'text')
-            surface.region_links[f'desk-region/{i}'] = (tuple(n for n,_ in d.regions[i:])
-                                                         if region_name == '其余' else (region_name,))
-    else:
-        text(pad,y+81,'打开「全部节点」读取旧订阅的地区信息。',w-2*pad,10,'muted')
-    return y+120
+    return distribution(surface, w, pad, y + (158 if wide else 314), d)
+
+
+def region_cells(regions, room):
+    """Keep the visible count and its exact inventory filter together, including overflow."""
+    limit = max(2, min(6, int(room/111)))
+    split = limit-1 if len(regions) > limit else len(regions)
+    cells = [(name, count, (name,)) for name, count in regions[:split]]
+    if split < len(regions):
+        rest = regions[split:]
+        cells.append(('其余', sum(count for _, count in rest), tuple(name for name, _ in rest)))
+    return tuple(cells)
+
+
+def distribution_actions(right, *, live):
+    """The offline summary already owns desk-nodes. The live toolbar owns desk-sources."""
+    if live:
+        return (('desk-nodes', right-158, 82, '全部节点'),
+                ('desk-groups', right-68, 68, '策略组'))
+    return (('desk-groups', right-109, 109, '分组预选'),)
+
+
+def distribution(surface, w, pad, y, d):
+    """Share the catalog's selected regions across both independent home layouts."""
+    p, text = surface._palette, surface._text
+    right, room = w-pad, w-2*pad
+    actions = distribution_actions(right, live=d.live)
+    title_room = actions[0][1]-pad-6
+    center = y + (26 if d.live else 29)
+    bar = y + (51 if d.live else 60)
+    surface._box(1, y, w-1, bar+57, 18, p['card'], p['border'])
+    compact = d.live and title_room < 290
+    text(pad, y+16 if compact else center, '已选节点分布', min(100, title_room), 11, 'text', True)
+    if d.live:
+        offset = 0 if compact else 106
+        count = f'{d.selected} / {d.total}' + (' · 勾选待应用' if d.draft else '')
+        text(pad+offset, y+37 if compact else center, count, title_room-offset, 9,
+             'warn' if d.draft else 'muted')
+    for key, x, width, label in actions:
+        surface._button(key, x, center, width, label)
+    cells = region_cells(d.regions, room)
+    if not cells:
+        note = '打开「全部节点」读取旧订阅的地区信息。' if d.selected else '尚未选择节点。'
+        text(pad, bar+21, note, room, 10, 'muted')
+        return bar+60
+    left, cell = pad, room/len(cells)
+    colors = (p['chart'], p['success'], p['warn'], '#9472D8', '#308CA9', p['muted'])
+    for i, (name, amount, places) in enumerate(cells):
+        ink = colors[i]
+        length = room*amount/max(d.selected, 1)
+        if length > 1:
+            surface._box(left, bar, left+max(1, length-2), bar+8, 4, ink)
+        left += length
+        x = pad+i*cell
+        key = f'desk-region/{i}'
+        surface._face(key, x-4, bar+15, x+cell-5, bar+49, 10, p['card'], p['card_hover'])
+        surface._dot(x+8, bar+32, 3.5, ink)
+        text(x+20, bar+32, f'{name}  {amount}', cell-28, 9, 'text')
+        surface.region_links[key] = places
+    return bar+60

@@ -31,7 +31,12 @@ def startup_review(core, url, check):
     data = source.controller(settings).proxies()
     pool = candidate_pool(data, group, policy)
     pin = policy.get('pinned_node')
-    scope = (pin,) if pin else (pool.nodes if pool.regions else pool.members)
+    explicit = group in settings.group_regions or 'regions' in settings.group_policies.get(group, {})
+    scope = (pin,) if pin else (pool.nodes if pool.regions else (pool.current,) if explicit else pool.members)
+    if tag := policy.get('ssh_pair'):
+        from .pair_policy import observed
+        pair = observed(data, pool.current, tag)
+        scope = tuple(n for n in scope if n in pair)
     names = tuple(name for name in scope if name in core.nodes and name in pool.members)
     def valid():
         check()

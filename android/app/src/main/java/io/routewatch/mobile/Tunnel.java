@@ -12,9 +12,20 @@ public final class Tunnel extends VpnService {
     static final String STOP="io.routewatch.mobile.DISCONNECT";
     static final String PREFS="routewatch";
     static final String AUTO_SWITCH="auto_switch";
-    static final ScheduledExecutorService worker=Executors.newSingleThreadScheduledExecutor();
+    private static ScheduledExecutorService serial(String name,boolean expire){
+        ScheduledThreadPoolExecutor executor=new ScheduledThreadPoolExecutor(1,r->new Thread(r,name));
+        executor.setRemoveOnCancelPolicy(true);
+        executor.setKeepAliveTime(20,TimeUnit.SECONDS);
+        executor.allowCoreThreadTimeOut(expire);
+        return executor;
+    }
+    // Linux PDEATHSIG follows the thread that spawned the relay, even after exec.
+    static final ScheduledExecutorService worker=serial("vpn-worker",false);
     // Session liveness and stop must never queue behind a subscription download.
-    private static final ScheduledExecutorService watchdog=Executors.newSingleThreadScheduledExecutor();
+    private static final ScheduledExecutorService watchdog=serial("vpn-watchdog",true);
+    // Accessed only on worker. A replacement Service must also wait for the old child.
+    private static Engine retiring;
+    private volatile Object attempt;
     private static final java.util.concurrent.atomic.AtomicLong policyEpoch=new java.util.concurrent.atomic.AtomicLong();
     static final String INTERVAL="guard_interval";
     static int interval(android.content.SharedPreferences prefs){
@@ -42,7 +53,7 @@ public final class Tunnel extends VpnService {
         Tunnel current=owner;
         if(current!=null&&current.owned==session&&session==running)
             current.stop("线路回退未完成，已释放 VPN。请重新核对订阅后连接");
-        else session.abort();
+        else session.abortSafely();
     }
     static volatile String state="未连接",message="";
     static volatile String notice="";
@@ -54,6 +65,10 @@ public final class Tunnel extends VpnService {
     static volatile long manualTouchAt;
     static volatile long since;
     private volatile boolean stopping;
+    static boolean isStopping(){
+        Tunnel current=owner;
+        return current!=null&&current.stopping;
+    }
     private volatile ParcelFileDescriptor tun;
     private volatile Engine owned;
     private ScheduledFuture<?> watch;
@@ -99,6 +114,7 @@ public final class Tunnel extends VpnService {
                 .setOngoing(true).addAction(new Notification.Action.Builder(null,"断开",stop).build()).build();
     }
     @Override public synchronized int onStartCommand(Intent intent,int flags,int id){
+        if(destroyed)return START_NOT_STICKY;
         latestId=id;
         trace("start stopping="+stopping+" busy="+busy+" mine="+(owner==this));
         if(intent==null||STOP.equals(intent.getAction())){
@@ -139,52 +155,61 @@ public final class Tunnel extends VpnService {
 
     private void begin(Intent intent){
         startingTarget=intent.getStringExtra(TARGET);
+        Object ticket=new Object();
+        attempt=ticket;
         trace("begin");
-        worker.execute(()->{
-            try {
+        worker.execute(()->startWhenReady(intent,ticket));
+    }
+    private void startWhenReady(Intent intent,Object ticket){
+        if(owner!=this||stopping||attempt!=ticket)return;
+        if(retiring!=null&&!retiring.exited()){
+            worker.schedule(()->startWhenReady(intent,ticket),150,TimeUnit.MILLISECONDS);
+            return;
+        }
+        retiring=null;
+        try {
+            Profiles store=Profiles.get(this);
+            JSONObject p=store.active();
+            if(p==null)throw new Engine.Problem("请先导入订阅");
+            if(store.catalog.locked)throw new Engine.Problem("请先恢复订阅目录");
+            if(intent.hasExtra(TARGET)&&!matches(intent.getStringExtra(TARGET),p))
+                throw new Engine.Problem("授权期间订阅已变化，请核对后重新连接");
+            if(store.invalidPicks(p)>0)throw new Engine.Problem("订阅选点不完整，请先在自查中修复");
+            if(prepare(this)!=null)throw new Engine.Problem("尚未授权 VPN，请重新连接");
+            if(stopping)return;
+            // Our own UID (including the native process) must be outside the
+            // VPN so outbound proxy sockets cannot loop back into the tunnel.
+            tun=new Builder().setSession("节点监控").setMtu(1500)
+                    .addAddress("198.18.0.1",30).addRoute("0.0.0.0",0)
+                    .addDnsServer("198.18.0.2").addDisallowedApplication(getPackageName()).establish();
+            if(tun==null)throw new Engine.Problem("VPN 授权失效，请重试");
+            if(stopping){releaseVpn();return;}
+            owned=new Engine(this);
+            if(stopping)return;
+            owned.open(this,store.load(p),tun);
+            org.json.JSONArray expected=p.getJSONArray("nodes");
+            if(expected.length()!=owned.names.size())throw new Engine.Problem("节点数量与订阅不一致，请更新订阅");
+            Set<String> remaining=new HashSet<>(owned.names);
+            for(int n=0;n<expected.length();n++){
+                if(!remaining.remove(expected.getString(n)))
+                    throw new Engine.Problem("节点与订阅记录不一致，请核对文件后重试");
+            }
+            JSONObject choices=p.getJSONObject("chosen");
+            for(String key:Engine.KEYS)if(!"domestic".equals(key)){
                 if(stopping)return;
-                Profiles store=Profiles.get(this);
-                JSONObject p=store.active();
-                if(p==null)throw new Engine.Problem("请先导入订阅");
-                if(store.catalog.locked)throw new Engine.Problem("请先恢复订阅目录");
-                if(intent.hasExtra(TARGET)&&!matches(intent.getStringExtra(TARGET),p))
-                    throw new Engine.Problem("授权期间订阅已变化，请核对后重新连接");
-                if(store.invalidPicks(p)>0)throw new Engine.Problem("订阅选点不完整，请先在自查中修复");
-                if(prepare(this)!=null)throw new Engine.Problem("尚未授权 VPN，请重新连接");
-                if(stopping)return;
-                // Our own UID (including the native process) must be outside the
-                // VPN so outbound proxy sockets cannot loop back into the tunnel.
-                tun=new Builder().setSession("节点监控").setMtu(1500)
-                        .addAddress("198.18.0.1",30).addRoute("0.0.0.0",0)
-                        .addDnsServer("198.18.0.2").addDisallowedApplication(getPackageName()).establish();
-                if(tun==null)throw new Engine.Problem("VPN 授权失效，请重试");
-                if(stopping){releaseVpn();return;}
-                owned=new Engine(this);
-                if(stopping)return;
-                owned.open(this,store.load(p),tun);
-                org.json.JSONArray expected=p.getJSONArray("nodes");
-                if(expected.length()!=owned.names.size())throw new Engine.Problem("节点数量与订阅不一致，请更新订阅");
-                Set<String> remaining=new HashSet<>(owned.names);
-                for(int n=0;n<expected.length();n++){
-                    if(!remaining.remove(expected.getString(n)))
-                        throw new Engine.Problem("节点与订阅记录不一致，请核对文件后重试");
-                }
-                JSONObject choices=p.getJSONObject("chosen");
-                for(String key:Engine.KEYS)if(!"domestic".equals(key)){
-                    if(stopping)return;
-                    String name=choices.getString(key);
-                    if(!owned.names.contains(name))throw new Engine.Problem("原节点已移除，请重新选择");
-                    owned.select(key,name);
-                }
-                if(stopping)return;
-                owned.confirmVpn();
-                publish(p);
-            }catch(Exception e){stop(explain(e,"VPN 启动失败，请核对订阅和系统授权"));}
-        });
+                String name=choices.getString(key);
+                if(!owned.names.contains(name))throw new Engine.Problem("原节点已移除，请重新选择");
+                owned.select(key,name);
+            }
+            if(stopping)return;
+            owned.confirmVpn();
+            publish(p);
+        }catch(Exception e){stop(explain(e,"VPN 启动失败，请核对订阅和系统授权"));}
     }
 
     private synchronized void publish(JSONObject p){
-        if(stopping)return;
+        if(stopping||owner!=this)return;
+        if(!owned.alive()){stop("内核已退出");return;}
         startForeground(73,notice(p.optString("name")+" · 已连接"));
         since=android.os.SystemClock.elapsedRealtime();
         manualTouchAt=since;
@@ -222,18 +247,25 @@ public final class Tunnel extends VpnService {
                 return;
             }
             misses=0;state="已连接";
-            android.content.SharedPreferences prefs=getSharedPreferences(PREFS,MODE_PRIVATE);
-            long now=android.os.SystemClock.elapsedRealtime();
-            if(maintenanceQueued||busy||!prefs.getBoolean(AUTO_SWITCH,false)
-                    ||now-lastMaintenance<1000L*interval(prefs)||now-manualTouchAt<120000L)return;
-            lastMaintenance=now;
-            maintenanceQueued=true;
-            final long epoch=policyEpoch.get();
-            worker.execute(()->{
-                try{maintain(session,epoch,prefs);}
-                finally{maintenanceQueued=false;}
-            });
+            try{queueMaintenance(session);}
+            catch(RuntimeException failure){
+                // An invalid preference must not cancel the periodic health task.
+                Engine.cleanupLog("maintenance policy",failure);
+            }
         }
+    }
+    private void queueMaintenance(Engine session){
+        android.content.SharedPreferences prefs=getSharedPreferences(PREFS,MODE_PRIVATE);
+        long now=android.os.SystemClock.elapsedRealtime();
+        if(maintenanceQueued||busy||!prefs.getBoolean(AUTO_SWITCH,false)
+                ||now-lastMaintenance<1000L*interval(prefs)||now-manualTouchAt<120000L)return;
+        lastMaintenance=now;
+        maintenanceQueued=true;
+        final long epoch=policyEpoch.get();
+        worker.execute(()->{
+            try{maintain(session,epoch,prefs);}
+            finally{maintenanceQueued=false;}
+        });
     }
     private boolean allowed(Engine e,long epoch,android.content.SharedPreferences prefs){
         return !stopping&&!busy&&running==e&&online()&&policyEpoch.get()==epoch
@@ -287,7 +319,7 @@ public final class Tunnel extends VpnService {
     private synchronized void releaseVpn(){
         ParcelFileDescriptor current=tun;
         tun=null;
-        if(current!=null)try{current.close();}catch(Exception ignored){}
+        if(current!=null)try{current.close();}catch(Exception failure){Engine.cleanupLog("TUN close",failure);}
     }
 
     private void dropForeground(){
@@ -310,23 +342,36 @@ public final class Tunnel extends VpnService {
     private synchronized void stop(String reason){
         if(stopping||owner!=this)return;
         stopReason=reason;
+        attempt=null;
         stopping=true;busy=true;state="正在断开";running=null;runningId="";
+        ProfileIO.stopped();
         maintaining=false;policyChanged();
         if(watch!=null)watch.cancel(false);
-        // Drop both copies of the VPN descriptor immediately. Cleanup is
-        // serialized with the import and selection worker only afterwards.
+        // Release the interface before stopping the native child. No input
+        // reader, HTTP disconnect or provider close runs on this worker.
         releaseVpn();
         Engine e=owned;
-        if(e!=null)e.abort();
+        if(e!=null)e.abortSafely();
         dropForeground();
-        worker.execute(()->{
-            try{
-                if(owned!=null)owned.close();
-            }finally{
-                releaseVpn();
-                new android.os.Handler(getMainLooper()).post(this::finishStop);
+        worker.execute(this::drain);
+    }
+    private void drain(){
+        try{
+            if(owned!=null){
+                retiring=owned;
+                owned.close();
             }
-        });
+        }finally{
+            releaseVpn();
+            awaitExit();
+        }
+    }
+    private void awaitExit(){
+        if(owned!=null&&!owned.exited())worker.schedule(this::awaitExit,1,TimeUnit.SECONDS);
+        else{
+            if(retiring==owned)retiring=null;
+            new android.os.Handler(getMainLooper()).post(this::finishStop);
+        }
     }
     private synchronized void finishStop(){
         trace("cleanup pending="+(restart!=null)+" mine="+(owner==this));

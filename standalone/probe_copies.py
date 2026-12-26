@@ -7,17 +7,41 @@ import weakref
 from source_priority import LOCAL_ID
 
 
+def has_copies(groups):
+    """Include measurement-only peers when refreshing or revoking a live snapshot."""
+    return bool(getattr(groups, 'copies', None) or getattr(groups, 'probe_keys', None))
+
+
+def copy_sets(groups):
+    """Unite full and mixed peers for conflict checks without modifying the display groups."""
+    shared = getattr(groups, 'probe_keys', {})
+    if not shared:
+        return groups.copies.items()
+    peers = {owner: list(tokens) for owner, tokens in groups.copies.items()}
+    for token, owner in shared.items():
+        if token != owner:
+            peers.setdefault(owner, [owner]).append(token)
+    return peers.items()
+
+
 def copy_key(groups, token):
     """Only a verified node pair is proof. A common source owner is insufficient."""
-    if not groups or not getattr(groups, 'copies', None):
+    if not has_copies(groups):
         return None
-    owner = groups.aliases.get(token, token)
-    members = groups.copies.get(owner, ())
+    shared = getattr(groups, 'probe_keys', {})
+    if token in shared:
+        owner = shared[token]
+        if shared.get(owner) != owner:
+            return None
+    else:
+        owner = groups.aliases.get(token, token)
+        members = groups.copies.get(owner, ())
+        if len(members) < 2 or token not in members or owner not in members:
+            return None
     signatures = getattr(groups, 'signatures', {})
     digest = signatures.get(token)
-    if not isinstance(digest, bytes) or len(digest) != 32 or digest != signatures.get(owner):
-        return None
-    if len(members) > 1 and token in members and owner in members:
+    original = signatures.get(owner)
+    if type(digest) is bytes and len(digest) == 32 and type(original) is bytes and digest == original:
         return owner
 
 
@@ -25,9 +49,31 @@ def layout_token(physical, layout, name):
     source = physical.get(name)
     if type(source) is not int or not isinstance(layout, dict):
         return None
+    if not layout and isinstance(name, str) and name:
+        return source, name
     row = layout.get(name)
     if isinstance(row, (list,tuple)) and len(row) == 4 and isinstance(row[3], str):
         return source, row[3]
+
+
+def bank_keys(groups, tokens, metadata, revision, *, staged=False):
+    """A staged bank only has its proposed layout. Active rows must corroborate it."""
+    if not has_copies(groups) or not isinstance(metadata, dict) or (not staged and not revision):
+        return {}
+    keys = {}
+    for name, token in tokens.items():
+        if token is None:
+            continue
+        row = metadata.get(name, {})
+        if not isinstance(row, dict) or str(row.get('type', 'wireguard' if staged else '')).lower() != 'wireguard':
+            continue
+        if not staged and (type(row.get(LOCAL_ID)) is not int or row.get('rw-revision') != revision
+                           or (row[LOCAL_ID], row.get('rw-original')) != token):
+            continue
+        key = copy_key(groups, token)
+        if key is not None:
+            keys[name] = key
+    return keys
 
 
 def runtime_keys(api, rows):
@@ -36,27 +82,16 @@ def runtime_keys(api, rows):
         return {}
     core = getattr(api, 'owner', None)
     groups = getattr(core, 'source_groups', None)
-    if not groups or not getattr(groups, 'copies', None):
+    if not has_copies(groups):
         return {}
     pools = getattr(core, 'pools', None)
     physical = getattr(core, 'source_ids', None)
-    layout = pools.layouts.get(pools.bank) if pools else None
-    keys = {}
-    for name, row in rows.items():
-        if not isinstance(row, dict) or str(row.get('type', '')).lower() != 'wireguard':
-            continue
-        token = row.get(LOCAL_ID), row.get('rw-original')
-        if type(token[0]) is not int or not isinstance(token[1], str):
-            continue
-        if physical is not None and physical.get(name) != token[0]:
-            continue
-        if pools and (row.get('rw-revision') != pools.revision or not layout
-                      or layout_token(physical or {}, layout, name) != token):
-            continue
-        key = copy_key(groups, token)
-        if key is not None:
-            keys[name] = key
-    return keys
+    layouts = getattr(pools, 'layouts', None)
+    layout = layouts.get(getattr(pools, 'bank', None)) if isinstance(layouts, dict) else None
+    if not layout or not isinstance(physical, dict):
+        return {}
+    tokens = {name: layout_token(physical, layout, name) for name in rows if name in physical}
+    return bank_keys(groups, tokens, rows, getattr(pools, 'revision', None))
 
 
 def batches(names, keys, preferred=()):

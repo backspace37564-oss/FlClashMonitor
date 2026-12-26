@@ -254,6 +254,12 @@ class SourcePriorityPanel(tk.Frame):
         self.note.pack(fill="x", pady=(1, 0))
         app._muted_labels.append(self.note)
         app._wrap_text(self.note)
+        self.pair_view = None
+        if app.independent:
+            from standalone import pair_tools
+            self.pair_button = PillButton(self, text="启用同机备用", command=lambda: pair_tools.toggle(self),
+                                          variant="tonal", padx=8, pady=3)
+            app._themed_widgets.append(self.pair_button)
         self.refresh()
 
     def _state(self):
@@ -280,8 +286,20 @@ class SourcePriorityPanel(tk.Frame):
                 self._migration_pending = True
                 self.after_idle(self._migrate)
         stamp = self._state()
-        if stamp == self.stamp:
+        pair = None
+        if self.app.independent:
+            from standalone.pair_tools import view
+            pair = view(self.app, stamp[0])
+        if stamp == self.stamp and pair == self.pair_view:
             return
+        self.pair_view = pair
+        if pair:
+            self.pair_button.set_text(pair.label)
+            self.pair_button.configure(state="normal" if pair.active or pair.ready else "disabled")
+            if not self.pair_button.winfo_manager():
+                self.pair_button.pack(anchor="w", pady=(3, 1))
+        elif self.app.independent and self.pair_button.winfo_manager():
+            self.pair_button.pack_forget()
         idx = self.combo.current()
         previous = self._keys[idx] if 0 <= idx < len(self._keys) else None
         self.stamp = stamp
@@ -311,7 +329,7 @@ class SourcePriorityPanel(tk.Frame):
             text += " · 其余已选来源最后尝试，健康备用不自动切回。"
         else:
             text = "未指定顺序，沿用本组策略。设置顺序不会立即换点。"
-        self.note.configure(text=text)
+        self.note.configure(text=pair.note if pair else text)
         self._buttons()
 
     def _buttons(self, _event=None):
@@ -326,10 +344,14 @@ class SourcePriorityPanel(tk.Frame):
                    "append": not state.blocked and active and (key not in order or idx > 0),
                    "remove": not state.blocked and key in order, "reset": bool(order)}
         for action, button in self.buttons.items():
-            button.configure(state="normal" if valid and enabled[action] else "disabled")
+            locked = self.pair_view and self.pair_view.active
+            button.configure(state="normal" if valid and not locked and enabled[action] else "disabled")
 
     def _edit(self, action):
         app = self.app
+        if getattr(self, 'pair_view', None) and self.pair_view.active:
+            app.display("请先解除同机备用，再设置跨来源切换。", "#deab22")
+            return
         if self._state() != self.stamp:
             self.refresh()
             app.display("策略组或来源已变化，请重新选择。", "#deab22")

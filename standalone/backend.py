@@ -1,11 +1,13 @@
 """One active local backend per desktop instance. No discovery or FlClash database."""
 from dataclasses import replace
+from functools import wraps
 from pathlib import Path
 import ctypes
 from ctypes import wintypes as wt
 import hashlib
 import math
 import os
+import re
 import subprocess
 import sys
 import time
@@ -19,44 +21,34 @@ from .live import select
 from source_priority import FIELD as SOURCE_PRIORITY, stamp as source_stamp
 from .policy_scope import (compatible, connection_policy, verify_pins, preselection_label,
                            preselection_policy, selection_paused, target_sources, source_owners, staged_groups)
-from .poolset import propose, prepare, validate_transition
+from .poolset import propose, prepare, returning_picks, validate_transition
 from exit_regions import target_areas
 import app_routes
 import app_rules
 from .proxy import Lease
-from .sources import Problem, Sources, fetch, LIMIT
+from .sources import Problem, Sources, catalog_guard, fetch, LIMIT
+from . import pair_policy, session_pairs
+from .startup_health import measure, startup_delays
 
 DISCONNECTED = 'http://127.0.0.1:1'
-_STARTUP_RECHECK_WIDTH = 3
 
 
 def detached(settings):
     return replace(settings, api=DISCONNECTED, secret='')
 
 
-def _startup_delays(core, url, saved, pins, check):
-    delays = core.delay_map(url)
-    missing = getattr(core, 'health_unreported', frozenset())
-    if not missing or len(missing) == len(core.nodes):
-        # Whole-group failures go through the existing user-directed recovery flow.
-        return delays, ''
-
-    # At most one effective preference per group. Never test provisional startup picks.
-    preferred = dict.fromkeys(pin or saved.get(group) for group, pin in zip(GROUPS, pins))
-    omitted = [n for n in preferred if n in missing and n not in delays and n in core.nodes]
-    if not omitted:
-        return delays, ''
-    report = core.health_summary
-    recovered = {}
-    for offset in range(0, len(omitted), _STARTUP_RECHECK_WIDTH):
-        check()
-        names = tuple(omitted[offset:offset + _STARTUP_RECHECK_WIDTH])
-        result = core.delay_map(url, names=names)
-        check()
-        recovered.update((n, result[n]) for n in names if n in result)
-    # Keep batch diagnostics separate from the much smaller follow-up sample.
-    core.health_summary, core.health_unreported = report, missing
-    return {**delays, **recovered}, f'原目标逐个复测可用 {len(recovered)}/{len(omitted)}'
+def _connection_edit(method):
+    """Keep a staged provider and its files alive until commit or rollback."""
+    @wraps(method)
+    def edit(self, *args, **kwargs):
+        lock = self.__dict__.setdefault('_connection_lock', Lock())
+        if not lock.acquire(blocking=False):
+            raise Problem('正在连接、断开或切换订阅，请稍后刷新。')
+        try:
+            return method(self, *args, **kwargs)
+        finally:
+            lock.release()
+    return edit
 
 
 class Backend:
@@ -72,8 +64,12 @@ class Backend:
         self.sources = Sources(self.root)
         self._connection_lock = Lock()
         self.selection_cancel = None
+        self.selection_valid = None
+        self.start_status = ''
+        self.start_gate = None
         self._selection_epoch = object()
         self.core = None
+        self._closing_core = None
         self.engine_root = self.root/'offline'
         self.guard = registry is None
         self._fetch_cooldowns = {}
@@ -104,12 +100,17 @@ class Backend:
     def profile(self, settings):
         core = self.core
         p = self.sources.active
-        if not core or not p or core.settings.api != settings.api or not core.owned() or core.live.failed:
+        if (not core or not p or not core.live or not core.pools or not core.child
+                or (core.settings.api, core.settings.secret) != (settings.api, settings.secret)
+                or not core.owned() or core.live.failed):
             return StartupProfile()
         return StartupProfile(p['id'], (core.pools.revision,core.child.pid), self.sources.picks.copy())
 
     def add(self, name='', link='', file=None, old=None, *, settings=None, keep_selection=False,
             snapshot=None, preview=False, review=None, rollback=False):
+        epoch = getattr(self, '_selection_epoch', None)
+        revision = getattr(self.sources, 'revision', None)
+        existing = None
         if ((preview or review is not None or rollback) and not old
                 or (preview and review is not None)
                 or (rollback and (snapshot is not None or file is not None))):
@@ -155,7 +156,7 @@ class Backend:
                 raw, header = fetch(link)
             except Problem as exc:
                 delay = exc.retry_after
-                if exc.retryable and not delay and exc.code == 'rate_limited':
+                if exc.retryable and delay is None and exc.code == 'rate_limited':
                     delay = 30
                 if exc.retryable and delay and delay > 0:
                     self._fetch_cooldowns[key] = time.monotonic() + delay
@@ -163,19 +164,27 @@ class Backend:
             self._fetch_cooldowns.pop(key, None)
         if review is not None and (raw != checked or header != checked_header):
             raise Problem('预检后订阅内容已变化，请重新确认。')
+        return self._save_download(name, link, raw, header, old, existing, epoch, revision,
+                                   settings, keep_selection, snapshot, preview, review, rollback)
+
+    @_connection_edit
+    def _save_download(self, name, link, raw, header, old, existing, epoch, revision,
+                       settings, keep_selection, snapshot, preview, review, rollback):
+        if epoch is not getattr(self, '_selection_epoch', None) or revision != getattr(self.sources, 'revision', None):
+            raise Problem('读取期间连接或订阅目录已变化，请刷新后重试。')
         active_update = bool(not preview and self.core and old and old['id'] in self.sources.selected)
         if old and old not in self.sources.items:
             raise Problem("订阅已变化，请重新选择。")
         if active_update:
             self._remember_current()
-            old = next(p for p in self.sources.items if p['id']==old['id'])
+            old = self._row(old)
         if not preview and old and raw == existing and snapshot is None and not rollback:
-            return self.sources.refresh_metadata(old, header)
+            return self.sources.refresh_metadata(old, header, check=self._check_selection)
         if not preview and old and old['id'] in self.sources.selected and not old.get('names'):
             self.index_names(set(self.sources.selected))
-            old = next(p for p in self.sources.items if p['id'] == old['id'])
+            old = self._row(old)
         return self.sources.save(name,link,raw,header,lambda data:inspect(data,self.root),old,snapshot=snapshot,
-            preview=preview,rollback=rollback,review=review,
+            preview=preview,rollback=rollback,review=review,check=self._check_selection,
             activate=self.core is None and not keep_selection, settings=settings or getattr(self.core, "settings", None),
             install=(lambda item, data, commit: self._refresh_selected(item, data, commit, settings))
                     if active_update else None)
@@ -200,6 +209,19 @@ class Backend:
             item, raw = prepare(self.sources, self.sources.mix, replacement=item)
         self._install(item, raw, commit, settings, replacement=replacement)
 
+    def _row(self, old):
+        for item in self.sources.items:
+            if item['id'] == old['id'] and item['blob'] == old['blob']:
+                return item
+        raise Problem('订阅已变化，请刷新后重试。')
+
+    @_connection_edit
+    def delete(self, item, *, settings):
+        if item['id'] in self.sources.selected and (self.core or self.sources.mix):
+            raise Problem('请先切换订阅或断开，再删除正在使用的订阅。')
+        self.sources.delete(item, settings=settings, check=self._check_selection)
+
+    @_connection_edit
     def restore_catalog(self, plan, *, empty=False):
         if self.core:
             raise Problem('请先断开本机连接。')
@@ -208,23 +230,32 @@ class Backend:
     def index_names(self, ids=None):
         """Upgrade old encrypted indexes on demand, outside the Tk thread."""
         store = self.sources
+        revision = store.revision
         items = [p if p.get('names') or (ids is not None and p['id'] not in ids)
                  else dict(p, names=list(inspect(store.read(p)[1], self.root)))
                  for p in store.items]
         if items != store.items:
-            store.commit(items, store.data['active'])
+            store.commit(items, store.data['active'], expected=revision)
 
+    @_connection_edit
     def mix_sources(self, ids, excluded, settings, *, expected=None):
         store = self.sources
         if expected is not None and tuple((p['id'],p['blob']) for p in store.items) != expected:
             raise Problem('订阅已更新，请刷新列表后重新勾选。')
         if self.core:
             self._remember_current()
+        revision = getattr(store, 'revision', None)
         mix = propose(store, ids, excluded, settings)
         target, files = prepare(store, mix)
         def commit(picks):
-            store.commit(store.items, target['id'], mix=dict(mix, picks=dict(picks)))
+            store.commit(store.items, target['id'], mix=dict(mix, picks=dict(picks)), expected=revision)
         if not self.core:
+            from .preflight import verify_mix_resume
+            verify_mix_resume(settings, store.picks, target['picks'], groups=staged_groups(store))
+            if pair_policy.bindings(settings):
+                pairs = session_pairs.discover(target, files, target_sources(store,target,files), store.items)
+                pair_policy.verify_picks(settings, pairs, target['picks'])
+            self._check_selection()
             commit(target['picks'])
         else:
             self._install(target, files, commit, settings)
@@ -234,41 +265,101 @@ class Backend:
 
     def _remember_current(self):
         core = self.core
+        revision = getattr(self.sources, 'revision', None)
         if not core or not core.owned() or core.live.failed:
             raise Problem("本机代理状态未确认，请重连后再试。")
         picks = core.picks()
         if set(picks) != set(GROUPS):
             raise Problem("未读到所有分组的实际节点，已取消切换。")
-        self.sources.remember(picks)
+        pair_policy.verify_picks(getattr(core, 'selection_settings', None) or getattr(core, 'settings', None),
+                                 session_pairs.current(core), picks)
+        with catalog_guard(self.sources, revision):
+            self.sources.remember(picks)
         return picks
 
+    def remember_snapshot(self, data):
+        """Write a UI selection only if the active bank independently confirms it."""
+        connection = getattr(self, '_connection_lock', None)
+        if connection is not None and not connection.acquire(blocking=False):
+            return False
+        try:
+            return self._remember_snapshot(data)
+        finally:
+            if connection is not None:
+                connection.release()
+
+    def _remember_snapshot(self, data):
+        expected = getattr(self.sources, 'revision', None)
+        core = self.core
+        lock = core.live.lock if core and core.live else None
+        if lock is None or not lock.acquire(blocking=False):
+            return False
+        try:
+            if core is not self.core or not core.pools or not core.live or core.live.failed or not core.last_picks:
+                return False
+            revision, confirmed = core.last_picks
+            if not revision or core.pools.revision != revision:
+                return False
+            picks = {g:data.get(g, {}).get('now') for g in GROUPS}
+            if confirmed != picks or picks == self.sources.picks:
+                return False
+            try:
+                pair_policy.verify_picks(getattr(core, 'selection_settings', None) or getattr(core, 'settings', None),
+                                         session_pairs.current(core), picks)
+            except Problem:
+                return False
+            for name in picks.values():
+                row = data.get(name, {})
+                if (name not in core.nodes or row.get('rw-revision') != revision
+                        or name not in core.source_ids or row.get('rw-source-id') != core.source_ids[name]):
+                    return False
+            with catalog_guard(self.sources, expected):
+                self.sources.remember(picks)
+            return True
+        finally:
+            lock.release()
+
+    @_connection_edit
     def use(self, target, settings):
         if target not in self.sources.items:
             raise Problem("订阅已改变，请重新选择。")
         if target == self.sources.active and not self.sources.mix:
             return
         if not self.core:
-            self.sources.select(target, inspect=lambda raw: inspect(raw, self.root), settings=settings)
+            self.sources.select(target, inspect=lambda raw: inspect(raw, self.root), settings=settings,
+                                check=self._check_selection)
             return
         if any(not row.get('names') for row in self.sources.items
                if row['id'] in (*self.sources.selected, target['id'])):
             self.index_names(set(self.sources.selected) | {target['id']})
         self._remember_current()
-        target = next(p for p in self.sources.items if p['id'] == target['id'])
-        validate_transition(self.sources, self.sources.items, [target['id']], {},
-                            settings or self.core.settings)
+        revision = self.sources.revision
+        target = self._row(target)
+        before, after = validate_transition(self.sources, self.sources.items, [target['id']], {},
+                                            settings or self.core.settings)
+        restored = dict(target, picks=returning_picks(self.sources, target, before, after, settings or self.core.settings))
         def commit(picks):
             rows = [dict(p, picks=dict(picks)) if p == target else p for p in self.sources.items]
-            self.sources.commit(rows, target['id'], mix={})
-        self._install(target, self.sources.read(target)[1], commit, settings)
+            self.sources.commit(rows, target['id'], mix={}, expected=revision)
+        self._install(restored, self.sources.read(target)[1], commit, settings)
+
+    def _stage(self, status):
+        self.start_status = status
 
     def _check_selection(self):
-        cancel = self.selection_cancel
+        gate = getattr(self, 'start_gate', None)
+        if gate:
+            gate.check()
+        cancel = getattr(self, 'selection_cancel', None)
         if cancel is not None and cancel.is_set():
             raise Problem('选点设置已变化，已取消本次操作。请核对暂停状态和节点后重试。')
+        authorized = getattr(self, 'selection_valid', None)
+        if authorized is not None and not authorized():
+            raise Problem('磁盘设置已变化，已停止操作。请重新读取配置后再试。')
 
     def _install(self, target, raw, commit, settings, *, replacement=None):
         core = self.core
+        revision = getattr(self.sources, 'revision', None)
         live, pools = core.live, core.pools
         settings = settings or core.settings
         with live.lock, pools.staged():
@@ -288,7 +379,14 @@ class Backend:
             physical = target_sources(self.sources, target, raw)
             groups = staged_groups(self.sources, replacement)
             owners = source_owners(self.sources, physical, groups)
-            bank, names = pools.stage(raw, target['count'])
+            rows = self.sources.items
+            if replacement:
+                rows = [replacement[0] if r['id'] == replacement[0]['id'] else r for r in rows]
+            pairs = session_pairs.discover(target, raw, physical, rows)
+            pair_policy.verify_picks(settings, pairs, target['picks'])
+            if physical and len(physical) != target['count']:
+                raise Problem('订阅目录与节点数量不一致，请先更新订阅。')
+            bank, names = pools.stage(raw, physical or target['count'])
             self._check_selection()
             # Staged probes and routing share the proposed catalog. The active
             # source map is published only after all selectors are confirmed.
@@ -302,8 +400,19 @@ class Backend:
                 core.staged_source_ids = None
                 core.staged_probe_pins = ()
             self._check_selection()
+            if revision != getattr(self.sources, 'revision', None):
+                raise Problem('检查期间订阅目录已变化，已取消切换。')
             picks = {}
+            recovered_pairs = []
             for group in GROUPS:
+                policy = group_policy(settings, group)
+                if policy.get(pair_policy.FIELD):
+                    picks[group] = pair_policy.select(
+                        core, pairs, target['picks'].get(group), settings, group, policy, names, areas_map,
+                        paused=selection_paused(settings, group, groups), check=self._check_selection, bank=bank)
+                    if picks[group] != target['picks'].get(group):
+                        recovered_pairs.append(group)
+                    continue
                 policy = connection_policy(settings, group, target['picks'].get(group), delays, areas_map,
                                            groups=groups)
                 pin = policy.get('pinned_node')
@@ -348,10 +457,14 @@ class Backend:
                     raise Problem("核心未确认所有选点。")
                 app_routes.inspect_live(root, core.api, core.state())
                 self._check_selection()
-                commit(picks)
+                with catalog_guard(self.sources, revision):
+                    commit(picks)
+                    core.session_pair_rows = self.sources.items
                 core.exit_map = areas_map
                 core.source_ids, core.source_owners = physical, owners
                 core.source_groups = groups
+                core.session_pairs = pairs
+                core.selection_settings = settings
             except Exception as exc:
                 old_root, core.expected, pools.bank, pools.revision, core.nodes = previous
                 try:
@@ -372,13 +485,15 @@ class Backend:
                     raise Problem("回退无法核验，已暂停切换。请断开后重新连接。") from exc
                 raise Problem("切换失败，已恢复并核对原订阅、应用规则和各组选点。") from exc
             core.health_delays = delays
-            core.selection_note = "已切换并核验五组节点，原有连接继续使用原线路。"
-            core.selection_note += selection_region_note(settings, picks, areas_map)
+            detail = pair_policy.recovery_note(recovered_pairs) or '已核验各组节点'
+            core.selection_note = ' · '.join(filter(None, (
+                detail, '原连接保留', selection_region_note(settings, picks, areas_map))))
 
     def preselection_stamp(self, settings, group):
         """Capture with the rendered rows. Do not recreate it on click."""
+        policy = group_policy(settings, group)
         return (self._selection_epoch, self.sources.revision, preselection_policy(settings, group),
-                source_stamp(group_policy(settings, group)))
+                source_stamp(policy), policy.get(pair_policy.FIELD))
 
     def preselect(self, settings, group, source_id, name, *, expected):
         if not self._connection_lock.acquire(blocking=False):
@@ -387,6 +502,7 @@ class Backend:
             store = self.sources
 
             def check():
+                self._check_selection()
                 if self.core is not None or self._lease_tag is not None:
                     raise Problem('请先断开连接，在线时请使用正常切换。')
                 if store.recovery_required or not store.active:
@@ -395,11 +511,14 @@ class Backend:
                     raise Problem('订阅、策略或连接状态已变化，请刷新后重选。')
 
             check()
+            if group_policy(settings, group).get(pair_policy.FIELD):
+                raise Problem('请先到「全部节点 → 主备来源」解除同机备用，再更换预选。')
             label = preselection_label(settings, group, store, source_id, name)
             store.verify_node(source_id, name, lambda raw: inspect(raw, self.root))
             check()
-            previous = store.picks.get(group)
-            store.remember({**store.picks, group: label})
+            with catalog_guard(store, expected[1]):
+                previous = store.picks.get(group)
+                store.remember({**store.picks, group: label})
             return dict(group=group, source_id=source_id, name=name, label=label,
                         previous=previous, changed=previous != label, warning=store.backup_warning)
         finally:
@@ -413,14 +532,22 @@ class Backend:
             raise Problem('对照目标已变化。请重新检查。')
         with self._connection_lock:
             self._selection_epoch = object()
-            return self._connect(settings, dedicated=dedicated, alternate=alternate, individual=individual)
+            self._finish_close()
+            self._stage('正在核对订阅和上次选点')
+            try:
+                return self._connect(settings, dedicated=dedicated, alternate=alternate, individual=individual)
+            finally:
+                self._stage('')
 
     def _connect(self, settings, *, dedicated, alternate='', individual=False):
+        self._check_selection()
+        revision = getattr(self.sources, 'revision', None)
         item = self.sources.active
         if self.core or not item:
             raise Problem("请先选择一份订阅。")
         self.engine_root = self.root/'sessions'/str(item['id'])/'engine'
         core = Core(self.engine_root, settings)
+        core.start_gate = getattr(self, 'start_gate', None)
         if not compatible(settings):
             raise Problem("策略组与本机通道不一致，请在设置中选择内置策略组。")
         verify_pins(settings, self.sources)
@@ -432,11 +559,20 @@ class Backend:
                 raw = self.sources.read(item)[1]
             core.exit_map = target_areas(self.sources,item,raw)
             core.source_ids = target_sources(self.sources, item, raw)
+            core.session_pairs = session_pairs.discover(item, raw, core.source_ids, self.sources.items)
+            core.session_pair_rows = self.sources.items
+            pair_policy.verify_picks(settings, core.session_pairs, item['picks'])
             core.source_store = self.sources
             core.source_groups = staged_groups(self.sources)
             core.source_owners = source_owners(self.sources, core.source_ids, core.source_groups)
+            self._stage('正在启动本机内核')
             core.start(raw, item['picks'], dedicated=dedicated, check_selection=self._check_selection)
             self._check_selection()
+            if (core.source_ids and (set(core.nodes) != set(core.source_ids)
+                    or len(core.nodes) != item.get('count', len(core.source_ids)))):
+                raise Problem('内核载入的节点与订阅目录不符，请刷新后重试。')
+            if getattr(self.sources, 'revision', None) != revision:
+                raise Problem('启动期间订阅目录已变化，请重新连接。')
             core.pools.revision = item['blob']
             picks = core.picks()
             initial = not item['picks']
@@ -450,13 +586,14 @@ class Backend:
             probe_url = ALTERNATIVES.get(alternate, settings.url)
             recheck = ''
             if locked or individual:
-                delays = core.delay_map(probe_url, names=locked or core.nodes)
+                self._stage(f'正在逐个验证 {len(locked or core.nodes)} 个节点')
+                delays = measure(core, 'single_check', probe_url, names=locked or core.nodes)
             elif dedicated:
-                delays, recheck = _startup_delays(core, probe_url, saved, pins, self._check_selection)
+                delays, recheck = startup_delays(core, probe_url, saved, pins, self._check_selection, self._stage)
             else:
                 delays = None
             report = getattr(core, 'health_summary', None) if dedicated else None
-            failures = report.text() if report and len(delays) < len(locked or core.nodes) else ''
+            failures = report.text() if report and len(delays) < sum(report.counts.values()) else ''
             if recheck:
                 failures = ('批量测速' + failures + ' · ' if failures else '') + recheck
             if delays is not None and not delays:
@@ -482,11 +619,26 @@ class Backend:
                                    locked=bool(locked))
             if delays is not None:
                 core.health_delays = dict(delays)
+            self._stage('正在确认各组选点')
             changed = []
+            recovered_pairs = []
             self._check_selection()
             expected = dict(picks)
             for group, node in picks.items():
                 previous = saved.get(group) or (node if settings.paused else None)
+                policy = group_policy(settings, group)
+                if policy.get(pair_policy.FIELD):
+                    chosen = pair_policy.select(
+                        core, core.session_pairs, saved.get(group), settings, group, policy, core.nodes,
+                        core.exit_map, paused=selection_paused(settings, group, core.source_groups),
+                        check=self._check_selection, probe=dedicated)
+                    if chosen != node:
+                        self._check_selection()
+                        core.choose(group, chosen)
+                        expected[group] = chosen
+                        changed.append(group)
+                        recovered_pairs.append(group)
+                    continue
                 policy = connection_policy(settings, group, previous,
                                            core.nodes if delays is None else delays, core.exit_map,
                                            groups=core.source_groups)
@@ -519,16 +671,16 @@ class Backend:
                     if previous is not None and chosen != previous:
                         changed.append(group)
             if delays is not None:
-                core.selection_note = (f"已核验 {len(locked)} 个锁定节点，保留各组选点" if locked else
+                core.selection_note = ('' if recovered_pairs and len(recovered_pairs) == len(changed) else
+                                       f"已核验 {len(locked)} 个锁定节点，保留各组选点" if locked else
                                        f"已从 {len(delays)} 个可用节点中自动选择" if initial else
                                        "已按地区和连通性重新选点" if any(expected[g] in core.exit_map for g in changed) else
                                        f"上次选点失效或越界，已从 {len(delays)} 个可用节点中自动切换" if changed else
                                        "已核验预选，其余组已自动选择" if len(saved) < len(GROUPS) else
                                        "上次选点已验证可用")
-                if failures:
-                    core.selection_note += ' · ' + failures
-            if note := selection_region_note(settings, expected, core.exit_map):
-                core.selection_note = ' · '.join(filter(None, (core.selection_note, note)))
+            core.selection_note = ' · '.join(filter(None, (
+                pair_policy.recovery_note(recovered_pairs), core.selection_note, failures,
+                selection_region_note(settings, expected, core.exit_map))))
             actual = core.picks()
             data = core.api.proxies()
             self._check_selection()
@@ -536,14 +688,31 @@ class Backend:
                     data.get(g, {}).get('now') != n or n not in data[g].get('all', ())
                     for g, n in actual.items()):
                 raise Problem('内核未确认全部通道的节点，未保存选点。请重新连接。')
-            self.sources.remember(actual)
+            self._check_selection()
+            if not core.owned():
+                raise Problem('内核归属已变化，未保存选点。请重新连接。')
             from .takeover import Capture
             core.capture = Capture(self, core)
-            self.core = core
+            with catalog_guard(self.sources, revision):
+                if hasattr(self.sources, '_unchanged'):
+                    self.sources._unchanged()
+                if core.start_gate:
+                    core.start_gate.seal()
+                    core.start_gate = None
+                self.sources.remember(actual)
+                core.session_pair_rows = self.sources.items
+                self.core = core
             return core.settings, data
         except BaseException:
-            core.close()
+            self._closing_core = core
+            self._finish_close()
             raise
+
+    def _finish_close(self):
+        pending = getattr(self, '_closing_core', None)
+        if pending is not None:
+            pending.close()
+            self._closing_core = None
 
     def take_proxy(self):
         core = self.core
@@ -557,17 +726,25 @@ class Backend:
                 raise Problem("未确认端口归属，未修改系统代理。")
             self._lease_tag = tag
 
-        self.lease.acquire(core.port, prepare)
+        try:
+            self.lease.acquire(core.port, prepare)
+        except Exception:
+            if not self.lease.path.exists():
+                self._lease_tag = None
+            raise
         if self.core is not core or not core.owned():
             self.release_proxy()
             raise Problem("启用期间无法确认端口归属，已停止接管。")
 
-    def release_proxy(self):
+    def release_proxy(self, *, resume_if=None):
         tag = self._lease_tag
         if tag is None:
             return '未接管此代理，已保留现状。' if self.lease.path.exists() else ''
-        note = self.lease.release(tag)
+        note = (self.lease.release(tag) if resume_if is None
+                else self.lease.release(tag, resume_if=resume_if))
         self._lease_tag = None
+        if note or self.lease.path.exists():
+            self._verify_listener = self.core
         return note or ('代理租约已变化，已保留现状。' if self.lease.path.exists() else '')
 
     def release_before_shutdown(self):
@@ -577,12 +754,13 @@ class Backend:
         session alive forever. A replaced lease is not permission to restore it.
         """
         note = self.release_proxy()
-        if self.core and self.lease.path.exists():
+        if self.core and (self.lease.path.exists() or getattr(self, '_verify_listener', None) is self.core):
+            self._verify_listener = self.core
             current = self.lease.registry.read()
-            server = str((current.get('ProxyServer') or [''])[0]).lower()
+            server = str((current.get('ProxyServer') or [''])[0]).strip().lower()
             enabled = (current.get('ProxyEnable') or [None])[0]
-            if enabled is None or (enabled and (not server or any(
-                    f'{host}:{self.core.port}' in server for host in ('127.0.0.1', 'localhost', '[::1]')))):
+            listener = rf'(?:^|[=;\s])(?:https?://)?(?:127\.0\.0\.1|localhost|\[::1\]):0*{self.core.port}(?=$|[;/\s])'
+            if enabled is None or (enabled and (not server or re.search(listener, server))):
                 raise Problem('系统代理仍可能指向本机端口，已保留内核。请核对系统代理后再断开。')
         return note
 
@@ -594,6 +772,7 @@ class Backend:
     def disconnect(self):
         with self._connection_lock:
             self._selection_epoch = object()
+            self._finish_close()
             return self._disconnect()
 
     def _disconnect(self):
@@ -602,9 +781,13 @@ class Backend:
         if core:
             try:
                 if core.owned() and core.live and not core.live.failed:
+                    revision = getattr(self.sources, 'revision', None)
                     picks = core.picks()
                     if set(picks) == set(GROUPS):
-                        self.sources.remember(picks)
+                        pair_policy.verify_picks(getattr(core, 'selection_settings', None) or core.settings,
+                                                 session_pairs.current(core), picks)
+                        with catalog_guard(self.sources, revision):
+                            self.sources.remember(picks)
             except Exception:
                 note = (note+" 本次节点选择未能保存，已保留上一次选择。").strip()
             finally:
@@ -615,6 +798,7 @@ class Backend:
                     note = (note+' 关闭内核前未能核对 TUN，请检查网络是否已恢复。').strip()
                 core.close()
                 self.core = None
+                self._verify_listener = None
         return note
 
 

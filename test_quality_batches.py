@@ -105,6 +105,7 @@ class QualityBatches(unittest.TestCase):
             return api
         row = self.launch(controller)[0]
         for target, key, value in ((app.data['a'],'id','new'), (app.data['a'],'rw-source','new'),
+                                   (app.data['a'],'rw-source-id',97),
                                    (app.s.group_policies['C'],'threshold',19000)):
             with patch.dict(target, {key:value}):
                 app._accept_quality_batch(*row[2:])
@@ -142,6 +143,27 @@ class QualityBatches(unittest.TestCase):
                                 probe.context_of(app), tuple((n, n) for n in names),
                                 policy=catalog._policy(app.s, group))
         return probe.job
+
+    def test_recheck_caption_is_display_only_and_expires_on_a_new_measurement(self):
+        from inventory_grid import Entry
+        app, probe = self.app, self.catalog
+        job = self.job(names='ab')
+        job.recheck = catalog.RecheckResult('recovered')
+        probe.finish(job, 'finished', {'a': ProbeResult('success', 30, 'node', TARGET),
+                                       'b': ProbeResult('timeout', None, 'node', TARGET)})
+        self.assertEqual(probe.labels(app)['a'], (30,'G','rechecked'))
+        self.assertEqual(probe.labels(app)['b'], (0,'G','timeout'))
+        self.assertEqual(probe.reference_reader(app)('O','a'), 30)
+        app.s = replace(app.s, group='O')
+        self.assertEqual(probe.labels(app)['a'], (30,'G','rechecked'))
+        item = Entry(('G','a'), 'a', '', '', 30, '', True, False, False, probe='shared-rechecked')
+        self.assertEqual(item.meter, '≈ 复测 30 ms')
+        self.assertEqual(replace(item, probe='manual-rechecked').meter, '复测 30 ms')
+        app.s = replace(app.s, group='G')
+        probe.finish(self.job(names='a'), 'finished', {'a': ProbeResult('success', 12, 'node', TARGET)})
+        self.assertEqual(probe.labels(app)['a'], (12,'G','success'))
+        self.assertFalse(app.values)
+        app.schedule_quality_save.assert_not_called()
 
     def test_manual_breakdown_and_reference_scope(self):
         app, probe = self.app, self.catalog

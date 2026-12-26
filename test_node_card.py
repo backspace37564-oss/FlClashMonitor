@@ -36,6 +36,28 @@ class Surface:
 
 
 class NodeCardTests(unittest.TestCase):
+    def test_twelve_local_providers_pack_without_merging_tokens_or_controls(self):
+        sections = []
+        for i in range(12):
+            header = replace(HEAD, token=(i, None))
+            row = replace(NODE, token=(i, NODE.name), inline_source=f'本地 · 线路 {i}')
+            sections.append((header, (row,)))
+        for compact in (True, False):
+            rows, height = positions(sections, 780, compact)
+            self.assertLessEqual(len(rows), 4)
+            self.assertLess(height, 400)
+            found = []
+            for y, bottom, line in rows:
+                for node, x, right in line:
+                    self.assertFalse(node.header)
+                    found.append(node.token)
+                    self.assertGreater(right-x, 155)
+                    self.assertGreater(bottom-y, 73)
+            self.assertEqual(found, [(i, NODE.name) for i in range(12)])
+        sides = [sections[0], (replace(HEAD, state='folded'), ()), (HEAD, (NODE,)), sections[-1]]
+        rows, _ = positions(sides, 780, False)
+        self.assertEqual([r[2][0][0].header for r in rows], [False, True, True, False, False])
+
     def draw(self, entry, width=232, scale=1, compact=False):
         surface = Surface(scale)
         height = 38 if entry.header else 60 if compact else 68

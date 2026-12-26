@@ -1605,6 +1605,16 @@ class ReleaseUpdateTest(unittest.TestCase):
     def check(self, install, **kwargs):
         return monitor.check_github_update(self.repo, "3.2.0", prefer_installer=install, **kwargs)
 
+    def test_manual_web_fallback_uses_a_fresh_key_during_rest_cooldown(self):
+        with patch.object(monitor, "_GITHUB_API_RETRY_AT", float("inf")), \
+                patch.object(monitor.time, "time", return_value=6000), \
+                patch.object(monitor, "_github_get", side_effect=[self.latest, self.page()]) as get:
+            self.assertEqual(self.check(False).tag, "v4.0.0")
+            self.assertEqual(get.call_count, 2)
+            self.assertEqual(get.call_args_list[0].args[0], self.root + "/latest?check=100")
+            self.assertFalse(get.call_args_list[0].kwargs["allow_redirects"])
+            self.assertEqual(get.call_args_list[1].args[0], self.root + "/expanded_assets/v4.0.0")
+
     def test_startup_reads_only_version_without_rest_or_asset_download(self):
         with patch.object(monitor, "_github_get", return_value=self.latest) as get:
             info = self.check(True, notice_only=True)
@@ -1876,6 +1886,9 @@ class PanelIntegrationTest(unittest.TestCase):
         app.select_page(0)
         app.refresh_route_settings()
         self.file.write_text('{"group":"Codex 出站"}', encoding="utf-8")
+        # The shared Tk fixture replaces the settings file before each case.
+        app._config_revision = main.config_revision(self.file)
+        app._next_config_poll = 0
 
     def drain_events(self):
         count = 0
@@ -6183,7 +6196,7 @@ class PanelIntegrationTest(unittest.TestCase):
         text = " ".join(surface.itemcget(i, "text") for i in surface.find_all() if surface.type(i) == "text")
         self.assertIn("无日期", text)
         self.assertIn("未提供", text)
-        self.assertIn("到期时间", text)
+        self.assertIn("订阅日期", text)
         self.assertNotIn("已核对规则", text)
         self.assertNotIn("subscriptions", surface.hits)
 

@@ -25,6 +25,25 @@ FONT_BADGE = (FONT_FAMILY, 9, "bold")
 PROFILE_PAGE_SIZE = 4
 
 
+def _live_catalog(model, launch):
+    # The core can be running while its first route snapshot is still pending.
+    # Keep the local catalog visible through that transition.
+    if model.independent and launch and launch.live and getattr(launch, "sources", 0):
+        return launch
+    return None
+
+
+def _subscription_action(model, catalog):
+    if len(model.profiles) > 1:
+        return "subscriptions"
+    # The toolbar owns desk-sources. Reusing it would replace its click rectangle.
+    if catalog or (model.independent and model.connected and model.profiles):
+        return "desk-profile"
+    if model.connected and model.profiles and model.profiles[0].local:
+        return "library"
+    return ""
+
+
 class HomePage(ScrollArea):
     def __init__(self, master, command, *, open_rescue=None):
         super().__init__(master)
@@ -79,6 +98,7 @@ class Dashboard(PaintSurface):
         self._reveal = ""
         self._reveal_job = None
         self.hits = {}
+        self.region_links = {}
         self.hover = self.pressed = self.focus_key = ""
         self._animation = None
         self._animate = system_animations_enabled()
@@ -209,13 +229,13 @@ class Dashboard(PaintSurface):
     def _action_identity(self, key):
         if not self.model:
             return None
-        row = self.model.line(self.slot)
         if key == "rescue":
             return key
         if key.startswith('traffic-'):
             return key, self.traffic_mode, self.model.connected
         if key.startswith("desk-"):
-            return key, self.launch, getattr(self, "region_links", {}).get(key)
+            return key, self.launch, self.region_links.get(key)
+        row = self.model.line(self.slot)
         if key == "applications":
             return key, self.model.connected, self.model.line("other").group
         if key == "attention":
@@ -297,7 +317,7 @@ class Dashboard(PaintSurface):
         key = event.keysym
         if not self.model:
             return
-        if self.launch and not self.launch.live:
+        if self.launch and (not self.launch.live or self.focus_key.startswith("desk-region/")):
             key = {"Left":"Up", "Right":"Down"}.get(key, key)
         if key in ("Left", "Right"):
             index = (ROUTE_ORDER.index(self.slot) + (1 if key == "Right" else -1)) % len(ROUTE_ORDER)
@@ -600,16 +620,23 @@ class Dashboard(PaintSurface):
         bottom = 221 + (46 if cols == 3 else 0) + extra + hint_height
         self._box(1, 3, w-1, bottom+2, 22, p["shade"])
         self._box(1, 1, w-1, bottom, 22, p["card"])
-        # The glow stays anchored behind the switch throughout a drag.
-        # Only reflow breakpoints change the illustration, never every pixel.
-        band = next(size for limit, size in ((396, 222), (490, 294), (555, 356), (636, 404),
-                                            (720, 474), (850, 538), (1050, 700), (1400, 804),
-                                            (float("inf"), 996)) if w < limit)
-        art_width = max(1, round(min(band, w-2-22)*s))
-        self.stamp(round((w-1)*s)-art_width, s, art.header, art_width, round((162+extra)*s),
-                   round(22*s), p["name"] == "dark")
-        link = p["success" if d.connected else ("danger" if row.tone == "danger" else "muted")]
         end = w - (136 if small else 181)
+        globe = 0
+        if _live_catalog(d, self.launch):
+            from landing import draw_globe, globe_size
+            globe = globe_size(w, live=True)
+            if globe:
+                # The smaller globe starts below the alert row, beside the title.
+                draw_globe(self, end-globe, 153-globe, globe)
+        if not globe:
+            # Only reflow breakpoints change the illustration, never every pixel.
+            band = next(size for limit, size in ((396, 222), (490, 294), (555, 356), (636, 404),
+                                                (720, 474), (850, 538), (1050, 700), (1400, 804),
+                                                (float("inf"), 996)) if w < limit)
+            art_width = max(1, round(min(band, w-2-22)*s))
+            self.stamp(round((w-1)*s)-art_width, s, art.header, art_width, round((162+extra)*s),
+                       round(22*s), p["name"] == "dark")
+        link = p["success" if d.connected else ("danger" if row.tone == "danger" else "muted")]
         pill = min(end-pad-91, 112 if d.connected else max(78, min(135, self.measure(d.connection, FONT_BADGE)/s+37)))
         self._box(pad, 20, pad+pill, 46, 13, mix_color(p["card"], link, .11))
         self._dot(pad+15, 33, 3.5, link)
@@ -629,6 +656,7 @@ class Dashboard(PaintSurface):
                 self._text(left+2, 33, summary, room-2, 9, "text" if hot else "warn", True,
                            tags="hint-attention")
         self._power(w, small)
+        end -= globe
         size = 25 if w >= 720 else (21 if w >= 490 else 17)
         heading = pad
         accent = accent_for(row.slot, p)
@@ -662,63 +690,74 @@ class Dashboard(PaintSurface):
             size -= 1
         self._text(x, y, value, room, size, tone, True)
 
-    def _subscription_card(self, width, y):
+    def _subscription_card(self, width, y, catalog=None):
         p, d, s = self._palette, self.model, self.scale
         pad = 20 if width >= 420 else 14
         edge = width-pad
         accent = accent_for("google", p)
         current = d.profiles[0] if d.profiles else None
-        multiple = len(d.profiles) > 1
+        action = _subscription_action(d, catalog)
         self._box(1, y+2, width-1, y+116, 19, p["shade"])
-        if multiple:
-            self._face("subscriptions", 1, y, width-1, y+114, 19, p["card"], p["card_hover"])
+        if action:
+            self._face(action, 1, y, width-1, y+114, 19, p["card"], p["card_hover"])
+        else:
+            self._box(1, y, width-1, y+114, 19, p["card"])
+        if action == "subscriptions":
             count = f"已载入 {len(d.profiles)} 份" if d.truncated else f"全部 {len(d.profiles)} 份"
             text = "收起" if self._profiles_open else count
             self._text(edge-20, y+24, text, 92, 9, "on_primary_container", True, "e")
             self._icon("up" if self._profiles_open else "down", edge-15, y+16, 16, p["on_primary_container"])
-        elif d.connected and current and (self.launch or current.local):
-            # The toolbar already owns desk-sources. Sharing its face key
-            # would erase that button and overwrite its click rectangle.
-            action = "desk-profile" if self.launch else "library"
-            self._face(action, 1, y, width-1, y+114, 19, p["card"], p["card_hover"])
-            self._text(edge-18, y+24, "管理订阅" if self.launch else "查看节点", 68, 9, "on_primary_container", True, "e")
+        elif action:
+            title = "管理订阅" if action == "desk-profile" else "查看节点"
+            self._text(edge-18, y+24, title, 68, 9, "on_primary_container", True, "e")
             self._icon("next", edge-15, y+16, 15, p["on_primary_container"])
+        tail = 98 if action == "subscriptions" else 84 if action else 0
+        if catalog:
+            icon, label = "sources", ("节点来源" if catalog.has_local_sources else "订阅与用量")
+        elif current and current.local:
+            icon, label = "library", "本地配置"
         else:
-            self._box(1, y, width-1, y+114, 19, p["card"])
-        self._icon("library" if current and current.local else "calendar", pad, y+15, 18, accent)
-        label = "本地配置" if current and current.local else "代理订阅"
+            icon, label = "calendar", "代理订阅"
+        self._icon(icon, pad, y+15, 18, p["chart"] if catalog else accent)
         missing = not current and d.expiry[0] == d.usage[0] == "未提供"
+        if catalog and (missing or (catalog.has_local_sources and current and current.local)):
+            # Use the same saved information as the offline card while loading.
+            self._text(pad+25, y+24, label+" · 本机记录", edge-pad-25-tail, 10, "text", True)
+            self._text(pad, y+59, catalog.name, edge-pad, 15, "text", True)
+            note = " · ".join(filter(None, (catalog.usage, catalog.expires)))
+            self._text(pad, y+89, note, edge-pad, 9, "muted")
+            return
         if current:
             label = current.name if current.name.startswith(label) else label + " · " + current.name
         elif d.connected and missing:
             label += " · 暂未读取，自动重试"
-        tail = 98 if multiple else 84 if d.connected and current and (self.launch or current.local) else 0
         self._text(pad+25, y+24, label, edge-pad-25-tail, 10, "text", True, tail=True)
 
         split = width*.49
         room = split-pad-9
         left, right = d.expiry, d.usage
         if not d.connected:
-            left, right = ("—", "连接后读取到期日", "muted"), ("—", "连接后读取用量", "muted")
+            left, right = ("—", "连接后读取日期", "muted"), ("—", "连接后读取用量", "muted")
         elif missing:
-            left, right = ("—", "到期时间", "muted"), ("—", "已用流量", "muted")
+            left, right = ("—", "订阅日期", "muted"), ("—", "已用流量", "muted")
         else:
             if left[0] == "未提供":
-                left = ("不适用" if current and current.local else "未提供", "到期时间", "muted")
+                left = ("不适用" if current and current.local else "未提供", "订阅日期", "muted")
             else:
                 remaining, deadline, tone = left
                 date, _, hour = deadline.partition(" ")
                 span = "剩 " + remaining if remaining.endswith("天") and remaining[0].isdigit() else remaining
-                info = f"{hour} 到期 · {span}"
+                info = f"{hour} · {span}"
                 if self.measure(info, (FONT_FAMILY, 9)) / s > room-4:
-                    info = f"{hour} · {span}"
+                    info = hour
                 left = (date, info, tone)
             if right[0] == "未提供":
                 right = ("不适用" if current and current.local else "未提供", "已用流量", "muted")
         if d.connected and current and current.local and left[0] == right[0] == "不适用":
-            if self.launch:
-                left = (f"{self.launch.selected} / {self.launch.total}", "已选节点 / 全部节点", "text")
-                regions = sum(name != "其他" for name, _ in self.launch.regions)
+            if catalog:
+                # The adjacent distribution already shows selected / total.
+                left = ("本地文件", "订阅来源", "text")
+                regions = sum(name != "其他" for name, _ in catalog.regions)
             else:
                 count, regions = d.local_inventory
                 left = (str(count) if count else "—", "策略组内节点", "text")
@@ -807,17 +846,18 @@ class Dashboard(PaintSurface):
         self._box(1, y, w-1, bottom, 19, p["card"])
         room = w-2*pad
         deadline_x = pad+room*.35
-        label = "部分代理订阅" if d.truncated else "其他代理订阅"
+        label = ("部分来源" if d.truncated else "其他来源") if any(item.local for item in page) else (
+            "部分代理订阅" if d.truncated else "其他代理订阅")
         self._text(pad, y+22, label, room-112 if compact else deadline_x-pad-8, 9, "muted", True)
         if compact:
-            self._text(right, y+22, "到期时间", 112, 9, "muted", True, "e")
+            self._text(right, y+22, "订阅日期", 112, 9, "muted", True, "e")
         else:
-            self._text(deadline_x, y+22, "到期时间", 160, 9, "muted", True)
+            self._text(deadline_x, y+22, "订阅日期", 160, 9, "muted", True)
             self._text(right, y+22, "已用 / 总量", 180, 9, "muted", True, "e")
         for i, item in enumerate(page):
             top = y+40+step*i
             self._rule(pad, top, right)
-            date = item.deadline or "未提供日期"
+            date = item.deadline or ("本地来源" if item.local else "未提供日期")
             if compact:
                 self._text(pad, top+19, item.name, room-144, 10, "text", True, tail=True)
                 self._text(right, top+19, date, 140, 10, item.tone, anchor="e")
@@ -827,8 +867,8 @@ class Dashboard(PaintSurface):
                     self._text(right, top+43, item.remaining, 82, 9, item.tone, anchor="e")
             else:
                 self._text(pad, top+23, item.name, deadline_x-pad-10, 10, "text", True, tail=True)
-                if item.deadline and item.remaining == "已到期":
-                    date += " · 已到期"
+                if item.deadline and item.remaining == "时间已过":
+                    date += " · 时间已过"
                 self._text(deadline_x, top+23, date, 194, 10, item.tone)
                 self._text(right, top+23, item.usage, right-deadline_x-198, 10, item.usage_tone, anchor="e")
         if pages > 1:
@@ -840,10 +880,11 @@ class Dashboard(PaintSurface):
             self._text(w/2, bottom-27, caption, room-158, 9, "muted", anchor="center")
         return bottom
 
-    def _metrics(self, w, y):
+    def _metrics(self, w, pad, y):
         compact = w < 590
         width = w if compact else (2*w-13)/3
-        self._subscription_card(width, y)
+        catalog = _live_catalog(self.model, self.launch)
+        self._subscription_card(width, y, catalog)
         bottom = y+114
         if not compact:
             self._other_card(width+13, y, w, False)
@@ -852,6 +893,9 @@ class Dashboard(PaintSurface):
             self._sections["subscriptions"] = (y, bottom)
         if compact:
             bottom = self._other_card(0, bottom+12, w, True)
+        if catalog:
+            from landing import distribution
+            bottom = distribution(self, w, pad, bottom+12, catalog)
         return bottom
 
     def _path(self, w, pad, y, row):
@@ -1046,6 +1090,7 @@ class Dashboard(PaintSurface):
         prior = self.find_all()
         self._faces.clear()
         self.hits = {}
+        self.region_links = {}
         self._sections = {}
         self._content_width = w
         row = self.model.line(self.slot)
@@ -1062,9 +1107,9 @@ class Dashboard(PaintSurface):
                 self._shown_reading = self.traffic
                 self._reading_layout = layout
             if self.route_first:
-                bottom = self._metrics(w, top+26+self._detail(w, pad, top+13, row))
+                bottom = self._metrics(w, pad, top+26+self._detail(w, pad, top+13, row))
             else:
-                bottom = self._metrics(w, top+13)
+                bottom = self._metrics(w, pad, top+13)
                 bottom += 13+self._detail(w, pad, bottom+13, row)
         if prior:
             self.delete(*prior)

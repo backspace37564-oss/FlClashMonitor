@@ -12,7 +12,7 @@ import winreg
 
 from file_ops import atomic_write
 from . import windows_tun
-from .proxy import KEY, WinInet
+from .proxy import KEY, LEASE_LIMIT, WinInet
 from .sources import Problem, seal
 
 
@@ -39,8 +39,8 @@ def _record(backend):
 def _tag(path):
     try:
         with path.open('rb') as stream:
-            data = stream.read(65537)
-        return hashlib.sha256(data).hexdigest() if len(data) <= 65536 else 'invalid'
+            data = stream.read(LEASE_LIMIT + 1)
+        return hashlib.sha256(data).hexdigest() if len(data) <= LEASE_LIMIT else 'invalid'
     except FileNotFoundError:
         return ''
     except OSError:

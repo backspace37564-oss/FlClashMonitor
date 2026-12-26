@@ -5,10 +5,11 @@ import time
 from urllib.parse import urlsplit
 
 from app_rules import AppRuleError
-from monitor import (ControllerHTTPError, ProbeUnavailable, RELIABILITY_ROUTES,
-                     controller_backoff, group_policy, members)
+from monitor import (ControllerHTTPError, ProbeScopeChanged, ProbeUnavailable, RELIABILITY_ROUTES,
+                     controller_backoff, group_policy, members, nested_node, nested_stamp)
 from quality import (ProbeResult, ProbeSummary, QualitySnapshotChanged, node_identity,
                      probe_policy, probe_shard, probe_summary, subscription_signature)
+from source_priority import LOCAL_ID
 
 
 MAX_NODES = 3
@@ -29,6 +30,7 @@ class RecheckResult:
     same: ProbeSummary = field(default_factory=lambda: probe_summary({}, {}))
     cross: tuple = ()  # (fixed target caption, outcome) pairs
     retry_after: int = 0
+    current_status: str = ''  # Same target only. Empty when current was not measured.
 
     @property
     def same_ok(self):
@@ -57,12 +59,33 @@ class RecheckResult:
             reason += f'请在 {self.retry_after} 秒后再试。'
         if self.same.counts:
             reason += f' 同址可达 {self.same_ok}/{sum(self.same.counts.values())}。'
+            if self.status == 'recovered' and (note := self.same.transport_note()):
+                reason += note
             if self.status == 'inconclusive' and not self.same_ok:
                 reason += '原测速未连通，暂无有效复测证据。'
         if self.cross:
             labels = {'success':'可达', 'timeout':'超时', 'failed':'未连通', 'skipped':'无有效读数'}
             reason += ' 交叉验证仅供诊断，' + '、'.join(f'{k} {labels[v]}' for k, v in self.cross) + '。'
         return reason
+
+
+def probe_identity(meta):
+    """Fence live evidence by physical source as well as the history fingerprint."""
+    identity = node_identity(meta)
+    return (identity, meta[LOCAL_ID]) if LOCAL_ID in meta else identity
+
+
+def submenu_state(settings, data, group):
+    """Fence the selected path and the other routes named in its sharing notice."""
+    child = data.get(group, {}).get('now')
+    if not isinstance(child, str):
+        return ()
+    item = data.get(child, {})
+    if 'all' not in item and not item.get('now') and str(item.get('type', '')).lower() != 'selector':
+        return ()
+    return tuple((target, nested_stamp(data, target, child, settings))
+                 for target in settings.known_bindings.values()
+                 if data.get(target, {}).get('now') == child)
 
 
 def representative_nodes(data, group, names=None):
@@ -75,7 +98,10 @@ def representative_nodes(data, group, names=None):
     for name in sorted(allowed):
         meta = data[name]
         source = meta.get('rw-source') or meta.get('provider-name') or meta.get('provider') or ''
-        kinds[name] = str(source), str(meta.get('type') or '').casefold()
+        # A caption (or folded owner) can be common to several subscriptions.
+        physical = meta.get(LOCAL_ID)
+        kinds[name] = (physical if type(physical) is int else str(source),
+                       str(meta.get('type') or '').casefold())
     chosen, sources, protocols, pairs = [], set(), set(), set()
     def priority(name):
         source, protocol = kinds[name]
@@ -112,8 +138,9 @@ def recheck_failures(settings, data, *, group=None, names=None, source=None, val
 
     Pass ControllerSource.capture(app) for the independent core, and a zero-argument
     valid() that stays true only for the originating session. No switches, history
-    writes or changes to settings. A missing names filter means all direct members
-    are eligible for sampling. An empty filter never widens the scope.
+    writes or changes to settings. A missing names filter permits direct members
+    or just the verified current leaf of a manual submenu. An empty filter
+    never widens the scope.
     """
     group = settings.group if group is None else group
     report, _ = _review(settings, data, group, names, source, valid, probe_shard)
@@ -128,10 +155,10 @@ def _review(settings, data, group, names, source, valid, shard, *, slot=None, si
         return RecheckResult('busy'), {}
     try:
         return _run(settings, data, group, names, source, valid, shard, slot, signature)
+    except (QualitySnapshotChanged, ProbeScopeChanged, AppRuleError):
+        return RecheckResult('outdated'), {}
     except (ControllerHTTPError, ProbeUnavailable) as exc:
         return _pause(settings, exc), {}
-    except (QualitySnapshotChanged, AppRuleError):
-        return RecheckResult('outdated'), {}
     except Exception:
         # A provider can disappear mid-request. Never reflect raw exception
         # text or request URLs into the rescue report.
@@ -149,7 +176,16 @@ def _run(settings, data, group, names, source, valid, shard, slot, signature):
     if wait:
         status = 'denied' if controller_backoff(settings, 'recheck_auth') else 'throttled'
         return RecheckResult(status, retry_after=wait), {}
-    chosen = representative_nodes(data, group, names)
+    # The inventory passes a slot and may consume recovered readings. Keep that
+    # path direct-only. First aid can observe one leaf through its real parent.
+    submenu = submenu_state(settings, data, group) if slot is None else ()
+    leaf = nested_node(data, group, settings) if submenu else ''
+    selection = data.get(group, {}).get('now')
+    if submenu:
+        allowed = (names,) if isinstance(names, str) else names
+        chosen = [leaf] if leaf and (allowed is None or leaf in allowed) else []
+    else:
+        chosen = representative_nodes(data, group, names)
     if not chosen:
         return RecheckResult('empty'), {}
     deadline = time.monotonic() + REVIEW_BUDGET
@@ -160,9 +196,9 @@ def _run(settings, data, group, names, source, valid, shard, slot, signature):
             or target.username is not None or target.password is not None):
         return RecheckResult('inconclusive'), {}
     slot = slot or next((k for k, v in settings.route_bindings.items() if v == group), 'other')
-    current = data[group].get('now')
+    current = leaf or selection
     signature = signature or subscription_signature(data, settings.route_bindings)
-    identities = {n: node_identity(data[n]) for n in chosen}
+    identities = {n: probe_identity(data[n]) for n in chosen}
     factory = type(source.controller(settings)) if source else Controller
 
     def active():
@@ -173,14 +209,25 @@ def _run(settings, data, group, names, source, valid, shard, slot, signature):
         return time.monotonic() < deadline
 
     def matches(snapshot):
-        return (snapshot.get(group, {}).get('now') == current
+        return (snapshot.get(group, {}).get('now') == selection
+                and (not leaf or submenu_state(settings, snapshot, group) == submenu)
                 and probe_policy(group_policy(settings, group)) == probe_policy(policy)
-                and all(node_identity(snapshot.get(n, {})) == key for n, key in identities.items()))
+                and all(n in snapshot and probe_identity(snapshot[n]) == key for n, key in identities.items()))
 
     def check(config, selected, timeout):
-        rows = shard(config, ((slot, group),), data, active, factory, expected_signature=signature,
-                     only_nodes=selected, snapshot_guard=matches, review_timeout_ms=timeout)
-        url = group_policy(config, group)['probe_url']
+        if not matches(data):
+            raise QualitySnapshotChanged(data)
+        effective = group_policy(config, group)
+        url = effective['probe_url']
+        # probe_shard requires direct membership. Use the actual child without
+        # rewriting the snapshot, inheriting the route's own URL for this call.
+        if leaf:
+            config = replace(config, group_policies={**config.group_policies, selection: effective})
+        rows = shard(config, ((slot, selection if leaf else group),), data, active, factory,
+                     expected_signature=signature, only_nodes=selected, snapshot_guard=matches,
+                     review_timeout_ms=timeout)
+        if not matches(data):
+            raise QualitySnapshotChanged(data)
         return {n: item for (route, n), item in rows.items()
                 if route == slot and n in selected and isinstance(item, ProbeResult) and item.url == url
                 and (item.status in ('failed', 'timeout') or (item.status == 'success'
@@ -213,4 +260,6 @@ def _run(settings, data, group, names, source, valid, shard, slot, signature):
         source.controller(settings)
     if not matches(data) or subscription_signature(data, settings.route_bindings) != signature:
         return RecheckResult('outdated'), {}
-    return RecheckResult(status, summary, tuple(cross)), {n: r for n, r in same.items() if r.status == 'success'}
+    result = RecheckResult(status, summary, tuple(cross),
+                           current_status=same[current].status if current in same else '')
+    return result, {} if leaf else {n: r for n, r in same.items() if r.status == 'success'}

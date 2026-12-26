@@ -209,6 +209,7 @@ class VerifiedCopyRegions(unittest.TestCase):
         api = engine.LocalController(settings)
         api._monitor_snapshot = Mock(return_value={})
         api.request = Mock()
+        api.request.return_value.status_code = 200
         api.request.return_value.json.return_value = {'providers':{}}
         self.assertEqual(measured_area(self.names[1], api.proxies()), '英国')
         self.store.source_groups = SourceGroups()
@@ -313,6 +314,15 @@ class ExitRegions(unittest.TestCase):
             self.assertIsNone(geo.trace(core,'g',80,'n'))
 
     def test_private_lanes_use_real_core_no_external_traffic(self):
+        self._check_private_lanes()
+
+    def test_independent_private_lanes_stay_separate_from_live_session(self):
+        from standalone.engine import LocalController, local_controller_scope
+        with local_controller_scope(), patch.object(LocalController, 'switch') as live_switch:
+            self._check_private_lanes()
+            live_switch.assert_not_called()
+
+    def _check_private_lanes(self):
         raw=json.dumps(dict(proxies=[dict(name=n,type='http',server='127.0.0.1',port=1)
                                     for n in ('n1','n2','n3','n4','n5')])).encode()
         def response(*a,**kw):

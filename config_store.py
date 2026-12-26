@@ -1,18 +1,107 @@
 """Validated, atomic settings storage. No controller or UI side effects."""
 
-from dataclasses import asdict, fields, replace
+from contextlib import contextmanager
+import copy
+from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import datetime
+from hashlib import sha256
 import json
+import os
 from pathlib import Path
+from typing import NamedTuple
 
 from file_ops import atomic_write, retry_if_busy
 from monitor import MODES, Settings, load_settings, normalize_cooldowns, validated, validate_route_domains
 
 
+class ConfigConflictError(OSError):
+    """The caller must reload the settings before retrying a change."""
+
+
+@dataclass(frozen=True, slots=True)
+class ConfigRevision:
+    """Exact file content identity. Metadata is only a polling shortcut."""
+    _digest: bytes | None = field(repr=False)
+    _stamp: tuple | None = field(default=None, repr=False, compare=False)
+
+    @property
+    def exists(self):
+        return self._digest is not None
+
+
+class ConfigSnapshot(NamedTuple):
+    settings: Settings
+    revision: ConfigRevision
+
+    def __repr__(self):
+        return f"ConfigSnapshot(exists={self.revision.exists})"
+
+
+_MISSING = ConfigRevision(None)
+_UNGUARDED = object()
+_CONFLICT = "磁盘配置已发生变化，请重新读取配置后再试。"
+_BUSY = "另一进程正在保存配置，请重新读取配置后再试。"
+
+
+def _stat_key(path):
+    info = retry_if_busy(path.stat)
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _read_disk(path, cached=None):
+    # Never pair bytes from an old file with the replacement's stat key.
+    try:
+        for _ in range(3):
+            try:
+                stamp = _stat_key(path)
+            except FileNotFoundError:
+                return None, _MISSING
+            if cached is not None and cached._stamp == stamp:
+                return None, cached
+            try:
+                data = retry_if_busy(path.read_bytes)
+                if _stat_key(path) == stamp and len(data) == stamp[2]:
+                    return data, ConfigRevision(sha256(data).digest(), stamp)
+            except FileNotFoundError:
+                continue
+    except OSError as exc:
+        raise OSError("现有配置暂时无法读取，未覆盖文件。请检查文件占用或读取权限。") from exc
+    raise ConfigConflictError(_CONFLICT)
+
+
+def config_revision(path, cached=None, *, force=False):
+    """Poll with a previous revision. Force a fresh digest before acting on policy.
+
+    Invalid JSON still has a revision so a confirmed restore can guard it.
+    Only a missing file yields exists=False. I/O failures propagate.
+    """
+    return _read_disk(Path(path), None if force else cached)[1]
+
+
+def _decode_existing(data):
+    try:
+        return decode_config(data)
+    except ValueError:
+        # Validation errors can quote user input. Keep them out of the error chain.
+        pass
+    raise ValueError("现有配置损坏，已停止覆盖并保留原文件。可在设置中恢复 config.backup.json。")
+
+
+def read_config_snapshot(path):
+    """Return (settings, revision) derived from one stable read, including first use."""
+    data, revision = _read_disk(Path(path))
+    return ConfigSnapshot(Settings() if data is None else _decode_existing(data), revision)
+
+
+def _lock_path(path):
+    return path.with_name(f".{path.name}.lock")
+
+
 def write_user_export(path, config, data):
     """Keep support files and manual backups away from the monitor's live data."""
     target = Path(path).resolve()
-    protected = (config, config.with_suffix(".backup.json"), config.with_name("quality_history.json"))
+    protected = (config, config.with_suffix(".backup.json"), config.with_name("quality_history.json"),
+                 _lock_path(config))
     for item in protected:
         if target == item.resolve() or (target.exists() and item.exists() and target.samefile(item)):
             raise ValueError("这是监控器正在使用的文件，请选择其他文件")
@@ -33,7 +122,11 @@ def _encode(settings):
     collisions = {key: value for key, value in extra.items() if key in values or key == "extra"}
     if collisions:
         payload["extra"] = collisions
-    return json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8")
+    try:
+        return json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8")
+    except UnicodeEncodeError:
+        pass
+    raise ValueError("配置中含无效的 Unicode 字符，请检查设置。")
 
 
 def _unique_object(pairs):
@@ -49,6 +142,21 @@ def _merge_backup(current, raw):
     """Fill fields missing from older exports without moving credentials or regions."""
     base = asdict(current)
     merged = {**base, **raw}
+    legacy_extra = raw.get("extra", {})
+    if not isinstance(legacy_extra, dict):
+        raise ValueError("扩展配置需为 JSON 对象")
+    # asdict(current) already detached nested mutable extension values.
+    # Incoming values belong to the newly decoded backup.
+    merged["extra"] = {**base["extra"], **legacy_extra}
+    # Modern exports serialize ordinary unknown extensions at the top level.
+    # Do not let a current shadow value obscure an incoming top-level field.
+    for key in raw.keys() - base.keys():
+        merged["extra"].pop(key, None)
+    # Only the incoming backup may migrate legacy presentation fields.
+    for key in ("theme", "theme_mode", "view_mode", "reduce_motion", "hide_timeout"):
+        if key not in raw and key in legacy_extra:
+            merged[key] = legacy_extra[key]
+            merged["extra"].pop(key, None)
     if "api" not in raw:
         merged["secret"] = current.secret
     elif raw["api"] != current.api and "secret" not in raw:
@@ -118,25 +226,85 @@ def decode_config(data, *, for_restore=False, current=None):
         if for_restore and current is not None:
             raw = _merge_backup(current, raw)
         return load_settings(raw)
-    except (RecursionError, OverflowError, TypeError, AttributeError) as exc:
-        raise ValueError("配置结构无效，请检查备份文件") from exc
+    except json.JSONDecodeError as exc:
+        message = f"配置 JSON 格式无效（第 {exc.lineno} 行，第 {exc.colno} 列）"
+    except UnicodeError:
+        message = "配置编码无效，请使用 UTF-8"
+    except (RecursionError, OverflowError, TypeError, AttributeError):
+        message = "配置结构无效，请检查备份文件"
+    # JSONDecodeError.doc and UnicodeError.object may contain the entire config.
+    raise ValueError(message)
 
 
-def write_config_json(path, settings):
+def _checked_disk(path, expected):
+    data, revision = _read_disk(path)
+    if expected is None:
+        expected = _MISSING
+    if expected is not _UNGUARDED and revision != expected:
+        raise ConfigConflictError(_CONFLICT)
+    return data, revision
+
+
+@contextmanager
+def _writer(path, revision):
+    # Serialize cooperating writers across the final compare/replace gap.
+    # An editor outside this protocol is still checked by atomic_write.
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if os.name == "nt":
+            # Exclusive create, automatically removed on close or process exit.
+            fd = os.open(_lock_path(path), os.O_CREAT | os.O_EXCL | os.O_TEMPORARY | os.O_RDWR, 0o600)
+        else:
+            fd = os.open(path.parent, os.O_RDONLY)
+    except FileExistsError:
+        raise ConfigConflictError(_BUSY) from None
+    try:
+        if os.name != "nt":
+            import fcntl
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise ConfigConflictError(_BUSY) from None
+        # Recheck under the lock before rotating any backup or archive.
+        _checked_disk(path, revision)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _publish(path, encoded, previous, expected):
+    try:
+        atomic_write(path, encoded, expected=previous)
+    except OSError as exc:
+        # Distinguish a concurrent edit during backup/staging from a disk error.
+        if expected is not _UNGUARDED:
+            if previous is None and isinstance(exc, FileExistsError):
+                raise ConfigConflictError(_CONFLICT) from None
+            _checked_disk(path, expected)
+        raise
+    # A later edit must never be adopted as the revision of our settings.
+    try:
+        data, revision = _read_disk(path)
+        if data == encoded:
+            return revision
+    except OSError:
+        pass  # The commit succeeded. Leave the stat cache empty for the next poll.
+    return ConfigRevision(sha256(encoded).digest())
+
+
+def write_config_json(path, settings, *, expected=_UNGUARDED):
+    """Return the published revision. Omit expected for legacy writes, None for create-only."""
+    path = Path(path)
     encoded = _encode(settings)
-    previous = None
-    if path.exists():
-        try:
-            previous = retry_if_busy(path.read_bytes)
-            decode_config(previous)
-        except OSError as exc:
-            raise OSError("现有配置暂时无法读取，未覆盖文件。请检查文件占用或读取权限。") from exc
-        except ValueError as exc:
-            raise ValueError("现有配置损坏，已停止覆盖并保留原文件。可在设置中恢复 config.backup.json。") from exc
+    previous, revision = _checked_disk(path, expected)
+    if previous is not None:
+        _decode_existing(previous)
         if encoded == previous:
-            return
-        atomic_write(path.with_suffix(".backup.json"), previous)
-    atomic_write(path, encoded, expected=previous)
+            return revision
+    with _writer(path, revision):
+        if previous is not None:
+            atomic_write(path.with_suffix(".backup.json"), previous)
+        return _publish(path, encoded, previous, expected)
 
 
 def restore_candidate(current, data):
@@ -162,19 +330,22 @@ def restore_candidate(current, data):
         domestic_probe_domains=tuple(d for d in candidate.domestic_probe_domains if d in domains),
         applied_domestic_domains=current.applied_domestic_domains,
         domestic_rules_verified=False,
-        route_cooldowns=cooldowns, extra={**candidate.extra, **current.extra},
+        # Preserve newer local extensions on collision while keeping full deep-copy isolation.
+        route_cooldowns=cooldowns, extra={**candidate.extra, **copy.deepcopy(current.extra)},
     )))
 
 
-def install_backup(path, current, candidate):
-    """Only for a confirmed restore. Preserve even unreadable bytes and the last good backup."""
+def install_backup(path, current, candidate, *, expected=_UNGUARDED, return_revision=False):
+    """Archive even malformed bytes. Optionally return (archive, published revision)."""
+    path = Path(path)
     encoded = _encode(candidate)
     decode_config(encoded, for_restore=True)
-    previous = retry_if_busy(path.read_bytes) if path.exists() else None
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-    archive = path.with_name(f"config.pre-restore-{stamp}.json")
-    if archive.exists():
-        raise ValueError("备份文件已存在，请重试")
-    atomic_write(archive, previous if previous is not None else _encode(current), expected=None)
-    atomic_write(path, encoded, expected=previous)
-    return archive
+    previous, revision = _checked_disk(path, expected)
+    with _writer(path, revision):
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        archive = path.with_name(f"config.pre-restore-{stamp}.json")
+        if archive.exists():
+            raise ValueError("备份文件已存在，请重试")
+        atomic_write(archive, previous if previous is not None else _encode(current), expected=None)
+        revision = _publish(path, encoded, previous, expected)
+        return (archive, revision) if return_revision else archive

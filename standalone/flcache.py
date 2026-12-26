@@ -5,6 +5,7 @@ from datetime import datetime
 import hashlib
 import os
 from pathlib import Path
+import re
 import sqlite3
 
 import flclash_setup
@@ -78,6 +79,8 @@ def _profiles(root, typed_link, selected=None, skipped=None):
             _plain_stat(sidecar)
     root_key = _root_key(root)
     with _profile_reader(root) as db:
+        # Defer malformed UTF-8 to _field so a corrupt label affects only its row.
+        db.text_factory = lambda raw: raw.decode('utf-8', 'surrogateescape')
         cols = {row[1] for row in db.execute("PRAGMA table_info(profiles)")}
         if "id" not in cols:
             raise Problem("无法识别 FlClash 订阅目录。请改用「选择文件」。")
@@ -91,13 +94,11 @@ def _profiles(root, typed_link, selected=None, skipped=None):
                           (PROFILE_LIMIT,)).fetchall()
         counts = Counter(row[0] for row in rows if type(row[0]) is int)
         for number, (identity, label, url, info) in enumerate(rows, 1):
-            if selected is not None and type(identity) is int and identity != selected.identity:
+            if selected is not None and (type(identity) is not int or identity != selected.identity):
                 continue
             try:
                 if type(identity) is not int or not 0 <= identity <= 2**63 - 1 or counts[identity] != 1:
                     raise Problem("FlClash 缓存中的订阅编号损坏，请刷新订阅列表或选择文件。")
-                if selected is not None and identity != selected.identity:
-                    continue
                 label = _field(label, "订阅名称")
                 url = _field(url, "订阅地址")
                 info = _field(info, "订阅信息")
@@ -170,31 +171,56 @@ class FileSnapshot(Snapshot):
         return '本地提供器 · ' + super().caption()
 
 
-def file_choices(root, profile):
-    """Use only the active FlClash File cache, never arbitrary paths from an override."""
+def _provider_filter(item):
+    """Accept a single anchored literal. Never execute a provider's regular expression."""
+    for key in item:
+        if (isinstance(key, str) and key != 'filter'
+                and key.lower().replace('_', '').replace('-', '') in ('filter', 'excludefilter', 'excludetype')):
+            raise ValueError
+    if 'filter' not in item:
+        return None
+    value = item['filter']
+    match = re.fullmatch(r'\^([\w ·-]+)\$', value) if isinstance(value, str) else None
+    if not match or not match[1].strip():
+        raise ValueError
+    return match[1]
+
+
+def _file_signature(root_key, key, filename, info, literal):
     from local_provider import stamp
-    import re
+    version = (root_key, key, filename, stamp(info))
+    # Keep the old signature for unrestricted providers and the same origin key
+    # across filter changes, but invalidate consent even if the file never changed.
+    if literal is not None:
+        version += (literal,)
+    return hashlib.sha256(repr(version).encode()).digest()
+
+
+def _file_providers(root, profile, skipped=None):
+    """Keep the filter in the reader. Only its effect on the signature reaches the UI."""
     import yaml
-    result = CacheChoices()
     path = root/'config.yaml'
     if type(profile) is not int or not 0 <= profile <= 2**63 - 1 or not os.path.lexists(path):
-        return result
+        return
     try:
         config = yaml.load(_read_checked(path, _plain_stat(path), 16*1024*1024).decode('utf-8-sig'),
                            Loader=UniqueLoader)
-    except (yaml.YAMLError, RecursionError, ValueError, TypeError, OSError):
+    except (yaml.YAMLError, RecursionError, ValueError, TypeError, LookupError,
+            AttributeError, OverflowError, OSError):
         raise Problem('无法解析本机运行配置，请在 FlClash 核对当前配置。') from None
     providers = config.get('proxy-providers') if isinstance(config, dict) else None
     if not isinstance(providers, dict):
-        return result
+        return
     folder = root/'profiles'/'providers'/str(profile)/'proxies'
     root_key = _root_key(root)
+    number = 0
     for title, item in providers.items():
         if not isinstance(item, dict) or item.get('type') != 'file' or item.get('url'):
             continue
         try:
             if not isinstance(title, str) or not title.strip() or not isinstance(item.get('path'), str):
                 raise ValueError
+            literal = _provider_filter(item)
             cache = root/item['path']
             if cache.parent != folder or not re.fullmatch('[0-9a-fA-F]{32}',cache.name):
                 raise ValueError
@@ -202,12 +228,21 @@ def file_choices(root, profile):
             if not 8 <= info.st_size <= LIMIT:
                 raise ValueError
             key = hashlib.sha256(repr((profile,title)).encode()).hexdigest()
-            sig = hashlib.sha256(repr((root_key,key,cache.name,stamp(info))).encode()).digest()
-            result.append(FileSnapshot(profile, _display_name(title,len(result)+1,True), False,
-                                       info.st_mtime_ns,sig,{},False,key,cache.name,title,root_key=root_key))
+            sig = _file_signature(root_key, key, cache.name, info, literal)
+            number += 1
+            yield FileSnapshot(profile, _display_name(title, number, True), False,
+                               info.st_mtime_ns, sig, {}, False, key, cache.name, title,
+                               root_key=root_key), literal
         except (OSError, ValueError, RuntimeError):
-            result.skipped += 1
-    return result
+            if skipped is not None:
+                skipped[0] += 1
+
+
+def file_choices(root, profile):
+    """Use only the active FlClash File cache, never arbitrary paths from an override."""
+    skipped = [0]
+    values = [snapshot for snapshot, _ in _file_providers(root, profile, skipped)]
+    return CacheChoices(values, skipped=skipped[0])
 
 
 def active_profile(root):
@@ -261,32 +296,49 @@ def preview(choice):
     return replace(choice, confirmed_digest=hashlib.sha256(raw).digest())
 
 
+def _check_confirmation(selected, raw):
+    if selected.confirmed_digest and selected.confirmed_digest != hashlib.sha256(raw).digest():
+        raise Problem('确认后本地副本内容已变化，请重新核对。')
+
+
 def read_file(selected):
     """Re-derive the path on each read. File IDs cannot be supplied by the UI."""
     import yaml
-    from local_provider import stamp
+    from .subscription_update import _ReviewLoader
     root = _root()
     profile = active_profile(root)
-    if profile != selected.identity or selected not in file_choices(root, profile):
+    if profile != selected.identity:
+        raise Problem('本地节点来源已变化，请重新确认。')
+    for current, literal in _file_providers(root, profile):
+        if current == selected:
+            break
+    else:
         raise Problem('本地节点来源已变化，请重新确认。')
     try:
-        path = selected.path(root)
+        path = current.path(root)
         info = _plain_stat(path)
-        version = (_root_key(root), selected.provider_key, path.name, stamp(info))
-        if hashlib.sha256(repr(version).encode()).digest() != selected.signature:
+        if _file_signature(_root_key(root), current.provider_key, path.name, info, literal) != selected.signature:
             raise ValueError
         raw = _read_checked(path, info)
-        obj = yaml.load(raw, Loader=UniqueLoader)
-        nodes = obj.get('proxies') if isinstance(obj,dict) else None
-        if not isinstance(nodes,list) or not nodes or not all(isinstance(n,dict) for n in nodes):
+        # Like update review, preserve SSH credential spellings such as on and 0123.
+        obj = yaml.load(raw, Loader=_ReviewLoader)
+        nodes = obj.get('proxies') if isinstance(obj, dict) else None
+        if not isinstance(nodes, list) or not nodes or not all(isinstance(n, dict) for n in nodes):
             raise ValueError
-        if set(obj) != {'proxies'}:
+        visible = nodes
+        if literal is not None:
+            visible = [node for node in nodes if node.get('name') == literal]
+            if len(visible) != 1:
+                raise ValueError
+        if set(obj) != {'proxies'} or len(visible) != len(nodes):
             # Do not import scripts, controller settings, listeners or unrelated rules.
-            raw = yaml.safe_dump({'proxies':nodes}, allow_unicode=True).encode()
+            raw = yaml.safe_dump({'proxies': visible}, allow_unicode=True).encode()
         if active_profile(root) != profile or selected not in file_choices(root, profile):
             raise ValueError
+        _check_confirmation(selected, raw)
         return selected, '', raw
-    except (OSError, TypeError, ValueError, RecursionError, yaml.YAMLError):
+    except (yaml.YAMLError, RecursionError, ValueError, TypeError, LookupError,
+            AttributeError, OverflowError, OSError):
         pass
     raise Problem('本地节点文件发生变化或无法解析，请刷新后重试。')
 
@@ -330,7 +382,17 @@ def read_local(choice):
     raise Problem('文件已变化、不可读或超过 8 MB，请重新选择。')
 
 
-def fill_missing(backend, options):
+_SESSION_HEADER = re.compile(rb'\A# local-session [0-9a-fA-F]{24}\r?\n')
+
+
+def _same_local_copy(current, data, raw):
+    # Only the repair notice ignores the first-line marker. Preview and import
+    # continue to compare and store the actual bytes, including that comment.
+    return data == raw or (isinstance(current, FileSnapshot)
+                           and _SESSION_HEADER.sub(b'', data) == _SESSION_HEADER.sub(b'', raw))
+
+
+def fill_missing(backend, options, *, settings=None):
     """Copy only missing snapshots. No activation, update, controller writes or fetch."""
     from .engine import inspect
     store = backend.sources
@@ -359,7 +421,7 @@ def fill_missing(backend, options):
                 previous, data = store.read(matches[0])
                 if previous != link:
                     raise Problem('订阅地址已变化。')
-                if not link and data != raw:
+                if not link and not _same_local_copy(current, data, raw):
                     changed.append(f"#{matches[0]['number']}")
                 existing += 1
                 continue
@@ -368,7 +430,8 @@ def fill_missing(backend, options):
                 existing += 1
                 continue
             store.save(current.label, link, raw, '', lambda data: inspect(data, backend.root),
-                       snapshot=current, activate=False)
+                       snapshot=current, activate=False, settings=settings,
+                       check=getattr(backend, '_check_selection', None))
             added += 1
         except (Problem, OSError, ValueError, RuntimeError):
             failed.append(option.label)
@@ -387,11 +450,9 @@ def fill_missing(backend, options):
 
 def read(selected):
     if isinstance(selected, FileSnapshot):
-        current, link, raw = read_file(selected)
-    else:
-        current, link, raw = _read_profile(selected)
-    if selected.confirmed_digest and selected.confirmed_digest != hashlib.sha256(raw).digest():
-        raise Problem('确认后本地副本内容已变化，请重新核对。')
+        return read_file(selected)
+    current, link, raw = _read_profile(selected)
+    _check_confirmation(selected, raw)
     return current, link, raw
 
 

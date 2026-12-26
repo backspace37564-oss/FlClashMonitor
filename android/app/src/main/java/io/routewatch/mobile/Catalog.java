@@ -5,7 +5,7 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
+import java.security.DigestInputStream;
 import java.security.MessageDigest;
 import java.util.*;
 
@@ -18,9 +18,12 @@ final class Catalog {
     private long generation;
     interface Readback { byte[] read(AtomicFile file)throws IOException; }
     private final Readback confirm;
+    final ProfileVault vault;
     volatile boolean locked, unsynced, uncertain;
     Catalog(File dir){this(dir,Catalog::bytes);}
-    Catalog(File dir,Readback confirm){
+    Catalog(File dir,Readback confirm){this(dir,confirm,new AndroidKeyStoreVault());}
+    Catalog(File dir,Readback confirm,KeyVault keys){
+        vault=new ProfileVault(keys);
         this.confirm=confirm;
         directory=dir;
         index=new AtomicFile(new File(dir,"index.json"));
@@ -45,25 +48,23 @@ final class Catalog {
             return null;
         }
     }
-    private static byte[] bytes(AtomicFile file)throws IOException {
+    static byte[] bytes(AtomicFile file)throws IOException {
         FileInputStream in=input(file);
-        return in==null?null:Engine.bytes(in,Profiles.LIMIT);
+        return in==null?null:Engine.bytes(in,Profiles.LIMIT+ProfileVault.OVERHEAD);
     }
     // Damaged files may exceed the JSON limit. Never allocate their full length.
-    private byte[] stream(AtomicFile file,boolean archive)throws IOException{
+    private byte[] stream(AtomicFile file,boolean archive)throws Exception{
         MessageDigest hash;
         try{hash=MessageDigest.getInstance("SHA-256");}
         catch(java.security.NoSuchAlgorithmException e){throw new IOException(e);}
         try(FileInputStream in=input(file)){
             if(in==null)return null;
-            File path=new File(directory,"saved-"+UUID.randomUUID()+".bak");
-            try(FileOutputStream out=archive?new FileOutputStream(path):null){
+            if(archive){
+                File path=new File(directory,"saved-"+UUID.randomUUID()+".bak");
+                vault.archive(new DigestInputStream(in,hash),path);
+            }else{
                 byte[] buf=new byte[16384];
-                for(int n;(n=in.read(buf))!=-1;){
-                    hash.update(buf,0,n);
-                    if(out!=null)out.write(buf,0,n);
-                }
-                if(out!=null)out.getFD().sync();
+                for(int n;(n=in.read(buf))!=-1;)hash.update(buf,0,n);
             }
         }
         return hash.digest();
@@ -71,7 +72,8 @@ final class Catalog {
     static JSONObject empty()throws Exception {
         return Engine.obj("sources",new JSONArray(),"active","");
     }
-    private static JSONObject parse(byte[] data)throws Exception {
+    private JSONObject parse(byte[] stored)throws Exception {
+        byte[] data=vault.open(stored,"catalog");
         JSONObject json=new JSONObject(new String(data,StandardCharsets.UTF_8));
         JSONArray rows=json.getJSONArray("sources");
         Set<String> ids=new HashSet<>(),blobs=new HashSet<>();
@@ -82,11 +84,11 @@ final class Catalog {
             if(id.isEmpty()||!ids.add(id)||!blob.matches("[A-Za-z0-9_-]{1,96}\\.nodes")
                     ||!blobs.add(blob))throw new IOException();
             JSONArray nodes=row.getJSONArray("nodes");
-            if(nodes.length()==0)throw new IOException();
+            if(nodes.length()==0||nodes.length()>Engine.MAX_NODES)throw new IOException();
             HashSet<String> names=new HashSet<>();
             for(int j=0;j<nodes.length();j++){
                 Object n=nodes.get(j);
-                if(!(n instanceof String)||((String)n).trim().isEmpty()||!names.add((String)n))throw new IOException();
+                if(!(n instanceof String)||!Engine.validName((String)n)||!names.add((String)n))throw new IOException();
             }
             // A broken chosen object can be repaired in place without losing the source.
             if(row.has("sha256")&&!row.getString("sha256").matches("[a-f0-9]{64}"))throw new IOException();
@@ -106,20 +108,8 @@ final class Catalog {
             if(expected!=null){
                 JSONObject loaded=parse(expected);
                 generation=version(loaded);
-                unsynced=marker.exists();
-                if(!unsynced){
-                    byte[] copy;
-                    try{copy=bytes(backup);}
-                    catch(Engine.Problem tooLarge){copy=null;}
-                    if(copy==null)unsynced=true;
-                    else if(!Arrays.equals(expected,copy)){
-                        try{parse(copy);}
-                        catch(Exception badCopy){unsynced=true;return loaded;}
-                        conflictCopy=copy;
-                        locked=true;
-                        return empty();
-                    }
-                }
+                byte[] copy=checkedReplica();
+                unsynced=marker.exists()||!Arrays.equals(expected,copy);
                 return loaded;
             }
             File[] files=directory.listFiles((dir,name)->name.endsWith(".nodes"));
@@ -131,7 +121,40 @@ final class Catalog {
         Object n=doc.opt("catalogVersion");
         return n instanceof Long||n instanceof Integer?Math.max(0L,((Number)n).longValue()):0L;
     }
-    private void unchanged()throws IOException{
+    private byte[] replica()throws IOException{
+        try{return bytes(backup);}
+        catch(Engine.Problem oversized){return null;}
+    }
+    private JSONObject candidate(byte[] data)throws Exception{
+        try{return parse(data);}
+        catch(org.json.JSONException|IOException|javax.crypto.AEADBadTagException damaged){return null;}
+    }
+    // A pending marker only authorizes replacement of an older replica.
+    // Provider failures must propagate, never mean "damaged, safe to replace".
+    private byte[] checkedReplica()throws Exception{
+        byte[] copy=replica();
+        if(copy==null||Arrays.equals(expected,copy))return copy;
+        JSONObject other=candidate(copy);
+        if(other==null||(marker.exists()&&version(other)<generation))return copy;
+        conflictCopy=copy;
+        locked=true;
+        throw new Engine.Problem("恢复副本与当前目录冲突，已保留两份文件，请重新核对");
+    }
+    void migrate(JSONObject loaded)throws Exception{
+        if(locked)return;
+        boolean legacy=expected!=null&&!ProfileVault.sealed(expected);
+        // An interrupted conversion can leave a plaintext index pointing at
+        // ciphertext. Authenticate it before creating a key or rewriting files.
+        if(legacy)vault.verifyMigrated(directory,loaded.getJSONArray("sources"));
+        vault.migrateFiles(directory);
+        if(expected==null)return;
+        if(legacy)publish(loaded);
+        else if(unsynced){
+            byte[] copy=checkedReplica();
+            if(copy!=null&&!ProfileVault.sealed(copy))resync();
+        }
+    }
+    private void unchanged()throws Exception{
         boolean same=largeHash!=null?Arrays.equals(largeHash,stream(index,false)):Arrays.equals(expected,bytes(index));
         if(!same||(conflictCopy!=null&&!Arrays.equals(conflictCopy,bytes(backup))))
             throw new Engine.Problem("订阅文件已改变，请重新打开应用再试");
@@ -151,14 +174,9 @@ final class Catalog {
         if(locked||expected==null)throw new Engine.Problem("请先恢复本机订阅目录");
         if(!unsynced)return;
         unchanged();
-        byte[] copy;
-        try{copy=bytes(backup);}
-        catch(Engine.Problem oversized){copy=null;}
+        verifyKey();
+        byte[] copy=checkedReplica();
         if(!Arrays.equals(copy,expected)){
-            JSONObject other=null;
-            if(copy!=null)try{other=parse(copy);}catch(Exception invalid){/* Damaged replica. */}
-            if(other!=null&&(!marker.exists()||version(other)>=generation))
-                throw new Engine.Problem("恢复副本与当前目录冲突，已保留两份文件，请重新核对");
             unchanged();
             write(backup,expected);
         }
@@ -177,11 +195,26 @@ final class Catalog {
         attempted=largeHash=conflictCopy=null;
         unsynced=true;
         uncertain=locked=false;
+        if(!ProfileVault.sealed(actual)){
+            try{migrate(confirmed);}
+            catch(Exception failure){locked=true;throw failure;}
+        }
         return confirmed;
     }
     void save(JSONObject next)throws Exception{
         if(locked)throw new Engine.Problem("请先恢复本机订阅目录");
+        verifyKey();
         publish(next);
+    }
+    // The alias can be removed or replaced while the app still has a snapshot.
+    // Never publish a fresh index over blobs belonging to the previous key.
+    void verifyKey()throws Engine.Problem{
+        if(expected==null||!ProfileVault.sealed(expected))return;
+        try{vault.open(expected,"catalog");}
+        catch(Exception unavailable){
+            locked=true;
+            throw new Engine.Problem("无法解密本机目录，请恢复副本或重置订阅目录");
+        }
     }
     private void publish(JSONObject next)throws Exception {
         long base=Math.max(generation,version(next));
@@ -194,8 +227,13 @@ final class Catalog {
         doc.put("catalogVersion",base+1);
         byte[] data=doc.toString().getBytes(StandardCharsets.UTF_8);
         if(data.length>Profiles.LIMIT)throw new Engine.Problem("订阅目录过大，请先移除不用的订阅");
+        // Seal exactly once. All comparisons, including uncertain readback and
+        // replica repair, use these exact bytes rather than a fresh random IV.
+        data=vault.protect(data,"catalog");
         parse(data);
         unchanged();
+        // Explicit recovery has already validated and archived conflicting files.
+        byte[] priorCopy=locked?replica():checkedReplica();
         boolean pending=marker.exists();
         try{
             try(FileOutputStream flag=new FileOutputStream(marker)){
@@ -232,6 +270,7 @@ final class Catalog {
         expected=data;locked=uncertain=false;
         // A failed secondary write is not a failed commit: the new blob is now live.
         try{
+            if(!Arrays.equals(priorCopy,replica())){unsynced=true;return;}
             write(backup,data);
             unsynced=!marker.delete()&&marker.exists();
         }catch(IOException|RuntimeException failed){unsynced=true;}
@@ -246,19 +285,26 @@ final class Catalog {
         byte[] raw=startEmpty?null:bytes(backup);
         JSONObject next;
         if(startEmpty){
+            vault.prepareReset();
             next=empty();
         }else{
-            if(marker.exists()||raw==null)throw new Engine.Problem("没有已同步的目录副本。可保留旧文件另建空目录，再重新导入");
+            if((marker.exists()&&conflictCopy==null)||raw==null)throw new Engine.Problem("没有已同步的目录副本。可保留旧文件另建空目录，再重新导入");
             try{
                 next=parse(raw);
-                if(conflictCopy!=null&&generation>version(next))next=parse(expected);
+                // A temporary provider failure during open may have hidden the
+                // version of an intact primary. Check again before restoring.
+                if(expected!=null&&!Arrays.equals(expected,raw)){
+                    JSONObject primary=candidate(expected);
+                    if(primary!=null&&version(primary)>version(next))next=primary;
+                }
                 JSONArray rows=next.getJSONArray("sources");
                 for(int i=0;i<rows.length();i++)profiles.load(rows.getJSONObject(i));
             }catch(Exception bad){throw new Engine.Problem("副本不完整或节点文件已损坏。未更改原文件");}
         }
         stream(index,true);
-        if(startEmpty||conflictCopy!=null)stream(backup,true);
+        if(startEmpty||conflictCopy!=null||(raw!=null&&!Arrays.equals(raw,expected)))stream(backup,true);
         unchanged();
+        vault.migrateFiles(directory);
         publish(next);
         return next;
     }

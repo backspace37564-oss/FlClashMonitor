@@ -2,7 +2,10 @@
 from collections import Counter
 from datetime import datetime
 from functools import partial
+import time
 
+from monitor import route_cooldown_remaining
+from source_priority import stamp as order_stamp
 from ui_kit import FONT_BOLD, FONT_HERO, FONT_SM, ScrollArea
 from .policy_scope import GROUPS, preselection_policy
 from .preflight import Issue, check
@@ -18,8 +21,11 @@ SECTIONS = {
 
 def stamp(app):
     store = app.backend.sources
+    now = time.time()
+    cooling = tuple(slot for slot in app.s.known_bindings if route_cooldown_remaining(app.s, slot, now))
     return (id(store), store.revision, app.backend._selection_epoch, app.inventory.dirty,
-            app.config_read_failed, tuple(preselection_policy(app.s, g) for g in GROUPS))
+            app.config_read_failed, app.s.paused, cooling,
+            tuple((preselection_policy(app.s, g), order_stamp(app.s.group_policies.get(g, {}))) for g in GROUPS))
 
 
 def describe(issues):
@@ -92,8 +98,11 @@ class OfflineCheck(ScrollArea):
         self.repeat.set_text('重新检查')
         self.summary.configure(text=describe(issues))
         store = app.backend.sources
-        count = len(store.selected)
-        self.meta.configure(text=f'{datetime.now():%H:%M:%S}  ·  已选 {count} 份订阅')
+        from .source_groups import SourceGroups, cached, source_count
+        groups = (cached(store) or SourceGroups()).with_manual(store.items)
+        selected = {groups.owner(key) for key in store.selected}
+        count = source_count([p for p in groups.items(store.items) if p['id'] in selected])
+        self.meta.configure(text=f'{datetime.now():%H:%M:%S}  ·  已选 {count}')
         names = {s['id']: s['name'] for s in store.items}
         for key, (card, note, button) in self.sections.items():
             lines = []

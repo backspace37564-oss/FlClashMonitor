@@ -186,6 +186,12 @@ class Cases(unittest.TestCase):
     def setUp(self):
         stack=ExitStack()
         self.addCleanup(stack.close)
+        # Do not accept traffic from unrelated local clients configured to use
+        # the desktop's default mixed port during the loopback tests.
+        from . import engine
+        available = engine.available
+        stack.enter_context(patch.object(engine, 'available',
+                                         lambda port=0: 0 if port == 17899 else available(port)))
         self.home=Path(stack.enter_context(tempfile.TemporaryDirectory()))
         self.reg=Registry()
         self.b=Backend(self.home,self.reg)
@@ -265,9 +271,26 @@ class Cases(unittest.TestCase):
         self.b.connect(Settings(),dedicated=False)
         raw=json.loads((self.b.core.root/'config.yaml').read_text(encoding='utf8'))
         self.assertEqual(raw['dns'],baseline_dns())
-        self.assertEqual(raw['dns']['nameserver'],list(('https://doh.pub/dns-query','https://dns.alidns.com/dns-query')))
-        self.assertEqual(raw['dns']['default-nameserver'],list(('223.5.5.5','223.6.6.6','119.29.29.29','1.0.0.1')))
+        self.assertEqual(raw['dns']['nameserver'],list((
+            'https://223.6.6.6/dns-query','https://doh.pub/dns-query','https://dns.alidns.com/dns-query')))
+        self.assertEqual(raw['dns']['default-nameserver'],list(('223.6.6.6','119.29.29.29','180.184.1.1','1.0.0.1')))
+        self.assertNotIn('223.5.5.5',raw['dns']['default-nameserver'])
+        self.assertEqual(raw['dns']['proxy-server-nameserver'],list((
+            'https://223.6.6.6/dns-query','https://doh.pub/dns-query','https://doh.360.cn/dns-query')))
         self.assertEqual(raw['dns']['fake-ip-filter'],list(('dns.msftncsi.com','www.msftncsi.com','www.msftconnecttest.com')))
+        self.assertNotIn('fallback-filter',raw['dns'])
+        self.assertIs(raw['ipv6'],False)
+        self.assertIs(raw['tcp-concurrent'],True)
+        self.assertIs(raw['unified-delay'],True)
+        self.assertIs(raw['experimental']['quic-go-disable-ecn'],True)
+
+    def test_probe_config_keeps_minimal_sandbox_without_runtime_network_fields(self):
+        cfg=Core(self.home/'probe',Settings()).configure(probe=True,dedicated=False)
+        self.assertIs(cfg['ipv6'],False)
+        self.assertEqual(cfg['rules'],['MATCH,REJECT'])
+        self.assertEqual(cfg['find-process-mode'],'off')
+        for key in ('dns','mixed-port','tun','listeners','tcp-concurrent','unified-delay','experimental'):
+            self.assertNotIn(key,cfg)
 
     def test_initial_connect_picks_fastest_healthy_node_then_preserves_choice(self):
         self.add()

@@ -1,6 +1,8 @@
 """Build without Gradle plugins. Run from the repository root with Python 3.11."""
 import gzip, hashlib, json, os, re, secrets, shutil, subprocess, sys, urllib.request, zipfile
+from contextlib import contextmanager
 from pathlib import Path
+import tempfile
 
 base = Path(__file__).resolve().parent
 root = base.parent
@@ -18,21 +20,39 @@ def run(*args, **kwargs):
         print(data[:900]+data[-900:] if len(data)>1800 else data,flush=True)
     if result.returncode:raise SystemExit(result.returncode)
 
+@contextmanager
+def _staged(path):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        staged = Path(f.name)
+    try:
+        yield staged
+        os.replace(staged, path)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def _digest(path):
+    with path.open('rb') as f:
+        return hashlib.file_digest(f, 'sha256').hexdigest()
+
+
 def core(arch):
     name = next(k for k in hashes if '-'+arch+'-v' in k)
     src = cache/name
-    if not src.exists():
-        urllib.request.urlretrieve('https://github.com/MetaCubeX/mihomo/releases/download/v1.19.34/'+name,src)
-    if hashlib.sha256(src.read_bytes()).hexdigest()!=hashes[name]:
-        raise ValueError('Official digest mismatch: '+name)
-    if src.suffix=='.zip':
-        target=cache/'mihomo.exe'
-        with zipfile.ZipFile(src) as z:
-            target.write_bytes(z.read(next(i for i in z.namelist() if i.endswith('.exe'))))
-    else:
-        target=src.with_suffix('')
-        with gzip.open(src,'rb') as original, target.open('wb') as exe:
-            shutil.copyfileobj(original,exe)
+    if not src.exists() or _digest(src) != hashes[name]:
+        with _staged(src) as download:
+            urllib.request.urlretrieve('https://github.com/MetaCubeX/mihomo/releases/download/v1.19.34/'+name, download)
+            if _digest(download) != hashes[name]:
+                raise ValueError('Official digest mismatch: '+name)
+    target = cache/'mihomo.exe' if src.suffix == '.zip' else src.with_suffix('')
+    with _staged(target) as output, output.open('wb') as exe:
+        if src.suffix == '.zip':
+            with zipfile.ZipFile(src) as z:
+                with z.open(next(i for i in z.namelist() if i.endswith('.exe'))) as original:
+                    shutil.copyfileobj(original, exe)
+        else:
+            with gzip.open(src, 'rb') as original:
+                shutil.copyfileobj(original, exe)
     return target
 
 def design_libraries(archive, abis):

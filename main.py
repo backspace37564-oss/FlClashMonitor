@@ -29,6 +29,7 @@ from app_rules import AppRuleError
 from app_routes import inspect_live, read_state
 from app_routes_ui import AppRoutesPane
 from config_store import (
+    ConfigConflictError, config_revision, read_config_snapshot,
     decode_config, export_settings, install_backup, restore_candidate, write_config_json, write_user_export,
 )
 from diagnostics import (
@@ -52,6 +53,7 @@ from monitor import (
     direct_member, pool_state, startup_region,
     Controller, core_mode, detect_system_theme, discover_controller, download_update, effective_group_chain, github_account, group_policy,
     confirm_manual_selection, settings_for_group, initial_regions, members, normalize_group_policy, probe_domains,
+    measurement_members, nested_choices, nested_members, nested_node, nested_stamp,
     normalize_cooldowns, reconcile_group_measurements, reconcile_group_snapshot,
     read_strict_route, read_windows_proxy_state, region, region_label, match_node, resolved_theme, route_cooldown_remaining, route_group_options, route_policy_support, validated,
     MINIMAX_API, MINIMAX_HOSTS, domestic_probe_host, domestic_probe_targets, local_controller_port,
@@ -66,9 +68,10 @@ from subscription_summary import StartupProfile, Subscription, Subscriptions, re
 from tun_policy import StrictChange, StrictRoute, capture_change, strict_change, strict_route_state
 from network_care import ProtectionPanel, protection_error
 from route_insights import ObservationPage
+from quality_feedback import History, Scan
 from quality import (
     ProbeResult, QualitySnapshotChanged, QualityStore, node_fingerprint, probe_shard, subscription_signature,
-    layout_signature, quality_score, subscription_layout,
+    layout_signature, quality_score, runtime_source_key, subscription_layout,
 )
 from ui_kit import (
     CardFrame, FONT, FONT_BOLD, FONT_FAMILY, FONT_HERO, FONT_METRIC, FONT_SM, FONT_TITLE,
@@ -89,6 +92,7 @@ CONFIG_DIR = Path(
     os.environ.get("FLCLASHMONITOR_CONFIG_DIR")
     or (os.environ.get("APPDATA") or str(ROOT))
 ) / "FlClashMonitor"
+LOG_HEADERS = ("时间", "事件或策略组", "节点或服务", "延迟或可达数", "详情")
 DEFAULT_CONFIG = CONFIG_DIR / "config.json"
 CONFIG = DEFAULT_CONFIG
 
@@ -103,14 +107,14 @@ def migrate_legacy_file(source, destination):
     with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=".migration-", delete=False) as out:
         tmp = Path(out.name)
     try:
-        shutil.copyfile(source, tmp)
+        retry_if_busy(lambda: shutil.copyfile(source, tmp))
         # Never replace a profile created by another startup after the first check.
         replace_staged(tmp, destination, expected=None)
     except FileExistsError:
         if not destination.is_file():
             raise
     finally:
-        tmp.unlink(missing_ok=True)
+        retry_if_busy(lambda: tmp.unlink(missing_ok=True))
 
 
 def migrate_user_files():
@@ -125,20 +129,45 @@ def migrate_user_files():
 
 
 def read_startup_settings():
+    return _startup_snapshot()[:3]
+
+
+def _startup_snapshot():
     """A migration failure may not turn a returning user into a fresh install."""
     try:
         warning = migrate_user_files()
     except OSError:
-        return Settings(), True, "旧设置迁移失败，已停止自动保存。请检查文件权限或在设置中从原文件恢复。"
+        return Settings(), True, "旧设置迁移失败，已停止自动保存。请检查文件权限或在设置中从原文件恢复。", None
     try:
-        options = decode_config(retry_if_busy(CONFIG.read_bytes))
-    except FileNotFoundError:
-        options = Settings()
+        options, revision = read_config_snapshot(CONFIG)
     except OSError:
-        return Settings(), True, "配置暂时无法读取，已停止自动保存。请检查占用或权限后点「重新读取配置」。"
+        return Settings(), True, "配置暂时无法读取，已停止自动保存。请检查占用或权限后点「重新读取配置」。", None
     except (ValueError, TypeError):
-        return Settings(), True, "配置格式异常，原文件已保留。请重新读取配置，或到「设置」→「备份」从文件恢复。"
-    return options, False, warning if isinstance(warning, str) else ""
+        return Settings(), True, "配置格式异常，原文件已保留。请重新读取配置，或到「设置」→「备份」从文件恢复。", None
+    return options, False, warning if isinstance(warning, str) else "", revision
+
+
+def _only_restrictions(old, new):
+    """Allow a running classic monitor to yield control, never grant new permissions."""
+    if (old.paused and not new.paused) or (new.regions and old.regions != new.regions):
+        return False
+    if replace(new, paused=old.paused, regions=old.regions,
+               group_regions=old.group_regions, group_policies=old.group_policies) != old:
+        return False
+    if old.group_policies.keys() != new.group_policies.keys():
+        return False
+    for name in old.group_regions.keys() | new.group_regions.keys():
+        if old.group_regions.get(name) != new.group_regions.get(name) and new.group_regions.get(name):
+            return False
+    for name in old.group_policies:
+        before, after = group_policy(old, name), group_policy(new, name)
+        for key in ("auto_switch_enabled", "monitor_enabled", "regions", "awaiting_initial_regions"):
+            prior, next_value = before.pop(key, None), after.pop(key, None)
+            if next_value and next_value != prior:
+                return False
+        if before != after:
+            return False
+    return True
 
 
 def override_script_text(settings=None):
@@ -323,6 +352,18 @@ class _SelectionSnapshot(dict):
         self.unverified = frozenset(unverified)
 
 
+WORKER_UNAVAILABLE = "无法启动后台任务，请稍后重试。"
+
+
+def start_worker(target, **options):
+    """Let the request owner deliver its normal failure receipt on dispatch errors."""
+    try:
+        threading.Thread(target=target, daemon=True, **options).start()
+    except (RuntimeError, OSError):
+        return False
+    return True
+
+
 class App:
     independent = False
     restart_in_other_mode = False
@@ -334,7 +375,8 @@ class App:
         self.root = root
         self._initializing = True
         self._tray_started = False
-        self.s, self.config_read_failed, warning = read_startup_settings()
+        self.s, self.config_read_failed, warning, self._config_revision = _startup_snapshot()
+        self._next_config_poll = 0.
         self._cooldown_dirty = self._pause_dirty = False
         self._waiting_first_bind = False
         self.effective_theme = resolved_theme(self.s)
@@ -345,6 +387,10 @@ class App:
         self.generation = 0
         self.cancel = threading.Event()
         self.logs = deque(maxlen=200)
+        self._health_history = History(self.backend.root) if self.independent else None
+        if self._health_history is not None:
+            self.logs.extend(self._health_history.rows())
+        self._quality_scan = Scan()
         self.watch = RouteWatch()
         self._home_started = time.monotonic()
         self._home_runtime_read = 0.
@@ -1275,7 +1321,8 @@ class App:
         self.mode_desc_var = tk.StringVar()
         self.mode_desc_lbl = tk.Label(row2, textvariable=self.mode_desc_var, font=(FONT_FAMILY, 8), anchor="w",
                                       justify="left", wraplength=int(230 * self.scale))
-        self._flow_controls(row2, ((lbl_m,), (self.mode_seg,), (self.mode_desc_lbl,)))
+        self._mode_flow = self._flow_controls(row2, ((lbl_m,), (self.mode_seg,), (self.mode_desc_lbl,)),
+            visible=lambda w: w is self.mode_desc_lbl or not getattr(self, '_visible_branches', None))
         self._muted_labels.append(self.mode_desc_lbl)
         self._refresh_mode_desc()
 
@@ -1319,6 +1366,7 @@ class App:
         row3_head.pack(fill="x", pady=(2, 4))
         self._card_frames.append(row3_head)
         lbl_r = tk.Label(row3_head, text="候选地区", font=FONT_BOLD, anchor="w")
+        self.region_title = lbl_r
         self._text_labels.append(lbl_r)
         self.stats = tk.StringVar(value="等待连接")
         stats_lbl = tk.Label(row3_head, textvariable=self.stats, font=FONT_SM)
@@ -1334,7 +1382,8 @@ class App:
             self.bulk_buttons.append(btn)
             self._themed_widgets.append(btn)
 
-        self._flow_controls(row3_head, ((lbl_r, *self.bulk_buttons), (stats_lbl,)))
+        self._region_flow = self._flow_controls(row3_head, ((lbl_r, *self.bulk_buttons), (stats_lbl,)),
+            visible=lambda w: w not in self.bulk_buttons or not getattr(self, '_hide_bulk', False))
         self.chip_grid = tk.Frame(cb, bd=0)
         self.chip_grid.pack(fill="x", pady=(2, 0))
         self._card_frames.append(self.chip_grid)
@@ -1430,10 +1479,15 @@ class App:
         self.empty_note.pack(fill="x", pady=(0, 4))
         self._wrap_text(self.empty_note)
         self._bg_muted_labels.append(self.empty_note)
-        self.empty_action = PillButton(middle, text="", command=self._resolve_empty_nodes,
+        actions = tk.Frame(middle, bd=0)
+        actions.pack()
+        self._bg_frames.append(actions)
+        self.empty_action = PillButton(actions, text="", command=self._resolve_empty_nodes,
                                        variant="tonal", padx=9, pady=3)
-        self.empty_action.pack()
-        self._themed_widgets.append(self.empty_action)
+        self.empty_action.pack(side="left")
+        self.manual_pick_action = PillButton(actions, text="手动选点", command=lambda: self.inventory.pick_live(),
+                                             variant="tonal", padx=9, pady=3)
+        self._themed_widgets.extend((self.empty_action, self.manual_pick_action))
         self._empty_reason = ""
         self._reveal_current = None
 
@@ -1514,7 +1568,7 @@ class App:
             log_card.body, columns=("time", "group", "nodes", "latency", "reason"), show="headings"
         )
         for col, title, width in zip(
-            self.log_table["columns"], ("时间", "策略组", "原节点 → 新节点", "延迟变化", "原因"),
+            self.log_table["columns"], LOG_HEADERS,
             (136, 105, 180, 105, 210), strict=True,
         ):
             self.log_table.heading(col, text=title)
@@ -1536,10 +1590,12 @@ class App:
         self._queue_controls_size()
 
     def _hidden_timeout(self, name, query):
-        if not self.s.hide_timeout or name not in self.values or self.values[name] is not None:
+        actual = getattr(self, "_visible_branches", {}).get(name, name)
+        if not self.s.hide_timeout or actual not in self.values or self.values[actual] is not None:
             return False
         # A specific name search can reveal a timeout. A region query keeps the filter.
-        return not query or query == region(name,self.data).casefold() or query not in name.casefold()
+        return (not query or query == region(actual,self.data).casefold()
+                or (query not in name.casefold() and query not in actual.casefold()))
 
     def locate_current(self):
         """Reveal only an eligible current node. Never add regions or change proxy settings."""
@@ -1547,7 +1603,7 @@ class App:
         if self.connection_stale or not self.current or self.current != pool.current:
             self.display("当前节点还未确认，请刷新连接后再定位。", "#deab22")
             return
-        if self.current not in pool.nodes:
+        if self.current not in pool.nodes and not nested_node(self.data, self.s.group, self.s):
             self._show_regions()
             self.display("当前节点不在候选列表中，请核对已选地区。未更改选点范围。", "#deab22")
             return
@@ -1561,8 +1617,12 @@ class App:
             return
         query = self.search.get().strip().casefold()
         hidden = self._hidden_timeout(self.current, query)
-        filtered = query and not match_node(self.current,query,self.data)
-        if hidden or filtered:
+        leaf = nested_node(self.data, self.s.group, self.s)
+        filtered = (query and not match_node(self.current,query,self.data)
+                    and not (leaf and match_node(leaf,query,self.data)))
+        area = getattr(self, '_branch_area', '')
+        outside = leaf and area and region(leaf, self.data) != area
+        if hidden or filtered or outside:
             self._reveal_current = (self.s.group, self.current, query, self.s.hide_timeout)
             self.render()
         if self.s.view_mode == "cards":
@@ -1577,7 +1637,7 @@ class App:
             self._node_list_changed()
             return
         if self._reveal_current:
-            reason = "搜索或超时筛选" if filtered and hidden else "搜索条件" if filtered else "隐藏超时"
+            reason = "地区筛选" if outside else "搜索或超时筛选" if filtered and hidden else "搜索条件" if filtered else "隐藏超时"
             self.display(f"已临时显示「{self.current}」，原{reason}保留。点「恢复筛选」可还原列表。", "gray")
         else:
             self.display(f"已定位当前节点「{self.current}」。双击其他节点可切换。", "gray")
@@ -1587,6 +1647,13 @@ class App:
             return "connection", "暂时没有可查看的节点，请核对连接和策略组。", "查看连接"
         if unresolved and (not query or any(match_node(n,query,self.data) for n in unresolved)):
             return "provider", "策略组列出了节点，但还没读到唯一的节点详情。请刷新，仍找不到时检查来源或重名。", "重新读取"
+        if getattr(self, "_visible_branches", None):
+            area = getattr(self, '_branch_area', '')
+            if area and not any(region(n, self.data) == area for n in self._visible_branches.values()):
+                return "branch", f"子组内有{area}节点，当前没有线路选用。", "查看该地区节点"
+            if query and not contains_matches:
+                return "search", "线路和当前节点中没有匹配项。", "清空搜索"
+            return "timeouts", "当前线路测速超时，已被筛选隐藏。", "显示超时"
         if query and not contains_matches:
             areas = sorted({region(n,self.data) for n in pool.members if match_node(n,query,self.data)})
             if areas:
@@ -1606,6 +1673,8 @@ class App:
             return
         if self._empty_reason == "search":
             self._clear_node_search()
+        elif self._empty_reason == "branch":
+            self._open_branch_nodes()
         elif self._empty_reason == "timeouts" and self.s.hide_timeout:
             self.hide_timeout_var.set(False)
             self.toggle_hide_timeout()
@@ -1645,7 +1714,7 @@ class App:
             chip.grid(row=index // columns, column=index % columns, sticky="w", padx=2, pady=2)
 
     @staticmethod
-    def _flow_controls(frame, groups):
+    def _flow_controls(frame, groups, *, visible=None):
         """Keep a label and its inputs together, using their natural DPI-scaled widths."""
         previous = None
         frame.columnconfigure(0, weight=1)
@@ -1660,6 +1729,10 @@ class App:
             row = offset = 0
             positions = []
             for group in groups:
+                if visible:
+                    group = [w for w in group if visible(w)]
+                    if not group:
+                        continue
                 sizes = [w.winfo_reqwidth() for w in group]
                 required = sum(sizes) + 4 * (len(group) - 1)
                 if width > 8 and offset and offset + required > width:
@@ -1670,6 +1743,10 @@ class App:
                 offset += 4
             if previous == positions:
                 return
+            if visible and previous:
+                for widget, _, _ in previous:
+                    if not visible(widget):
+                        widget.grid_remove()
             previous = positions
             for widget, row, offset in positions:
                 widget.grid(row=row, column=0, sticky="w", padx=(offset, 0), pady=(4 if row else 0, 0))
@@ -1679,6 +1756,7 @@ class App:
         for group in groups:
             for widget in group:
                 widget.bind("<Configure>", resize, add="+")
+        return resize
 
     def _toggle_toolbar(self):
         if self._toolbar_folding:
@@ -3018,11 +3096,12 @@ class App:
         if not self.config_read_failed or self._restore_blocked() or self.form_revision != revision:
             self.display("确认期间设置或任务已变化，请再次核对。", "#deab22")
             return
-        settings, failed, warning = read_startup_settings()
+        settings, failed, warning, revision = _startup_snapshot()
         if failed or not CONFIG.is_file():
             self.select_page(2)
             self.display(warning or "未找到原配置，已保持停写。请核对原文件或从备份恢复。", "#deab22")
             return
+        self._config_revision = revision
         if self._activate_preferences(settings, reread=True):
             self.display("已从磁盘重新读取监控器设置。" + warning, "#deab22" if warning else "#219b67")
 
@@ -3603,16 +3682,28 @@ class App:
             self.secret_entry.configure(show="●")
             self.reveal_btn.set_text("显示")
 
-    def _new_probe_session(self):
+    def _new_probe_session(self, *, network_changed=False):
         # Profile IDs and runtime proxy IDs are deliberately absent from the
         # on-disk quality signature. They still scope in-flight measurements.
         self._probe_epoch = getattr(self, '_probe_epoch', 0) + 1
+        self._quality_scan = Scan()
         self._quality_retry = None
         self._quality_cache = None
         if getattr(self, "inventory", None) is not None:
             self.inventory.probe.reset()
         if hasattr(self, "traffic"):
             self.traffic.stop(self)
+        if network_changed:
+            # Keep the chosen nodes and persisted history. A latency or success
+            # on the previous Wi-Fi is not evidence about the new connection.
+            self.route_results.clear()
+            self.domestic_health.clear()
+            self.domestic_next_due = 0
+            self.watch.reset()
+            self.quality_last_full_scan = None
+            self.quality_progress = {"completed": 0, "total": 0, "current": ""}
+            self.sync_focused_node()
+            self.render()
 
     def _reset_subscriptions(self, *, new_session=True):
         # A caption or quota change invalidates the summary, not in-flight probes.
@@ -4098,7 +4189,11 @@ class App:
         if getattr(self, "data", None) and not self.connection_stale:
             pool = selection or candidate_pool(self.data, self.s.group, policy)
             slot = self.route_for_group(self.s.group)
-            if pool.state == "outside":
+            branch = nested_node(self.data, self.s.group, self.s)
+            if branch:
+                state = "分层线路"
+                hint = "双击切换线路，子组自行选点"
+            elif pool.state == "outside":
                 if policy["pinned_node"]:
                     hint = "节点已锁定，启动时也不会换点"
                 elif self.s.paused:
@@ -4114,12 +4209,17 @@ class App:
                 else:
                     hint = "不在候选内，巡检后只改选合格的候选节点"
             elif pool.state == "empty" and pool.members:
-                hint = "请先点选候选地区，未选择时不会自动切换"
+                hint = ("还没有可自动切换的地区，请勾选候选地区" if policy["auto_switch_enabled"]
+                        else "不自动选点，可在「全部节点」手动选择")
             elif pool.state == "unavailable":
                 hint = "所选地区暂无节点，请刷新订阅或更改地区"
             elif (pool.state == "inside" and state in ("仅测速", "仅手动测速")
                   and startup_region(self.s, self.s.group) and route_policy_support(self.data, slot, self.s.group)[1]):
                 hint = "启动按所选地区选点，平时不自动换点"
+        if policy.get("ssh_pair"):
+            hint = "同机备用 · 仅在连续失败且备用可用时换会话。点「主备来源」可解除"
+            if state != "自动切换":
+                hint = "同机备用已绑定，当前不会自动换会话"
         self.mode_desc_var.set(f"{state} · {hint}")
 
     def _apply_view_mode_visibility(self):
@@ -4196,10 +4296,13 @@ class App:
             return
         original = self.s
         try:
+            restore_revision = config_revision(CONFIG, force=True)
             candidate = restore_candidate(original, retry_if_busy(Path(path).read_bytes))
             warnings = ""
             if getattr(self, 'independent', False):
-                candidate, warnings = self._plan_restore(candidate)
+                catalog = self._restore_token()
+                incoming = candidate
+                candidate, warnings = self._plan_restore(incoming)
         except (OSError, ValueError, TypeError) as exc:
             self.display(f"无法读取备份：{exc}。当前配置未修改。", "#db4444")
             return
@@ -4227,11 +4330,17 @@ class App:
             return
         try:
             if getattr(self, 'independent', False):
-                confirmed, pending_warning = self._plan_restore(candidate)
-                if confirmed != candidate or pending_warning:
+                # Re-evaluate the original input, including warnings the user
+                # already saw. The adjusted candidate is not a new backup.
+                confirmed, pending_warning = self._plan_restore(incoming)
+                if confirmed != candidate or pending_warning != warnings or self._restore_token() != catalog:
                     raise ValueError("当前订阅发生变化，请重新核对后恢复")
-            archive = install_backup(CONFIG, self._persisted(self.s) if getattr(self,'independent',False)
-                                     else self.s, candidate)
+            archive, self._config_revision = install_backup(
+                CONFIG, self._persisted(self.s) if getattr(self,'independent',False) else self.s,
+                candidate, expected=restore_revision, return_revision=True)
+        except ConfigConflictError:
+            self._external_config_conflict()
+            return
         except (OSError, ValueError, TypeError) as exc:
             self.display(f"配置恢复失败：{exc}。当前配置未修改。", "#db4444")
             return
@@ -4486,6 +4595,8 @@ class App:
         signature = (origin, tuple(sorted(choices.items())))
         if not confirmed and signature == self._remembered_selection_signature:
             return True
+        if not self._selection_authorized():
+            return False
         if not remember_current_selections(origin[0], self.s, data, expected=origin,
                                            groups=choices, confirmed=confirmed, manual=manual):
             return False
@@ -4949,6 +5060,7 @@ class App:
                 combo.set(target)
             policy = group_policy(self.s, target)
             monitorable, selector = route_policy_support(self.data, slot, target)
+            branch = bool(nested_choices(self.data, target, self.s))
             monitor_on = monitorable and policy["monitor_enabled"]
             auto_on = selector and policy["auto_switch_enabled"]
             if self.route_monitor_vars[slot].get() != monitor_on:
@@ -4956,13 +5068,15 @@ class App:
             if self.route_auto_vars[slot].get() != auto_on:
                 self.route_auto_vars[slot].set(auto_on)
             self.route_monitor_switches[slot].set_enabled(monitorable)
-            self.route_auto_switches[slot].set_enabled(selector)
+            self.route_auto_switches[slot].set_enabled(selector and (not branch or auto_on))
             self.route_lock_buttons[slot].configure(
                 text="解除锁定" if policy["pinned_node"] else "锁定节点",
-                state="normal" if selector or policy["pinned_node"] else "disabled",
+                state="normal" if (selector and not branch) or policy["pinned_node"] else "disabled",
             )
             if slot == "other":
-                if not monitorable:
+                if branch:
+                    hint = "分层线路由子组管理。这里可以开启定时测速，在「策略组」切换顶层线路。"
+                elif not monitorable:
                     hint = "其他流量暂未加载，可在「策略组」刷新后重试。"
                 elif target == "DIRECT":
                     hint = "其他流量当前为直连，可监控延迟。要使用自动切换，请选「节点选择」等手动策略组。"
@@ -5055,6 +5169,11 @@ class App:
     def update_route_policy(self, slot, key):
         group = self.s.route_bindings.get(slot, ROUTE_SPECS[slot]["default_group"])
         monitorable, selector = route_policy_support(self.data, slot, group)
+        if (key == "auto_switch_enabled" and self.route_auto_vars[slot].get()
+                and nested_choices(self.data, group, self.s)):
+            self.refresh_route_settings()
+            self.display("分层线路由子组管理。这里可定时测速，双击线路可以切换上层选择。", "#deab22")
+            return
         if not monitorable or (key == "auto_switch_enabled" and not selector):
             self.refresh_route_settings()
             reason = ("当前出口只支持定时测速。请选择可手动选点的策略组。" if monitorable
@@ -5316,7 +5435,7 @@ class App:
                 continue
             # A reload may briefly expose only DIRECT or empty selectors.
             # Keep their histories dormant until their real members arrive.
-            nodes = members(data, group)
+            nodes = measurement_members(data, group, self.s)
             if not nodes or any(name not in data for name in data[group].get("all", ())):
                 pending.add(slot)
                 continue
@@ -5344,7 +5463,7 @@ class App:
             group = self.s.route_bindings.get(slot, "")
             if group in protected or self.data.get(group, {}).get("type", "").lower() != "selector":
                 continue
-            nodes = members(self.data, group)
+            nodes = measurement_members(self.data, group, self.s)
             if nodes:
                 yield slot, group, nodes
 
@@ -5380,7 +5499,7 @@ class App:
         for slot, group, nodes in scan_groups:
             key = probe_policy(group_policy(self.s, group))
             shards.setdefault(key, []).append((slot, group))
-            identities.update((name, self.data[name].get("id")) for name in nodes)
+            identities.update((name, runtime_source_key(self.data[name])) for name in nodes)
         # A provider can reuse the whole layout while replacing individual IDs.
         stamp = layout_signature(identities)
         return tuple((key, tuple(groups), stamp) for key, groups in shards.items())
@@ -5447,6 +5566,7 @@ class App:
         self.last_launch_kind = "quality"
         if not start and not previous:
             self.quality_skip_count = 0
+            self._quality_scan = Scan()
         self.quality_progress = {"completed": start, "total": len(plan), "current": ""}
         self.display("正在评估节点，Claude 和 Muse 不参与批量测速。", "gray")
         self.update_route_cards()
@@ -5507,12 +5627,12 @@ class App:
         group = self.s.group
         slot = self.route_for_group(group)
         key = (group, self.quality_signature)
-        names = tuple(members(self.data, group)) if not self.connection_stale and slot not in RELIABILITY_ROUTES else ()
+        names = tuple(measurement_members(self.data, group, self.s)) if not self.connection_stale and slot not in RELIABILITY_ROUTES else ()
         if self._quality_options != (key, names):
             self._quality_options = key, names
             self.quality_select.configure(values=('跟随当前节点', *names),
                                           state='readonly' if names else 'disabled')
-        current = self.data.get(group, {}).get('now')
+        current = nested_node(self.data, group, self.s) or self.data.get(group, {}).get('now')
         chosen = self._quality_subject
         if chosen and chosen[0] == key and chosen[1] in names:
             current = chosen[1]
@@ -5622,7 +5742,8 @@ class App:
             policy = group_policy(self.s, target)
             group_type = str(self.data[target].get("type", "")).lower()
             monitored = policy["monitor_enabled"]
-            delay_key = target if group_type in AUTO_GROUP_TYPES else self.data[target].get("now")
+            branch = nested_node(self.data, target, self.s)
+            delay_key = target if group_type in AUTO_GROUP_TYPES else branch or self.data[target].get("now")
             delay_value = values.get(delay_key)
             delay = ("未连通" if self.independent else "超时") if delay_key in values and delay_value is None else metric(delay_value)
             if delay_value and delay_key not in getattr(values, 'own', values):
@@ -5633,7 +5754,7 @@ class App:
                     delay = "参考 " + metric(hint)
             if slot != "other" and (
                     group_type != "selector" or resolve_terminal(target, self.data) != (delay_key, "node")
-                    or not direct_member(self.data, target, delay_key)):
+                    or (not branch and not direct_member(self.data, target, delay_key))):
                 card.set_state(status="请选代理节点" if group_type == "selector" else "请绑定选择组",
                                status_color="#db4444", node=display_node or target,
                                delay="—", badges=("探测已暂停",), selected=self.s.group == target)
@@ -5666,7 +5787,8 @@ class App:
                 if policy["auto_switch_enabled"] and (self.s.paused or policy["pinned_node"]):
                     badges.append("自动暂停")
                 else:
-                    badges.append("自动切换" if policy["auto_switch_enabled"] else "仅测速")
+                    badges.append(("同机备用" if policy.get("ssh_pair") else "自动切换")
+                                  if policy["auto_switch_enabled"] else "仅测速")
             else:
                 badges.append("仅手动测速")
             if result and result.error:
@@ -5678,7 +5800,12 @@ class App:
             elif not mode or (mode == "rule" and getattr(self, "live_rules", None) is None):
                 status, color = "路由待确认", "#deab22"
                 badges = ["仅测速" if monitored else "仅手动测速"]
-            if group_type == "selector":
+            if branch:
+                self._home_pools[slot] = "nested"
+                badges = ["分层线路", "只测当前" if monitored else "仅手动测速"]
+                if policy["auto_switch_enabled"]:
+                    badges.append("本组换点暂停")
+            elif group_type == "selector":
                 state = pool_state(self.data, target, policy)
                 self._home_pools[slot] = state
                 if state == "outside":
@@ -5726,8 +5853,10 @@ class App:
         )
         progress = self.quality_progress
         last = self.quality_last_full_scan.strftime("%H:%M:%S") if self.quality_last_full_scan else "尚未完成"
+        latest = self._quality_scan.summary() if hasattr(self, "_quality_scan") else ""
         self.quality_detail_var.set(
-            "质量评估与即时测速分开记录。每组每节点满 3 个样本初评、5 个正式，均分只计已评项。Claude、Muse 不参与批量测速。\n"
+            (f"本轮可达 · {latest}\n" if latest else "")
+            + "每组每节点满 3 个样本初评，满 5 个正式评分。Claude、Muse 不参与批量测速。\n"
             f"本轮进度 {progress.get('completed', 0)}/{progress.get('total', 0)} 批 · "
             f"跳过 {self.quality_skip_count} 项 · 最近完成 {last} · 评分不触发切换。"
             + self._quality_explanation()
@@ -5823,7 +5952,8 @@ class App:
                     error = error.replace(s.secret, "•••")
                 self.events.put(("runtime_loaded", generation, revision, manual, None, None, None, error))
 
-        threading.Thread(target=worker, daemon=True).start()
+        if not start_worker(worker):
+            self.events.put(("runtime_loaded", generation, revision, manual, None, None, None, WORKER_UNAVAILABLE))
 
     def _current_tun(self):
         tun = self.runtime.get("tun")
@@ -5959,9 +6089,12 @@ class App:
                 self.events.put(("runtime_changed", generation, revision, data, message, "", strict, change))
             except Exception as exc:
                 detail = protection_error(exc) if change else redact_text(exc, s.secret)
-                self.events.put(("runtime_changed", generation, revision, None, "", detail, None, change))
+                state = getattr(exc, 'health_state', getattr(exc.__cause__, 'health_state', 'unknown'))
+                self.events.put(("runtime_changed", generation, revision, None, "", detail, None, change, state))
 
-        threading.Thread(target=worker, daemon=True).start()
+        if not start_worker(worker):
+            self.events.put(("runtime_changed", generation, revision, None, "", WORKER_UNAVAILABLE,
+                             None, change, "unknown"))
 
     def configure_override(self, restore=False, confirmed=False, *, repair_evidence=None, apps=None):
         if apps is not None and (restore or confirmed or repair_evidence is not None or self.override_cancel is not None):
@@ -6201,11 +6334,26 @@ class App:
                 continue
             self.log_table.insert("", "end", values=row, tags=(kind,))
             shown += 1
-        self.log_count_var.set(f"显示 {shown} / 共 {len(self.logs)} 条")
+        history = getattr(self, "_health_history", None)
+        note = " · 摘要未保存" if history is not None and not history.saved else ""
+        self.log_count_var.set(f"显示 {shown} / 共 {len(self.logs)} 条" + note)
 
-    def record(self, group, reason, switch=None):
+    def _health_event(self, action, state, batch=None):
+        history = getattr(self, "_health_history", None)
+        if history is None:
+            return
+        runtime_read = getattr(self, "_home_runtime_read", 0)
+        recent = runtime_read and 0 <= time.monotonic() - runtime_read <= 95
+        row = history.append(action, state, self._current_tun() if recent else None,
+                             self._home_proxy if recent else None, batch)
+        if row:
+            self.logs.append(row)
+            if self.active_page == 1:
+                self._refresh_log_table()
+
+    def record(self, group, reason, switch=None, *, normal=False):
         nodes = delay = "—"
-        kind = "error"
+        kind = "normal" if normal else "error"
         if switch:
             nodes = f"{switch.old} → {switch.new}"
             delay = f"{metric(switch.old_delay)} → {metric(switch.new_delay)}"
@@ -6216,6 +6364,11 @@ class App:
             self._refresh_log_table()
 
     def clear_log(self):
+        history = getattr(self, "_health_history", None)
+        if history is not None:
+            history.clear()
+            if not history.saved:
+                self.display("本次日志已清空，本地摘要未能删除，请重试。", "#db4444")
         self.logs.clear()
         self._refresh_log_table()
 
@@ -6226,7 +6379,7 @@ class App:
         )
         if path:
             try:
-                rows = [("时间", "策略组", "原节点 → 新节点", "延迟变化", "原因"), *(r for r, _ in self.logs)]
+                rows = [LOG_HEADERS, *(r for r, _ in self.logs)]
                 def field(value):
                     return re.sub(r"[\r\n\t]+", " ", redact_text(value, self.s.secret))
 
@@ -6337,6 +6490,65 @@ class App:
         except TRAY_ERRORS:
             self._tray_unavailable()
 
+    def _selection_authorized(self):
+        """Called from workers at the final write boundary. No Tk calls here."""
+        if getattr(self, "config_read_failed", False):
+            return False
+        rev = getattr(self, "_config_revision", None)
+        if rev is None:
+            return True
+        try:
+            return config_revision(CONFIG, force=True) == rev
+        except OSError:
+            return False
+
+    def _external_config_conflict(self, reason="其他程序已更改监控设置"):
+        if self.config_read_failed:
+            return
+        self.config_read_failed = True
+        self.invalidate()
+        self.pending = self._startup_regions = None
+        if self.form_timer is not None:
+            self.root.after_cancel(self.form_timer)
+            self.form_timer = None
+        self._set_quick(text="重新读取配置", state="normal")
+        self._sync_backup_action()
+        note = reason + "。已停止换点和保存，保留当前连接与输入。请点「重新读取配置」核对。"
+        self.record("设置", note)
+        self.display(note, "#deab22")
+
+    def _check_disk_policy(self, now):
+        rev = getattr(self, "_config_revision", None)
+        if (rev is None or self.config_read_failed or self.closing
+                or now < getattr(self, "_next_config_poll", 0)):
+            return
+        self._next_config_poll = now + 1.5
+        try:
+            disk = config_revision(CONFIG, rev)
+            if disk == rev:
+                self._config_revision = disk
+                return
+            incoming, disk = read_config_snapshot(CONFIG)
+        except (OSError, ValueError, TypeError):
+            self._external_config_conflict("监控配置暂时不可读")
+            return
+        if not disk.exists:
+            self._external_config_conflict("监控配置已移走")
+            return
+        # Never import a different controller, new permissions, expanded regions
+        # or independent routing automatically. Keep draft inputs intact.
+        if (self.independent or not rev.exists or self._restore_blocked()
+                or self._repair_draft() or self._has_inventory_draft()
+                or self._pause_dirty or self._cooldown_dirty
+                or not _only_restrictions(self.s, incoming)):
+            self._external_config_conflict()
+            return
+        self._config_revision = disk
+        if incoming != self.s and self._activate_preferences(incoming, reread=True):
+            note = "已同步外部设置，按最新分组限制巡检。保留当前节点，未重启 FlClash。"
+            self.record("设置", note)
+            self.display(note, "gray")
+
     def save(self, *, confirmed_pin=None, **updates):
         if self.config_read_failed:
             self.display("已停止自动保存以保护原文件。请点「重新读取配置」，或从备份恢复。", "#db4444")
@@ -6357,7 +6569,12 @@ class App:
             if (s == old and not getattr(self, "_cooldown_dirty", False)
                     and not getattr(self, "_pause_dirty", False) and CONFIG.exists()):
                 return True
-            write_config_json(CONFIG, self._persisted(s))
+            revision = getattr(self, "_config_revision", None)
+            options = {"expected": revision} if revision is not None else {}
+            self._config_revision = write_config_json(CONFIG, self._persisted(s), **options)
+        except ConfigConflictError:
+            self._external_config_conflict()
+            return False
         except PermissionError:
             self.display("设置未保存。请检查文件是否被占用或缺少写入权限，解除后重试。", "#db4444")
             return False
@@ -6462,14 +6679,20 @@ class App:
         checked_groups = set(self.route_results)
         if s.group:
             checked_groups.add(s.group)
+        retire = False
         for group in checked_groups:
             previous, current = group_policy(old, group), group_policy(s, group)
             if (previous["probe_url"] != current["probe_url"]
+                    or previous["threshold"] != current["threshold"]
                     or (previous["monitor_enabled"] and not current["monitor_enabled"])):
                 self.route_results.pop(group, None)
                 self.route_next_due[group] = 0
-                if group == s.group:
-                    self.sync_focused_node()
+                retire = True
+        if retire:
+            # A sender's old values may also have been shown by a sibling group.
+            synced = reconcile_group_measurements(self.data, self.route_results, {}, settings=s)
+            self.route_results = {g: result for g, result in synced.items() if g in self.route_results}
+            self.sync_focused_node()
         if not self.diagnostic_busy and not self.diagnostic_waiting:
             self._set_quick(text="一键自查")
         if s.update_repo != old.update_repo:
@@ -6552,14 +6775,17 @@ class App:
     def _timing_status(self, policy):
         if not policy["monitor_enabled"]:
             return "仅手动测速"
+        data = getattr(self, 'data', {})
+        if data and nested_node(data, self.s.group, self.s):
+            return "分层线路，只定时测速当前节点"
         if not policy["auto_switch_enabled"] or not route_policy_support(
-                self.data, self.route_for_group(self.s.group), self.s.group)[1]:
+                data, self.route_for_group(self.s.group), self.s.group)[1]:
             return "定时测速，不自动换点"
         if policy["pinned_node"]:
             return "节点已锁定，只定时测速"
         if self.s.paused:
             return "总开关已关闭，继续定时测速"
-        return "本组允许自动切换"
+        return "只允许切到同机备用" if policy.get("ssh_pair") else "本组允许自动切换"
 
     def _show_timing_state(self):
         policy = group_policy(self.s, self.s.group)
@@ -6689,6 +6915,10 @@ class App:
             self.group.set(self.s.group)
 
     def select_mode(self, new_mode=None):
+        if group_policy(self.s, self.s.group).get("ssh_pair"):
+            self.mode_seg.set(active_mode(self.s))
+            self.display("本组已限定同机备用，请先点「主备来源」解除，再改策略。", "#deab22")
+            return
         if new_mode is None:
             new_mode = self.mode_seg.get()
         if not self.s.group:
@@ -6760,7 +6990,7 @@ class App:
         self.display("当前节点不在所选地区，正在核对本组可用节点。不会开启日常自动切换。", "gray")
 
     def select_all(self, value):
-        if active_mode(self.s) == "稳住 IP":
+        if getattr(self, '_visible_branches', None) or active_mode(self.s) == "稳住 IP":
             return
         regions = tuple(self.region_keys) if value else ()
         policy = group_policy(self.s, self.s.group)
@@ -6774,6 +7004,12 @@ class App:
             self._region_edited()
 
     def on_chip_click(self, key):
+        if getattr(self, '_visible_branches', None):
+            if key in self.region_keys:
+                self._branch_area = '' if key in ('全部线路', self._branch_area) else key
+                self._reveal_current = None
+                self.render()
+            return
         policy = group_policy(self.s, self.s.group)
         policy.pop("awaiting_initial_regions", None)
         if active_mode(self.s) == "稳住 IP":
@@ -6827,7 +7063,16 @@ class App:
                     overlay[n] = ms
         return {**self.values, **overlay}, set(overlay)
 
+    def _open_branch_nodes(self):
+        if not nested_choices(self.data, self.s.group, self.s):
+            self._node_list_changed()
+            return
+        self.inventory.show_regions((self._branch_area,) if self._branch_area else ())
+
     def _toggle_priority(self):
+        if getattr(self, '_visible_branches', None):
+            self._open_branch_nodes()
+            return
         panel = self.source_priority
         if panel.winfo_manager():
             panel.pack_forget()
@@ -6846,9 +7091,36 @@ class App:
         policy = group_policy(self.s, self.s.group)
         selection = candidate_pool(self.data, self.s.group, policy)
         nodes = selection.members
+        branches = nested_choices(self.data, self.s.group, self.s) if not nodes else {}
+        self._visible_branches = branches
+        # A submenu is a destination, not an individual proxy. Expose all its
+        # physical regions without changing the parent's saved candidate set.
+        branch_places = {n: region(n, self.data) for n in nested_members(self.data, branches)}
+        branch_group = self.s.group if branches else None
+        if (getattr(self, '_branch_group', None) != branch_group
+                or getattr(self, '_branch_area', '') not in branch_places.values()):
+            self._branch_area = ''
+        self._branch_group = branch_group
+        area = self._branch_area
+        if hasattr(self, 'region_title'):
+            self.region_title.configure(text='线路地区' if branches else '候选地区')
+        if panel is not None:
+            toggle = self._priority_toggle
+            if branches and panel.winfo_manager():
+                panel.pack_forget()
+            toggle.configure(state="normal")
+            if not panel.winfo_manager():
+                title = "主备来源"
+                if self.independent:
+                    pairs = getattr(getattr(self.backend, 'core', None), 'session_pairs', {})
+                    if policy.get("ssh_pair") or selection.current in pairs:
+                        title = "主备来源 · 已配对" if policy.get("ssh_pair") else "主备来源 · 可配对"
+                count = sum(not area or place == area for place in branch_places.values())
+                toggle.set_text(f"查看 {count} 个节点 ↗" if branches else title + " ▾")
         route = self.route_for_group(self.s.group)
         threshold = policy["threshold"]
-        keys = sorted({region(n,self.data) for n in nodes})
+        keys = (['全部线路', *sorted(set(branch_places.values()))] if branches else
+                sorted({region(n,self.data) for n in nodes}))
         is_stable = policy["mode"] == "稳住 IP"
         if keys != self.region_keys:
             for widget in self.chip_grid.winfo_children():
@@ -6861,22 +7133,25 @@ class App:
                 chip.apply_theme(self.palette)
                 chip.set_animation_enabled(getattr(self, "animations_enabled", False))
                 self.region_chips[key] = chip
-        regions = selection.regions
-        for button in self.bulk_buttons:
-            if is_stable and button.winfo_manager():
-                button.pack_forget()
-            elif not is_stable and not button.winfo_manager():
-                button.pack(side="left", padx=(8, 0))
+        regions = (area or '全部线路',) if branches else selection.regions
+        self._hide_bulk = is_stable or bool(branches)
+        if hasattr(self, '_region_flow'):
+            self._region_flow()
+            self._mode_flow()
         for key, chip in self.region_chips.items():
             chip.set_selected(key in regions)
         self.wrap_regions()
 
         # The header and route card show the actual controller exit. Never
         # manufacture an eligible row or a selection outside this pool.
-        pool = selection.nodes
+        # A child label is a manual destination. It is never a node or an
+        # automatic candidate. Show its live leaf without merging identities.
+        pool = tuple(branches) or selection.nodes
+        visible = [n for n in pool if not area or branch_places.get(branches[n]) == area]
         query = self.search.get().strip().casefold()
-        shown = ([n for n in pool if match_node(n,query,self.data)]
-                 if query else list(pool))
+        shown = ([n for n in visible if match_node(n,query,self.data) or
+                  (n in branches and match_node(branches[n],query,self.data))]
+                 if query else visible)
         contains_matches = bool(shown)
         unresolved = set(self.data.get(self.s.group, {}).get("all", ())).difference(self.data)
         # Explicit search may reveal timed-out members. It never broadens a region
@@ -6896,6 +7171,15 @@ class App:
                 self._empty_reason = ""
         else:
             reason, explanation, label = self._empty_nodes(selection, query, contains_matches, unresolved)
+            manual = (reason == "regions" and not regions and nodes and hasattr(self, "inventory")
+                      and not policy["auto_switch_enabled"] and not policy.get("pinned_node")
+                      and not query and self.data[self.s.group].get("type") == "Selector")
+            if manual:
+                explanation = "未选候选地区，启动和巡检会保留当前线路。也可直接手动选点。"
+                if not self.manual_pick_action.winfo_manager():
+                    self.manual_pick_action.pack(side="left", padx=(8, 0))
+            elif self.manual_pick_action.winfo_manager():
+                self.manual_pick_action.pack_forget()
             if reason != self._empty_reason or self.empty_note.cget("text") != explanation:
                 self._empty_reason = reason
                 self.empty_note.configure(text=explanation)
@@ -6905,8 +7189,11 @@ class App:
 
         references = self._catalog_reader()
         display_values, supplemental = self._visible_delays(shown, references)
+        if branches:
+            display_values = {n: self.values[leaf] for n, leaf in branches.items() if leaf in self.values}
+            supplemental = {n for n in branches if branches[n] in getattr(self, "_reference_nodes", ())}
         if self.quality_store.data:
-            scores = {n: self.quality_for(self.s.group, n, route=route, policy=policy) for n in shown}
+            scores = {n: self.quality_for(self.s.group, branches.get(n,n), route=route, policy=policy) for n in shown}
         else:
             scores = dict.fromkeys(shown, quality_score((), threshold))
         if self.sort_key == "quality":
@@ -6919,7 +7206,7 @@ class App:
             pending = [n for n in shown if display_values.get(n) is None]
             shown = sorted(tested, key=display_values.get, reverse=self.descending) + pending
         else:
-            key_fn = (lambda n:region(n,self.data)) if self.sort_key == "region" else str.casefold
+            key_fn = (lambda n:region(branches.get(n,n), self.data)) if self.sort_key == "region" else str.casefold
             shown.sort(key=key_fn, reverse=self.descending)
 
         counts = f"组内 {len(nodes)} · 候选 {len(pool)} · 显示 {len(shown)}"
@@ -6935,9 +7222,12 @@ class App:
                 counts = f"当前并非本组节点 · 候选 {len(pool)}"
             elif pool and not shown:
                 counts = f"候选 {len(pool)} · 当前筛选无结果"
+        if branches:
+            counts = f"显示 {len(shown)}/{len(branches)} 条线路 · 仅筛选，不换点"
         if self._reveal_current:
             counts = f"临时显示当前节点 · 显示 {len(shown)}"
-        elif query and self.s.hide_timeout and any(n in self.values and self.values[n] is None for n in shown):
+        elif query and self.s.hide_timeout and any(
+                branches.get(n,n) in self.values and self.values[branches.get(n,n)] is None for n in shown):
             counts = f"搜索到 {len(shown)} 个 · 含超时节点"
         elif unresolved and not self.connection_stale:
             counts = f"显示 {len(shown)} · {len(unresolved)} 个未读到详情"
@@ -6947,20 +7237,21 @@ class App:
         card_items = []
         for n in shown:
             delay = display_values.get(n)
-            label = metric(delay) if delay is not None else (("未连通" if self.independent else "超时") if n in self.values else "暂无延迟")
+            leaf = branches.get(n,n)
+            label = metric(delay) if delay is not None else (("未连通" if self.independent else "超时") if leaf in self.values else "暂无延迟")
             if delay and (n in supplemental or n in getattr(self, '_reference_nodes', ())):
                 label = "参考 " + label
-            color_key = latency_color(self.values, n, threshold)
+            color_key = latency_color(self.values, leaf, threshold)
             is_active = n == self.current
             state = "当前" if is_active else ""
             if is_active and self.connection_stale:
                 state = "上次节点"
                 is_active = False
             quality_text, quality_label = self._node_quality_labels(scores[n])
-            card_items.append((n, region_label(n,self.data), label, color_key, state, is_active,
+            card_items.append((n, region_label(leaf,self.data), label, color_key, state, is_active,
                                quality_text, quality_label))
 
-        context = (self.s.group, self.quality_signature, regions)
+        context = (self.s.group, self.quality_signature, regions, tuple(branches.items()))
         if context != getattr(self, "_node_context", None):
             self._node_context = context
             self._table_menu_node = None
@@ -6968,7 +7259,7 @@ class App:
             self.table.focus("")
         if self.s.view_mode == "cards":
             from all_nodes import node_source_titles
-            self.card_grid.sources = node_source_titles(self, shown)
+            self.card_grid.sources = branches or node_source_titles(self, shown)
             self.card_grid.set_items(card_items, context=context)
         else:
             self.update_node_table(card_items)
@@ -6985,7 +7276,7 @@ class App:
         old_rows = self._table_rows
         from all_nodes import node_source_titles
         items = list(items)
-        sources = node_source_titles(self, (item[0] for item in items))
+        sources = getattr(self, "_visible_branches", None) or node_source_titles(self, (item[0] for item in items))
         new_rows = {item[0]: (*item[1:], sources.get(item[0], '')) for item in items}
         removed = old_rows.keys() - new_rows.keys()
         if self._table_menu_node not in new_rows:
@@ -7018,13 +7309,21 @@ class App:
             width = self.chip_grid.winfo_width()
         if width <= 10:
             width = 680
-        max_w = max(w.winfo_reqwidth() + 8 for w in widgets)
-        columns = max(1, width // max(60, max_w))
-        if columns == self._region_columns:
+        # Flow using each chip's real width. A single long label should not
+        # force a final chip below the visible part of a short window.
+        positions = []
+        row = left = 0
+        for widget in widgets:
+            size = widget.winfo_reqwidth()
+            if left and left + size > width:
+                row, left = row + 1, 0
+            positions.append((row, left))
+            left += size + 6
+        if positions == self._region_columns:
             return
-        self._region_columns = columns
-        for i, widget in enumerate(widgets):
-            widget.grid(row=i // columns, column=i % columns, sticky="w", padx=(0, 6), pady=(0, 5))
+        self._region_columns = positions
+        for widget, (row, left) in zip(widgets, positions):
+            widget.grid(row=row, column=0, sticky="w", padx=(left, 0), pady=(0, 5))
 
     def _schedule_wrap_regions(self, event):
         self._pending_region_width = int(event.width)
@@ -7095,18 +7394,40 @@ class App:
         return self.busy and (self.last_launch_kind == "auto_bind"
                               or bool(self.pending and self.pending[0] == "auto_bind"))
 
-    def manual_node(self, node):
+    def manual_node(self, node, *, inventory_group=None):
         if self._binding_in_progress():
             self.display("正在连接 FlClash，完成后请在新列表选择节点。", "gray")
             return
         if self.override_cancel is not None or self.runtime_busy:
             self.display("FlClash 正在应用设置，完成后即可切换节点。", "gray")
             return
-        pool = candidate_pool(self.data, self.s.group, group_policy(self.s, self.s.group))
-        if not node or node not in pool.members:
+        policy = group_policy(self.s, self.s.group)
+        pool = candidate_pool(self.data, self.s.group, policy)
+        branch = nested_choices(self.data, self.s.group, self.s).get(node)
+        if policy.get("ssh_pair"):
+            from standalone.pair_policy import partner
+            pairs = getattr(getattr(getattr(self, 'backend', None), 'core', None), 'session_pairs', {})
+            if not partner(pairs, node, policy["ssh_pair"]):
+                self.display("本组只允许这对会话。请先到「主备来源」解除同机备用。", "#deab22")
+                return
+        if branch and (inventory_group is not None or self.connection_stale or
+                       branch != getattr(self, "_visible_branches", {}).get(node)):
+            self._node_list_changed()
+            return
+        if branch and policy["pinned_node"]:
+            self.display("本组已有锁定节点，请先核对并解除锁定。", "#deab22")
+            return
+        if not node or (not branch and node not in pool.members):
             self.display("节点不在当前组可切换列表内，请刷新后重选。", "#deab22")
             return
-        if node not in pool.nodes and (pool.regions or self.s.group in self.s.group_regions):
+        # An explicit pick from a fresh inventory row is not an old card click.
+        # Never add a candidate region or confer write access on the scheduler.
+        direct_pick = (inventory_group == self.s.group and not pool.regions
+                       and not policy["auto_switch_enabled"] and not policy["pinned_node"]
+                       and not self.connection_stale)
+        if ((inventory_group is not None and not direct_pick)
+                or (not branch and node not in pool.nodes and not direct_pick
+                    and (pool.regions or self.s.group in self.s.group_regions))):
             self.display("候选地区已变化，请在当前列表中重新选择。", "#deab22")
             return
         if self.config_read_failed or self.egress_busy or self.diagnostic_repairing or self.diagnostic_busy:
@@ -7257,6 +7578,8 @@ class App:
                 options = {"current_only": True} if only_slot and not inspect_pool else {}
                 if startup:
                     options["startup"] = startup_check
+                if allow_switch and getattr(self, "_config_revision", None) is not None:
+                    options["write_valid"] = self._selection_authorized
                 # Keep the pre-GET profile with the probe snapshot. A provider
                 # name can be identical in two different FlClash subscriptions.
                 probes = _SelectionSnapshot(data, pick_origin) if pick_origin else data
@@ -7275,7 +7598,7 @@ class App:
                 if active_group and not snapshot_error and path_identity(data, active_group) != expected:
                     emit("retest_moved", only_slot, data)
                     return
-                results = checked_group_results(measured, data, results)
+                results = checked_group_results(measured, data, results, snapshot_error=snapshot_error)
                 for group, result in results.items():
                     if result.error:
                         emit("audit", group, result.error, None)
@@ -7359,6 +7682,8 @@ class App:
                 previous_delays.pop(name, None)
         clicked = getattr(self, "data", {}).get(node) if mode == "manual" else None
         s, generation = self.s, self.generation
+        submenu = nested_stamp(self.data, s.group, node, s) if clicked and "all" in clicked else ()
+        shown_parent = self.data.get(s.group, {}).get("now") if submenu else None
         recovery_settings = s
         if repair_offer is not None:
             # The controller needs the target group. Its derived "paused"
@@ -7391,6 +7716,12 @@ class App:
                 return True
             # A local controller alias can have a verified ID but no writable origin.
             return getattr(read_startup_profile(s), "identity", None) == known_id
+
+        def selectable(snapshot):
+            if submenu:
+                return (snapshot.get(s.group, {}).get("now") == shown_parent
+                        and nested_stamp(snapshot, s.group, node, s) == submenu)
+            return node in members(snapshot, s.group)
 
         def worker():
             confirmed_repair = False
@@ -7436,7 +7767,7 @@ class App:
                 elif mode == "refresh":
                     note = "连接成功，节点已刷新"
                 elif mode == "manual":
-                    if node not in members(data, s.group):
+                    if not selectable(data):
                         emit("result", data, None, "节点列表已变化，请重新选择。", False, s.group)
                         return
                     if not valid():
@@ -7457,7 +7788,7 @@ class App:
                             return
                         current = data.get(s.group, {}).get("now", "")
                         if (data.get(s.group, {}).get("type", "").lower() != "selector"
-                                or node not in members(data, s.group) or not valid()
+                                or not selectable(data) or not valid()
                                 or (clicked and runtime_node_identity(clicked) != runtime_node_identity(data[node]))):
                             emit("result", data, None, "节点列表已变化，请重新选择。", False, s.group)
                             return
@@ -7467,11 +7798,15 @@ class App:
                         if not valid():
                             return
                         if current != node:
+                            if not self._selection_authorized() or not valid():
+                                emit("result", data, None, "设置已变化或暂不可读，未切换。请重新读取配置。", False, s.group)
+                                return
                             try:
                                 api.switch(node)
                             except Exception:
                                 emit("audit", s.group, "未确认手动切换请求", None)
-                            data, confirmed = confirm_manual_selection(api, s.group, node, data, valid=valid)
+                            data, confirmed = confirm_manual_selection(api, s.group, node, data, valid=valid,
+                                                                       **({"submenu":submenu} if submenu else {}))
                             if valid() and not same_manual_profile(pick_origin):
                                 emit("selection_stale")
                                 return
@@ -7531,16 +7866,18 @@ class App:
         self.values = dict(result.values) if result and not self.connection_stale else {}
         own = getattr(getattr(result, 'values', None), 'own', self.values)
         self._reference_nodes = self.values.keys() - own.keys()
-        delay = self.values.get(self.current)
-        self.hero_node_var.set(self.current or "未选择节点")
+        leaf = nested_node(self.data, self.s.group, self.s)
+        active = leaf or self.current
+        delay = self.values.get(active)
+        self.hero_node_var.set(f"{self.current} → {leaf}" if leaf else self.current or "未选择节点")
         supplemental = False
-        if self.current and self.current not in self.values and not self.connection_stale:
+        if active and active not in self.values and not self.connection_stale:
             references = self._catalog_reader()
             if references:
-                delay = references(self.s.group, self.current)
+                delay = references(self.s.group, active)
                 supplemental = bool(delay)
-        caption = ("未连通" if self.independent else "超时") if self.current in self.values and delay is None else metric(delay)
-        prefix = "参考 " if supplemental or self.current in self._reference_nodes else ""
+        caption = ("未连通" if self.independent else "超时") if active in self.values and delay is None else metric(delay)
+        prefix = "参考 " if supplemental or active in self._reference_nodes else ""
         self.hero_delay_var.set(prefix + caption)
 
     def apply_node_snapshot(self, data, results=None, *, quiet=False, manual=False, degraded=False,
@@ -7574,11 +7911,14 @@ class App:
             signature = layout_signature(layout)
             self._quality_layout = layout
         if (signature == self.quality_signature and old and
-                any(item.get('id') != old.get(n, {}).get('id') for n,item in data.items() if 'all' not in item)):
+                any(runtime_source_key(item) != runtime_source_key(old.get(n, {}))
+                    for n, item in data.items() if 'all' not in item)):
             # Some file providers replace a node without changing its public metadata.
             self._new_probe_session()
             self.route_results.clear()
             self.values = {}
+            if hasattr(self, 'watch'):
+                self.watch.reset()
             self.probe_coordinator = ProbeCoordinator()
             changed = True
         if signature != self.quality_signature:
@@ -7854,7 +8194,7 @@ class App:
                 + (f" · {snapshot_error}" if snapshot_error else ""),
                 color,
             )
-            if not snapshot_error and not startup and not focus and hasattr(self, 'rescue'):
+            if not snapshot_error and not startup and not focus and not self.s.paused and hasattr(self, 'rescue'):
                 from network_rescue import failed_slot
                 failure = failed_slot(self.s, results)
                 if failure:
@@ -8094,13 +8434,18 @@ class App:
             self._quality_retry = None
             return
         finished = set(previous)
+        scan = getattr(self, "_quality_scan", None)
+        if scan is None:
+            scan = self._quality_scan = Scan()
         from quality import quality_url_hash
         for (route, node), result in results.items():
             if (result.status not in ("success", "timeout", "failed")
                     or (plan and quality_url_hash(result.url) != url)):
                 if not error:
                     self.quality_skip_count += 1
+                    scan.add(route, node, "skipped")
                 continue
+            scan.add(route, node, result.status)
             self.quality_store.record(
                 route, self.data.get(node, {}).get("provider-name", ""), node, result.url,
                 result, signature, node_fingerprint(self.data.get(node, {})), source="full",
@@ -8111,7 +8456,12 @@ class App:
             self._quality_cache = None
         self._quality_retry = ((signature, plan, session), completed, tuple(sorted(finished)) if error else ())
         self.quality_progress = {"completed": completed, "total": total, "current": url}
+        if not error:
+            current = {slot: self.data.get(group, {}).get('now') for slot, group in self.s.route_bindings.items()}
+            for batch in scan.finish_batch(current):
+                self._health_event("quality", batch.state, batch)
         if error:
+            self._health_event("quality", "paused")
             self.quality_pending = True
             now = time.monotonic()
             self.quality_next_due = max(now + max(120, retry), getattr(self,'_quality_blocked_until',0))
@@ -8124,8 +8474,24 @@ class App:
             interval = 3600 if self.root.state() in ("withdrawn", "iconic") else 1800
             self.quality_next_due = time.monotonic() + interval
             skipped = self.quality_skip_count
-            self.display(f"质量评估完成，{skipped} 项未取得有效样本，已跳过。" if skipped else
-                         "质量评估完成，仅更新评分，未切换节点。", "#deab22" if skipped else "#219b67")
+            summary = scan.summary()
+            failed = [b for b in scan.batches if b.none_reachable]
+            if failed or any(b.sparse for b in scan.batches):
+                label = "本次可达" if failed else "仅少数节点可达"
+                self.display(f"{label} · {summary} · Ctrl+F8 网络急救", "#db4444" if failed else "#deab22")
+                if self.independent and hasattr(self, "rescue") and not self.s.paused:
+                    enabled = {slot for slot, group in self.s.route_bindings.items()
+                               if slot in ("google", "codex", "other") and group
+                               and group_policy(self.s, group)["monitor_enabled"]}
+                    slot = scan.review_slot(enabled, current)
+                    if slot:
+                        self.rescue.request(slot, automatic=True)
+            elif skipped:
+                self.display(f"质量评估 · {summary} · {skipped} 项缺少有效读数", "#deab22")
+            elif any(b.success < b.total for b in scan.batches):
+                self.display(f"部分节点未连通 · 本次可达 {summary} · 未切换节点", "#deab22")
+            else:
+                self.display(f"质量评估完成 · 可达 {summary} · 未切换节点", "#219b67")
         self.render()
 
     def _expire_references(self, now):
@@ -8140,6 +8506,7 @@ class App:
     def tick(self):
         """Keep the pump alive even if one event fails or an upgrade is declined."""
         try:
+            self._check_disk_policy(time.monotonic())
             for _ in range(64):
                 try:
                     event = self.events.get_nowait()
@@ -8399,6 +8766,7 @@ class App:
             if err:
                 self.runtime_next_due = 0
                 self._unconfirmed_runtime("运行配置回读失败，请重新核对。", "运行设置待核验 · 正在重新读取，请以刷新结果为准")
+                self._health_event("runtime", extra[2] if len(extra) > 2 else "unknown")
                 if change:
                     self.protection.failed(err, change)
                 self.display(f"运行设置未确认，正在重新读取。{err}", "#db4444")
@@ -8407,6 +8775,7 @@ class App:
                 self.live_rules = None
                 self.live_other_target = ""
                 self.apply_runtime(data, read_windows_proxy_state(), strict=extra[0] if extra else None)
+                self._health_event("runtime", "ok")
                 if change:
                     self.protection.complete(change, self._strict_route)
                 self._observe_evidence()
@@ -8441,8 +8810,8 @@ class App:
             elif info is None:
                 self._set_update_notice()
                 if manual:
-                    self.display(f"当前已是最新版本 v{APP_VERSION}", "#219b67")
-                    messagebox.showinfo("检查更新", f"当前已是最新版本 v{APP_VERSION}。" + account_note,
+                    self.display(f"本次未发现更新 · 当前 v{APP_VERSION}", "#219b67")
+                    messagebox.showinfo("检查更新", f"当前版本 v{APP_VERSION}，本次未发现更新。" + account_note,
                                         parent=self.root)
             else:
                 self._set_update_notice(info.tag)
@@ -8640,10 +9009,13 @@ class App:
             state = "仅测速"
             if policy["pinned_node"]:
                 state = "节点锁定"
+            elif nested_node(self.data, group, self.s):
+                state = "只测当前线路"
             elif policy["auto_switch_enabled"] and route_policy_support(self.data, slot, group)[1]:
                 finding = self.route_evidence.get(slot)
                 state = ("总开关已关闭" if self.s.paused else
-                         "自动切换" if finding and finding.level == "ok" else "规则待核验")
+                         ("同机备用" if policy.get("ssh_pair") else "自动切换")
+                         if finding and finding.level == "ok" else "规则待核验")
             seconds = max(0, math.ceil(due - now))
             when = f"{seconds} 秒后巡检" if seconds else "即将巡检"
             label = f"{group}\n{when} · {state}"
@@ -8663,7 +9035,7 @@ def run_single(factory=None, event_name=None):
     already_running = ctypes.get_last_error() == 183
     if not handle:
         raise ctypes.WinError(ctypes.get_last_error())
-    upgrade_request = None
+    upgrade_request = root = None
     try:
         silent_restart = os.environ.pop("FLCLASHMONITOR_SILENT_RESTART", "") == "1"
         if already_running:
@@ -8695,9 +9067,15 @@ def run_single(factory=None, event_name=None):
         root.mainloop()
         return root.monitor_app.restart_in_other_mode
     finally:
-        if upgrade_request:
-            kernel.CloseHandle(upgrade_request)
-        kernel.CloseHandle(handle)
+        try:
+            # A replacement instance must not clear a still-running core's files.
+            cleanup = root.__dict__.get('_monitor_cleanup') if root is not None else None
+            if cleanup:
+                cleanup()
+        finally:
+            if upgrade_request:
+                kernel.CloseHandle(upgrade_request)
+            kernel.CloseHandle(handle)
 
 
 def offline_check():

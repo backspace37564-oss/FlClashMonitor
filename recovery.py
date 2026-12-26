@@ -1,8 +1,9 @@
 """Read-only recovery decisions; the app owns confirmation and serializes writes."""
 from dataclasses import dataclass, field
 
-from monitor import (RELIABILITY_ROUTES, ROUTE_ORDER, candidate_pool, group_policy, route_cooldown_remaining,
+from monitor import (RELIABILITY_ROUTES, ROUTE_ORDER, candidate_pool, group_policy, nested_choices, route_cooldown_remaining,
                      route_policy_support, StartupCheck, startup_pool_state, startup_region, startup_saved_node)
+from standalone import pair_policy
 from quality import node_fingerprint
 
 
@@ -350,6 +351,8 @@ def can_offer(settings, data, slot):
     """No recovery scans for protected, paused, locked, shared or externally managed groups."""
     group = settings.route_bindings.get(slot)
     return bool(slot in ("google", "codex", "other") and group and not settings.paused
+                and not nested_choices(data, group, settings)
+                and not settings.group_policies.get(group, {}).get(pair_policy.FIELD)
                 and not route_cooldown_remaining(settings, slot)
                 and not group_policy(settings, group)["pinned_node"]
                 and list(settings.route_bindings.values()).count(group) == 1

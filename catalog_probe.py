@@ -4,19 +4,52 @@ from dataclasses import dataclass
 import math
 import threading
 import time
+from typing import NamedTuple
 
 from app_rules import AppRuleError
-from monitor import (REFERENCE_LIFETIME, RELIABILITY_ROUTES, ControllerHTTPError, ProbeUnavailable,
+from monitor import (REFERENCE_LIFETIME, RELIABILITY_ROUTES, ControllerHTTPError, ProbeScopeChanged, ProbeUnavailable,
                      group_policy, members, route_cooldown_remaining)
 from traffic_watch import ControllerSource
 from observations import path_identity
-from probe_recheck import RecheckResult, _review, review_wait
-from quality import (node_identity, probe_policy, probe_shard, probe_summary,
+from probe_recheck import RecheckResult, _review, probe_identity, review_wait
+from quality import (probe_policy, probe_shard, probe_summary,
                      quality_url_hash, QualitySnapshotChanged, subscription_signature)
 
 
 def _policy(settings, group):
     return probe_policy(group_policy(settings, group))
+
+
+def _unavailable(app):
+    rescue = getattr(app, 'rescue', None)
+    if (app.connection_stale or getattr(app, 'config_read_failed', False)
+            or getattr(getattr(rescue, 'watch', None), 'pending', None)
+            or getattr(rescue, 'revalidate', '')):
+        return True
+    if not getattr(app, 'independent', False):
+        return False
+    core = app.backend.core
+    return (core is None or bool(getattr(app, 'connection_loss', '') or getattr(app, '_port_misses', 0))
+            or getattr(getattr(core, 'live', None), 'failed', False))
+
+
+def _poll_values(app, group):
+    result = getattr(app, 'route_results', {}).get(group)
+    return result.values if result else {}
+
+
+class _Sample(NamedTuple):
+    expires: float
+    delay: int
+    status: str
+    runtime_id: object
+    identity: object = None
+    rechecked: bool = False
+    scoped: bool = False  # Older callers can supply a flat node list without selectors.
+
+    def matches(self, meta):
+        return (meta is not None and meta.get('id') == self.runtime_id
+                and (self.identity is None or probe_identity(meta) == self.identity))
 
 
 def targets(settings, data, aliases):
@@ -45,10 +78,15 @@ class Job:
     partial: dict | None = None
     blocked: tuple = ()
     recheck: RecheckResult | None = None
+    node_keys: dict | None = None
 
     @property
     def caption(self):
         return '所选组' if any(c in self.group for c in ('://','?','@','=')) else self.group
+
+    def matches_nodes(self, data):
+        return (self.node_keys is None or all(n in data and probe_identity(data[n]) == key
+                                              for n, key in self.node_keys.items()))
 
 
 def worker(events, job, settings, data, cancel):
@@ -63,6 +101,8 @@ def worker(events, job, settings, data, cancel):
                 if slot == job.slot and node in job.names and quality_url_hash(sample.url) == policy[0]}
     path = job.path if job.path is not None else (path_identity(data, job.group) if protected else ())
     def matches(fresh):
+        if not job.matches_nodes(fresh) or _policy(settings, job.group) != policy:
+            return False
         return not protected or (path and not route_cooldown_remaining(settings, job.slot)
                 and path_identity(fresh, job.group) == path
                 and fresh.get(job.group,{}).get('now') in job.names and len(job.names) == 1)
@@ -71,6 +111,8 @@ def worker(events, job, settings, data, cancel):
             events.put(('inventory_probe', job, 'progress', (done,total)))
     status, result = 'finished', {}
     try:
+        if job.node_keys is None:
+            job.node_keys = {n: probe_identity(data[n]) for n in job.names if n in data}
         if (job.policy is not None and job.policy != policy) or not matches(data):
             raise QualitySnapshotChanged(data)
         if not valid():
@@ -107,7 +149,7 @@ def worker(events, job, settings, data, cancel):
                         job.advisory += windows_tun.CONFLICT
     except AppRuleError:
         status = 'unverified'
-    except QualitySnapshotChanged:
+    except (QualitySnapshotChanged, ProbeScopeChanged):
         status = 'outdated'
     except (ControllerHTTPError, ProbeUnavailable) as exc:
         if (getattr(exc, 'status_code', None) in (401, 403)
@@ -145,15 +187,26 @@ class CatalogProbe:
         self.expires = math.inf
         self.progress = ''
         self._refresh_due = False
+        self._snapshot = None
+        self._revision = 0
 
     @staticmethod
     def context_of(app):
+        local = getattr(app, 'independent', False)
+        origin = None if local else getattr(app.data, 'origin', None)
+        rescue = getattr(app, 'rescue', None)
+        # Identical layouts can belong to different profiles or network sessions.
+        # Exclude the selected-map tail of origin, which changes on normal picks.
         return (app.s.api, hash(app.s.secret), app.quality_signature,
                 getattr(app, '_subscription_identity', None), getattr(app, '_probe_epoch', 0),
-                ControllerSource.capture(app) if getattr(app, 'independent', False) else None)
+                ControllerSource.capture(app) if local else None, origin[:3] if origin else None,
+                getattr(rescue, 'network_epoch', 0),
+                getattr(getattr(rescue, 'watch', None), 'network', None) is not None,
+                frozenset(app.s.route_bindings.items()))
 
     def reset(self):
         self._refresh_due = self._refresh_due or bool(self.samples)
+        self._snapshot = None
         self.samples.clear()
         self.urls.clear()
         self.last_summary = None
@@ -164,10 +217,24 @@ class CatalogProbe:
             self.job.stop.set()
 
     def expire(self, now):
-        if self._refresh_due or now >= self.expires:
-            self._prune(self.pane.app, now)
+        app = self.pane.app
+        if self.samples or self.job or self.last_summary or self.last_recheck:
+            context = self.context_of(app)
+            if _unavailable(app):
+                self.reset()
+            elif self.job and self.job.context is not None and self.job.context != context:
+                self.job.stop.set()
+            if self.context is not None and self.context != context:
+                self._refresh_due = True
+        # A quiet sync may replace a physical source without changing the
+        # public layout. Scan once per new snapshot, never on every UI tick.
+        due = self._refresh_due or now >= self.expires
+        if due or (self.samples and app.data is not self._snapshot):
+            self._prune(app, now)
+            if not due and not self._refresh_due:
+                return False
             self._refresh_due = False
-            if self.pane.app.active_page == self.pane.index and self.pane.job is None:
+            if app.active_page == self.pane.index and self.pane.job is None:
                 self.pane.queue()
             return True
         return False
@@ -175,7 +242,10 @@ class CatalogProbe:
     def _prune(self, app, now=None):
         before = len(self.samples)
         context = self.context_of(app)
-        if self.context != context or app.connection_stale:
+        if _unavailable(app):
+            self.reset()
+            return
+        if self.context != context:
             self.samples.clear()
             self.urls.clear()
             self.last_summary = None
@@ -187,17 +257,21 @@ class CatalogProbe:
         protected = {app.s.route_bindings.get(k) for k in RELIABILITY_ROUTES}
         # A later own reading (including a timeout) supersedes manual testing.
         # Deadlines are per-node and never renewed by borrowed hints or idle syncs.
-        deadlines = {group: getattr(result.values, "deadlines", {})
-                     for group, result in getattr(app, "route_results", {}).items()}
-        self.samples = {key:item for key,item in self.samples.items()
-                        if item[0]>now and key[1] not in changed and key[0] in app.data
-                        and app.data[key[0]].get('id')==item[3]
-                        and (len(item) == 4 or node_identity(app.data[key[0]]) == item[4])
-                        and (key[1] not in protected or app.data.get(key[1],{}).get('now') == key[0])
-                        and deadlines.get(key[1], {}).get(key[0], 0) < item[0]}
+        groups = {g for _, g in self.samples}
+        deadlines = {g: getattr(_poll_values(app, g), 'deadlines', {}) for g in groups}
+        allowed = {g: set(members(app.data, g)) for g in groups if g in app.data}
+        for (name, group), item in tuple(self.samples.items()):
+            if not isinstance(item, _Sample):
+                self.samples[name, group] = item = _Sample(*item)
+            if (item.expires <= now or group in changed or not item.matches(app.data.get(name))
+                    or (name not in allowed[group] if group in allowed else item.scoped)
+                    or (group in protected and app.data.get(group, {}).get('now') != name)
+                    or deadlines[group].get(name, 0) >= item.expires):
+                del self.samples[name, group]
+        self._snapshot = app.data if self.samples else None
         live_groups = {g for _,g in self.samples}
         self.urls = {g:url for g,url in self.urls.items() if g in live_groups}
-        self.expires = min((v[0] for v in self.samples.values()), default=math.inf)
+        self.expires = min((v.expires for v in self.samples.values()), default=math.inf)
         # A view can read and prune the cache between timer ticks. Let the next
         # tick notify all consumers even when that read removed the last entry.
         if len(self.samples) < before:
@@ -207,44 +281,63 @@ class CatalogProbe:
 
     def _reader(self, app):
         """Both inventory labels and route hints must apply the same borrowing rules."""
-        settings, context = app.s, self.context
+        settings, context, revision = app.s, self.context, self._revision
         protected = {settings.route_bindings.get(k) for k in RELIABILITY_ROUTES}
-        policies, members_by_group = {}, {}
-        def policy(group):
-            if group not in policies:
-                policies[group] = _policy(settings, group)
-            return policies[group]
+        positions = {}
+
+        def member(group, name, item):
+            if group not in app.data:
+                return not item.scoped
+            # Check the live slot, not a cached set. Keep a full render linear
+            # while detecting even same-length edits to an existing member list.
+            names = app.data[group].get('all') or ()
+            if group not in positions:
+                positions[group] = {n: i for i, n in enumerate(names)}
+            index = positions[group].get(name)
+            return index is not None and index < len(names) and names[index] == name
 
         latest = {}
+        policies = self.urls.copy()
         for (name, group), sample in self.samples.items():
-            if group in protected or sample[2] != 'success':
+            if group in protected:
                 continue
-            key = name, policy(group)
-            if key not in latest or sample[0] > latest[key][0]:
-                latest[key] = sample[0], group
+            if group not in policies:
+                policies[group] = _policy(settings, group)
+            key = name, policies[group]
+            # A later failure cannot be borrowed, nor should an earlier success
+            # resurface through a third group with the same target.
+            if key not in latest or sample.expires >= latest[key][0]:
+                latest[key] = sample.expires, group
 
         def read(group, name):
-            if app.connection_stale or app.s is not settings or self.context_of(app) != context:
+            if self._revision != revision or self.context != context:
                 return None
+            if _unavailable(app):
+                self.reset()
+                return None
+            if app.s is not settings or self.context_of(app) != context:
+                return None
+            policy = _policy(settings, group)
             source = group
             if (name, group) not in self.samples:
-                if group in protected or (name, policy(group)) not in latest:
+                if group in protected or (name, policy) not in latest:
                     return None
-                if group in app.data:
-                    if group not in members_by_group:
-                        members_by_group[group] = set(members(app.data, group))
-                    if name not in members_by_group[group]:
-                        return None
-                source = latest[name, policy(group)][1]
+                values = _poll_values(app, group)
+                if name in getattr(values, 'own', values) or (group == settings.group and name in app.values):
+                    return None
+                source = latest[name, policy][1]
             # Resolve against the live cache. A reset, timeout or expiry retires
             # the hint even if a caller retained this reader across a refresh.
             item = self.samples.get((name, source))
-            if (not item or item[0] <= time.monotonic() or name not in app.data
-                    or app.data[name].get('id') != item[3]
-                    or (len(item) > 4 and node_identity(app.data[name]) != item[4])
+            if (not item or item.expires <= time.monotonic() or not item.matches(app.data.get(name))
+                    or policies.get(source) != policy
+                    or not member(source, name, item)
+                    or (source != group and (item.status != 'success' or _policy(settings, source) != policy
+                                             or not member(group, name, item)))
+                    or getattr(_poll_values(app, source), 'deadlines', {}).get(name, 0) >= item.expires
                     or (source in protected and app.data.get(source, {}).get('now') != name)):
                 return None
-            return item[1], source, item[2]
+            return item.delay, source, item.status
         return read
 
     def reference_reader(self, app):
@@ -264,8 +357,9 @@ class CatalogProbe:
         lookup = self._reader(app)
         for node in {name for name, _ in self.samples}:
             item = lookup(app.s.group, node)
-            if item and (item[1] == app.s.group or node not in app.values):
-                labels[node] = item
+            if item:
+                sample = self.samples[node,item[1]]
+                labels[node] = (item[0],item[1],'rechecked') if sample.rechecked else item
         return labels
 
     def press(self):
@@ -278,7 +372,7 @@ class CatalogProbe:
         if isinstance(getattr(getattr(pane,'geo',None),'stop',None),threading.Event):
             pane.tell('请先等待地区识别结束。')
             return
-        if app.config_read_failed or app.connection_stale or not app.data or (pane.local and not app._live()):
+        if _unavailable(app) or not app.data or (pane.local and not app._live()):
             pane.tell('请先连接并刷新节点。')
             return
         if app.busy or app._restore_blocked() or app.diagnostic_waiting or app.runtime_loading:
@@ -313,9 +407,9 @@ class CatalogProbe:
             return
         job = Job(app.generation, subscription_signature(app.data,app.s.route_bindings),
                   group,slot,names,threading.Event(), self.context_of(app),
-                  tuple((n,app.data[n].get('id')) for n in names),
-                  path_identity(app.data,group) if protected else None,
-                  ControllerSource.capture(app) if pane.local else None, policy=_policy(app.s, group))
+                  path=path_identity(app.data,group) if protected else None,
+                  source=ControllerSource.capture(app) if pane.local else None, policy=_policy(app.s, group),
+                  node_keys={n: probe_identity(app.data[n]) for n in names})
         self.job = job
         self.progress = (f'「{job.caption}」仅测当前节点。' if protected else
                          f'「{job.caption}」测速 0 / {len(names)}，不切换线路。')
@@ -352,13 +446,17 @@ class CatalogProbe:
         if app.closing:
             return
         context = self.context_of(app) if job.context is not None else None
+        if self.samples and (_unavailable(app) or kind in ('outdated', 'unverified')
+                             or (context is not None and self.context != context)):
+            self.reset()
         same_controller = job.context is None or job.context[:2] == context[:2]
         limited = kind == 'throttled' and same_controller
         if limited or (kind == 'denied' and same_controller):
             until = time.monotonic()+result
             app._quality_blocked_until = max(getattr(app,'_quality_blocked_until',0),until)
             app.group_retry_until[job.group] = max(app.group_retry_until.get(job.group,0),until)
-        if (job.generation!=app.generation or app.connection_stale or job.signature!=app.quality_signature
+        if (job.generation!=app.generation or _unavailable(app) or job.signature!=app.quality_signature
+              or (job.node_keys is not None and not job.matches_nodes(app.data))
               or (job.source is not None and job.source != ControllerSource.capture(app))
               or job.context != context or (job.identities is not None and
                   any(n not in app.data or app.data[n].get('id') != ident for n,ident in job.identities))
@@ -383,6 +481,7 @@ class CatalogProbe:
             text = '未读到完整测速结果。请刷新后重试。'
         else:
             self._prune(app)
+            self._revision += 1  # Discard retained indexes from before this round.
             self.urls[job.group] = _policy(app.s,job.group)
             statuses = {}
             readings = job.partial if limited else result
@@ -394,12 +493,22 @@ class CatalogProbe:
                 statuses[n] = 'throttled' if limited and (not job.blocked or n in job.blocked) else 'skipped'
                 if (not sample or sample.status not in ('success','timeout','failed')
                         or (job.policy and quality_url_hash(sample.url) != job.policy[0])
-                        or (sample.status == 'success' and (type(sample.delay) is not int or sample.delay <= 0))):
+                        or (sample.status == 'success' and (type(sample.delay) is not int
+                                                            or not 0 < sample.delay <= 600000))):
                     continue
                 statuses[n] = sample.status
                 meta = app.data[n]
                 delay = sample.delay if sample.status == 'success' else 0
-                self.samples[n,job.group] = (expires, delay, sample.status, meta.get('id'), node_identity(meta))
+                # Only an entirely failed first pass is retried. Cross-target results
+                # never enter readings. Keep the display label out of quality scoring.
+                rechecked = bool(delay and job.recheck and job.recheck.status == 'recovered')
+                self.samples[n,job.group] = _Sample(expires, delay, sample.status, meta.get('id'),
+                                                    probe_identity(meta), rechecked, job.group in app.data)
+            self._snapshot = app.data if self.samples else None
+            # The host immediately redraws finished jobs only. A verified
+            # partial timeout must also withdraw old hints on other pages.
+            if limited:
+                self._refresh_due = True
             self.last_summary = probe_summary(statuses, app.data)
             self.last_recheck = job.recheck
             title = f'控制器限流，{math.ceil(result)} 秒后再试' if limited else '测速完成'

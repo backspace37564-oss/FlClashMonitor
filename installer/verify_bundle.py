@@ -12,7 +12,7 @@ from PyInstaller.archive.readers import CArchiveReader
 ROOT = Path(__file__).resolve().parents[1]
 MODULES = ("routewatch", "standalone.mode", "standalone.windows_tun", "standalone.takeover", "standalone.backend", "standalone.engine", "standalone.live", "standalone.desktop",
            "standalone.sources", "standalone.flcache", "standalone.proxy", "main", "monitor", "app_rules", "app_routes", "app_routes_ui", "app_connections", "app_traffic", "traffic_watch",
-           "diagnostics", "egress_probe", "leakguard", "quality", "all_nodes", "catalog_probe", "exit_regions",
+           "diagnostics", "egress_probe", "leakguard", "quality", "quality_feedback", "all_nodes", "catalog_probe", "exit_regions",
            "desk_preferences", "inventory_grid", "landing", "local_provider", "standalone.poolset",
            "subscription_strip", "system_proxy", "traffic_panel",
            "standalone.group_plan", "standalone.policy_scope", "standalone.offline_check", "standalone.preflight",
@@ -20,7 +20,9 @@ MODULES = ("routewatch", "standalone.mode", "standalone.windows_tun", "standalon
            "observations", "route_insights", "overview", "overview_state", "subscription_summary", "github_cli", "tun_policy", "network_care", "recovery")
 MODULES += ("network_rescue", "network_watch", "probe_recheck", "service_evidence", "source_priority",
             "standalone.capture_center", "standalone.source_groups", "standalone.subscription_update",
-            "standalone.startup_review", "standalone.probe_copies")
+            "standalone.startup_review", "standalone.probe_copies",
+            "standalone.session_pairs", "standalone.pair_policy", "standalone.pair_tools",
+            "standalone.startup_health")
 SCRIPT = "installer/FlClash双出站覆写脚本.js"
 
 

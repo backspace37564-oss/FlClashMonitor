@@ -6,10 +6,13 @@ import time
 import tkinter as tk
 from tkinter import messagebox
 
+from diagnostics import redact_text, shared_submenu
+from standalone import pair_policy
 from monitor import (ControllerHTTPError, ProbeCoordinator, ProbeUnavailable, candidate_pool,
-                     controller_backoff, group_policy, read_windows_proxy_state, route_cooldown_remaining)
+                     controller_backoff, group_policy, nested_node,
+                     read_windows_proxy_state, route_cooldown_remaining)
 from network_watch import Watch, current_network
-from probe_recheck import recheck_failures, review_wait
+from probe_recheck import recheck_failures, review_wait, submenu_state
 from system_proxy import describe, endpoint
 from traffic_watch import ControllerSource
 from ui_kit import CardFrame, FONT_BOLD, FONT_SM, PillButton
@@ -24,6 +27,13 @@ class Advice:
     detail: str
     button: str = '完整自查'
     action: str = 'diagnostics'
+    evidence: str = ''
+
+
+def automatic_allowed(settings, slot):
+    group = settings.route_bindings.get(slot)
+    return bool(slot in SLOTS and group and not settings.paused
+                and group_policy(settings, group)['monitor_enabled'])
 
 
 def failed_slot(settings, results):
@@ -31,7 +41,8 @@ def failed_slot(settings, results):
     for slot in SLOTS:
         group = settings.route_bindings.get(slot)
         r = results.get(group)
-        if not group or not r or r.group != group or r.error or r.retry_after or r.switch or r.pending:
+        if (not automatic_allowed(settings, slot) or not r or r.group != group
+                or r.error or r.retry_after or r.switch or r.pending):
             continue
         own = getattr(r.values, 'own', r.values)
         if len(own) >= 2 and all(n in r.values and r.values[n] is None for n in own):
@@ -66,43 +77,73 @@ def sample(settings, data, slot, source, valid, external):
     if independent and external is not False:
         return Advice('FlClash 正在使用 TUN' if external else 'FlClash 接管状态待确认',
                       '暂不改动系统代理和线路。可让 FlClash 继续管理，或核对后交给独立模式。',
-                      '检查接管', 'capture')
+                      '检查接管', 'capture', 'external_tun' if external else 'conflict')
     api = source.controller(settings)
     runtime = api.configs()
     if not valid():
         return None
     proxy, action = describe(read_windows_proxy_state(), endpoint(runtime))
-    tun = (runtime.get('tun') or {}).get('enable')
+    info = runtime.get('tun')
+    tun = info.get('enable') if isinstance(info, dict) else None
     line = f'系统代理 {proxy} · TUN ' + ('开' if tun is True else '关' if tun is False else '未知')
     if independent and action == 'external':
-        return Advice('系统使用了外部代理或 PAC', line + '。请核对应用是否经过本机端口。', '检查接管', 'capture')
+        return Advice('系统使用了外部代理或 PAC', line + '。请核对应用是否经过本机端口。',
+                      '检查接管', 'capture', 'external_proxy')
     if runtime.get('mode') != 'rule':
-        return Advice('当前没有使用规则模式', line + '。按应用和服务分流可能未生效。', '核对分流', 'routes')
+        return Advice('当前没有使用规则模式', line + '。按应用和服务分流可能未生效。', '核对分流', 'routes', 'not_rule')
+    if independent and type(tun) is not bool:
+        return Advice('独立内核没有确认 TUN 状态', line + '。请在接管中心重新检测，已保留当前连接。',
+                      '检查接管', 'capture', 'tun_unknown')
     if not slot or not data:
         return Advice('控制器可用', line + '。详细自查可核对规则、服务入口和当前节点。')
     group = settings.route_bindings[slot]
     policy = group_policy(settings, group)
-    pool = candidate_pool(data, group, policy)
-    names = pool.nodes if pool.regions else ((pool.current,) if pool.current in pool.members else ())
-    if policy['pinned_node']:
-        names = (policy['pinned_node'],) if policy['pinned_node'] in names else ()
+    submenu = submenu_state(settings, data, group)
+    leaf = nested_node(data, group, settings)
+    if leaf:
+        names = (leaf,)
+        path = shared_submenu(settings, data, group, leaf) or f"子组「{data[group]['now']}」 → 当前节点「{leaf}」。"
+        line = redact_text(f'「{group}」 · {path}', settings.secret) + line
+    elif submenu:
+        return Advice('当前子组路径未确认', line + '。请核对当前子组及其选中的代理节点。', '查看节点', 'nodes', 'no_pool')
+    else:
+        pool = candidate_pool(data, group, policy)
+        names = pool.nodes if pool.regions else ((pool.current,) if pool.current in pool.members else ())
+        if tag := policy.get(pair_policy.FIELD):
+            pair = pair_policy.observed(data, pool.current, tag)
+            if not pair:
+                return Advice('同机备用待重新核对', pair_policy.REVIEW, '查看节点', 'nodes', 'no_pool')
+            names = tuple(n for n in names if n in pair)
+        if policy['pinned_node']:
+            names = (policy['pinned_node'],) if policy['pinned_node'] in names else ()
     if not names:
-        return Advice('当前范围内没有候选节点', line + '。核对已选地区、锁定和启用的订阅。', '查看节点', 'nodes')
+        return Advice('当前范围内没有候选节点', line + '。核对已选地区、锁定和启用的订阅。', '查看节点', 'nodes', 'no_pool')
     result = recheck_failures(settings, data, group=group, names=names, source=source, valid=valid)
-    if not valid() or result.status in ('cancelled', 'outdated'):
+    if (not valid() or result.status in ('cancelled', 'outdated')
+            or submenu != submenu_state(settings, data, group)):
         return None
     source.check()
     title = SLOTS[slot] + ' · '
     detail = line + '。' + result.text()
     if result.status == 'cross_only':
-        return Advice(title + '对照目标可达', detail, '检查服务', 'diagnostics')
+        return Advice(title + '对照目标可达', detail, '检查服务', 'diagnostics', 'cross_only')
     if result.status == 'recovered':
-        if pool.current in names and len(names) == 1:
-            return Advice(title + '当前节点有响应', detail)
-        return Advice(title + '部分线路可用', detail, '复查本组', slot)
+        if result.current_status == 'success':
+            return Advice(title + '当前节点有响应', detail, evidence='current')
+        if result.current_status in ('timeout', 'failed'):
+            return Advice(title + '当前节点未连通，候选有响应', detail, '复查本组', slot, 'current_failed')
+        return Advice(title + '候选有响应，当前节点未确认', detail, '复查本组', slot, 'candidate')
     if result.status == 'unreachable':
-        return Advice(title + '抽测未连通', detail, '检查基础网络', 'baseline')
-    return Advice(title + '暂未确认', detail)
+        return Advice(title + '抽测未连通', detail, '检查基础网络', 'baseline', 'unreachable')
+    evidence = {'denied':'denied', 'throttled':'limited'}.get(result.status, 'unknown')
+    reason = {'denied': '控制器拒绝访问', 'throttled': '控制器限流', 'budget': '复测达到时间上限',
+              'busy': '已有复查正在进行', 'empty': '没有可复测的节点',
+              'inconclusive': '未获得有效读数'}.get(result.status, '暂未确认')
+    if result.status == 'denied':
+        return Advice(title + reason, detail, '检查连接', 'connect', evidence)
+    if result.status in ('throttled', 'busy'):
+        return Advice(title + reason, detail, '查看日志', 'log', evidence)
+    return Advice(title + reason, detail, evidence=evidence)
 
 
 def review(settings, data, slot, source, valid):
@@ -269,14 +310,16 @@ class RescuePanel:
                 getattr(sources, 'revision', None), getattr(sources, 'recovery_required', False),
                 getattr(a, 'connection_loss', False), getattr(a, '_port_misses', 0),
                 hash((a.s.api, a.s.secret)), a.s.group, tuple(a.s.route_bindings.items()),
-                group, a.data.get(group, {}).get('now'), group_policy(a.s, group) if group else None,
+                group, a.data.get(group, {}).get('now'), submenu_state(a.s, a.data, group),
+                group_policy(a.s, group) if group else None,
                 getattr(a, '_home_proxy', None), getattr(a, '_home_pac', None))
 
     def present(self, advice, *, automatic=False):
         if not advice or self.app.closing:
             return
         if advice.action:
-            self.app.record('网络急救', advice.title + ' · ' + advice.detail)
+            self.app.record('网络急救', advice.title + ' · ' + advice.detail,
+                            normal=advice.evidence == 'current')
         if automatic and (self.watch.muted or self.watch.pending or self.revalidate):
             return
         self.stamp = self.state()
@@ -287,6 +330,15 @@ class RescuePanel:
 
     def start_failed(self, error):
         self.close()
+        if getattr(error, 'code', '') == 'standby':
+            group = error.target_group
+            if (not self.app.independent or not pair_policy.allowed(self.app.s, group)
+                    or group_policy(self.app.s, group).get(pair_policy.FIELD) != error.standby_tag):
+                return
+            self.slot = next(key for key in SLOTS if self.app.s.known_bindings.get(key) == group)
+            self.present(Advice(SLOTS[self.slot] + ' · 同机备用待核对',
+                                str(error), '核对本组主备', 'standby'))
+            return
         if error.conflict:
             self.present(Advice('接管需要核对', str(error), '检查接管', 'capture'))
         elif getattr(error, 'unreported', False):
@@ -333,7 +385,8 @@ class RescuePanel:
         now = time.monotonic()
         self.observe(now)
         if automatic:
-            if (self.pending or self.task or self.advice or now < self.next_auto
+            if (self.watch.muted or not automatic_allowed(self.app.s, slot)
+                    or self.pending or self.task or self.advice or now < self.next_auto
                     or self.watch.pending or self.revalidate):
                 return
             self.next_auto = now + AUTO_INTERVAL
@@ -355,6 +408,9 @@ class RescuePanel:
             return
         slot, auto, deadline, stamp = self.pending
         a = self.app
+        if auto and (self.watch.muted or not automatic_allowed(a.s, slot)):
+            self.pending = None
+            return
         if (auto or slot) and stamp != self.state():
             self.pending = None
             if not auto:
@@ -403,7 +459,8 @@ class RescuePanel:
             self.present(Advice('正在核对网络', '检查本机状态和可用线路，不修改分流或当前节点。', '', ''))
 
         def valid():
-            return self.task is token and not self.app.closing and self.state() == state
+            return (self.task is token and not self.app.closing and self.state() == state
+                    and (not auto or not self.slot or automatic_allowed(self.app.s, self.slot)))
 
         failure = Advice('本次检查未完成', '保留原设置，请稍后复查。', '查看日志', 'log')
 
@@ -428,11 +485,17 @@ class RescuePanel:
         if self.task is not token:
             return
         self.task = None
+        if auto and getattr(self, 'slot', '') and not automatic_allowed(self.app.s, self.slot):
+            result = None
         auto = auto and self.advice is None
         if self.state() != stamp or not result:
             if not auto:
                 self.expired()
             return
+        history = getattr(self.app, '_health_history', None)
+        if history is not None and result.evidence:
+            # present() logs the live detail. Retain just the allowlisted cause on disk.
+            history.append('review', result.evidence, slot=getattr(self, 'slot', ''))
         self.present(result, automatic=auto)
 
     def stale(self, now):
@@ -442,8 +505,12 @@ class RescuePanel:
                  and now - self.shown_at >= AUTO_INTERVAL))
 
     def expired(self, reason='需要重新复查'):
+        previous = getattr(self, 'advice', None)
         self.slot = ''
-        self.present(Advice(reason, '本次结果已失效，未更改网络。', '重新复查', 'retry'))
+        note = '连接或策略已变化，旧结果不能用于操作。'
+        if previous and previous.evidence:
+            note += ' 上次复查（已过期） · ' + previous.title
+        self.present(Advice(reason, note, '重新复查', 'retry'))
 
     def check_baseline(self):
         a = self.app
@@ -495,7 +562,7 @@ class RescuePanel:
             self.check_baseline()
             return
         start_port = key in ('reconnect', 'individual') or key.startswith('alternate/')
-        if start_port or key in SLOTS or key in ('routes', 'diagnostics'):
+        if start_port or key in SLOTS or key in ('routes', 'diagnostics', 'standby'):
             if a._repair_draft() or a._has_inventory_draft():
                 a.display('请先保存或撤销未提交的输入。', '#deab22')
                 return
@@ -505,6 +572,16 @@ class RescuePanel:
             return
         if key in SLOTS and (self.offline() or a.s.route_bindings.get(key) not in a.data):
             self.expired()
+            return
+        if key == 'standby':
+            group = a.s.known_bindings.get(self.slot)
+            if (not a.independent or a.backend.core is not None or a.config_read_failed
+                    or not a.backend.sources.active or a.backend.sources.recovery_required
+                    or not group or not group_policy(a.s, group).get(pair_policy.FIELD)):
+                self.expired()
+                return
+            self.close()
+            a.inventory.pick_offline(group)
             return
         self.close()
         if key in SLOTS:
@@ -587,7 +664,7 @@ class RescuePanel:
                 self.expired()
         if self.revalidate and not self.watch.pending and (a.config_read_failed or not self.blocked()):
             reason, self.revalidate = self.revalidate, ''
-            a._new_probe_session()
+            a._new_probe_session(network_changed=True)
             a.probe_coordinator = ProbeCoordinator()
             a._invalidate_evidence(reason + '，旧的网络检查结果已失效。')
             if not a.config_read_failed and (not a.independent or a._live()):

@@ -105,6 +105,193 @@ class TransitionTests(TestCase):
             self.capture.proxy()
         self.assertTrue(self.tun)
 
+    def test_tun_off_lost_reply_compensates_only_if_definitely_off(self):
+        for changed in (True, False):
+            with self.subTest(changed=changed):
+                self.tun = True
+                self.exclusive.clear()
+                def lost(target):
+                    if target or changed:
+                        self.write(target)
+                    raise OSError('lost response')
+                self.core.api.set_tun = lost
+                with self.assertRaisesRegex(Problem, '已恢复原 TUN' if changed else '原 TUN 仍开启'):
+                    self.capture.proxy()
+                self.assertTrue(self.tun)
+                self.assertEqual(self.exclusive, [(False,False),(True,False)] if changed else [])
+                self.assertFalse(self.backend.lease.path.exists())
+
+    def test_unknown_tun_after_lost_reply_never_writes_again(self):
+        self.tun = True
+        def lost(target):
+            self.write(target)
+            self.core.api.configs = lambda: {}
+            raise OSError('lost response')
+        self.core.api.set_tun = lost
+        with self.assertRaisesRegex(Problem, '未确认恢复'):
+            self.capture.proxy()
+        self.assertEqual(self.exclusive, [(False,False)])
+        self.assertFalse(self.backend.lease.path.exists())
+
+    def test_partial_release_resumes_only_our_own_acknowledged_writes(self):
+        reg = self.backend.lease.registry
+        for name in ('ProxyEnable','ProxyOverride','ProxyServer'):
+            with self.subTest(name=name):
+                self.capture.proxy()
+                tag = self.backend._lease_tag
+                reg.fail = name
+                with self.assertRaisesRegex(Problem, '已恢复原系统代理'):
+                    with self.capture.enabling_tun():
+                        self.fail('never start TUN on an incomplete release')
+                self.assertTrue(self.backend.lease.owns(self.core.port))
+                self.assertEqual(self.backend._lease_tag, tag)
+                self.assertFalse(self.tun)
+                self.assertEqual(self.backend.release_proxy(), '')
+                self.assertEqual(reg.values,reg.original)
+
+    def test_partial_release_does_not_resume_with_changed_state(self):
+        reg = self.backend.lease.registry
+        self.capture.proxy()
+        original = reg.write
+        for conflict in ('pac','external','lost','unknown','owner'):
+            with self.subTest(conflict=conflict):
+                def fail(name, value):
+                    if name != 'ProxyOverride':
+                        return original(name,value)
+                    if conflict == 'pac':
+                        reg.values['AutoConfigURL'] = ['new',1]
+                    elif conflict == 'external':
+                        self.external.return_value = True
+                    elif conflict == 'lost':
+                        original(name,value)
+                    elif conflict == 'unknown':
+                        self.core.api.configs = lambda: {}
+                    else:
+                        self.backend.core = None
+                    raise OSError('interrupted')
+                with patch.object(reg,'write',fail), self.assertRaisesRegex(Problem,'可能直连'):
+                    with self.capture.enabling_tun():
+                        self.fail('unsafe reactivation')
+                self.assertTrue(self.backend.lease.path.exists())
+                self.assertEqual(reg.values['ProxyEnable'],[0,4])
+                if conflict == 'pac':
+                    self.assertEqual(reg.values['AutoConfigURL'],['new',1])
+                    reg.values['AutoConfigURL'] = None
+                self.external.return_value = False
+                self.core.api.configs = self.configs
+                self.backend.core = self.core
+                self.assertEqual(self.backend.release_proxy(),'')
+                self.assertEqual(reg.values,reg.original)
+                self.capture.proxy()
+
+    def test_plain_disconnect_never_reactivates_a_partially_released_proxy(self):
+        self.capture.proxy()
+        reg = self.backend.lease.registry
+        reg.fail = 'ProxyOverride'
+        with self.assertRaises(OSError):
+            self.backend.release_proxy()
+        self.assertEqual(reg.values['ProxyEnable'],[0,4])
+        self.assertEqual(self.backend.release_proxy(),'')
+        self.assertEqual(reg.values,reg.original)
+
+    def test_tun_only_lost_confirmation_identifies_the_actual_state(self):
+        for enabled in (True,False):
+            with self.subTest(enabled=enabled):
+                self.tun = False
+                with self.assertRaisesRegex(Problem,'TUN 已开启' if enabled else 'TUN 未开启'):
+                    with self.capture.enabling_tun():
+                        self.tun = enabled
+                        raise OSError('lost reply')
+                self.assertFalse(self.backend.lease.path.exists())
+
+    def test_external_tun_starting_during_acquire_releases_only_our_lease(self):
+        take = self.backend.take_proxy
+        def changed():
+            take()
+            self.external.return_value = True
+        self.backend.take_proxy = changed
+        with self.assertRaisesRegex(Problem, '外部 TUN'):
+            self.capture.proxy()
+        reg = self.backend.lease.registry
+        self.assertEqual(reg.original, reg.values)
+        self.assertFalse(self.backend.lease.path.exists())
+        self.assertEqual(self.exclusive, [])
+
+    def test_foreign_lease_substituted_after_acquire_is_never_released(self):
+        take = self.backend.take_proxy
+        def changed():
+            take()
+            self.backend.lease.path.write_bytes(b'foreign')
+        self.backend.take_proxy = changed
+        with self.assertRaisesRegex(Problem, '归属'):
+            self.capture.proxy()
+        self.assertEqual(self.backend.lease.path.read_bytes(),b'foreign')
+        self.assertTrue(self.backend.lease.owns(self.core.port))
+
+    def test_existing_proxy_with_lost_off_reply_uses_readback(self):
+        self.capture.proxy()
+        self.tun = True
+        def lost(target):
+            self.write(target)
+            raise OSError('lost response')
+        self.core.api.set_tun = lost
+        self.capture.proxy()
+        self.assertEqual(self.exclusive, [(False,True)])
+        self.assertFalse(self.tun)
+        self.assertTrue(self.backend.lease.owns(self.core.port))
+
+    def test_port_only_needs_confirmed_tun_shutdown_before_releasing_proxy(self):
+        self.capture.proxy()
+        self.tun = True
+        def lost(target):
+            self.write(target)
+            raise OSError('lost response')
+        self.core.api.set_tun = lost
+        with patch.object(self.core.api,'configs',side_effect=[self.configs(),{}]):
+            with self.assertRaisesRegex(Problem,'未确认 TUN 已关闭'):
+                self.capture.port_only()
+        self.assertTrue(self.backend.lease.owns(self.core.port))
+        self.tun = True
+        self.capture.port_only()
+        self.assertEqual(self.exclusive, [(False,True),(False,True)])
+        self.assertFalse(self.backend.lease.path.exists())
+
+    def test_port_only_interrupted_registry_write_has_an_actionable_message(self):
+        self.capture.proxy()
+        self.backend.lease.registry.fail = 'ProxyOverride'
+        with self.assertRaisesRegex(Problem,'重试断开'):
+            self.capture.port_only()
+        self.assertTrue(self.backend.lease.path.exists())
+        self.assertEqual(self.backend.release_proxy(),'')
+
+    def test_pac_appears_after_take_or_before_recovery(self):
+        reg = self.backend.lease.registry
+        self.tun = True
+        take = self.backend.take_proxy
+        def changed():
+            take()
+            reg.values['AutoConfigURL'] = ['new',1]
+        self.backend.take_proxy = changed
+        with self.assertRaisesRegex(Problem, '未确认恢复'):
+            self.capture.proxy()
+        self.assertEqual(self.exclusive, [(False,False)])
+        self.assertEqual(reg.values['AutoConfigURL'], ['new',1])
+        self.assertTrue(self.backend.lease.path.exists())
+
+    def test_external_tun_during_proxy_recovery_does_not_keep_dual_capture(self):
+        self.capture.proxy()
+        take = self.backend.take_proxy
+        def changed():
+            take()
+            self.external.return_value = True
+        self.backend.take_proxy = changed
+        with self.assertRaisesRegex(Problem, '待核对'):
+            with self.capture.enabling_tun():
+                raise OSError('lost')
+        reg = self.backend.lease.registry
+        self.assertEqual(reg.values, reg.original)
+        self.assertFalse(self.backend.lease.path.exists())
+
     def test_foreign_or_unknown_tun_never_touched(self):
         for state in (True,None):
             self.external.return_value=state

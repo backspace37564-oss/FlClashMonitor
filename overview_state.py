@@ -11,6 +11,7 @@ from monitor import (
     ROUTE_ORDER,
     domestic_probe_targets,
     members,
+    nested_node,
     region,
     group_policy,
     route_cooldown_remaining,
@@ -185,6 +186,7 @@ class Signals:
                 automatic = p["auto_switch_enabled"]
                 active = p["monitor_enabled"]
                 monitorable, selector = route_policy_support(self.data, slot, group)
+                selector = selector and not nested_node(self.data, group, self.settings)
                 if selector and active and automatic:
                     count.add(group)
                 if selector and startup_region(self.settings, group):
@@ -280,11 +282,12 @@ class Signals:
         if kind == "blocked":
             return line("danger", "已拦截", "当前链路以拒绝规则结束，请查看线路。")
         if not domestic:
-            if slot != "other" and (group_type != "selector" or len(path) != 2 or kind != "node"):
+            leaf = nested_node(self.data, group, s)
+            if slot != "other" and (group_type != "selector" or (len(path) != 2 and not leaf) or kind != "node"):
                 return line("warn", "请选择节点", "请在独立选择组中指定可用的代理节点。")
             if not node or kind not in ("direct", "node"):
                 return line("warn", "出口待确认", "未能解析到唯一出口，请查看线路详情。")
-            if slot == "other" and (group_type in AUTO_GROUP_TYPES or len(path) > 2):
+            if slot == "other" and (group_type in AUTO_GROUP_TYPES or (len(path) > 2 and not leaf)):
                 return line("muted", "由 FlClash 选点", "自动组或多级选择的出口可能变化。")
         else:
             if group != "DIRECT":

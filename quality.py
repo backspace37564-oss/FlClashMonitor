@@ -13,6 +13,7 @@ import time
 from urllib.parse import urlsplit, urlunsplit
 
 from file_ops import atomic_write
+from source_priority import LOCAL_ID
 from standalone import probe_copies
 
 
@@ -62,6 +63,22 @@ class ProbeSummary:
     protocols: dict
     sources: dict
 
+    def transport_note(self):
+        """Only contrast outcomes from the same probe, not skipped or missing rows."""
+        ssh = self.protocols.get('SSH', {})
+        if not ssh.get('success'):
+            return ''
+        failed = []
+        for protocol in ('WireGuard', 'TUIC', 'Hysteria2'):
+            stats = self.protocols.get(protocol, {})
+            negative = stats.get('failed', 0) + stats.get('timeout', 0)
+            if negative and negative == sum(stats.values()):
+                failed.append(protocol)
+        if not failed:
+            return ''
+        return ('本次 ' + '、'.join(failed) + ' 未测通，SSH 可达。'
+                '网页可先试 SSH。需要 UDP 的应用请单独复测，暂不能确定故障位置。')
+
     def text(self):
         def breakdown(groups):
             rows = sorted(groups.items(), key=lambda entry: -sum(entry[1].values()))
@@ -77,6 +94,8 @@ class ProbeSummary:
             text += f"，整组未返回 {c['unreported']}（可在全部节点单测）"
         if self.protocols:
             text += f" · 协议（成功/总数）{breakdown(self.protocols)} · 来源 {breakdown(self.sources)}"
+        if note := self.transport_note():
+            text += ' · ' + note
         return text
 
 
@@ -126,6 +145,11 @@ def _identity(fingerprint):
         return fingerprint
     return _hash_identity(json.dumps(fingerprint, ensure_ascii=False, sort_keys=True,
                                      separators=(",", ":")))
+
+
+def runtime_source_key(item):
+    """In-flight scope only. A local subscription may reuse the same public label and ID."""
+    return item.get('id'), item.get(LOCAL_ID)
 
 
 def node_identity(item):
@@ -533,7 +557,7 @@ def probe_shard(settings, groups, proxies, valid, controller_cls, *, expected_si
                 only_nodes=None, report=None, snapshot_guard=None, review_timeout_ms=None):
     """Share a request only within a single target and timeout policy."""
     from monitor import (ControllerHTTPError, ProbeUnavailable, RELIABILITY_ROUTES,
-                         bind_probe_snapshot, group_policy, members, settings_for_group)
+                         bind_probe_snapshot, group_policy, measurement_members, nested_node, settings_for_group)
 
     groups = tuple(groups)
     if not groups:
@@ -553,7 +577,8 @@ def probe_shard(settings, groups, proxies, valid, controller_cls, *, expected_si
                     or set(only_nodes) != {proxies.get(group, {}).get("now")}):
                 raise ValueError("该组仅允许核对当前节点。")
     skip_nodes = set(skip_nodes)
-    by_group = {group: set(members(proxies, group)).difference(skip_nodes) for _route, group in groups}
+    by_group = {group: set(measurement_members(proxies, group, settings)).difference(skip_nodes)
+                for _route, group in groups}
     if only_nodes is not None:
         for names in by_group.values():
             names.intersection_update(only_nodes)
@@ -570,13 +595,16 @@ def probe_shard(settings, groups, proxies, valid, controller_cls, *, expected_si
     api = controller_cls(settings_for_group(settings, best_group))
     bind_probe_snapshot(api, proxies)
     url = api.s.url
-    identities = {n: proxies.get(n, {}).get('id') for n in union | skip_nodes}
+    identities = {n: runtime_source_key(proxies.get(n, {})) for n in union | skip_nodes}
+    paths = {g: (proxies[g].get("now"), node) for _,g in groups if (node := nested_node(proxies, g, settings))}
 
     def check_snapshot():
         if expected_signature is not None and valid():
             fresh = api.proxies()
             if (subscription_signature(fresh, settings.route_bindings) != expected_signature
-                    or any(fresh.get(n, {}).get('id') != ident for n, ident in identities.items())
+                    or any((fresh.get(g, {}).get("now"), nested_node(fresh, g, settings)) != tracked
+                           for g, tracked in paths.items())
+                    or any(runtime_source_key(fresh.get(n, {})) != ident for n, ident in identities.items())
                     or (snapshot_guard is not None and not snapshot_guard(fresh))):
                 raise QualitySnapshotChanged(fresh)
 

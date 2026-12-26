@@ -81,10 +81,10 @@ class Book:
         return None
 
 
-def local_reader(store, *, replacement=None, share=True):
+def local_reader(store, *, replacement=None, share=True, groups=None):
     """Read by physical token. Borrow only from a verified copy, never write it back."""
     from standalone.policy_scope import staged_groups
-    from standalone.probe_copies import copy_key
+    from standalone.probe_copies import copy_key, copy_sets
 
     book = getattr(store, 'areas', None)
     if not getattr(book, 'entries', None):
@@ -100,9 +100,10 @@ def local_reader(store, *, replacement=None, share=True):
 
     if not share:
         return direct
-    groups = staged_groups(store, replacement)
+    if groups is None:
+        groups = staged_groups(store, replacement)
     borrowed = {}
-    for owner, peers in groups.copies.items():
+    for owner, peers in copy_sets(groups):
         # A visual folder, source owner or matching caption is not a tunnel identity.
         if any(copy_key(groups, token) != owner or token[0] not in keys for token in peers):
             continue
@@ -123,7 +124,7 @@ def local_reader(store, *, replacement=None, share=True):
     return read
 
 
-def selection(store, origins=None):
+def selection(store, origins=None, *, groups=None):
     """Return a public-name view, scoped to each original source and encrypted revision."""
     if not getattr(getattr(store,'areas',None),'entries',None):
         return {}
@@ -135,7 +136,7 @@ def selection(store, origins=None):
             origins = outline(store.items,store.selected,store.mix.get('excluded',{}))[1]
         except Problem:
             return {}
-    read = local_reader(store)
+    read = local_reader(store, groups=groups)
     return {n:{'_exit':v} for n,token in origins.items() if (v:=read(token))}
 
 
@@ -201,8 +202,20 @@ def trace(core, group, port, name):
 
 def scan_raw(folder, raw, names, stop, report):
     """One private in-memory selector per lane. No reconfiguration of a running client."""
-    from standalone.engine import Core, GROUPS, available
+    from dataclasses import replace
+    from standalone.engine import Core, GROUPS, available, Controller as ProbeController
     class PrivateCore(Core):
+        def choose(self, group, node):
+            # This disposable process has no active provider bank. Keep the raw
+            # selector write here, never as a fallback for a detached live client.
+            if (stop.is_set() or node not in self.nodes or self.live is not None
+                    or self.pools is not None or self.api.owner is not None
+                    or not any(item['proxy'] == group for item in self.listeners)
+                    or not self.owned()):
+                raise Problem('地区检测通道未就绪。')
+            ProbeController(replace(self.settings, group=group)).switch(node)
+            # trace() checks both the selection and listener PID before and after HTTPS.
+
         def configure(self, probe, dedicated):
             config = super().configure(True,False)
             self.api.area_book = None  # The isolated probe is never the active FlClash client.

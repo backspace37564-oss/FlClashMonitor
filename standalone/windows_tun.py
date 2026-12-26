@@ -55,6 +55,9 @@ def _runtime():
     from .engine import Controller
     tasks = flclash_setup._tasklist_pids()
     names = ('flclashcore.exe', 'flclash-core.exe')
+    if not tasks or any(name in tasks and (not tasks[name] or any(
+            type(pid) is not int or not 0 < pid < 2**32 for pid in tasks[name])) for name in names):
+        raise ValueError
     processes = set().union(*(tasks.get(name, ()) for name in names))
     if not processes:
         return FlClash(), None

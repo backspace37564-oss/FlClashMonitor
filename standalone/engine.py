@@ -18,12 +18,14 @@ import app_routes
 import app_rules
 from egress_probe import _loopback_owners
 from monitor import (Controller, DEFAULT_ROUTE_BINDINGS, Settings, _pool_areas, region_candidates,
-                     controller_backoff, group_policy, region_label,
+                     ProbeScopeChanged, ProbeUnavailable, controller_backoff, group_policy, region_label,
                      retry_after_seconds, valid_snapshot_name)
 from .live import CONNECTIONS, LiveRules, Pools, PREFIX, HEALTH, ProviderPending
 from source_priority import FIELD, LOCAL_ID, LOCAL_OWNER, ranked
 from .policy_scope import connection_policy, selection_paused, source_owners, staged_groups
 from . import probe_copies
+from . import pair_policy, session_pairs
+from .startup_health import PARALLEL as HEALTH_PARALLEL
 from .sources import Problem, atomic
 
 BASE = Path(__file__).resolve().parent
@@ -32,8 +34,11 @@ GROUPS = [name for slot, name in DEFAULT_ROUTE_BINDINGS.items() if slot != 'dome
 PORTS = {'google': 17890, 'codex': 17891, 'claude': 17892, 'muse': 17893}
 BIND_HINTS = ("only one usage of each socket address", "address already in use", "winerror 10048",
               "通常每个套接字地址", "bind: permission denied")
-DNS_NAMESERVERS = ('https://doh.pub/dns-query', 'https://dns.alidns.com/dns-query')
-DNS_DEFAULT_NAMESERVERS = ('223.5.5.5', '223.6.6.6', '119.29.29.29', '1.0.0.1')
+DNS_NAMESERVERS = ('https://223.6.6.6/dns-query', 'https://doh.pub/dns-query',
+                   'https://dns.alidns.com/dns-query')
+DNS_DEFAULT_NAMESERVERS = ('223.6.6.6', '119.29.29.29', '180.184.1.1', '1.0.0.1')
+DNS_PROXY_SERVER_NAMESERVERS = ('https://223.6.6.6/dns-query', 'https://doh.pub/dns-query',
+                                'https://doh.360.cn/dns-query')
 DNS_FAKE_IP_FILTER = ('dns.msftncsi.com', 'www.msftncsi.com', 'www.msftconnecttest.com')
 
 
@@ -42,8 +47,16 @@ def baseline_dns():
     return {'enable':True,'listen':'','enhanced-mode':'fake-ip','ipv6':False,
             'nameserver':list(DNS_NAMESERVERS),
             'default-nameserver':list(DNS_DEFAULT_NAMESERVERS),
+            'proxy-server-nameserver':list(DNS_PROXY_SERVER_NAMESERVERS),
             'fake-ip-filter':list(DNS_FAKE_IP_FILTER),
             'fake-ip-filter-mode':'blacklist','cache-max-size':4096}
+
+
+class TunReadbackError(ValueError):
+    """Keep a fixed journal code through the takeover recovery wrapper."""
+    def __init__(self, message, *, unknown=False):
+        self.health_state = 'tun_unknown' if unknown else 'tun_mismatch'
+        super().__init__(message)
 
 
 class PortBindProblem(Problem):
@@ -62,28 +75,31 @@ class LocalController(Controller):
         core = self.owner
         if core and method == 'GET' and path.startswith('/proxies/') and path.endswith('/delay'):
             name = unquote(path[len('/proxies/'):-len('/delay')])
+            observed = self._probe_snapshot.get(name, {})
+            if observed.get('rw-revision') and name not in core.nodes:
+                raise ProbeScopeChanged('已选节点不再属于当前订阅，请刷新后重测。')
             if name in core.nodes:
                 pools = core.pools
+                if pools is None:
+                    raise ProbeScopeChanged('连接已关闭，已取消测速。')
                 bank = pools.bank
+                layout = getattr(pools, 'layouts', {}).get(bank)
+                revision = pools.revision
+                if (layout and name not in layout) or observed.get('rw-revision', revision) != revision:
+                    raise ProbeScopeChanged('测速前订阅已变化，请刷新后重测。')
                 key, wire = pools.wire(bank, name)
                 path = '/providers/proxies/'+key+'/'+quote(wire,safe='')+'/healthcheck'
                 groups = getattr(core, 'source_groups', None)
-                if getattr(groups, 'signatures', None) and name in core.source_ids:
-                    from monitor import ProbeUnavailable
-                    layout = pools.layouts.get(bank) or {}
-                    token = probe_copies.layout_token(core.source_ids, layout, name)
-                    revision = pools.revision
-                    observed = self._probe_snapshot.get(name, {})
-                    def verify_bank():
-                        if (self.owner is not core or core.pools is not pools or pools.bank != bank
-                                or pools.revision != revision or observed.get('rw-revision', revision) != revision
-                                or (layout and pools.layouts.get(bank) is not layout)):
-                            raise ProbeUnavailable('测速期间订阅已变化，本轮结果已丢弃。')
-                    with probe_copies.guard(groups, token):
-                        verify_bank()
-                        response = super().request(method, path, **kwargs)
-                        verify_bank()
-                        return response
+                token = probe_copies.layout_token(getattr(core, 'source_ids', {}), layout, name)
+                def verify_bank():
+                    if (self.owner is not core or core.pools is not pools or pools.bank != bank
+                            or pools.revision != revision or getattr(pools, 'layouts', {}).get(bank) is not layout):
+                        raise ProbeScopeChanged('测速期间订阅已变化，本轮结果已丢弃。')
+                with probe_copies.guard(groups, token):
+                    verify_bank()
+                    response = super().request(method, path, **kwargs)
+                    verify_bank()
+                    return response
         return super().request(method, path, **kwargs)
 
     def patch_configs(self, payload):
@@ -113,18 +129,27 @@ class LocalController(Controller):
         data = super().patch_configs(payload)
         if type(target) is bool and (self.owner is not core or not core.owned()):
             raise ValueError('独立内核已变化，无法核实 TUN 结果。')
-        if core and type(target) is bool and (data.get('tun') or {}).get('enable') is not target:
-            # Read again only. A second PATCH could undo another change.
+        def observed(config):
+            tun = config.get('tun') if isinstance(config, dict) else None
+            value = tun.get('enable') if isinstance(tun, dict) else None
+            return value if type(value) is bool else None
+
+        if core and type(target) is bool and observed(data) is not target:
+            # Never repeat a PATCH or accept a reply from a replaced core.
             for pause in (.15,.35,.55):
+                time.sleep(pause)
                 if self.owner is not core or not core.owned():
                     raise ValueError('本机连接已变化，请重新检查 TUN 状态。')
-                time.sleep(pause)
                 data = self.configs()
-                if (data.get('tun') or {}).get('enable') is target:
+                if self.owner is not core or not core.owned():
+                    raise ValueError('本机连接已变化，请重新检查 TUN 状态。')
+                if observed(data) is target:
                     return data
+            if observed(data) is None:
+                raise TunReadbackError('独立内核未返回有效的 TUN 状态，请到接管中心重新检测。', unknown=True)
             if not target:
-                raise ValueError('内核未确认 TUN 关闭，未开启系统代理。请重新检测。')
-            raise ValueError(windows_tun.failure_message(core.root))
+                raise TunReadbackError('请求关闭 TUN，回读仍为开启。请到接管中心重新检测。')
+            raise TunReadbackError('请求开启 TUN，回读仍为关闭。' + windows_tun.failure_message(core.root))
         return data
 
     def delay_result(self, name, *, url=None, timeout_ms=None, expected=None):
@@ -136,18 +161,41 @@ class LocalController(Controller):
         core = self.owner
         if not core or group not in GROUPS:
             return super().group_delay(group, **kwargs)
-        bank = core.pools.bank
-        if core.pools.layouts.get(bank):
+        pools = core.pools
+        if pools is None:
+            raise ProbeScopeChanged('连接已关闭，已取消测速。')
+        bank, revision = pools.bank, getattr(pools, 'revision', None)
+        layout = pools.layouts.get(bank)
+        if layout:
             # The native group includes unchecked nodes. Use per-member probes.
             raise ValueError("按勾选范围逐个测速")
         rows = super().group_delay(HEALTH[bank], **kwargs)
+        if (self.owner is not core or core.pools is not pools or pools.bank != bank
+                or getattr(pools, 'revision', None) != revision or pools.layouts.get(bank) is not layout):
+            raise ProbeScopeChanged('测速期间订阅已变化，本轮结果已丢弃。')
         return {k[len(PREFIX[bank]):]:v for k,v in rows.items() if k.startswith(PREFIX[bank])}
 
     def switch(self, name):
         core = self.owner
-        if not core:
-            return super().switch(name)
-        with core.live.lock:
+        live = getattr(core, 'live', None)
+        if live is None:
+            # An independent worker must never send a late selector PUT to
+            # another controller that happens to have taken the same port.
+            raise Problem('本次连接已结束，已取消旧的选点请求。')
+        with live.lock:
+            if self.owner is not core or core.live is not live or not core.pools:
+                raise Problem('本机连接已变化，已取消旧的选点请求。')
+            prior = self._probe_snapshot.get(name, {})
+            if ('rw-revision' in prior and (not core.pools or core.pools.revision != prior['rw-revision']
+                    or prior.get(LOCAL_ID) != core.source_ids.get(name))):
+                raise Problem('所选节点的来源已变化，请刷新后重选。')
+            tag = self.s.group_policies.get(self.s.group, {}).get(pair_policy.FIELD)
+            saved = getattr(core, 'selection_settings', None)
+            if saved and tag != saved.group_policies.get(self.s.group, {}).get(pair_policy.FIELD):
+                raise Problem('同机备用设置已变化，已取消旧的选点请求。')
+            if tag and not pair_policy.partner(session_pairs.current(core), name, tag):
+                raise Problem('当前组只允许这对会话。请先到「主备来源」解除同机备用。')
+            core.last_picks = None
             core.pools.choose(self.s.group, name)
 
     def raw_rules(self):
@@ -169,9 +217,14 @@ class LocalController(Controller):
         core = self.owner
         if not core:
             return super().proxies()
-        with core.live.lock:
+        live = core.live
+        if live is None:
+            raise ProbeScopeChanged('连接已关闭，请重新连接。')
+        with live.lock:
+            if self.owner is not core or core.live is not live or core.pools is None:
+                raise ProbeScopeChanged('本机连接已变化，请刷新后重试。')
             data = self._monitor_snapshot()
-            providers = self.request('GET', '/providers/proxies', timeout=3).json()['providers']
+            providers = self.provider_rows(timeout=3)
             from exit_regions import annotate, selection
             visible = core.pools.present(data, providers, valid_snapshot_name)
             physical = getattr(core, "source_ids", {})
@@ -179,20 +232,30 @@ class LocalController(Controller):
             if store is not None:
                 # A catalog-only update can also change a verified fold.
                 groups = staged_groups(store)
-                if groups.copies or getattr(core.source_groups, 'copies', None):
+                if probe_copies.has_copies(groups) or probe_copies.has_copies(core.source_groups):
                     # Re-evaluate expiring evidence and drop any borrow on a split.
                     core.exit_map = selection(store)
                 if groups is not core.source_groups:
                     core.source_owners = source_owners(store, physical, groups)
                     core.source_groups = groups
             owners = getattr(core, "source_owners", {})
+            pairs = session_pairs.current(core)
             for name, row in visible.items():
                 row.pop(LOCAL_ID, None)
                 row.pop(LOCAL_OWNER, None)
+                row.pop('_rw_pair', None)
                 if name in physical:
                     row[LOCAL_ID] = physical[name]
                     row[LOCAL_OWNER] = owners.get(name, physical[name])
-            return annotate(visible, getattr(core,'exit_map',{}))
+                    if proof := pair_policy.partner(pairs, name):
+                        row['_rw_pair'] = (proof.tag, proof.other)
+            # Only controller readback can authorize periodic persistence. Stale
+            # cards from a previous bank must never overwrite a newer selection.
+            tagged = annotate(visible, getattr(core,'exit_map',{}))
+            core.last_picks = (getattr(core.pools, 'revision', None),
+                               {group: tagged.get(group, {}).get('now') for group in GROUPS})
+            self._probe_snapshot = tagged
+            return tagged
 
 
 @contextmanager
@@ -358,10 +421,13 @@ class Core:
         self.source_ids = {}
         self.source_owners = {}
         self.source_groups = None
+        self.session_pairs = {}
         self.staged_source_groups = None
         self.staged_source_ids = None
         self.staged_probe_pins = ()
         self.health_delays = {}
+        self.start_gate = None
+        self.last_picks = None
         self.live = self.pools = None
 
     def alive(self):
@@ -394,7 +460,7 @@ class Core:
         self.settings = replace(self.settings, api=f'http://127.0.0.1:{self.control}', secret=secret,
                                 group=self.settings.group if self.settings.group in GROUPS else GROUPS[0])
         self.api = LocalController(self.settings)
-        config = {'mode':'rule','ipv6':True,'allow-lan':False,'bind-address':'127.0.0.1','log-level':'error',
+        config = {'mode':'rule','ipv6':False,'allow-lan':False,'bind-address':'127.0.0.1','log-level':'error',
                   'external-controller':f'127.0.0.1:{self.control}', 'secret':secret,
                   'profile':{'store-selected':False}, 'find-process-mode':'off',
                   'proxy-providers':{'nodes':{'type':'file','path':'./nodes.yaml',
@@ -404,6 +470,9 @@ class Core:
                   'rules':['MATCH,REJECT']}
         if probe:
             return config
+        config['tcp-concurrent'] = True
+        config['unified-delay'] = True
+        config['experimental'] = {'quic-go-disable-ecn': True}
         self.port = available(17899) or available()
         if not self.port or self.port == self.control:
             raise Problem("本机代理端口被占用，请重试。")
@@ -436,6 +505,14 @@ class Core:
         return config
 
     def _start_once(self, raw, picks, *, probe, dedicated, check_selection=None):
+        self.nodes = self.expected = ()
+        self.port = self.control = 0
+        self.api = self.last_picks = self.health_summary = None
+        self.health_unreported = frozenset()
+        self.health_delays = {}
+        self.selection_note = ''
+        if self.start_gate:
+            self.start_gate.check()
         cfg = self.configure(probe, dedicated)
         if probe:
             atomic(self.root / 'nodes.yaml', raw)
@@ -451,6 +528,8 @@ class Core:
         deadline = time.monotonic() + 9
         waiting = 0
         while self.alive() and time.monotonic() < deadline:
+            if self.start_gate:
+                self.start_gate.check()
             if self.owned():
                 try:
                     groups = self.api.proxies()
@@ -463,6 +542,9 @@ class Core:
                     waiting += 1
                     if waiting >= 12:
                         break
+                except ProbeUnavailable as exc:
+                    if exc.retry_after:
+                        raise Problem('内核提供器暂不可用，请稍后重试。', retry_after=exc.retry_after) from None
                 except (requests.RequestException, KeyError, ValueError, ProviderPending):
                     # /proxies may be ready before the file provider or one
                     # of its selectors. Wait within the original startup budget.
@@ -484,6 +566,11 @@ class Core:
                 saved = (picks or {}).get(group)
                 policy = connection_policy(self.settings, group, saved, self.nodes, self.exit_map,
                                            groups=self.source_groups)
+                if policy.get(pair_policy.FIELD):
+                    planned[group] = pair_policy.select(
+                        self, self.session_pairs, saved, self.settings, group, policy, self.nodes, self.exit_map,
+                        paused=True, check=check_selection, probe=False)
+                    continue
                 planned[group] = startup_preference(policy, self.nodes, saved, initial, self.exit_map,
                                                     paused=selection_paused(self.settings, group, self.source_groups),
                                                     sources=self.source_owners)
@@ -519,9 +606,12 @@ class Core:
 
     def delay_map(self, url, *, timeout_ms=6500, bank=None, names=None):
         """Return a positive latency map for provider nodes through this core."""
-        from monitor import ControllerHTTPError, ProbeUnavailable
+        from monitor import ControllerHTTPError
         from quality import probe_summary
 
+        gate = getattr(self, 'start_gate', None)
+        if gate:
+            gate.check()
         self.health_summary = None
         self.health_unreported = frozenset()
         if not self.owned() or not self.nodes:
@@ -573,6 +663,8 @@ class Core:
             metadata = {n: {'rw-source': row[0]} for n, row in layout.items()}
 
         def request(path):
+            if gate:
+                gate.check()
             try:
                 response = self.api.request('GET', path, params={'url':url, 'timeout':timeout_ms},
                                             timeout=(2, timeout_ms/1000+2), allow_error=True)
@@ -601,9 +693,7 @@ class Core:
             groups = getattr(self, 'staged_source_groups' if staged else 'source_groups', None)
             physical = getattr(self, 'staged_source_ids' if staged else 'source_ids', None) or {}
             tokens = {n:probe_copies.layout_token(physical, layout, n) for n in statuses}
-            keys = {n:key for n, token in tokens.items()
-                    if (key := probe_copies.copy_key(groups, token)) is not None
-                    and str(metadata.get(n, {}).get('type','wireguard')).lower() == 'wireguard'}
+            keys = probe_copies.bank_keys(groups, tokens, metadata, revision, staged=staged)
             pins = (getattr(self, 'staged_probe_pins', ()) if staged else
                     (p.get('pinned_node') for p in self.settings.group_policies.values()))
             requests_by_name = probe_copies.batches(statuses, keys, pins)
@@ -625,9 +715,13 @@ class Core:
 
             remaining = iter(requests_by_name)
             errors = []
-            with ThreadPoolExecutor(max_workers=6) as executor:
-                pending = {executor.submit(probe, n): n for n in islice(remaining, 6)}
+            if gate:
+                gate.check()
+            with ThreadPoolExecutor(max_workers=HEALTH_PARALLEL) as executor:
+                pending = {executor.submit(probe, n): n for n in islice(remaining, HEALTH_PARALLEL)}
                 while pending:
+                    if getattr(self, 'start_gate', None):
+                        self.start_gate.check()
                     done, _ = wait(pending, return_when=FIRST_COMPLETED)
                     for future in done:
                         name = pending.pop(future)
@@ -643,6 +737,8 @@ class Core:
                             if delay:
                                 delays[member] = delay
                     if not errors:
+                        if getattr(self, 'start_gate', None):
+                            self.start_gate.check()
                         pending.update((executor.submit(probe, n), n) for n in islice(remaining, len(done)))
             # A controller failure invalidates the map even when other probes succeeded.
             return finish(max(errors, key=lambda exc: exc.retry_after or 0, default=None))
@@ -677,7 +773,8 @@ class Core:
     def choose(self, group, node):
         if node not in self.nodes or group not in GROUPS or not self.owned():
             raise Problem("所选节点或本机内核不可用，已停止切换。")
-        LocalController(replace(self.settings,group=group)).switch(node)
+        policies = (getattr(self, 'selection_settings', None) or self.settings).group_policies
+        LocalController(replace(self.settings,group=group,group_policies=policies)).switch(node)
         if self.api.proxies()[group].get('now') != node:
             raise Problem("控制器没有确认切换，请重试。")
 

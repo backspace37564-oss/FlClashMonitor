@@ -11,6 +11,7 @@ from .sources import Problem, atomic, seal
 
 KEY = r'Software\Microsoft\Windows\CurrentVersion\Internet Settings'
 NAMES = ('ProxyServer', 'ProxyOverride', 'ProxyEnable')
+LEASE_LIMIT = 65536
 
 
 def launch_network_rescue():
@@ -62,8 +63,10 @@ class WinInet:
 
     def notify(self):
         change = ctypes.WinDLL('wininet').InternetSetOptionW
-        for option in (39, 37):
-            change(None, option, None, 0)
+        changed = change(None, 39, None, 0)
+        refreshed = change(None, 37, None, 0)
+        if not changed or not refreshed:
+            raise OSError('Windows 未确认代理设置已刷新，请重试。')
 
 
 class Lease:
@@ -100,26 +103,30 @@ class Lease:
                   'ProxyOverride': ["localhost;127.*;[::1];<local>", winreg.REG_SZ],
                   'ProxyEnable': [1, winreg.REG_DWORD]}
         snapshot = seal(json.dumps([original, target]).encode())
+        if len(snapshot) > LEASE_LIMIT:
+            raise Problem('原系统代理配置过大，无法保存完整的还原记录。请使用本机端口。')
+        tag = hashlib.sha256(snapshot).hexdigest()
         atomic(self.path, snapshot)
+        attempted = False
         try:
             if start_guard is not None:
-                start_guard(hashlib.sha256(snapshot).hexdigest())
-        except Exception:
-            # This callback runs before the first write. Nothing to compensate.
-            self.path.unlink(missing_ok=True)
-            raise
-        try:
+                start_guard(tag)
             expected = original.copy()
             for name in NAMES:
-                if self.registry.read() != expected:
+                if self.registry.read() != expected or self.path.read_bytes() != snapshot:
                     raise Problem("系统代理在连接过程中发生变化，请核对后重试。")
+                # A failed call may already have reached the registry.
+                attempted = True
                 self.registry.write(name, target[name])
                 expected[name] = target[name]
             self.registry.notify()
-            if self.registry.read() != expected:
+            if self.registry.read() != expected or self.path.read_bytes() != snapshot:
                 raise Problem("未能确认系统代理生效。")
         except Exception:
-            self._release()
+            if attempted:
+                self._release(tag)
+            elif self.path.exists() and self.path.read_bytes() == snapshot:
+                self.path.unlink(missing_ok=True)
             raise
 
     def owns(self, port):
@@ -131,13 +138,13 @@ class Lease:
                 and current.get('ProxyOverride') == ["localhost;127.*;[::1];<local>", winreg.REG_SZ]
                 and not (current.get('AutoConfigURL') or [''])[0])
 
-    def release(self, expected_tag=None):
+    def release(self, expected_tag=None, *, resume_if=None):
         if not self.path.exists():
             return ""
         with self._exclusive():
-            return self._release(expected_tag)
+            return self._release(expected_tag, resume_if=resume_if)
 
-    def _release(self, expected_tag=None):
+    def _release(self, expected_tag=None, *, resume_if=None):
         if not self.path.exists():
             return ""
         snapshot = self.path.read_bytes()
@@ -145,19 +152,67 @@ class Lease:
         if expected_tag is not None and tag != expected_tag:
             return ""
         old, mine = json.loads(seal(snapshot, decrypt=True))
-        changed = False
-        for name in ('ProxyEnable', 'ProxyOverride', 'ProxyServer'):
-            current = self.registry.read()
-            # Another program may have intentionally chosen the same bypass
-            # list. When the address changes, leave its entire setup intact.
-            if current.get('ProxyServer') != mine['ProxyServer']:
-                break
-            if current.get(name) == mine[name] and old[name] != mine[name]:
-                self.registry.write(name, old[name])
-                changed = True
-        if changed:
+        # Only a live transfer to TUN can undo a partially completed release.
+        # Disconnect, crash recovery and startup must never re-enable the proxy.
+        expected = {**old, **mine} if resume_if is not None else None
+        written = []
+        try:
+            for name in reversed(NAMES):
+                current = self.registry.read()
+                if expected is None:
+                    if current.get('ProxyServer') != mine['ProxyServer']:
+                        break
+                    prefixes = [
+                        {**old, **{k: mine[k] for k in NAMES[:i]}}
+                        for i in range(len(NAMES) + 1)
+                    ]
+                    disabled = old.get('ProxyEnable') if old.get('ProxyEnable') is not None else [0, winreg.REG_DWORD]
+                    allowed = list(prefixes) + [
+                        {**snap, 'ProxyEnable': disabled}
+                        for snap in prefixes
+                    ] + [
+                        {**snap, 'ProxyEnable': [0, winreg.REG_DWORD]}
+                        for snap in prefixes
+                    ]
+                    if current not in allowed:
+                        raise Problem(
+                            "系统代理或 PAC 已变化，已保留现状及原租约。请核对 Windows 代理设置后重试。"
+                        )
+                    expected = current.copy()
+                if current != expected or self.path.read_bytes() != snapshot:
+                    raise Problem("切换时系统代理已变化，已停止修改。")
+                # A replacement server may share our bypass list. Leave both intact.
+                if current.get('ProxyServer') != mine['ProxyServer']:
+                    break
+                if current.get(name) == mine[name] and old[name] != mine[name]:
+                    self.registry.write(name, old[name])
+                    written.append(name)
+                    expected[name] = old[name]
+        except OSError:
+            # Undo only acknowledged writes under the same lease lock. If a write
+            # actually succeeded but lost its reply, the expected snapshot differs.
+            if written:
+                try:
+                    if resume_if is not None:
+                        for name in reversed(written):
+                            # The TUN peer or PAC can change between restoring
+                            # the bypass list and re-enabling the listener.
+                            if (self.registry.read() != expected or self.path.read_bytes() != snapshot
+                                    or not resume_if() or self.path.read_bytes() != snapshot
+                                    or self.registry.read() != expected):
+                                break
+                            self.registry.write(name, mine[name])
+                            expected[name] = mine[name]
+                finally:
+                    self.registry.notify()
+            raise
+        # A previous release may have restored the keys but failed to notify
+        # WinINet. Retry just the notification without re-enabling the proxy.
+        if written or current == old:
             self.registry.notify()
         current = self.registry.read()
+        if self.path.read_bytes() != snapshot:
+            raise Problem('代理租约已变化，已保留新记录。请重新核对。')
         if any(current.get(k) != old[k] for k in NAMES):
             # Never discard the only encrypted original on a partial restore.
             # It must not be treated as an active lease by the next session.

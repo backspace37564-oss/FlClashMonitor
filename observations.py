@@ -13,6 +13,7 @@ from monitor import (
     ROUTE_SPECS,
     domestic_probe_targets,
     effective_group_chain,
+    nested_node,
     group_policy,
 )
 from quality import (
@@ -138,10 +139,13 @@ class RouteWatch:
                 if len(path) < 2 or result.current != path[1]:
                     continue
                 if kind == "selector":
-                    # A nested selector may have changed its terminal during a group probe.
-                    if len(path) != 2:
+                    # Only a verified leaf probe can populate a submenu's trend.
+                    if len(path) == 2:
+                        key = path[1]
+                    elif len(path) == 3 and nested_node(data, group, settings) == path[-1]:
+                        key = path[-1]
+                    else:
                         continue
-                    key = path[1]
                 elif kind in AUTO_GROUP_TYPES and len(path) == 2:
                     key = group
                 else:

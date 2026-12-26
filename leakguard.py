@@ -259,7 +259,10 @@ def fingerprint_config(runtime, rules, bindings=None, proxies=None):
         # A changed membership invalidates candidate counts even when the selected
         # endpoint did not move. Ignore provider reordering and latency samples.
         candidates = tuple(sorted(members(proxies, group))) if group_type == "selector" else ()
-        return node, kind, tuple(item.get(k) for k in ("type", "provider-name", "server", "port")), candidates
+        fields = ("type", "provider-name", "server", "port")
+        if "rw-revision" in item or "rw-source-id" in item:
+            fields += ("rw-revision", "rw-source-id")
+        return node, kind, tuple(item.get(k) for k in fields), candidates
 
     payload = {
         "mode": core_mode(runtime),

@@ -398,12 +398,12 @@ final class NodePanel extends LinearLayout {
                     cancel(false);return;
                 }
                 long now=SystemClock.elapsedRealtime();
-                if(b.done==0)batchUntil=now+NodeBook.TTL;
                 book.record(name,ms,now);
                 b.done++;if(ms>0)b.ok++;
                 if(b.done==b.size){
                     active=null;
-                    batchReport=report=b.ok+" / "+b.size+" 可测通  ·  保留 10 分钟";
+                    batchUntil=now+NodeBook.TTL;
+                    batchReport=report="本批 "+b.ok+" / "+b.size+" 可测通  ·  单项保留 10 分钟";
                     refresh(book.order==1);status.announceForAccessibility(report);
                 }else{
                     updateStatus();adapter.notifyDataSetChanged();next(b);

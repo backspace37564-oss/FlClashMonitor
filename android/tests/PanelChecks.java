@@ -51,6 +51,7 @@ public final class PanelChecks {
             FutureTask<Void> during=new FutureTask<>(()->{
                 a.switchTab(1);
                 Intent missing=new Intent().setData(android.net.Uri.parse("content://io.routewatch.mobile.preview.lab.missing/fixture"));
+                ((MainActivity.Screen)field(a,"screen")).requests.fileLabel="";
                 a.onActivityResult((Integer)field(a,"FILE"),Activity.RESULT_OK,missing);
                 check(find(body,null)!=null&&find(body,"正在读取并校验节点")!=null,"no progress");
                 check(find(body,"还没有订阅")==null,"empty state during import");
@@ -66,6 +67,8 @@ public final class PanelChecks {
             });
             lab.runOnMainSync(during);during.get();
         }finally{release.countDown();}
+        // Input and its UI completion are now scheduled independently of the VPN worker.
+        ProfileIO.jobs.submit(()->{}).get(10,TimeUnit.SECONDS);
         Tunnel.worker.submit(()->{}).get(10,TimeUnit.SECONDS);
         FutureTask<Void> after=new FutureTask<>(()->{
             check(find(body,null)==null&&find(body,"操作未完成")!=null,"missing file error");
@@ -179,6 +182,10 @@ public final class PanelChecks {
                 s.retry=new String[]{"fixture","https://example.invalid/retry"};
                 first.onNewIntent(new Intent(Intent.ACTION_SEND).setType("text/plain")
                     .putExtra(Intent.EXTRA_TEXT,"https://example.invalid/draft"));
+                Object dialog=field(first,"importing");
+                first.onNewIntent(new Intent(Intent.ACTION_SEND).setType("text/plain")
+                    .putExtra(Intent.EXTRA_TEXT,"https://example.invalid/second"));
+                check(dialog==field(first,"importing"),"stacked import dialogs");
                 ((Runnable)field(first,"captureDraft")).run();
                 check("https://example.invalid/draft".equals(s.draft[1]),"share fixture");
                 s.draft=null;

@@ -100,6 +100,8 @@ def upgrade_status_message(status, current_version):
         return "上次更新仍在等待或未能确认，请核对当前版本后再试。"
     if state == "replaced":
         return "上次更新已替换程序，但启动结果未能确认。若当前运行正常可继续使用。"
+    if state == "failed" and status.get("detail") == "rollback-launch-failed":
+        return "上次更新已恢复原程序文件，但未能自动启动。可在「设置」中重新检查更新。"
     if state == "rolled-back":
         return "上次便携版更新失败，已自动恢复原版本。可在「设置」中重新检查更新。"
     return "上次更新失败，已保留原程序。请重新检查更新后再试。"
@@ -308,6 +310,27 @@ function Test-MonitorBinary([string]$Path, [string]$Expected) {
     $Hash.Dispose()
   }
 }
+function Test-SameUpgradeMetadata([string]$First, [string]$Second) {
+  # A restricted Windows token may be able to rename the two files but
+  # unable to reapply an identical inherited DACL. Never drop custom ACLs,
+  # attributes or named streams to make a replacement succeed.
+  if ([IO.Path]::GetDirectoryName($First) -cne [IO.Path]::GetDirectoryName($Second)) { return $false }
+  $Sections = [System.Security.AccessControl.AccessControlSections]'Access, Owner, Group'
+  $Descriptor = $null
+  foreach ($Path in @($First, $Second)) {
+    $Item = Get-Item -LiteralPath $Path -Force
+    if ($Item.LinkType -or $Item.Attributes -notin 'Normal', 'Archive') { return $false }
+    $Streams = @(Get-Item -LiteralPath $Path -Stream * -Force)
+    if ($Streams.Count -ne 1 -or $Streams[0].Stream -cne ':$DATA') { return $false }
+    $Acl = [System.IO.File]::GetAccessControl($Path, $Sections)
+    if ($Acl.AreAccessRulesProtected -or
+        $Acl.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]).Count) { return $false }
+    $Sddl = $Acl.GetSecurityDescriptorSddlForm($Sections)
+    if ($Descriptor -and $Descriptor -cne $Sddl) { return $false }
+    $Descriptor = $Sddl
+  }
+  return $true
+}
 if ($StatePath -and ($Generation -cnotmatch '^[0-9a-f]{32}$' -or $Tag -notmatch '^v?[0-9]+(\.[0-9]+){1,3}$')) {
   exit 6
 }
@@ -332,11 +355,23 @@ $Directory = Split-Path -Parent $Target
 try {
   Copy-Item -LiteralPath $Installer -Destination $TempFile
   if (-not (Test-MonitorBinary $TempFile $ExpectedSha256)) { throw 'Digest mismatch' }
+  function Invoke-MonitorReplace($Source, $Destination, $Prior, $SourceDigest, $DestinationDigest) {
+    try {
+      [System.IO.File]::Replace($Source, $Destination, $Prior)
+    } catch {
+      if (($_.Exception.GetBaseException().HResult -band 65535) -ne 5 -or
+          [System.IO.File]::Exists($Prior) -or
+          -not (Test-SameUpgradeMetadata $Source $Destination) -or
+          -not (Test-MonitorBinary $Source $SourceDigest) -or
+          -not (Test-MonitorBinary $Destination $DestinationDigest)) { throw }
+      [System.IO.File]::Replace($Source, $Destination, $Prior, $true)
+    }
+  }
   # The one-file bootloader can outlive its Python child while cleaning up.
   for ($attempt = 0; $attempt -lt 40; $attempt++) {
     if (-not (Test-MonitorBinary $Target $OriginalSha256)) { throw 'Target changed' }
     try {
-      [System.IO.File]::Replace($TempFile, $Target, $Backup)
+      Invoke-MonitorReplace $TempFile $Target $Backup $ExpectedSha256 $OriginalSha256
       $Replaced = $true
       break
     } catch {
@@ -378,13 +413,17 @@ try {
         -not (Test-MonitorBinary $Target $ExpectedSha256)) {
       exit 5
     }
-    try { [System.IO.File]::Replace($Backup, $Target, $TempFile) }
+    try { Invoke-MonitorReplace $Backup $Target $TempFile $OriginalSha256 $ExpectedSha256 }
     catch { exit 5 }
   }
   if (Test-MonitorBinary $Target $OriginalSha256) {
     $env:FLCLASHMONITOR_UPGRADE = $null
     Write-UpgradeState 'rolled-back'
-    Start-Process -FilePath $Target -ArgumentList '--update-rolled-back' -WorkingDirectory $Directory -WindowStyle Hidden
+    try {
+      Start-Process -FilePath $Target -ArgumentList '--update-rolled-back' -WorkingDirectory $Directory -WindowStyle Hidden
+    } catch {
+      Write-UpgradeState 'failed' 'rollback-launch-failed'
+    }
   } else {
     Write-UpgradeState 'failed'
   }
@@ -395,15 +434,27 @@ try {
 # Only clean files created by this generation in the monitor's download directory.
 if ($StatePath -and $env:LOCALAPPDATA -and $ScriptDigest -cmatch '^[0-9a-f]{64}$') {
   try {
-    $Cache = [System.IO.Path]::Combine($env:LOCALAPPDATA, 'FlClashMonitor', 'updates')
-    $OwnedScript = [System.IO.Path]::Combine($Cache, 'flclash_upgrade_' + $Generation + '.ps1')
-    if ($PSCommandPath -eq $OwnedScript -and (Test-MonitorBinary $OwnedScript $ScriptDigest)) {
-      if ($Installer -eq $Download -and [System.IO.Path]::GetDirectoryName($Installer) -eq $Cache -and
-          [System.IO.Path]::GetFileName($Installer) -cmatch '^flclash-update-[0-9a-f]{32}\.exe$' -and
-          $Installer -ne $Target -and (Test-MonitorBinary $Installer $ExpectedSha256)) {
-        [System.IO.File]::Delete($Installer)
+    $CacheItem = Get-Item -LiteralPath ([System.IO.Path]::Combine($env:LOCALAPPDATA, 'FlClashMonitor', 'updates')) -Force
+    if (-not ($CacheItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+      $Cache = $CacheItem.FullName
+      $OwnedScript = [System.IO.Path]::Combine($Cache, 'flclash_upgrade_' + $Generation + '.ps1')
+      $ScriptItem = Get-Item -LiteralPath $OwnedScript -Force -ErrorAction SilentlyContinue
+      if ($ScriptItem -and -not ($ScriptItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -and
+          $PSCommandPath -eq $OwnedScript -and (Test-MonitorBinary $OwnedScript $ScriptDigest)) {
+        $InstItem = if ($Installer) { Get-Item -LiteralPath $Installer -Force -ErrorAction SilentlyContinue } else { $null }
+        $DownItem = if ($Download) { Get-Item -LiteralPath $Download -Force -ErrorAction SilentlyContinue } else { $null }
+        $TargetItem = if ($Target) { Get-Item -LiteralPath $Target -Force -ErrorAction SilentlyContinue } else { $null }
+        $TargetPath = if ($TargetItem) { $TargetItem.FullName } else { $Target }
+        if ($InstItem -and $DownItem -and
+            -not ($InstItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -and
+            $InstItem.FullName -eq $DownItem.FullName -and
+            [System.IO.Path]::GetDirectoryName($InstItem.FullName) -eq $Cache -and
+            $InstItem.Name -cmatch '^flclash-update-[0-9a-f]{32}\.exe$' -and
+            $InstItem.FullName -ne $TargetPath -and (Test-MonitorBinary $InstItem.FullName $ExpectedSha256)) {
+          [System.IO.File]::Delete($InstItem.FullName)
+        }
+        if (Test-MonitorBinary $OwnedScript $ScriptDigest) { [System.IO.File]::Delete($OwnedScript) }
       }
-      if (Test-MonitorBinary $OwnedScript $ScriptDigest) { [System.IO.File]::Delete($OwnedScript) }
     }
   } catch {
     # Cleanup failures must not change the launch result or touch the backup.

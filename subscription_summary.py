@@ -1,4 +1,4 @@
-"""Local, per-profile expiry and usage, keyed by the exact FlClash profile."""
+"""Local dates and reported usage, keyed by the exact FlClash profile."""
 
 import json
 import math
@@ -14,11 +14,38 @@ from flclash_setup import CONTROLLER, _profile_stamp, _read_selections, find_roo
 from monitor import local_controller_port
 
 
+DATE_LABEL = "订阅日期"
+NO_DATE = "未提供日期"
+_MAX_COUNTER = 2**63 - 1
+_MAX_DATE = 32_503_680_000  # FlClash display limit, 3000-01-01 UTC
+
+
+def _counter(value, maximum=_MAX_COUNTER):
+    return value if type(value) is int and 0 <= value <= maximum else None
+
+
 @dataclass(frozen=True)
 class Subscription:
     used: int | None = None
     total: int | None = None
     expires: int | None = None
+
+    def __post_init__(self):
+        # The standalone catalog also constructs Subscription directly, without
+        # going through the FlClash JSON parser. Keep both displays in bounds.
+        total = _counter(self.total) or None
+        used = _counter(self.used, 2 * _MAX_COUNTER)
+        object.__setattr__(self, "total", total)
+        # An empty SubscriptionInfo may contain only zeroes.
+        object.__setattr__(self, "used", used if total or used else None)
+        object.__setattr__(self, "expires", _counter(self.expires, _MAX_DATE) or None)
+
+    @classmethod
+    def from_item(cls, item):
+        info = item.get("usage")
+        if not isinstance(info, dict):
+            return cls()
+        return cls(info.get("used"), info.get("total"), info.get("expires"))
 
     @property
     def fraction(self):
@@ -26,25 +53,70 @@ class Subscription:
             return min(1., self.used / self.total)
         return None
 
-    def remaining(self, now):
+    @property
+    def date_text(self):
+        # Both sources store only 'expire'. It can mark a quota reset or an
+        # expiry. Neither a provider name nor a calendar boundary disambiguates it.
         if not self.expires:
-            return "未提供", "订阅没有到期时间", "muted"
-        end = datetime.fromtimestamp(self.expires).strftime("%Y-%m-%d %H:%M")
+            return ""
+        try:
+            return datetime.fromtimestamp(self.expires).strftime("%Y-%m-%d %H:%M")
+        except (OverflowError, OSError, ValueError):
+            return ""
+
+    def remaining(self, now):
+        end = self.date_text
+        if not end:
+            return "未提供", "", "muted"
         seconds = self.expires - now
         if seconds <= 0:
-            return "已到期", end, "danger"
+            return "时间已过", end, "muted"
         if seconds < 86400:
-            return "不足 1 天", end, "warn"
+            return "不足 1 天", end, "text"
         days = math.floor(seconds / 86400)
-        return f"{days} 天", end, ("warn" if days < 4 else "text")
+        return f"{days} 天", end, "text"
 
     def usage(self):
         if self.used is None:
-            return "未提供", "订阅没有用量数据", "muted"
+            detail = f"共 {format_bytes(self.total)}" if self.total else "订阅没有用量数据"
+            return "未提供", detail, "muted"
         if self.total is None:
             return format_bytes(self.used), "总额度未知", "text"
         level = "danger" if self.used >= self.total else ("warn" if self.fraction >= .9 else "text")
-        return format_bytes(self.used), f"共 {format_bytes(self.total)}", level
+        detail = f"共 {format_bytes(self.total)}"
+        if self.used > self.total:
+            detail += " · 超额"
+        return format_bytes(self.used), detail, level
+
+    def compact(self, *, web):
+        """One shared line for the home card and both subscription strips."""
+        stamp = self.date_text
+        date = f"{DATE_LABEL} {stamp[:10]}" if stamp else ""
+        if self.used is None:
+            if self.total:
+                return f"用量未知 · 共 {format_bytes(self.total)}", None, date
+            return "暂无流量信息" if web else "本地文件", None, date
+        amount = format_bytes(self.used)
+        if self.total is None:
+            return f"已用 {amount}", None, date
+        total = format_bytes(self.total)
+        if self.used > self.total and amount == total:
+            # A small overage may round to the very same displayed quantity.
+            return f"超额 {format_bytes(self.used - self.total)}", self.fraction, date
+        number, unit = amount.split()
+        if total.endswith(" " + unit):
+            amount = number
+        suffix = " · 超额" if self.used > self.total else ""
+        return f"已用 {amount}/{total}{suffix}", self.fraction, date
+
+    def hint(self):
+        parts = []
+        stamp = self.date_text
+        if stamp:
+            parts.append(f"{stamp}（本地时间）可能指流量重置或有效期截止。")
+        if self.used is not None:
+            parts.append("用量来自上次上报，可能滞后。")
+        return "".join(parts)
 
 
 def format_bytes(amount):
@@ -65,17 +137,9 @@ def parse_subscription(raw):
     if not isinstance(data, dict):
         return Subscription()
 
-    def counter(value, maximum=2**63 - 1):
-        return value if type(value) is int and 0 <= value <= maximum else None
-
-    upload, download = (counter(data.get(k)) for k in ("upload", "download"))
+    upload, download = (_counter(data.get(k)) for k in ("upload", "download"))
     used = upload + download if upload is not None and download is not None else None
-    total = counter(data.get("total")) or None
-    # FlClash also serializes an empty SubscriptionInfo as four zeroes.
-    if not total and not used:
-        used = None
-    expires = counter(data.get("expire"), 32_503_680_000) or None  # 3000-01-01
-    return Subscription(used, total, expires)
+    return Subscription(used, data.get("total"), data.get("expire"))
 
 
 # Keep the query and the amount of text retained by the dashboard bounded.

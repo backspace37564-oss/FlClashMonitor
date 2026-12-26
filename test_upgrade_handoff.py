@@ -153,6 +153,7 @@ function Get-FixtureProcess($Id, $ErrorAction) {}
 function Start-FixtureProcess($FilePath, $WorkingDirectory, $WindowStyle, [switch]$PassThru, $ArgumentList) {
   if ($ArgumentList -eq '--update-rolled-back') {
     if ($env:FLCLASHMONITOR_UPGRADE -or [IO.File]::ReadAllText($FilePath) -ne 'old') { throw 'bad rollback' }
+    if ($env:FIXTURE_CASE -eq 'restart-error') { throw 'old launch failed' }
     Write-Host 'restored'
     return
   }
@@ -176,9 +177,9 @@ function Start-FixtureProcess($FilePath, $WorkingDirectory, $WindowStyle, [switc
         old.write_bytes(b'prior')
         cache = self.folder / 'FlClashMonitor' / 'updates'
         cache.mkdir(parents=True)
-        for case in ('foreign', 'failed', 'crash', 'managed', 'changed', 'newer'):
-            fail = case == 'failed'
-            rollback = case in ('failed', 'crash')
+        for case in ('foreign', 'failed', 'crash', 'restart-error', 'managed', 'changed', 'newer'):
+            fail = case in ('failed', 'restart-error')
+            rollback = fail or case == 'crash'
             managed = case in ('managed', 'changed')
             self.target.write_bytes(b'old')
             download = guard.download_dest(cache, 'fixture.exe') if managed else self.folder / 'download.bin'
@@ -197,7 +198,8 @@ function Start-FixtureProcess($FilePath, $WorkingDirectory, $WindowStyle, [switc
                          FLCLASHMONITOR_DOWNLOAD=str(download)),
                 capture_output=True, timeout=15, creationflags=subprocess.CREATE_NO_WINDOW)
             self.assertEqual(result.returncode, 3 if rollback else 5 if case == 'newer' else 0, result.stderr)
-            self.assertEqual(result.stdout.splitlines(), [b'attempt', b'restored'] if rollback else [b'attempt'])
+            restarted = rollback and case != 'restart-error'
+            self.assertEqual(result.stdout.splitlines(), [b'attempt', b'restored'] if restarted else [b'attempt'])
             self.assertEqual(ps.exists(), not managed)
             if case == 'changed':
                 self.assertEqual(download.read_bytes(), b'other')
@@ -207,7 +209,11 @@ function Start-FixtureProcess($FilePath, $WorkingDirectory, $WindowStyle, [switc
                 self.assertEqual(download.read_bytes(), b'new')
             record = guard.read_upgrade_status(self.status)
             if rollback:
-                self.assertEqual(record['state'], 'rolled-back')
+                if restarted:
+                    self.assertEqual(record['state'], 'rolled-back')
+                else:
+                    self.assertEqual((record['state'],record['detail']), ('failed','rollback-launch-failed'))
+                    self.assertIn('未能自动启动', guard.upgrade_status_message(record, '4.4.1'))
                 self.assertEqual(self.target.read_bytes(), b'old')
                 continue
             if case == 'newer':

@@ -13,7 +13,8 @@ class BundleContract(unittest.TestCase):
                     'standalone.offline_check', 'standalone.preflight', 'network_rescue', 'network_watch',
                     'probe_recheck', 'service_evidence', 'source_priority', 'standalone.capture_center',
                     'standalone.source_groups', 'standalone.subscription_update', 'standalone.startup_review',
-                    'standalone.probe_copies'}
+                    'standalone.probe_copies', 'standalone.session_pairs', 'standalone.pair_policy',
+                    'standalone.pair_tools', 'standalone.startup_health', 'quality_feedback'}
         self.assertFalse(required.difference(MODULES))
 
     def test_version_must_match_both_product_and_setup_before_writing_hashes(self):

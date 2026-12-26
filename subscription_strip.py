@@ -1,6 +1,6 @@
 """Subscription previews share the dashboard's units and never connect on click."""
 from dataclasses import dataclass
-from landing import usage_line
+from subscription_summary import NO_DATE, Subscription
 from ui_kit import PaintSurface, FONT_SM, FONT_BOLD, stroke_icon, draw_rounded_rect
 
 
@@ -12,6 +12,7 @@ class Tile:
     detail: str
     note: str
     ratio: float | None
+    hint: str = ''
 
 
 def tiles(source):
@@ -22,15 +23,16 @@ def tiles(source):
     visible = groups.items(source.items)
     captions = source_captions(visible)
     for item in visible:
-        usage, fraction, expires = usage_line(item)
-        note = expires or ('未提供到期日' if item.get('web') else
-                           'FlClash 副本' if item.get('cached_at') else '本地文件')
+        report = Subscription.from_item(item)
+        usage, fraction, date = report.compact(web=item.get('web'))
+        note = date or (NO_DATE if item.get('web') else
+                        'FlClash 副本' if item.get('cached_at') else '本地文件')
         if item.get('provider_key'):
             note = '本地节点 · FlClash 副本'
         if any(groups.owner(k) == item['id'] for k,_ in groups.hosted):
-            note = '自建 · ' + note
+            note += ' · 自建'
         if len(active) > 1 and item['id'] == groups.owner(source.selected[0]):
-            note = '主订阅 · ' + note
+            note += ' · 主订阅'
         children = [p for p in source.items if groups.manual.get(p['id']) == item['id']]
         total = item['count'] + sum(p['count'] for p in children)
         excluded = source.mix.get('excluded', {})
@@ -42,13 +44,15 @@ def tiles(source):
                           for child in children for name in child.get('names', ()))
         count = f'{max(0,total-hidden)}/{total} 个节点' if hidden else f'{total} 个节点'
         yield Tile(item['id'], captions[source_label(item)], item['id'] in active,
-                   count + ('   ·   '+usage if item.get('web') or fraction is not None else ''),
-                   note, fraction)
+                   count + (' · '+usage if item.get('web') or report.used is not None else ''),
+                   note, fraction, report.hint())
 
 
-def visible(rows, current, width):
+def visible(rows, current, width, *, text_width=0):
     """Center the reviewed item whenever the catalog overflows. The combo lists every item."""
-    count = min(len(rows), max(1, min(4, int((width+10)/212))))
+    # Keep the whole date and quota visible, including on a tagged primary card.
+    step = max(212, text_width + 42)  # padding, border and gap
+    count = min(len(rows), max(1, min(4, int((width+10)/step))))
     pos = next((i for i,x in enumerate(rows) if x.identity == current), 0)
     start = min(max(0, pos-(count-1)//2), len(rows)-count)
     return rows[start:start+count]
@@ -73,6 +77,10 @@ class SubscriptionStrip(PaintSurface):
 
     def present(self, source, reviewed, live, disabled):
         self.present_rows(tuple(tiles(source)),reviewed,live,disabled)
+
+    def with_hint(self, text):
+        hint = next((row.hint for row in self.rows if row.identity == self.reviewed), '')
+        return text + '\n' + hint if hint else text
 
     def present_rows(self, rows, reviewed, live, disabled):
         state = rows, reviewed, live, disabled
@@ -132,7 +140,8 @@ class SubscriptionStrip(PaintSurface):
         if width<24:
             return
         s,p = self.scale,self._palette
-        rows = visible(self.rows,self.reviewed,width/s)
+        longest = max(self.measure(line, FONT_SM) for row in self.rows for line in (row.detail, row.note))
+        rows = visible(self.rows,self.reviewed,width/s,text_width=longest/s)
         step = (width+10*s)/len(rows)
         old = self.find_all()
         self.hits, self._faces = {}, {}
@@ -178,16 +187,11 @@ def profile_tiles(summary):
     rows = []
     items = (current,*summary.others)
     for item, label in zip(items, _distinct_labels([p.name for p in items])):
-        used, fraction, expiry = usage_line(vars_for_usage(item))
+        used, fraction, date = item.usage.compact(web=not item.local)
         rows.append(Tile(item.identity,label,item is current,
                          used if not item.local else '本地配置',
-                         expiry or ('本地文件' if item.local else '未提供到期日'),fraction))
+                         date or ('本地文件' if item.local else NO_DATE),fraction,item.usage.hint()))
     return tuple(rows)
-
-
-def vars_for_usage(item):
-    from dataclasses import asdict
-    return dict(usage=asdict(item.usage),web=not item.local)
 
 
 class ClassicSources:
@@ -291,8 +295,9 @@ class ClassicSources:
         if rows:
             idx=next(i for i,r in enumerate(rows) if r.identity==self.reviewed)
             self.choice.current(idx)
-            self.note.configure(text=('当前选择由 FlClash 管理。点其他卡片仅预览，不会切线。' if idx==0 else
-                                      '正在预览未启用的配置。要同时使用多份订阅，请点「一键修复订阅」。'))
+            note = ('当前选择由 FlClash 管理。点其他卡片仅预览，不会切线。' if idx==0 else
+                    '正在预览未启用的配置。要同时使用多份订阅，请点「一键修复订阅」。')
+            self.note.configure(text=self.strip.with_hint(note))
         else:
             self.choice.set('')
             self.note.configure(text='尚未确认当前配置。请核对本机连接或刷新。')

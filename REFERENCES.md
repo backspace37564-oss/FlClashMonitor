@@ -1,5 +1,18 @@
 # 参考项目与来源记录
 
+## 2026-12-24 · 分层策略组、多来源和 SSH 会话
+
+- 对照用户现有的两种本地线路结构。一种让多个用途共享同一个地区子组，另一种给两个地区各建三个独立用途，每个用途有两条会话。只保留结构和测试方法。没有复制服务器脚本、地址、订阅、密钥或账号。
+- 复用项目锁定的 Mihomo v1.19.34，在隔离的 Windows 客户机里读取实际控制器响应。重点检查子组选择、来源筛选、单节点健康检查、订阅热切换和重连。详见 [Windows 双模式验收](WINDOWS_RELIABILITY.md)。
+- 临时故障测试使用 Paramiko 5.1.0 在回环地址模拟 SSH 服务，只允许测试用 HTTP 请求，没有向外转发。它不进入应用依赖、安装包或更新包。
+- 后续定位请先看 `test_vps_routes.py`、`test_nested_rescue.py`、`standalone/test_vps_review.py` 和 `standalone/test_live.py`。订阅更新需同时检查 `standalone/test_ssh_review.py`、`standalone/test_provider_filter.py`，避免把轮换标记当成凭据变更，或遗漏真实的节点变更。
+
+## 2026-12-23 · Windows 双模式维护
+
+- 参考既有独立离线首页和本项目已固定的 Mihomo 内核，未新增外部依赖。实验范围和结果见 [双模式验收记录](WINDOWS_RELIABILITY.md)。
+- 对照时须给每个目标组显式设置测试地址，再逐条检查实际请求所属目标。裸 Settings() 会让未指定用途策略的两组沿用相同通用地址。实际新建独立客户端也应核对初始化后的分组地址。
+- 虚拟机的 Node.js 需加入测试进程 PATH。遗漏时 verify.py 会跳过 13 个覆写测试。
+
 ## 2026-12-21 · Windows v4.4.1
 
 - 虚拟机临时使用 [Inno Setup 6.7.4 官方发布附件](https://github.com/jrsoftware/issrc/releases/expanded_assets/is-6_7_4)，SHA256 `a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c`。按[安装命令行文档](https://jrsoftware.org/inno-setup/documentation/topic_setupcmdline.htm)在隔离目录做实际覆盖测试，禁用自动关闭应用，核对产品自己的退出与等待逻辑。测试后卸载该编译器。

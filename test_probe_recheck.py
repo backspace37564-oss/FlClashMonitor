@@ -19,6 +19,18 @@ URL = 'https://www.gstatic.com/path?token=private-query'
 
 
 class RecheckTests(unittest.TestCase):
+    def test_transport_advice_requires_positive_ssh_and_explicit_negative_udp_results(self):
+        from quality import probe_summary
+        data = {'u': {'type': 'WireGuard'}, 'v': {'type': 'WireGuard'}, 't': {'type': 'SSH'}}
+        positive = probe_summary(dict(u='timeout', v='failed', t='success'), data)
+        note = review.RecheckResult('recovered', positive, current_status='timeout').text()
+        self.assertIn('WireGuard 未测通，SSH 可达', note)
+        self.assertIn('UDP', note)
+        for status in ('skipped', 'unreported', 'throttled', 'success'):
+            self.assertFalse(probe_summary(dict(u='timeout',v=status,t='success'), data).transport_note())
+        self.assertFalse(probe_summary(dict(u='failed', t='failed'), data).transport_note())
+        self.assertNotIn('SSH 可达', review.RecheckResult('cross_only',positive).text())
+
     def setUp(self):
         self.enterContext(patch.dict(monitor._provider_wait, {}, clear=True))
         self.s = monitor.Settings(group='G', url=URL, threshold=120000, secret='private-key',
@@ -107,10 +119,20 @@ class RecheckTests(unittest.TestCase):
         self.response = lambda path, p: (200, 88) if p['timeout']==8000 and '/b/' in path else (503, None)
         job, status, rows = self.run_job()
         self.assertEqual((status, job.recheck.status), ('finished','recovered'))
+        self.assertEqual(job.recheck.current_status, 'success')
         self.assertEqual(rows['b'].delay, 88)
         self.assertEqual(rows['c'].status, 'failed')
         self.assertEqual({params['url'] for _,params in self.calls}, {URL})
         self.assertEqual(self.s.threshold, 1000)
+        self.switch.assert_not_called()
+
+    def test_recovered_candidate_never_implies_current_succeeded(self):
+        for source in (None, self.source):
+            self.response = lambda path, p: (200, 88) if 'd/' in path else (504, None)
+            result = review.recheck_failures(self.s, self.data, names=('b','d'), source=source)
+            self.assertEqual((result.status, result.current_status), ('recovered', 'timeout'))
+            result = review.recheck_failures(self.s, self.data, names=('d',), source=source)
+            self.assertEqual((result.status, result.current_status), ('recovered', ''))
         self.switch.assert_not_called()
 
     def test_no_extra_probes_on_success_invalid_or_protected_route(self):
@@ -173,6 +195,7 @@ class RecheckTests(unittest.TestCase):
                 self.assertEqual(result.status, why)
                 self.assertEqual(len(self.calls), 1)
                 self.assertEqual(result.same_ok, 0)
+                self.assertEqual(review.review_wait(self.s), 0)
 
 
 class PurposeQualityTests(unittest.TestCase):

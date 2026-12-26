@@ -13,6 +13,7 @@ final class NodeBook {
     static final String[] ORDERS={"订阅顺序","延迟优先","名称顺序"};
     static final long TTL=10*60*1000L;
     final ArrayList<String> names=new ArrayList<>();
+    private final ArrayList<String> searchNames=new ArrayList<>();
     private final Map<String,String> ids=new HashMap<>();
     private final SharedPreferences settings;
     private final Map<String,Long> times=new HashMap<>();
@@ -41,12 +42,15 @@ final class NodeBook {
         String owner=p==null?"":p.optString("id");
         if(!id.equals(owner)||!blob.equals(next)){
             id=owner;blob=next;
-            names.clear();ids.clear();
+            names.clear();searchNames.clear();ids.clear();
             stars=new HashSet<>(settings.getStringSet(key(id),Collections.emptySet()));
             JSONArray a=p==null?null:p.optJSONArray("nodes");
             if(a!=null)for(int i=0;i<a.length();i++){
                 String name=a.optString(i);
-                if(!Engine.infoNode(name))names.add(name);
+                if(!Engine.infoNode(name)){
+                    names.add(name);
+                    searchNames.add(name.toLowerCase(Locale.ROOT));
+                }
             }
         }
         return true;
@@ -97,9 +101,10 @@ final class NodeBook {
     List<String> filter(String input,boolean favoritesOnly){
         String[] words=input.trim().toLowerCase(Locale.ROOT).split("\\s+");
         List<String> visible=new ArrayList<>();
-        outer:for(String name:names){
+        outer:for(int i=0;i<names.size();i++){
+            String name=names.get(i);
             if(favoritesOnly&&!starred(name))continue;
-            String text=name.toLowerCase(Locale.ROOT);
+            String text=searchNames.get(i);
             for(String term:words)if(!text.contains(term))continue outer;
             visible.add(name);
         }

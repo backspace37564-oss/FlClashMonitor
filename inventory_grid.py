@@ -24,6 +24,7 @@ class Entry:
     verified: bool = False
     self_hosted: bool = False
     local_number: int | None = None
+    inline_source: str = ''
 
     @property
     def badge(self):
@@ -35,16 +36,31 @@ class Entry:
         return (self.badge+' · ' if self.badge else '') + self.name
 
     @property
+    def _show_delay(self):
+        return (self.delay is not None and self.plan is None
+                and self.state not in ('上次读取', '未加载', '未启用', '待启用', '待连接'))
+
+    @property
     def meter(self):
-        if self.delay is None:
+        if not self._show_delay:
             return '—'
         value = f'{self.delay} ms' if self.delay else '失败' if self.probe.endswith('failed') else '超时'
         prefix = '≈ ' if self.probe.startswith('shared-') else '手测 ' if self.probe.startswith('manual-') else ''
+        if self.probe.endswith('-rechecked'):
+            prefix = '≈ 复测 ' if self.probe.startswith('shared-') else '复测 '
         return prefix + value
 
     @property
     def display_meter(self):
         return '未测速' if self.delay is None and self.plan is None else self.meter
+
+    @property
+    def meter_ink(self):
+        if not self._show_delay or self.probe.startswith('shared-'):
+            return 'muted'
+        if not self.delay:
+            return 'danger'
+        return 'success' if self.delay < 300 else 'warn' if self.delay > 800 else 'text'
 
     @property
     def display_state(self):
@@ -65,16 +81,34 @@ def _columns(width, compact):
     return tuple((gutter+j*cell, gutter+(j+1)*cell-gap) for j in range(cols))
 
 
+def _card_sections(sections):
+    """Pack adjacent single-node file sources without combining selection identities."""
+    pending = []
+    for header, nodes in sections:
+        if len(nodes) == 1 and nodes[0].inline_source and header.state == 'open':
+            pending.append(nodes[0])
+            continue
+        if pending:
+            yield None, pending
+            pending = []
+        yield header, nodes
+    if pending:
+        yield None, pending
+
+
 def positions(sections, width, compact):
     """Whole rows only. Header and short last row keep the same column geometry."""
     columns = _columns(width, compact)
     cols = len(columns)
     rows, y = [], 1
-    for header, nodes in sections:
-        rows.append((y, y+38, ((header, columns[0][0], columns[-1][1]),)))
-        y += 40
+    for header, nodes in _card_sections(sections):
+        if header is not None:
+            rows.append((y, y+38, ((header, columns[0][0], columns[-1][1]),)))
+            y += 40
         for i in range(0, len(nodes), cols):
             height = (60 if compact else 66) if nodes[i].plan is not None else (68 if compact else 76)
+            if header is None:
+                height = 87 if compact else 94
             members = tuple((item, *columns[j]) for j, item in enumerate(nodes[i:i+cols]))
             rows.append((y,y+height-GAP,members))
             y += height
@@ -361,7 +395,7 @@ class CardBrowser(PaintSurface):
             return width / s
         a = x+12
         place = (e.region if e.region not in e.name else '实测'+e.region if e.verified else '')
-        plain = (e.plan == () and e.state == '可预选' and not place)
+        plain = (e.plan == () and e.state == '可预选' and not place and not e.inline_source)
         center = (y+b)/2 if plain else y+18 if e.plan is not None else y+19
         if self.local:
             state = 'partial' if e.partial else 'checked' if e.active else 'box'
@@ -382,6 +416,8 @@ class CardBrowser(PaintSurface):
             a += label(a, center, e.badge, min(78,r-a-78), 'primary', FONT_SM) + 5
         label(a, center, e.name, r-a-38, ink, FONT_BOLD, tail=True)
         icon('starred' if e.star else 'star',r-28,center,p['warn' if e.star else 'subtle'])
+        if e.inline_source:
+            label(x+13, y+41, e.inline_source, r-x-26, 'muted', tail=True)
         if plain:
             return
         start = x+13
@@ -408,11 +444,7 @@ class CardBrowser(PaintSurface):
         room = r-12-start-8
         status = e.display_state
         reserve = self.measure(status, FONT_SM) / s
-        value = e.delay
-        meter = e.display_meter
-        col = ('muted' if value is None else 'danger' if not value else
-               'success' if value < 300 else 'warn' if value > 800 else 'text')
-        room -= label(r-12, b-16, meter, room-reserve, col, side='e')
+        room -= label(r-12, b-16, e.display_meter, room-reserve, e.meter_ink, side='e')
         if place:
             detail = place + ' · ' + status if status else place
             if self.measure(detail, FONT_SM) <= room*s:

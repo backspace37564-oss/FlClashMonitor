@@ -1,5 +1,5 @@
 """Verified source relationships. Routing tokens remain (physical source ID, original name)."""
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field, replace
 import base64
 import hashlib
@@ -68,22 +68,41 @@ def _validate(value, depth=0):
         raise ValueError
 
 
+class _WGIndex(dict):
+    """Keep the WG-only mapping used by update review, plus coverage of the inspected names."""
+    def __init__(self, nodes, names, ssh=()):
+        super().__init__(nodes)
+        self.names = frozenset(names)
+        self.ssh = frozenset(ssh)
+
+
 def wg_nodes(raw, names):
     """Require a real endpoint and both keys. Compare *every* option except the caption."""
-    if b'wireguard' not in raw.lower():
+    if not raw or not names:
         return {}
+    # Distinguish a negative index from a failed parse. Quoted YAML can escape
+    # letters in the protocol, so it must still go through the bounded loader.
+    if b'wireguard' not in raw.lower() and b'\\' not in raw and b'\0' not in raw:
+        return _WGIndex({}, names)
     try:
         obj = yaml.load(raw, Loader=UniqueLoader)
         rows = obj.get('proxies') if isinstance(obj, dict) else None
         if not isinstance(rows, list) or len(rows) != len(names):
             return {}
-        found, seen = {}, set()
+        found, seen, ssh = {}, set(), set()
         for row in rows:
-            if not isinstance(row, dict) or type(row.get('name')) is not str or row['name'] in seen:
+            if (not isinstance(row, dict) or type(row.get('name')) is not str
+                    or not row['name'].strip() or row['name'] in seen
+                    or type(row.get('type')) is not str or not row['type'].strip()):
                 return {}
             name = row['name']
             seen.add(name)
-            if row.get('type') != 'wireguard':
+            if row['type'] == 'ssh':
+                ssh.add(name)
+                continue
+            if row['type'] != 'wireguard':
+                if row['type'].strip().lower() == 'wireguard':
+                    return {}
                 continue
             found[name] = None  # A protocol label alone is never proof of identity.
             if (type(row.get('port')) is not int or not 0 < row['port'] <= 65535
@@ -95,8 +114,8 @@ def wg_nodes(raw, names):
             _validate(data)
             encoded = json.dumps(data, sort_keys=True, allow_nan=False, separators=(',',':')).encode()
             found[name] = hashlib.sha256(encoded).digest()
-        return found if seen == set(names) else {}
-    except (ValueError, TypeError, OverflowError, RecursionError, yaml.YAMLError):
+        return _WGIndex(found, seen, ssh) if seen == set(names) else {}
+    except (ValueError, TypeError, LookupError, AttributeError, OverflowError, RecursionError, yaml.YAMLError):
         return {}
 
 
@@ -108,6 +127,9 @@ class SourceGroups:
     copies: dict = field(default_factory=dict)
     manual: dict = field(default_factory=dict)
     signatures: dict = field(default_factory=dict, repr=False)
+    # Mixed sources share measurements only. No consumer of owners, aliases,
+    # copies, members() or hidden() should ever see these links.
+    probe_keys: dict = field(default_factory=dict, repr=False)
 
     def owner(self, source_id):
         return self.owners.get(source_id, source_id)
@@ -143,49 +165,101 @@ class SourceGroups:
         return hidden
 
 
+def _indexed_names(item, nodes):
+    indexed = item.get('names')
+    if (not isinstance(indexed, (list, tuple)) or not indexed
+            or any(type(n) is not str or not n.strip() for n in indexed)):
+        return None
+    names = set(indexed)
+    count = item.get('count', len(indexed))
+    if (len(names) != len(indexed) or type(count) is not int or count != len(names)
+            or not isinstance(nodes, dict) or not names.issuperset(nodes)
+            or any(v is not None and type(v) not in (str, bytes) for v in nodes.values())
+            or isinstance(nodes, _WGIndex) and nodes.names != names):
+        return None
+    return names
+
+
 def group_sources(items, evidence):
-    """Only fold complete local file providers into one unambiguous saved profile."""
+    """Fold whole WG providers only. A mixed provider can prove individual tunnels."""
     result = SourceGroups()
     targets = defaultdict(list)
-    incomplete = False
+    ids, blobs, pure, verified = set(), set(), set(), set()
+    incomplete = unverified_profile = False
     for item in items:
-        nodes = evidence.get(item['blob'], {})
-        names = set(item.get('names', ()))
+        key, blob = item.get('id'), item.get('blob')
+        profile_id = item.get('profile_id', 0)
+        if (type(key) is not int or key in ids or not isinstance(blob, str) or not blob or blob in blobs
+                or type(profile_id) is not int or not 0 <= profile_id < 2**63):
+            return SourceGroups()
+        ids.add(key)
+        blobs.add(blob)
+        nodes = evidence.get(blob, {})
+        names = _indexed_names(item, nodes)
         profile = not item.get('provider_key') and (item.get('web') or 'profile_id' in item)
-        if profile and (not names or not names.issuperset(nodes)):
+        if not names:
             # An unindexed profile could be a second match. Never pick the first
             # readable subscription just because it was indexed sooner.
-            incomplete = True
-        if not nodes or not names.issuperset(nodes):
+            if profile:
+                incomplete = True
             continue
-        result.signatures.update(((item['id'], name), signature)
+        # Only the parser can attest that every remaining row was SSH. A bare
+        # digest map from an older caller does not prove coverage of a mixed file.
+        if (isinstance(nodes, _WGIndex) and type(item.get('web')) is bool
+                and all(type(v) is bytes and len(v) == 32 for v in nodes.values())):
+            if nodes.keys() == names - nodes.ssh:
+                verified.add(key)
+        elif profile:
+            unverified_profile = True
+            if (not isinstance(nodes, _WGIndex) and set(nodes) != names
+                    or any(not signature for signature in nodes.values())):
+                incomplete = True
+        if not nodes:
+            continue
+        result.signatures.update(((key, name), signature)
                                  for name, signature in nodes.items() if signature)
         if len(nodes) == len(names):
-            result.hosted.update((item['id'],name) for name in nodes)
+            pure.add(key)
+            result.hosted.update((key, name) for name, signature in nodes.items() if signature)
         if not profile:
             continue
         for name, signature in nodes.items():
             if signature:
                 targets[signature].append((item, name))
+    if incomplete:
+        return result
     for local in items:
-        if local.get('web') or not local.get('provider_key'):
+        provider = local.get('provider_key')
+        if local.get('web') or not isinstance(provider, str) or not provider.strip():
             continue
         nodes = evidence.get(local['blob'], {})
         key = local['id']
-        result.hosted.update((key, n) for n in nodes)
-        if (incomplete or not nodes or not all(nodes.values()) or set(nodes) != set(local.get('names', ()))
-                or len(set(nodes.values())) != len(nodes)):
+        if key not in pure and key not in verified:
             continue
+        counts = Counter(nodes.values())
         pairs = {}
         for name, signature in nodes.items():
-            matches = targets[signature]
-            if len(matches) != 1:
-                break
+            matches = targets.get(signature, ())
+            if not signature or counts[signature] != 1 or len(matches) != 1:
+                continue
             profile, original = matches[0]
-            if (profile.get('cache_root') and local.get('cache_root')
-                    and profile['cache_root'] != local['cache_root']):
-                break
-            pairs[key, name] = (profile['id'], original)
+            owner = profile['id'], original
+            root = local.get('cache_root')
+            # Legacy pure pairs can both predate root IDs. A one-sided root
+            # would let an unbound copy lend evidence through a verified pair.
+            if root != profile.get('cache_root'):
+                continue
+            if key not in pure or profile['id'] not in pure:
+                # Either side may have acquired SSH siblings first. Require
+                # complete WG + SSH indexes and positive cache provenance.
+                if (unverified_profile or key not in verified or profile['id'] not in verified
+                        or not isinstance(root, str) or not root.strip()):
+                    continue
+                token = key, name
+                result.probe_keys[owner] = result.probe_keys[token] = owner
+                result.hosted.update((token, owner))
+                continue
+            pairs[key, name] = owner
         if len(pairs) != len(nodes) or len({t[0] for t in pairs.values()}) != 1:
             continue
         result.owners[key] = next(iter(pairs.values()))[0]
@@ -201,5 +275,21 @@ def presentation(store):
     return getattr(store, 'source_groups', None) or SourceGroups()
 
 
+def cached(store):
+    """Return only the evidence already computed for these exact catalog rows."""
+    entry = getattr(store, '_groups_cache', None)
+    return entry[1] if entry and entry[0] is store.items else None
+
+
 def display(store):
     return presentation(store).with_manual(store.items)
+
+
+def source_count(rows):
+    """Use visible owners for display only. File providers have no subscription date."""
+    local = sum(bool(p.get('provider_key')) for p in rows)
+    subscriptions = len(rows) - local
+    return ' · '.join(filter(None, (
+        f'{subscriptions} 份订阅' if subscriptions else '',
+        f'{local} 个本地来源' if local else '',
+    ))) or '0 个来源'

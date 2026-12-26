@@ -146,6 +146,22 @@ def validate_transition(sources, items, ids, excluded, settings, *, refresh=Fals
     return before, new
 
 
+def returning_picks(sources, target, before, after, settings=None):
+    """A mixed selection supersedes dormant history for the same physical node."""
+    picks = dict(target.get('picks', {}))
+    if sources.mix:
+        labels = {token:name for name,token in after.items()}
+        remapped = {g: labels[before[n]] for g, n in sources.picks.items() if before.get(n) in labels}
+        if settings is not None:
+            from .policy_scope import staged_groups
+            from .preflight import verify_mix_resume
+            # Dormant single-source history is not proof that a paused mixed
+            # pick survived, even when the two public labels are identical.
+            verify_mix_resume(settings, sources.picks, remapped, groups=staged_groups(sources))
+        picks.update(remapped)
+    return picks
+
+
 def propose(sources, ids, excluded, settings):
     # Keep the primary profile's per-application routing while it remains checked.
     current = sources.selected

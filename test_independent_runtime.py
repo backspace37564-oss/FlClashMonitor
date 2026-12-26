@@ -65,6 +65,38 @@ class Runtime(unittest.TestCase):
             self.assertTrue(api.set_tun(True)['tun']['enable'])
         write.assert_called_once_with({'tun':{'enable':True}})
 
+    def test_changed_owner_invalidates_even_a_positive_late_read(self):
+        core = Mock()
+        api = LocalController(monitor.Settings())
+        owner = self.enterContext(patch.object(LocalController, 'owner', new_callable=PropertyMock,
+                                               return_value=core))
+        def read():
+            owner.return_value = Mock()
+            return {'tun': {'enable': False}}
+        with patch.object(ClassicController, 'patch_configs', return_value={}) as write, \
+                patch.object(api, 'configs', side_effect=read) as reread, patch('standalone.engine.time.sleep'):
+            with self.assertRaisesRegex(ValueError, '连接已变化'):
+                api.set_tun(False)
+            write.assert_called_once()
+            reread.assert_called_once()
+
+    def test_readback_distinguishes_malformed_and_opposite_without_second_write(self):
+        from standalone.engine import TunReadbackError
+        api = LocalController(monitor.Settings())
+        self.enterContext(patch.object(LocalController, 'owner', new_callable=PropertyMock, return_value=Mock()))
+        self.enterContext(patch('standalone.engine.time.sleep'))
+        for value, expected in (({}, 'tun_unknown'), ({'tun': 'x'}, 'tun_unknown'),
+                                ({'tun': {'enable': 0}}, 'tun_unknown'),
+                                ({'tun': {'enable': True}}, 'tun_mismatch')):
+            with patch.object(ClassicController, 'patch_configs', return_value=value) as write, \
+                    patch.object(api, 'configs', return_value=value) as read:
+                with self.assertRaises(TunReadbackError) as caught:
+                    api.set_tun(False)
+                self.assertEqual(caught.exception.health_state, expected)
+                self.assertIn('接管中心', str(caught.exception))
+                write.assert_called_once()
+                self.assertEqual(read.call_count, 3)
+
     def test_tun_message_is_not_a_raw_log(self):
         with tempfile.TemporaryDirectory() as path:
             root=Path(path)

@@ -5,6 +5,8 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 import java.io.*;
 import java.net.*;
+import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.SSLSocketFactory;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.nio.charset.StandardCharsets;
@@ -16,6 +18,7 @@ import java.util.regex.Pattern;
 
 final class Profiles {
     static final int LIMIT=8*1024*1024;
+    static final int LINK_LIMIT=8192,SHARE_LIMIT=65536;
     private static final Pattern HTTPS_LINK=Pattern.compile("https://[^\\s\"'<>]+",Pattern.CASE_INSENSITIVE);
     static volatile long revision;
     final File dir;
@@ -26,10 +29,21 @@ final class Profiles {
     // subscription must not block the UI thread reading the current selection.
     private volatile JSONObject db;
     private Profiles(Context ctx)throws Exception{
+        this(ctx,new AndroidKeyStoreVault());
+    }
+    Profiles(Context ctx,KeyVault keys)throws Exception{
         dir=new File(ctx.getNoBackupFilesDir(),"sources");dir.mkdirs();
         cooldownFile=new File(dir,"cooldowns.json");
-        catalog=new Catalog(dir);
+        catalog=new Catalog(dir,Catalog::bytes,keys);
         db=catalog.open();
+        if(!catalog.locked){
+            try{catalog.migrate(db);}
+            catch(Exception failure){
+                catalog.locked=true;
+                db=Catalog.empty();
+                Engine.cleanupLog("subscription migration",failure);
+            }
+        }
         try{
             JSONObject saved=new JSONObject(Engine.text(new FileInputStream(cooldownFile),65536));
             long now=System.currentTimeMillis();
@@ -47,6 +61,7 @@ final class Profiles {
         if(stale!=null)for(File f:stale)if(f.getName().startsWith("core-")) Engine.erase(f);
     }
     private static volatile Profiles singleton;
+    static Profiles cached(){return singleton;}
     // Never open files or wait for catalog initialization in onStartCommand.
     static JSONObject cachedActive(){
         Profiles store=singleton;
@@ -59,9 +74,9 @@ final class Profiles {
     private void commit(JSONObject next)throws Exception{
         try{catalog.save(next);}
         catch(Exception failure){
-            if(!catalog.uncertain)throw failure;
             Engine session=Tunnel.running;
-            if(session!=null)Tunnel.rollbackFailed(session);
+            if(catalog.locked&&session!=null)Tunnel.rollbackFailed(session);
+            if(!catalog.uncertain)throw failure;
             throw Catalog.unknown();
         }
         db=next;
@@ -177,6 +192,7 @@ final class Profiles {
     }
 
     synchronized void choose(String id,String key,String node)throws Exception{
+        if(Engine.infoNode(node))throw new Engine.Problem("请选择可用的代理节点");
         if("domestic".equals(key)||(!"all".equals(key)&&!Arrays.asList(Engine.KEYS).contains(key)))
             throw new Engine.Problem("分流线路无效，请重试");
         JSONObject next=new JSONObject(db.toString());
@@ -218,7 +234,7 @@ final class Profiles {
         for(String key:Engine.KEYS){
             if("domestic".equals(key))continue;
             String value=picks.optString(key,"");
-            if(!available.contains(value)){picks.put(key,initial);fixed++;}
+            if(!available.contains(value)||Engine.infoNode(value)){picks.put(key,initial);fixed++;}
         }
         if(fixed>0)commit(next);
         return fixed;
@@ -233,10 +249,11 @@ final class Profiles {
     static JSONObject retainedPicks(JSONObject previous,List<String> names)throws Exception{
         JSONObject picks=new JSONObject();
         String initial=previous==null?Engine.firstUsableNode(names):null;
+        if("".equals(initial))throw new Engine.Problem("订阅没有可用的代理节点");
         for(String key:Engine.KEYS){
             if("domestic".equals(key))continue;
             String value=previous==null?initial:previous.getJSONObject("chosen").getString(key);
-            if(!names.contains(value))throw new Engine.Problem("订阅已移除选中的节点，已保留原订阅。可作为新订阅导入后重新选择");
+            if(!names.contains(value)||Engine.infoNode(value))throw new Engine.Problem("订阅已移除选中的节点，已保留原订阅。可作为新订阅导入后重新选择");
             picks.put(key,value);
         }
         return picks;
@@ -258,7 +275,7 @@ final class Profiles {
         int missing=0;
         for(String key:Engine.KEYS){
             if("domestic".equals(key))continue;
-            if(picks==null||!available.contains(picks.optString(key)))missing++;
+            if(picks==null||!available.contains(picks.optString(key))||Engine.infoNode(picks.optString(key)))missing++;
         }
         return missing;
     }
@@ -280,42 +297,21 @@ final class Profiles {
         boolean allowed=false;
         JSONArray nodes=p.getJSONArray("nodes");
         for(int i=0;i<nodes.length();i++)if(node.equals(nodes.getString(i)))allowed=true;
-        if(!allowed)throw new Engine.Problem("节点已被移除，请重新选择");
-        if(expectedCurrent!=null&&!expectedCurrent.isEmpty()&&engine!=null
-                &&!expectedCurrent.equals(engine.selected(key)))
-            throw new Engine.Problem("线路已被手动更改，已取消自动切换");
-        LinkedHashMap<String,String> old=new LinkedHashMap<>();
-        try{
-            for(String slot:Engine.KEYS){
-                if("domestic".equals(slot)||(!"all".equals(key)&&!slot.equals(key)))continue;
-                if(engine!=null){
-                    String previous=engine.selected(slot);
-                    if(!authorized.getAsBoolean()||p!=active()||engine!=Tunnel.running||Tunnel.busy
-                            ||expectedCurrent!=null&&!expectedCurrent.isEmpty()&&!expectedCurrent.equals(previous))
-                        throw new Engine.Problem("切换条件已变化");
-                    if(!previous.equals(node)){
-                        old.put(slot,previous);
-                        engine.select(slot,node);
-                    }
-                }
-            }
+        if(!allowed||Engine.infoNode(node))throw new Engine.Problem("节点已被移除，请重新选择");
+        java.util.function.BooleanSupplier current=()->engine==Tunnel.running&&!Tunnel.busy&&p==active()
+            &&(engine==null||p.optString("id").equals(Tunnel.runningId))&&authorized.getAsBoolean();
+        LiveNodes.Commit save=()->{
             synchronized(this){
-                if(engine!=Tunnel.running||Tunnel.busy||p!=active()||!authorized.getAsBoolean())
-                    throw new Engine.Problem("连接状态已改变");
+                if(!current.getAsBoolean())throw new Engine.Problem("连接状态已改变");
                 choose(p.getString("id"),key,node);
             }
+        };
+        try{
+            if(engine==null)save.save();
+            else engine.route(key,node,expectedCurrent,current,save,()->{if(engine==Tunnel.running)unsafe.run();});
         }catch(Exception ex){
             if(catalog.uncertain)throw Catalog.unknown();
-            boolean restored=true;
-            for(Map.Entry<String,String> item:old.entrySet()){
-                try{engine.select(item.getKey(),item.getValue());}
-                catch(Exception failed){restored=false;}
-            }
-            if(!restored){
-                if(engine==Tunnel.running)unsafe.run();
-                throw new Engine.Problem("未能还原全部线路，已停止 VPN，请重连");
-            }
-            throw new Engine.Problem("切换未完成，已保留原来的选择");
+            throw ex;
         }
     }
 
@@ -324,27 +320,97 @@ final class Profiles {
         if(!key.matches("[A-Za-z0-9_-]{1,96}\\.nodes"))throw new Engine.Problem("订阅文件名无效");
         File file=new File(dir,key);
         if(!file.isFile()||Files.isSymbolicLink(file.toPath()))throw new Engine.Problem("缺少本机订阅文件，请更新订阅");
-        byte[] raw=Engine.bytes(new FileInputStream(file),LIMIT);
+        byte[] stored=Engine.bytes(new FileInputStream(file),LIMIT+ProfileVault.OVERHEAD);
+        byte[] raw;
+        try{raw=catalog.vault.open(stored,ProfileVault.nodes(key));}
+        catch(Exception failure){
+            if(!catalog.locked)catalog.verifyKey();
+            throw new Engine.Problem("无法解密订阅，请重新打开应用核对密钥或重置订阅目录");
+        }
         if(raw.length<8||(p.has("sha256")&&!Catalog.digest(raw).equals(p.optString("sha256"))))
             throw new Engine.Problem("订阅文件校验失败，请更新订阅或重新导入");
         return raw;
     }
     private static String uuid(){return UUID.randomUUID().toString();}
     static String checked(String link)throws Exception{
+        if(link==null||link.length()>LINK_LIMIT)throw new Engine.Problem("订阅链接为空或过长");
         try {
             URI u=new URI(link);
-            if("https".equalsIgnoreCase(u.getScheme())&&u.getHost()!=null&&u.getUserInfo()==null&&u.getFragment()==null)return link;
-        }catch(Exception ignored){}
+            String h=u.getHost();
+            if("https".equalsIgnoreCase(u.getScheme())&&h!=null&&u.getUserInfo()==null&&u.getFragment()==null
+                    &&u.getPort()!=0&&u.getPort()<=65535&&!u.getRawAuthority().endsWith(":")){
+                String host=h.toLowerCase(Locale.ROOT).replaceFirst("\\.$","");
+                if(host.equals("localhost")||host.endsWith(".localhost")||host.endsWith(".local")||host.contains("%"))
+                    throw privateAddress();
+                // Parse literals only. Hostname resolution belongs on the input thread.
+                if(host.contains(":"))checkAddresses(InetAddress.getByName(host));
+                else if(host.matches("[0-9.]+")){
+                    String[] parts=host.split("\\.",-1);
+                    if(parts.length!=4)throw privateAddress();
+                    byte[] literal=new byte[4];
+                    for(int i=0;i<4;i++){
+                        if(!parts[i].matches("0|[1-9][0-9]{0,2}")||Integer.parseInt(parts[i])>255)
+                            throw privateAddress();
+                        literal[i]=(byte)Integer.parseInt(parts[i]);
+                    }
+                    checkAddresses(InetAddress.getByAddress(literal));
+                }
+                return link;
+            }
+        }catch(URISyntaxException|UnknownHostException ignored){}
         throw new Engine.Problem("请粘贴完整的 HTTPS 订阅链接");
     }
-    static String extractLink(String text){
-        if(text==null)return "";
+    private static Engine.Problem privateAddress(){return new Engine.Problem("订阅地址必须使用公网 HTTPS 服务");}
+    static void checkAddresses(InetAddress... addresses)throws Engine.Problem{
+        if(addresses.length==0)throw privateAddress();
+        for(InetAddress address:addresses){
+            byte[] ip=address.getAddress();
+            int first=ip[0]&255,second=ip[1]&255;
+            if(address.isAnyLocalAddress()||address.isLoopbackAddress()||address.isLinkLocalAddress()
+                    ||address.isSiteLocalAddress()||address.isMulticastAddress()
+                    ||(ip.length==16&&((first&254)==252||((Inet6Address)address).isIPv4CompatibleAddress()))
+                    ||(ip.length==4&&(first==0||first>=240||(first==100&&(second&192)==64)
+                        ||(first==198&&(second==18||second==19)))))throw privateAddress();
+        }
+    }
+    // The platform may resolve the host a second time. Check the actual connected
+    // address before wrapping its socket, keeping the original TLS name and verifier.
+    private static final class PublicTls extends SSLSocketFactory {
+        private final SSLSocketFactory tls;
+        PublicTls(SSLSocketFactory tls){this.tls=tls;}
+        @Override public String[] getDefaultCipherSuites(){return tls.getDefaultCipherSuites();}
+        @Override public String[] getSupportedCipherSuites(){return tls.getSupportedCipherSuites();}
+        @Override public Socket createSocket(Socket socket,String host,int port,boolean close)throws IOException{
+            if(!socket.isConnected())throw privateAddress();
+            checkAddresses(socket.getInetAddress());
+            return tls.createSocket(socket,host,port,close);
+        }
+        @Override public Socket createSocket(String h,int p)throws IOException{return createSocket(h,p,null,0);}
+        @Override public Socket createSocket(InetAddress ip,int p)throws IOException{return createSocket(ip,p,null,0);}
+        @Override public Socket createSocket(String h,int p,InetAddress local,int port)throws IOException{
+            return connect(h,InetAddress.getByName(h),p,local,port);
+        }
+        @Override public Socket createSocket(InetAddress ip,int p,InetAddress local,int port)throws IOException{
+            return connect(ip.getHostAddress(),ip,p,local,port);
+        }
+        private Socket connect(String host,InetAddress ip,int p,InetAddress local,int port)throws IOException{
+            checkAddresses(ip);
+            Socket socket=new Socket(Proxy.NO_PROXY);
+            try{
+                if(local!=null||port!=0)socket.bind(new InetSocketAddress(local,port));
+                socket.connect(new InetSocketAddress(ip,p),9000);
+                return createSocket(socket,host,p,true);
+            }catch(IOException|RuntimeException failure){socket.close();throw failure;}
+        }
+    }
+    static String extractLink(CharSequence text){
+        if(text==null||text.length()>SHARE_LIMIT)return "";
         Matcher m=HTTPS_LINK.matcher(text);
         while(m.find()){
-            String candidate=m.group();
-            while(!candidate.isEmpty()&&".,;)]}，。；）】".indexOf(candidate.charAt(candidate.length()-1))>=0)
-                candidate=candidate.substring(0,candidate.length()-1);
-            try{return checked(candidate);}catch(Exception ignored){}
+            int end=m.end();
+            while(end>m.start()&&".,;)]}，。；）】".indexOf(text.charAt(end-1))>=0)end--;
+            if(end-m.start()>LINK_LIMIT)return "";
+            try{return checked(text.subSequence(m.start(),end).toString());}catch(Exception ignored){}
         }
         return "";
     }
@@ -400,33 +466,55 @@ final class Profiles {
         synchronized(cooldowns){changed=cooldowns.remove(cooldownKey(link))!=null;}
         if(changed)saveCooldowns();
     }
-    JSONObject download(Context c,String label,String link,JSONObject previous)throws Exception{
-        stable();
+    JSONObject download(ProfileIO job,Context c,String label,String link,JSONObject previous)throws Exception{
+        job.check();
         if(catalog.locked)throw new Engine.Problem("请先恢复本机订阅目录");
         String clean=checked(link.trim());checkCooldown(clean);
-        URL url=new URL(clean);
+        ProfileIO.Payload result=job.read(input->fetchOnly(input,clean,url->{
+            checkAddresses(InetAddress.getAllByName(url.getHost()));
+            input.check();
+            HttpsURLConnection http=(HttpsURLConnection)url.openConnection(Proxy.NO_PROXY);
+            http.setSSLSocketFactory(new PublicTls(http.getSSLSocketFactory()));
+            return http;
+        }));
+        return importData(job,c,label,clean,result.info,result.data,previous);
+    }
+    interface Connection { HttpURLConnection open(URL url)throws IOException; }
+    ProfileIO.Payload fetchOnly(ProfileIO.Input input,String clean,Connection connection)throws Exception{
+        URL url=new URL(checked(clean));
         byte[] data=null;String info=null;
         try{
             for(int i=0;i<4;i++){
-                HttpURLConnection http=(HttpURLConnection)url.openConnection(Proxy.NO_PROXY);
+                input.check();
+                HttpURLConnection http=connection.open(url);
+                java.util.concurrent.atomic.AtomicBoolean released=new java.util.concurrent.atomic.AtomicBoolean();
+                Runnable release=()->{
+                    if(released.compareAndSet(false,true))try{http.disconnect();}
+                    catch(RuntimeException failure){Engine.cleanupLog("HTTP close",failure);}
+                };
                 try {
+                    input.track(release);
                     http.setInstanceFollowRedirects(false);http.setUseCaches(false);
                     http.setConnectTimeout(9000);http.setReadTimeout(15000);
                     http.setRequestProperty("User-Agent","clash.meta/1.19.34");
                     http.setRequestProperty("Accept-Encoding","identity");
+                    input.check();
                     int status=http.getResponseCode();
-                    if(status>=300&&status<400){
+                    input.check();
+                    if(status==301||status==302||status==303||status==307||status==308){
                         String location=http.getHeaderField("Location");
-                        if(location==null)break;
+                        if(location==null||location.trim().isEmpty())throw new Engine.Problem("订阅跳转缺少地址");
                         url=new URL(checked(new URL(url,location).toString()));continue;
                     }
                     if(status==429){
                         long wait=retryDelay(http.getHeaderField("Retry-After"),60);
+                        input.check();
                         coolDown(clean,wait);
                         throw new Engine.Problem("订阅服务器请求过频，请在 "+wait+" 秒后重试");
                     }
                     if(status>=500){
                         long wait=retryDelay(http.getHeaderField("Retry-After"),30);
+                        input.check();
                         coolDown(clean,wait);
                         throw new Engine.Problem("订阅服务器暂时异常（HTTP "+status+"），请稍后重试");
                     }
@@ -435,14 +523,19 @@ final class Profiles {
                                       (status==404||status==410)?"请确认订阅链接是否已更换":"请检查链接或有效期";
                         throw new Engine.Problem("订阅服务器返回 HTTP "+status+"，"+reason);
                     }
-                    InputStream body=http.getInputStream();
-                    if("gzip".equalsIgnoreCase(http.getContentEncoding()))body=new java.util.zip.GZIPInputStream(body);
-                    data=Engine.bytes(body,LIMIT);
+                    try(InputStream body=http.getInputStream()){
+                        data=Engine.bytes("gzip".equalsIgnoreCase(http.getContentEncoding())?
+                            new java.util.zip.GZIPInputStream(body):body,LIMIT,input);
+                    }
+                    input.check();
                     info=http.getHeaderField("Subscription-Userinfo");
+                    input.check();
                     clearCooldown(clean);
                     break;
-                }finally{http.disconnect();}
+                }finally{release.run();}
             }
+        }catch(java.util.concurrent.CancellationException cancelled){
+            throw cancelled;
         }catch(Engine.Problem problem){
             throw problem;
         }catch(java.net.SocketTimeoutException timeout){
@@ -453,26 +546,63 @@ final class Profiles {
             throw new Engine.Problem("订阅内容无法读取，请检查链接后重试");
         }
         if(data==null)throw new Engine.Problem("订阅链接重定向过多，请换用原始地址");
-        return add(c,label,clean,info,data,previous);
+        return new ProfileIO.Payload(data,info);
+    }
+    JSONObject importData(ProfileIO job,Context c,String label,String link,String info,byte[] raw,JSONObject previous)throws Exception{
+        List<String> verified=job.read(input->verify(c,link,raw,previous,input));
+        return store(job,label,link,info,raw,previous,verified);
     }
     JSONObject add(Context c,String label,String link,String info,byte[] raw,JSONObject previous)throws Exception{
         stable();
-        if(catalog.locked)throw new Engine.Problem("请先恢复本机订阅目录");
-        final Engine session=Tunnel.running;
+        return store(null,label,link,info,raw,previous,verify(c,link,raw,previous,null));
+    }
+    // A null result denotes the exact previous payload, already verified on import.
+    private List<String> verify(Context c,String link,byte[] raw,JSONObject previous,ProfileIO.Input input)throws Exception{
         if(catalog.locked)throw new Engine.Problem("请先恢复本机订阅目录");
         if(raw.length<8||raw.length>LIMIT)throw new Engine.Problem("文件为空或超过 8 MB");
-        boolean unchanged=false;
         if(previous!=null&&link.equals(previous.optString("link"))){
-            try{unchanged=Arrays.equals(raw,load(previous));}
-            catch(IOException missing){/* Rebuild a missing or damaged blob from a valid update. */}
+            try{if(Arrays.equals(raw,load(previous)))return null;}
+            catch(IOException missing){
+                if(catalog.locked)throw missing;
+                // A damaged individual blob can still be rebuilt from a valid update.
+            }
         }
-        List<String> names;
+        try(Engine verify=new Engine(c)){
+            if(input!=null)input.track(verify::abortSafely);
+            verify.open(c,raw,null);
+            return verify.names;
+        }
+    }
+    private JSONObject store(ProfileIO job,String label,String link,String info,byte[] raw,JSONObject previous,List<String> names)throws Exception{
+        String blob=names==null?previous.getString("blob"):uuid()+".nodes";
+        File stage=names==null?null:new File(dir,blob+".tmp-"+uuid());
+        try{
+            if(job!=null)job.check();
+            if(stage!=null){
+                try(FileOutputStream disk=new FileOutputStream(stage)){
+                    disk.write(catalog.vault.protect(raw,ProfileVault.nodes(blob)));
+                    disk.getFD().sync();
+                }catch(Exception failure){
+                    catalog.verifyKey();
+                    throw failure;
+                }
+            }
+            String digest=Catalog.digest(raw);
+            java.util.concurrent.Callable<JSONObject> commit=()->
+                install(label,link,info,raw,previous,names,blob,stage,digest);
+            return job==null?commit.call():job.commit(commit);
+        }finally{if(stage!=null)stage.delete();}
+    }
+    private JSONObject install(String label,String link,String info,byte[] raw,JSONObject previous,
+                               List<String> names,String blobName,File stage,String digest)throws Exception{
+        stable();
+        if(catalog.locked)throw new Engine.Problem("请先恢复本机订阅目录");
+        final Engine session=Tunnel.running;
+        boolean unchanged=names==null;
         if(unchanged){
             names=new ArrayList<>();
             JSONArray saved=previous.getJSONArray("nodes");
             for(int i=0;i<saved.length();i++)names.add(saved.getString(i));
-        }else{
-            try(Engine verify=new Engine(c)){verify.open(c,raw,null);names=verify.names;}
         }
         String id=previous==null?uuid():previous.getString("id");
         if(previous!=null&&invalidPicks(previous)>0)
@@ -480,7 +610,7 @@ final class Profiles {
         JSONObject picks=retainedPicks(previous,names);
         if(label.contains("://")||label.length()>60)label="";
         JSONObject p=Engine.obj("id",id,"name",label.isEmpty()?"我的订阅 "+(list().length()+1):label,
-            "link",link,"blob",uuid()+".nodes","sha256",Catalog.digest(raw),"chosen",picks,
+            "link",link,"blob",blobName,"sha256",digest,"chosen",picks,
             "nodes",new JSONArray(names),"time",System.currentTimeMillis());
         boolean metadata=info!=null&&!info.trim().isEmpty();
         if(metadata)for(String token:info.split(";")){
@@ -503,17 +633,12 @@ final class Profiles {
             }
         }
         if(unchanged){
-            p.put("blob",previous.getString("blob"));
             publish(before,next,session);
             return p;
         }
         File blob=new File(dir,p.getString("blob"));
-        File stage=new File(dir,blob.getName()+".tmp-"+uuid());
         boolean live=session!=null&&id.equals(before.optString("active"));
         try{
-            try(FileOutputStream disk=new FileOutputStream(stage)){
-                disk.write(raw);disk.getFD().sync();
-            }
             try{Files.move(stage.toPath(),blob.toPath(),StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING);}
             catch(java.nio.file.AtomicMoveNotSupportedException unsupported){
                 Files.move(stage.toPath(),blob.toPath(),StandardCopyOption.REPLACE_EXISTING);
@@ -522,7 +647,6 @@ final class Profiles {
             else publish(before,next,session);
         }
         catch(Exception e){
-            stage.delete();
             if(!catalog.uncertain)blob.delete();
             throw e;
         }

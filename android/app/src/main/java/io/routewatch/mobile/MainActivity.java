@@ -24,7 +24,7 @@ public class MainActivity extends Activity {
     int paper,card,ink,dim,green,tint,alert;
     boolean night;
     private int tab;
-    private String last="",note="",fileLabel="";
+    private String last="",note="";
     private NodePanel nodes;
     private MobileArt art;
     Appearance appearance;
@@ -44,6 +44,7 @@ public class MainActivity extends Activity {
     // Retained only across configuration changes. No views, Activity or saved link in a Bundle.
     static final class Screen {
         final NodeBook book;
+        final Requests requests=new Requests();
         volatile String[] retry;
         String[] draft;
         private String result="";
@@ -69,7 +70,31 @@ public class MainActivity extends Activity {
     private static volatile String task="";
     private static final String FILE_JOB="正在读取并校验节点",LINK_JOB="正在下载并校验节点";
     private static final int VPN=51,FILE=52;
-    private String vpnTarget;
+    static final class Result {
+        final int request,status;
+        final String value;
+        final android.net.Uri uri;
+        Result(int request,int status,String value,android.net.Uri uri){
+            this.request=request;this.status=status;this.value=value;this.uri=uri;
+        }
+    }
+    // Main-thread data only. Keep one result per outstanding request across
+    // rotation, never a callback that captures the previous Activity.
+    static final class Requests {
+        String vpnTarget,fileLabel,share="";
+        final ArrayDeque<Result> pending=new ArrayDeque<>();
+        void receive(int code,int status,android.net.Uri uri){
+            if(code==VPN&&vpnTarget!=null){
+                pending.add(new Result(code,status,vpnTarget,null));
+                vpnTarget=null;
+            }else if(code==FILE&&fileLabel!=null){
+                pending.add(new Result(code,status,fileLabel,uri));
+                fileLabel=null;
+            }
+        }
+        void failedOpen(){pending.clear();vpnTarget=fileLabel=null;}
+    }
+    private boolean liveHost(){return !isFinishing()&&!isDestroyed();}
     int dp(int n){return Math.round(n*getResources().getDisplayMetrics().density);}
     GradientDrawable rounded(int color,int r){
         GradientDrawable d=new GradientDrawable();d.setColor(color);d.setCornerRadius(dp(r));return d;
@@ -152,14 +177,18 @@ public class MainActivity extends Activity {
         body=layout(false);pad(body,18,16);scroll.addView(body,-1,-2);
         base.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
         if(state!=null){
-            tab=state.getInt("tab");fileLabel=state.getString("file","");
-            vpnTarget=state.getString("vpnTarget");
+            tab=state.getInt("tab");
             customizing=tab==2&&state.getBoolean("appearance");
         }else tab=appearance.startTab();
         if(tab<0||tab>=tabs.length)tab=0;
         autoSwitch=prefs.getBoolean(Tunnel.AUTO_SWITCH,false);
         Object retained=getLastNonConfigurationInstance();
         screen=retained instanceof Screen?(Screen)retained:new Screen(prefs);
+        if(state!=null&&retained==null){
+            screen.requests.fileLabel=state.getString("file");
+            screen.requests.vpnTarget=state.getString("vpnTarget");
+        }
+        if(state==null)screen.requests.share=sharedLink(getIntent());
         book=screen.book;
         book.expire(SystemClock.elapsedRealtime());
         nodes=new NodePanel(this,book,state);nodes.setVisibility(View.GONE);
@@ -173,19 +202,56 @@ public class MainActivity extends Activity {
             item.setOnClickListener(v->switchTab(index));fill(bar,item);
         }
         setContentView(base);
-        try{db=Profiles.get(this);}catch(Exception e){note="无法读取本机订阅，已保留原数据。请检查可用空间并重试";}
+        db=Profiles.cached();
+        if(db==null)openProfiles();
+        else profilesReady();
+    }
+    private boolean opening;
+    private void openProfiles(){
+        opening=true;
         render();
+        ProfileIO.jobs.execute(()->{
+            try{
+                Profiles loaded=Profiles.get(getApplicationContext());
+                main.post(()->{
+                    if(!liveHost())return;
+                    db=loaded;opening=false;
+                    profilesReady();
+                });
+            }catch(Exception unavailable){
+                main.post(()->{
+                    if(!liveHost())return;
+                    opening=false;
+                    screen.requests.failedOpen();
+                    warn("无法读取本机订阅，已保留原数据。请检查可用空间，重新读取后再发起操作");
+                });
+            }
+        });
+    }
+    private void profilesReady(){
+        render();
+        drainResults();
         String[] draft=screen.draft;screen.draft=null;
         if(draft!=null&&db!=null&&!db.catalog.locked)addDialog(draft[0],draft[1],"已恢复未提交的内容，请核对后导入。");
-        else if(state==null)handleShareIntent(getIntent());
+        consumeShare();
     }
     @Override protected void onSaveInstanceState(Bundle b){
         super.onSaveInstanceState(b);
-        b.putInt("tab",tab);b.putString("file",fileLabel);
+        b.putInt("tab",tab);b.putString("file",screen.requests.fileLabel);
         b.putBoolean("appearance",customizing);
-        b.putString("vpnTarget",vpnTarget);nodes.save(b);
+        b.putString("vpnTarget",screen.requests.vpnTarget);nodes.save(b);
     }
-    @Override protected void onNewIntent(Intent intent){super.onNewIntent(intent);setIntent(intent);handleShareIntent(intent);}
+    @Override protected void onNewIntent(Intent intent){
+        super.onNewIntent(intent);
+        if(!liveHost())return;
+        String link=sharedLink(intent);
+        if(link.isEmpty())return;
+        if(!screen.requests.share.isEmpty()||(importing!=null&&importing.isShowing())){
+            shareConflict();return;
+        }
+        screen.requests.share=link;
+        if(db!=null&&!opening)consumeShare();
+    }
     @Override public void onBackPressed(){
         if(customizing)showAppearance(false);
         else if(tab==3&&nodes.dismissOptions())return;
@@ -288,7 +354,8 @@ public class MainActivity extends Activity {
             if(first)return;
         }
         if(db==null){
-            body.addView(button("重新读取订阅",false,()->{try{db=Profiles.get(this);clearFeedback();render();}catch(Exception unavailable){warn("读取失败，请检查本机可用空间");}}));
+            if(opening)small("正在读取并保护本机订阅…");
+            else body.addView(button("重新读取订阅",false,()->{clearFeedback();openProfiles();}));
             return;
         }
         if(locked){recovery();return;}
@@ -346,19 +413,19 @@ public class MainActivity extends Activity {
             })));
             return;
         }
-        box.addView(label("原有文件已保留。先尝试恢复最近一次同步的副本。恢复前会核对所有节点文件，完成后仍需手动连接。",14,dim,false));
+        box.addView(label("原有文件已保留。请先恢复本机副本。若本机密钥已丢失，副本也无法解密，可重置订阅目录后重新导入。",14,dim,false));
         gap(box,18);box.addView(button("从本机副本恢复",true,()->recover(false)));
-        gap(box,8);box.addView(button("保留旧文件，重新开始",false,()->recover(true)));
+        gap(box,8);box.addView(button("重置订阅目录",false,()->recover(true)));
         if(Tunnel.online()){
             gap(box,10);box.addView(button("先断开 VPN",false,()->startService(new Intent(this,Tunnel.class).setAction(Tunnel.STOP))));
         }
     }
     private void recover(boolean empty){
         if(Tunnel.online()){warn("请先断开 VPN 再恢复订阅");return;}
-        dialog().setTitle(empty?"确定重新开始？":"恢复本机订阅？")
-            .setMessage(empty?"将另存旧目录并创建空目录，之后需要重新导入订阅。旧节点文件会保留，无法直接从列表访问。":
+        dialog().setTitle(empty?"重置订阅目录？":"恢复本机订阅？")
+            .setMessage(empty?"旧索引和节点将留档。重置后列表为空，需重新导入订阅。丢失密钥的旧文件无法恢复，旧版应用也无法读取加密目录。":
                 "将用通过核对的本机副本重建目录。原索引会留档，不会联网下载。")
-            .setNegativeButton("取消",null).setPositiveButton(empty?"创建空目录":"恢复",(d,i)->{
+            .setNegativeButton("取消",null).setPositiveButton(empty?"确认重置":"恢复",(d,i)->{
                 tab=1;job("正在核对本机订阅",()->{
                     int count=db.recover(empty);
                     return empty?"已建立空目录，旧文件已保留":"已恢复 "+count+" 份订阅，请核对节点后连接";
@@ -424,10 +491,14 @@ public class MainActivity extends Activity {
             note="";screen.clear();
             if(online){startService(new Intent(this,Tunnel.class).setAction(Tunnel.STOP));return;}
             try {
-                vpnTarget=Tunnel.target(p);
+                if(screen.requests.vpnTarget!=null||!valid(p))return;
+                String target=Tunnel.target(p);
                 Intent ask=VpnService.prepare(this);
-                if(ask!=null)startActivityForResult(ask,VPN);else connect();
-            }catch(Exception error){vpnTarget=null;warn("无法申请 VPN 权限，请检查系统设置");}
+                if(ask!=null){
+                    screen.requests.vpnTarget=target;
+                    startActivityForResult(ask,VPN);
+                }else connect(target);
+            }catch(Exception error){screen.requests.vpnTarget=null;warn("无法申请 VPN 权限，请检查系统设置");}
         });
         if(connecting||(online&&!task.isEmpty()&&!Tunnel.busy))available(power,true);
         if(online&&!task.isEmpty())power.setOnClickListener(v->{
@@ -512,12 +583,15 @@ public class MainActivity extends Activity {
         body.addView(guard);
         small("统一选点会同步五条代理线路，国产模型仍直连。"+(online?"切换后仅影响新连接。":"连接后生效，可独立切换。"));
     }
-    private void connect(){
-        String requested=vpnTarget;vpnTarget=null;
+    private void connect(String requested){
+        if(!liveHost())return;
         if(Tunnel.online()){render();return;}
         if(!idle())return;
         if(!Tunnel.matches(requested,db.active())){warn("订阅已变化，请核对后重新连接");return;}
-        try{startForegroundService(new Intent(this,Tunnel.class).putExtra(Tunnel.TARGET,requested));}
+        try{
+            if(VpnService.prepare(this)!=null){warn("VPN 授权已失效，请重新连接");return;}
+            startForegroundService(new Intent(this,Tunnel.class).putExtra(Tunnel.TARGET,requested));
+        }
         catch(Exception e){warn("无法启动 VPN，请检查系统的后台运行权限");}
     }
     static final int[] PERIODS={30,60,120,300};
@@ -723,14 +797,15 @@ public class MainActivity extends Activity {
             JSONObject p=db.list().optJSONObject(i);
             if(!p.optString("link").isEmpty())ids.add(p.optString("id"));
         }
-        job("正在更新全部订阅",()->{
+        inputJob("正在更新全部订阅",input->{
             int ok=0,fail=0;String first="";
             for(int index=0;index<ids.size();index++){
                 task="正在更新订阅  "+(index+1)+" / "+ids.size();
                 JSONObject current=db.find(ids.get(index));
-                if(Tunnel.busy)throw new Engine.Problem("连接正在变化，已停止批量更新。已更新 "+ok+" 份");
+                input.check();
                 if(current==null||current.optString("link").isEmpty())continue;
-                try{db.download(this,current.optString("name"),current.optString("link"),current);ok++;}
+                try{db.download(input,getApplicationContext(),current.optString("name"),current.optString("link"),current);ok++;}
+                catch(java.util.concurrent.CancellationException cancelled){throw cancelled;}
                 catch(Exception e){
                     if(db.catalog.locked)throw e;
                     fail++;
@@ -744,9 +819,9 @@ public class MainActivity extends Activity {
     }
     private void importLink(String name,String link,JSONObject previous){
         if(previous==null)screen.retry=null;
-        job(previous==null?LINK_JOB:"正在更新订阅",()->{
+        inputJob(previous==null?LINK_JOB:"正在更新订阅",input->{
             try{
-                JSONObject p=db.download(this,name,link,previous);
+                JSONObject p=db.download(input,getApplicationContext(),name,link,previous);
                 if(previous==null){
                     screen.retry=null;
                     return added(p);
@@ -759,9 +834,10 @@ public class MainActivity extends Activity {
             }
         });
     }
-    private boolean idle(){
+    private boolean idle(){return idle(false);}
+    private boolean idle(boolean input){
         if(db==null||db.catalog.locked){warn("请先恢复订阅目录");return false;}
-        if(Tunnel.busy){warn("连接状态正在变化，请稍后重试");return false;}
+        if(input?Tunnel.isStopping():Tunnel.busy){warn("连接状态正在变化，请稍后重试");return false;}
         if(!task.isEmpty()){Toast.makeText(this,"有操作正在进行，请完成后重试",Toast.LENGTH_SHORT).show();return false;}
         return true;
     }
@@ -771,25 +847,33 @@ public class MainActivity extends Activity {
         field.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(8192)});
         return field;
     }
-    private String clipboardText(){
+    private String clipboardLink(){
         try{
             ClipboardManager manager=(ClipboardManager)getSystemService(CLIPBOARD_SERVICE);
             ClipData clip=manager==null?null:manager.getPrimaryClip();
             if(clip==null||clip.getItemCount()==0)return "";
             CharSequence value=clip.getItemAt(0).getText();
-            return value==null?"":value.toString();
+            return Profiles.extractLink(value);
         }catch(Exception ignored){return "";}
     }
     static String sharedLink(Intent intent){
-        if(intent==null||!Intent.ACTION_SEND.equals(intent.getAction()))return "";
-        CharSequence value=intent.getCharSequenceExtra(Intent.EXTRA_TEXT);
-        return Profiles.extractLink(value==null?"":value.toString());
+        try{
+            if(intent==null||!Intent.ACTION_SEND.equals(intent.getAction())
+                    ||!"text/plain".equalsIgnoreCase(intent.getType()))return "";
+            return Profiles.extractLink(intent.getCharSequenceExtra(Intent.EXTRA_TEXT));
+        }catch(RuntimeException malformed){return "";}
     }
-    private void handleShareIntent(Intent intent){
-        String link=sharedLink(intent);
-        if(link.isEmpty()||db==null)return;
+    private void shareConflict(){
+        Toast.makeText(this,"已保留当前导入内容，请处理后再分享新链接",Toast.LENGTH_SHORT).show();
+    }
+    private void consumeShare(){
+        if(!liveHost()||db==null)return;
+        String link=screen.requests.share;
+        screen.requests.share="";
+        if(link.isEmpty())return;
+        if(importing!=null&&importing.isShowing()){shareConflict();return;}
         if(db.catalog.locked){warn("请先恢复本机目录，再导入订阅");return;}
-        if(!task.isEmpty()||Tunnel.busy){warn("请先等待当前操作完成，再导入分享的订阅");return;}
+        if(!task.isEmpty()||Tunnel.isStopping()){warn("请先等待当前操作完成，再导入分享的订阅");return;}
         switchTab(1);
         addDialog("",link,"已从系统分享填入订阅链接，确认后导入。");
     }
@@ -801,9 +885,9 @@ public class MainActivity extends Activity {
                 ||name.matches(".*[A-Za-z0-9_-]{20,}.*"))return "";
         return name;
     }
-    private String fileTitle(android.net.Uri uri){
+    private static String fileTitle(ContentResolver resolver,android.net.Uri uri,CancellationSignal signal){
         String column=android.provider.OpenableColumns.DISPLAY_NAME;
-        try(android.database.Cursor row=getContentResolver().query(uri,new String[]{column},null,null,null)){
+        try(android.database.Cursor row=resolver.query(uri,new String[]{column},null,null,null,signal)){
             if(row!=null&&row.moveToFirst()){
                 int i=row.getColumnIndex(column);
                 if(i>=0)return fileTitle(row.getString(i));
@@ -812,12 +896,13 @@ public class MainActivity extends Activity {
         return "";
     }
     private void openFile(String label){
-        fileLabel=label;
+        if(!liveHost()||screen.requests.fileLabel!=null)return;
+        screen.requests.fileLabel=label;
         try{
             startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
                 .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"),FILE);
         }catch(RuntimeException missing){
-            fileLabel="";
+            screen.requests.fileLabel=null;
             warn("系统文件选择器不可用，请使用订阅链接");
         }
     }
@@ -825,16 +910,19 @@ public class MainActivity extends Activity {
         addDialog("","","");
     }
     private void addDialog(String presetName,String presetLink,String hint){
+        if(!liveHost()||(importing!=null&&importing.isShowing()))return;
         LinearLayout form=layout(false);pad(form,20,8);
         EditText label=input("订阅名称（选填）"),url=input("订阅链接 · https://…");
         url.setSaveEnabled(false);label.setSaveEnabled(false);
+        // Never submit a silently truncated password-style URL.
+        url.setFilters(new android.text.InputFilter[0]);
         label.setText(presetName==null?"":presetName);url.setText(presetLink==null?"":presetLink);
         url.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD);
         form.addView(label);gap(form,8);form.addView(url);gap(form,10);
         TextView tip=label(hint==null||hint.isEmpty()?"请粘贴服务商提供的 HTTPS 订阅链接。":hint,13,dim,false);
         tip.setMaxLines(4);form.addView(tip);gap(form,10);
         form.addView(button("读取剪贴板",false,()->{
-            String link=Profiles.extractLink(clipboardText());
+            String link=clipboardLink();
             if(link.isEmpty())Toast.makeText(this,"剪贴板里没有 HTTPS 订阅链接",Toast.LENGTH_SHORT).show();
             else{url.setText(link);tip.setText("已读取剪贴板中的 HTTPS 订阅链接。");}
         }),new LinearLayout.LayoutParams(-2,-2));
@@ -845,12 +933,14 @@ public class MainActivity extends Activity {
         AlertDialog dlg=dialog().setTitle("导入订阅链接").setView(fields).setPositiveButton("导入",null)
             .setNegativeButton("取消",null).create();
         importing=dlg;
-        captureDraft=()->screen.draft=new String[]{label.getText().toString(),url.getText().toString()};
+        captureDraft=()->screen.draft=new String[]{label.getText().toString(),
+            url.length()<=Profiles.SHARE_LIMIT?url.getText().toString():""};
         dlg.setOnDismissListener(d->{if(importing==dlg){importing=null;captureDraft=null;}});
         dlg.show();dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
+            if(url.length()>Profiles.LINK_LIMIT){url.setError("订阅链接不得超过 8192 个字符");return;}
             String link=url.getText().toString().trim(),name=label.getText().toString().trim();
-            try{Profiles.checked(link);}catch(Exception e){url.setError("请输入 HTTPS 订阅链接");return;}
-            if(!idle())return;
+            try{Profiles.checked(link);}catch(Exception e){url.setError(Tunnel.explain(e,"请输入 HTTPS 订阅链接"));return;}
+            if(!idle(true))return;
             dlg.dismiss();importLink(name,link,null);
         });
     }
@@ -1025,12 +1115,8 @@ public class MainActivity extends Activity {
             job("正在修复当前线路",()->{
                 Engine engine=Tunnel.running;JSONObject p=db.active(),stored=p==null?null:p.optJSONObject("chosen");
                 if(engine==null||engine!=previous||p!=original||stored==null||!Tunnel.online())throw new Engine.Problem("连接状态已改变，请重新连接后再试");
-                int fixed=0;
-                for(String key:Engine.KEYS){
-                    if("domestic".equals(key))continue;
-                    String want=stored.optString(key),current=engine.selected(key);
-                    if(!want.equals(current)&&engine.names.contains(want)){engine.select(key,want);fixed++;}
-                }
+                int fixed=engine.repair(stored,()->engine==Tunnel.running&&!Tunnel.busy&&p==db.active()
+                    &&p.optString("id").equals(Tunnel.runningId)&&Tunnel.online());
                 if(fixed==0)return "当前线路正常，没有需要修复的选择";
                 return "已恢复 "+fixed+" 条线路到保存的节点，请重新自查";
             });
@@ -1045,38 +1131,79 @@ public class MainActivity extends Activity {
     }
     @Override public void onRequestPermissionsResult(int code,String[] perms,int[] results){
         super.onRequestPermissionsResult(code,perms,results);
-        if(code==53){
+        if(code==53&&liveHost()){
             if(!connectionNotifications())Toast.makeText(this,"通知未开启，仍可在连接页断开 VPN",Toast.LENGTH_LONG).show();
             render();
         }
     }
     @Override protected void onActivityResult(int request,int status,Intent data){
         super.onActivityResult(request,status,data);
-        if(request==VPN){
-            if(status==RESULT_OK)connect();
-            else{vpnTarget=null;warn("未获得 VPN 授权，点连接可重新申请");}
-        }else if(request==FILE){
-            final String title=fileLabel;fileLabel="";
-            if(status!=RESULT_OK)return;
-            if(data==null||data.getData()==null||!"content".equals(data.getData().getScheme())){
+        if(!liveHost()||screen==null)return;
+        android.net.Uri uri=null;
+        if(request==FILE&&status==RESULT_OK&&data!=null){
+            try{
+                android.net.Uri candidate=data.getData();
+                if(candidate!=null&&"content".equals(candidate.getScheme())&&candidate.getAuthority()!=null)uri=candidate;
+            }catch(RuntimeException malformed){/* Invalid document result. */}
+        }
+        screen.requests.receive(request,status,uri);
+        if(!opening)drainResults();
+    }
+    private void drainResults(){
+        while(liveHost()&&!screen.requests.pending.isEmpty())activityResult(screen.requests.pending.remove());
+    }
+    private void activityResult(Result result){
+        if(result.request==VPN){
+            if(result.status==RESULT_OK)connect(result.value);
+            else warn("未获得 VPN 授权，点连接可重新申请");
+        }else if(result.request==FILE){
+            final String title=result.value;
+            if(result.status!=RESULT_OK)return;
+            if(result.uri==null){
                 warn("未读到文件，请重新从设备中选择");
                 return;
             }
-            if(!idle())return;
-            final android.net.Uri uri=data.getData();
-            job(FILE_JOB,()->{
-                try(java.io.InputStream stream=getContentResolver().openInputStream(uri)){
-                    if(stream==null)throw new Engine.Problem("文件不可读，请重新选择本地文件");
-                    byte[] raw=Engine.bytes(stream,Profiles.LIMIT);
-                    return added(db.add(this,title.isEmpty()?fileTitle(uri):title,"",null,raw,null));
-                }
+            if(!idle(true))return;
+            final android.net.Uri uri=result.uri;
+            final Context app=getApplicationContext();
+            final ContentResolver resolver=app.getContentResolver();
+            inputJob(FILE_JOB,job->{
+                ProfileIO.Payload file=job.read(input->{
+                    CancellationSignal signal=new CancellationSignal();
+                    input.track(signal::cancel);
+                    String name=title.isEmpty()?fileTitle(resolver,uri,signal):title;
+                    input.check();
+                    try(android.content.res.AssetFileDescriptor fd=resolver.openAssetFileDescriptor(uri,"r",signal)){
+                        if(fd==null)throw new Engine.Problem("文件不可读，请重新选择本地文件");
+                        input.track(()->closeInput(fd));
+                        return new ProfileIO.Payload(Engine.bytes(fd.createInputStream(),Profiles.LIMIT,input),name);
+                    }
+                });
+                return added(db.importData(job,app,file.info,"",null,file.data,null));
             });
         }
     }
     private interface Work {String run() throws Exception;}
+    private static void closeInput(java.io.Closeable input){
+        try{input.close();}catch(java.io.IOException failure){Engine.cleanupLog("file close",failure);}
+    }
+    private interface InputWork {String run(ProfileIO input)throws Exception;}
+    private void inputJob(String description,InputWork action){
+        ProfileIO input=new ProfileIO();
+        job(description,ProfileIO.jobs,()->{
+            try{return action.run(input);}
+            catch(java.util.concurrent.CancellationException|OperationCanceledException cancelled){
+                throw new Engine.Problem(FILE_JOB.equals(description)?"已取消文件导入，原订阅已保留":"已取消订阅下载，未完成的订阅已保留");
+            }
+        });
+    }
     private void job(String description,Work action){job(description,false,action);}
     private void job(String description,boolean measurement,Work action){
-        if(!task.isEmpty()||Tunnel.busy)return;
+        if(Tunnel.busy)return;
+        job(description,measurement?r->new Thread(r,"route-latency").start():Tunnel.worker,action);
+    }
+    private void job(String description,java.util.concurrent.Executor executor,Work action){
+        if(!task.isEmpty())return;
         nodes.cancel(false);
         task=description;screen.clear();note="";render();
         if(tab==0||tab==1)scroll.scrollTo(0,0);
@@ -1103,7 +1230,6 @@ public class MainActivity extends Activity {
                 });
             }
         };
-        if(measurement)new Thread(perform,"route-latency").start();
-        else Tunnel.worker.execute(perform);
+        executor.execute(perform);
     }
 }

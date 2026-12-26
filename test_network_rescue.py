@@ -52,6 +52,11 @@ class Rescue(TestCase):
         self.s = replace(Settings(), route_bindings={'google':'G', 'codex':'C'})
         self.r = GroupCheckResult('G','US01',{'US01':None,'US02':None},None,'')
 
+    def test_paused_or_disabled_does_not_request_automatic_first_aid(self):
+        for s in (replace(self.s, paused=True),
+                  replace(self.s, group_policies={'G': {'monitor_enabled':False}})):
+            self.assertFalse(failed_slot(s, {'G': self.r}))
+
     def test_distinguish_failures(self):
         self.assertEqual(failed_slot(self.s, {'G':self.r}),'google')
         for fields in ({'retry_after':20}, {'error':'controller'}, {'values':{}}, {'switch':True},
@@ -95,6 +100,17 @@ class Rescue(TestCase):
         p.finish(token, 1, False, Advice('test', 'ignored'))
         self.assertEqual(p.present.call_args.args[0].action, 'retry')
 
+    @mock.patch('network_rescue.read_windows_proxy_state', return_value={'enabled':False})
+    @mock.patch('network_rescue.recheck_failures')
+    def test_bad_local_tun_shape_does_not_report_an_exit_or_write(self, probe, _):
+        source = mock.Mock(backend=object())
+        for value in (None, 'bad', {}, {'enable':0}):
+            source.controller.return_value.configs.return_value = {'mode':'rule','tun':value}
+            item = sample(self.s, {}, 'google', source, lambda: True, False)
+            self.assertEqual((item.action, item.evidence),('capture','tun_unknown'))
+        probe.assert_not_called()
+        source.controller.return_value.switch.assert_not_called()
+
     def test_external_tun_blocks_probes(self):
         for conflict in (True, None):
             source = NS(backend=object())
@@ -114,6 +130,21 @@ class Rescue(TestCase):
         for status in ('outdated', 'cancelled'):
             check.return_value = NS(status=status)
             self.assertIsNone(sample(self.s, data, 'google', source, lambda: True, False))
+
+    @mock.patch('network_rescue.read_windows_proxy_state', return_value={'enabled':False})
+    @mock.patch('network_rescue.recheck_failures')
+    def test_recovery_title_describes_the_current_node_only_with_evidence(self, check, state):
+        from probe_recheck import RecheckResult
+        source = mock.Mock(backend=None)
+        source.controller.return_value.configs.return_value = {'mode':'rule'}
+        data = {'G':{'all':['US01','US02'],'now':'US01'},'US01':{'type':'VLESS'},'US02':{'type':'VLESS'}}
+        for outcome, caption in [('success','当前节点有响应'), ('timeout','当前节点未连通'),
+                                 ('failed','当前节点未连通'), ('','当前节点未确认')]:
+            check.return_value = RecheckResult('recovered', current_status=outcome)
+            answer = sample(self.s, data, 'google', source, lambda: True, False)
+            self.assertIn(caption, answer.title)
+            self.assertEqual(answer.action, 'diagnostics' if outcome == 'success' else 'google')
+        source.controller.return_value.switch.assert_not_called()
 
     def test_local_dns_error_does_not_probe_or_reset(self):
         with mock.patch('socket.getaddrinfo', side_effect=OSError), mock.patch('requests.Session') as req:
@@ -169,6 +200,35 @@ class PanelTests(TestCase):
         a.backend = NS(core=None, sources=NS(active={'id':'source'}, revision=1, recovery_required=False))
         a._live = lambda: a.backend.core is not None
         a._capture_open = False
+
+    def test_standby_assistance_opens_only_the_failed_groups_offline_editor(self):
+        from standalone import pair_policy
+        self.independent()
+        a,p = self.a,self.p
+        a.inventory = mock.Mock()
+        tag = 'b'*64
+        a.s = replace(a.s, group_policies={'C':{'ssh_pair':tag}})
+        p.start_failed(pair_policy.issue('C',tag))
+        self.assertEqual(p.advice.action, 'standby')
+        p.apply()
+        a.inventory.pick_offline.assert_called_once_with('C')
+        a._toggle.assert_not_called()
+        a.launch_multi.assert_not_called()
+        self.assertEqual(a.s.group_policies['C']['ssh_pair'],tag)
+
+    def test_standby_assistance_does_not_follow_a_changed_binding(self):
+        from standalone import pair_policy
+        self.independent()
+        a,p = self.a,self.p
+        a.inventory = mock.Mock()
+        a.s = replace(a.s, group_policies={'G':{'ssh_pair':'b'*64}})
+        p.start_failed(pair_policy.issue('G','a'*64))
+        self.assertIsNone(p.advice)
+        p.start_failed(pair_policy.issue('G','b'*64))
+        a.s = replace(a.s, group_policies={})
+        p.apply()
+        a.inventory.pick_offline.assert_not_called()
+        a._toggle.assert_not_called()
 
     def test_layout_at_small_work_area_and_high_dpi(self):
         from main import monitor_window_geometry
@@ -359,6 +419,35 @@ class PanelTests(TestCase):
         self.assertEqual(p.slot, 'codex')
         self.assertIsNone(p.task)
         p.repeat.configure.assert_called_with(state='normal')
+
+    def test_muted_or_paused_queue_cannot_issue_probes(self):
+        p, a = self.p, self.a
+        with mock.patch.object(p, 'start') as start:
+            p.watch.quiet = [self.net.key]
+            p.request('google', automatic=True)
+            self.assertIsNone(p.pending)
+            self.assertFalse(p.next_auto)
+            p.watch.quiet = []
+            a.busy = True
+            p.request('google', automatic=True)
+            self.assertIsNotNone(p.pending)
+            a.s = replace(a.s, paused=True)
+            a.busy = False
+            p.run_pending()
+            self.assertIsNone(p.pending)
+            start.assert_not_called()
+            p.request('google')
+            start.assert_called_once()
+
+    def test_expired_evidence_keeps_a_label_but_never_its_action(self):
+        p = self.p
+        p.present(Advice('当前节点未连通', '敏感的原始详情', '复查本组', 'google', 'current_failed'))
+        self.a.evidence_revision += 1
+        p.tick(time.monotonic())
+        self.assertEqual(p.advice.action, 'retry')
+        self.assertIn('已过期', p.advice.detail)
+        self.assertIn('当前节点未连通', p.advice.detail)
+        self.assertNotIn('原始详情', p.advice.detail)
 
     def test_controller_wait_stops_dispatch_before_configs(self):
         p = self.p

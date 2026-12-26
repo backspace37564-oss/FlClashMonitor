@@ -25,7 +25,7 @@ from file_ops import atomic_write, retry_if_busy
 from monitor import (
     PROTECTED_DEFAULT_GROUPS, ROUTE_SPECS, Controller, Settings, candidate_pool, group_policy,
     local_controller_port, members, parse_yaml_controller, route_cooldown_remaining, route_domain_conflicts,
-    route_group_options,
+    route_group_options, nested_node,
 )
 
 
@@ -279,6 +279,13 @@ def current_selection_choices(settings, live, *, manual=None):
         if policy.get("awaiting_initial_regions") or policy["pinned_node"] not in ("", node):
             continue
         pool = candidate_pool(live, group, policy)
+        if (manual and manual.get(group) == node and not policy["pinned_node"]
+                and (nested_node(live, group, settings)
+                     or (not pool.regions and not policy["auto_switch_enabled"] and node in pool.members))):
+            # Remember only an explicit verified parent pick, never the child's
+            # own A/B state, and never infer a new pool from a passive snapshot.
+            choices[group] = node
+            continue
         # Legacy bindings without a region policy can still remember a direct
         # selection. An explicitly emptied pool never inherits an exit.
         if pool.state != "inside" and (pool.regions or group in settings.group_policies
@@ -831,17 +838,24 @@ def _process_path(pid):
 
 def _tasklist_pids():
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    output = subprocess.check_output(
-        ["tasklist", "/FO", "CSV", "/NH"], text=True, encoding="mbcs",
-        errors="replace", creationflags=flags,
-    )
+    try:
+        output = subprocess.check_output(
+            ["tasklist", "/FO", "CSV", "/NH"], text=True, encoding="mbcs",
+            errors="replace", creationflags=flags, timeout=5,
+        )
+    except subprocess.TimeoutExpired:
+        raise SetupError("读取 Windows 进程列表超时，请稍后重试。") from None
     result = {}
     for row in csv.reader(output.splitlines()):
         if len(row) < 2:
+            if row and row[0].lower() in ("flclash.exe", "flclashcore.exe", "flclash-core.exe"):
+                raise SetupError("无法确认 FlClash 进程编号，请稍后重试。")
             continue
         try:
             result.setdefault(row[0].lower(), set()).add(int(row[1]))
         except ValueError:
+            if row[0].lower() in ("flclash.exe", "flclashcore.exe", "flclash-core.exe"):
+                raise SetupError("无法确认 FlClash 进程编号，请稍后重试。") from None
             continue
     return result
 

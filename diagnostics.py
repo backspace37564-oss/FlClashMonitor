@@ -20,13 +20,14 @@ from app_routes import VerifiedAppSet, application_status
 from monitor import (
     APP_VERSION, AUTO_GROUP_TYPES, COOLDOWN_KIND_LABELS, CORE_MODE_LABELS, MODE_LABELS, RELIABILITY_ROUTES, ROUTE_ORDER, ROUTE_SPECS,
     DEFAULT_DOMESTIC_DOMAINS, DEFAULT_CODEX_DOMAINS, DEFAULT_CLAUDE_DOMAINS, DEFAULT_MUSE_DOMAINS,
-    Controller, NAMES, ProbeUnavailable, candidate_pool, core_mode, direct_member, domestic_probe_targets, group_policy, members, region,
+    Controller, NAMES, ProbeScopeChanged, ProbeUnavailable, candidate_pool, core_mode, direct_member, domestic_probe_targets, group_policy, members, region,
     MINIMAX_API, MINIMAX_HOSTS, domestic_probe_host, domestic_probe_url, minimax_rule_missing,
-    local_controller_port, read_strict_route, read_windows_proxy_state, route_domain_conflicts,
+    local_controller_port, nested_node, nested_stamp, read_strict_route, read_windows_proxy_state, route_domain_conflicts,
     retry_after_seconds, route_cooldown_remaining,
 )
 from leakguard import (audit_capture, audit_match, audit_mode, audit_reliability,
                        fingerprint_config, resolve_terminal, static_advisories)
+from quality import layout_signature
 
 
 LEVELS = {"error": "异常", "warning": "留意", "ok": "正常", "info": "信息"}
@@ -108,7 +109,8 @@ class DiagnosticReport:
     @property
     def important_findings(self):
         return tuple(item for item in self.ordered_findings if item.level in ("warning", "error")
-                     or item.code in ("service.cooldown", "service.skipped", "route.result_stale"))
+                     or item.code in ("service.cooldown", "service.skipped", "route.result_stale",
+                                      "route.shared_submenu"))
 
     def summary(self):
         if self.stale:
@@ -650,16 +652,45 @@ def _antigravity_event(path, now, max_age=timedelta(minutes=15)):
     return None
 
 
+def shared_submenu(settings, data, group, leaf):
+    """Describe only confirmed shared submenus, not unrelated groups using the same node."""
+    child = data[group]["now"]
+    routes = [ROUTE_SPECS[slot]["title"] for slot, target in settings.known_bindings.items()
+              if data.get(target, {}).get("now") == child and nested_node(data, target, settings) == leaf]
+    if len(routes) < 2:
+        return ""
+    return f"{'、'.join(routes)} 共用子组「{child}」，当前节点「{leaf}」。组内换点会同时影响这些线路。"
+
+
+class _NestedEvidence(str):
+    """Keep the dashboard fingerprint comparable. Bind repairs to a second, private digest."""
+    path_key: str
+
+
+def _diagnostic_evidence(runtime, rules, settings, data):
+    key = fingerprint_config(runtime, rules, settings.route_bindings, data)
+    # The common fingerprint resolves the terminal, but two submenus can
+    # currently select the same leaf. A repair must still match both levels.
+    paths = tuple(nested_stamp(data, group, data[group]["now"], settings)
+                  for group in settings.known_bindings.values() if nested_node(data, group, settings))
+    if not paths:
+        return key
+    evidence = _NestedEvidence(key)
+    evidence.path_key = layout_signature(paths)
+    return evidence
+
+
 def current_evidence(api, settings):
     """Use only the same read-only fields that grounded the report."""
     runtime = api.configs()
     proxies = api.proxies()
     rules = api.rules() if core_mode(runtime) == "rule" else None
-    return fingerprint_config(runtime, rules, settings.route_bindings, proxies)
+    return _diagnostic_evidence(runtime, rules, settings, proxies)
 
 
 def require_current_evidence(api, settings, expected):
-    if not expected or current_evidence(api, settings) != expected:
+    actual = current_evidence(api, settings) if expected else ""
+    if not expected or actual != expected or getattr(actual, "path_key", "") != getattr(expected, "path_key", ""):
         raise ValueError("自查后运行模式、规则或节点已变化。请重新自查，未执行修复。")
 
 
@@ -689,6 +720,9 @@ def _pool_status(settings, data, slot, group, policy, rules_ok):
     selected = "、".join(labels) if labels and len(labels) == len(pool.regions) <= 3 else f"{len(pool.regions)} 个地区"
     detail = f"{MODE_LABELS[policy['mode']]} · 已选 {selected} · 候选 {len(pool.nodes)} 个 · {POOL_LABELS[state]}。"
     warning = state in ("outside", "unavailable") or (state == "empty" and policy["auto_switch_enabled"])
+    if state == "empty" and not policy["auto_switch_enabled"] and not policy["pinned_node"]:
+        detail = ("未选候选地区，本程序不会自动换点。可在「全部节点」手动选择。"
+                  if pool.current in pool.members else detail)
     if state == "outside":
         where = region(pool.current,data)
         if where in NAMES.values():
@@ -856,7 +890,7 @@ def run_diagnostics(settings, *, controller=Controller, windows_proxy=read_windo
             findings.extend(_leak_findings(audit_match(rules, data)))
         except READ_ERRORS:
             findings.append(Finding("分流规则", "warning", "规则读取失败，无法确认六路去向。", "settings", "route.read_error"))
-    evidence = fingerprint_config(runtime, rules, bindings, data) if mode and (mode != "rule" or rules is not None) else ""
+    evidence = _diagnostic_evidence(runtime, rules, settings, data) if mode and (mode != "rule" or rules is not None) else ""
     active_match = match_target(rules) if rules and mode == "rule" and route_checks else ""
     findings.extend(_leak_findings(audit_reliability(settings, data, other_target=active_match)))
     findings.extend(_leak_findings(static_advisories()))
@@ -886,6 +920,7 @@ def run_diagnostics(settings, *, controller=Controller, windows_proxy=read_windo
 
     probe_tasks = []
     targets_seen = set()
+    submenus_seen = set()
     for slot in ROUTE_ORDER:
         title = ROUTE_SPECS[slot]["title"]
         target = bindings[slot]
@@ -906,11 +941,30 @@ def run_diagnostics(settings, *, controller=Controller, windows_proxy=read_windo
             findings.append(Finding(title, "error", f"「{target}」已分配给另一条流量，组内选点会同时影响它们。",
                                     "settings", "route.conflict"))
             continue
+        elif leaf := nested_node(data, target, settings):
+            targets_seen.add(target)
+            endpoint = leaf
+            policy = group_policy(settings, target)
+            child = item["now"]
+            if child not in submenus_seen:
+                submenus_seen.add(child)
+                if notice := shared_submenu(settings, data, target, leaf):
+                    findings.append(Finding("线路共用子组", "info", notice, code="route.shared_submenu"))
+            detail = f"「{target}」 → 子组「{child}」 → 当前节点「{leaf}」。"
+            detail += "定时测速" if policy["monitor_enabled"] else "仅手动测速"
+            detail += "，本程序只读核对当前节点，不自动换点。"
+            if mode != "rule":
+                detail += "分流未确认，仅检测指定节点。"
+            findings.append(Finding(title, "ok", detail, code="pool.nested"))
         else:
             targets_seen.add(target)
             endpoint, terminal_kind = resolve_terminal(target, data)
-            if slot != "other" and (terminal_kind != "node" or endpoint != item.get("now")
-                                    or not direct_member(data, target, endpoint)):
+            # A partial submenu can have a plausible 'now' but no membership
+            # list. Never use the general resolver as proof of that path.
+            direct_other = slot == "other" and item.get("now") == "DIRECT"
+            if kind == "selector" and not direct_other and (
+                    terminal_kind != "node" or endpoint != item.get("now")
+                    or not direct_member(data, target, endpoint)):
                 findings.append(Finding(title, "error", f"「{target}」当前未选中组内独立代理节点，已跳过探测。请在「策略组」双击候选节点。",
                                         slot, "route.unsafe_terminal"))
                 continue
@@ -1049,6 +1103,9 @@ def run_diagnostics(settings, *, controller=Controller, windows_proxy=read_windo
             return probe_one(item)
         except READ_ERRORS as exc:
             title, slot = item[:2]
+            if isinstance(exc, ProbeScopeChanged):
+                return Finding(title, "info", "测速期间线路已变化，已丢弃旧结果，请重新自查。",
+                               slot, "probe.changed")
             if slot == "domestic" and isinstance(exc, ProbeUnavailable):
                 domestic_stopped.set()
                 retry = min(86400, max(1, math.ceil(exc.retry_after or 60)))

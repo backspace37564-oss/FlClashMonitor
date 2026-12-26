@@ -4,6 +4,7 @@ from dataclasses import replace
 from datetime import datetime
 import threading
 import time
+import requests
 from urllib.parse import quote
 
 import app_routes
@@ -358,18 +359,32 @@ class Pools:
                         pass
 
     def stage(self, raw, expected_count):
+        # Legacy rows can have only a count. Indexed rows must identify the
+        # precise public members before any health request or selector write.
+        expected = None if isinstance(expected_count, int) else set(expected_count)
+        if expected is not None:
+            expected_count = len(expected)
         bank = 'nodes' if self.bank == 'reserve' else 'reserve'
         api = self.core.live.raw
         self.write(bank, raw, refresh=True)
         deadline = time.monotonic() + 3
+        failures = 0
         while self.core.alive():
-            data = api.raw_proxies()
             try:
+                data = api.raw_proxies()
                 names = self.snapshot(data, bank)
+            except (requests.ConnectionError, requests.Timeout) as exc:
+                # Only repeat an idempotent status read, never the provider or selector PUT.
+                failures += 1
+                if failures >= 3 or time.monotonic() + .085 >= deadline:
+                    raise Problem('读取新节点时本机内核没有响应，已保留原订阅。请刷新连接状态。') from exc
+                time.sleep(.085)
+                continue
             except ProviderPending:
                 names = ()
             staged = {self.wire(bank,name)[1] for name in names}
             if (len(staged) == len(names) == expected_count and names
+                    and (expected is None or set(names) == expected)
                     and all(staged.issubset(data.get(g, {}).get('all') or ()) for g in GROUPS)):
                 return bank, names
             if time.monotonic() >= deadline:

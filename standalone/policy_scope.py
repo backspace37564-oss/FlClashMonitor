@@ -53,7 +53,7 @@ def tag_changes(previous, policies, sources, *, export=False):
             continue
         old = previous.group_policies.get(name, {})
         changed = old.get('pinned_node') != pin
-        if not changed and old.get(STAMP):
+        if not changed and STAMP in old:
             # An export or partial settings form may omit the old proof. Never
             # replace it with a same-named node from today's selection.
             policy[STAMP] = old[STAMP]
@@ -198,6 +198,23 @@ def plan_restore(current, incoming, sources):
         incoming = replace(incoming, route_bindings=bindings)
         warnings.append('备份包含外部策略组，将改用独立版内置分流。')
     tags = fingerprints(sources)
+    # Standby binding is local to the approved origin. A backup may neither
+    # grant new switching authority nor silently release an existing pair.
+    from .pair_policy import FIELD as PAIR, bindings as local_pairs, verify_routes
+    existing = local_pairs(current)
+    guarded = existing.keys() | local_pairs(incoming).keys()
+    if guarded:
+        policies = dict(incoming.group_policies)
+        for name in guarded:
+            policy = dict(current.group_policies.get(name, {}) if name in existing
+                          else policies.get(name, {}))
+            if name not in existing:
+                policy.pop(PAIR, None)
+                policy['auto_switch_enabled'] = False
+            policies[name] = policy
+        incoming = replace(incoming, group_policies=policies)
+        verify_routes(current, incoming)
+        warnings.append('同机备用只在本机授权。保留本机绑定，跳过备份中的新绑定并关闭对应组自动切换。')
     skipped = []
     revised = {}
     known = {row['id'] for row in sources.items}
@@ -235,7 +252,7 @@ def plan_restore(current, incoming, sources):
             continue
         original = current.group_policies.get(group, {})
         prior = original.get('pinned_node', '')
-        if prior and original.get(STAMP) and original[STAMP] != tags.get(prior):
+        if prior and STAMP in original and (not original[STAMP] or original[STAMP] != tags.get(prior)):
             raise ValueError('当前锁定节点已不在原订阅中，请先在设置中解除锁定')
         # Absent evidence is never a reason to bind by display name. Preserve
         # the current pin if one exists and pause automation on the affected group.
