@@ -34,8 +34,9 @@ public final class Tunnel extends VpnService {
     }
     static String holdKey(JSONObject p,String key){return "hold."+p.optString("id")+"."+key;}
     static boolean automatic(android.content.SharedPreferences prefs,JSONObject p,String key){
-        return p!=null&&!"domestic".equals(key)&&prefs.getBoolean(AUTO_SWITCH,false)
-            &&!prefs.getBoolean(holdKey(p,key),false);
+        return p!=null&&!p.optString("id").isEmpty()&&!"domestic".equals(key)
+            &&Arrays.asList(Engine.KEYS).contains(key)&&prefs.getBoolean(AUTO_SWITCH,false)
+            &&!prefs.getBoolean(holdKey(p,key),false)&&!RoutePolicy.cleared(prefs,p,key);
     }
     static void policyChanged(){policyEpoch.incrementAndGet();notice="";}
     static void manualChoice(){
@@ -93,7 +94,7 @@ public final class Tunnel extends VpnService {
     private Notification foreground;
     private int latestId;
     private Intent restart;
-    private boolean destroyed;
+    private boolean destroyed,superseded;
     private String startingTarget,stopReason;
     private void trace(String event){
         android.util.Log.i("RouteWatchVPN","svc="+System.identityHashCode(this)+" id="+latestId+" "+event);
@@ -113,8 +114,15 @@ public final class Tunnel extends VpnService {
                 .setContentTitle("节点监控 · 本机 VPN").setContentText(body).setContentIntent(show)
                 .setOngoing(true).addAction(new Notification.Action.Builder(null,"断开",stop).build()).build();
     }
-    @Override public synchronized int onStartCommand(Intent intent,int flags,int id){
-        if(destroyed)return START_NOT_STICKY;
+    @Override public int onStartCommand(Intent intent,int flags,int id){
+        // Serialize ownership transfers as well as commands on one service.
+        // A late onDestroy from the old instance cannot drain the new session.
+        synchronized(Tunnel.class){
+            synchronized(this){return accept(intent,id);}
+        }
+    }
+    private int accept(Intent intent,int id){
+        if(destroyed||superseded)return START_NOT_STICKY;
         latestId=id;
         trace("start stopping="+stopping+" busy="+busy+" mine="+(owner==this));
         if(intent==null||STOP.equals(intent.getAction())){
@@ -124,7 +132,16 @@ public final class Tunnel extends VpnService {
             else if(!stale)cancel("");
             return START_NOT_STICKY;
         }
-        boolean mine=owner==this;
+        Tunnel old=owner;
+        if(old!=null&&old!=this){
+            synchronized(old){
+                old.superseded=true;
+                old.cancel("");
+                // Its drain is now ahead of our begin on the serial worker.
+                owner=this;
+            }
+        }
+        boolean mine=old==this;
         if(mine&&running!=null&&!online())stop("内核已退出");
         boolean duplicate=mine&&!stopping;
         if(mine&&running==null&&(!stopping||restart!=null)){
@@ -176,17 +193,21 @@ public final class Tunnel extends VpnService {
                 throw new Engine.Problem("授权期间订阅已变化，请核对后重新连接");
             if(store.invalidPicks(p)>0)throw new Engine.Problem("订阅选点不完整，请先在自查中修复");
             if(prepare(this)!=null)throw new Engine.Problem("尚未授权 VPN，请重新连接");
-            if(stopping)return;
+            if(stopping||owner!=this||attempt!=ticket)return;
             // Our own UID (including the native process) must be outside the
             // VPN so outbound proxy sockets cannot loop back into the tunnel.
             tun=new Builder().setSession("节点监控").setMtu(1500)
                     .addAddress("198.18.0.1",30).addRoute("0.0.0.0",0)
                     .addDnsServer("198.18.0.2").addDisallowedApplication(getPackageName()).establish();
             if(tun==null)throw new Engine.Problem("VPN 授权失效，请重试");
-            if(stopping){releaseVpn();return;}
+            if(stopping||owner!=this||attempt!=ticket){releaseVpn();return;}
             owned=new Engine(this);
             if(stopping)return;
-            owned.open(this,store.load(p),tun);
+            byte[] nodes=store.load(p);
+            try{
+                if(stopping||owner!=this||attempt!=ticket)return;
+                owned.open(this,nodes,tun);
+            }finally{Arrays.fill(nodes,(byte)0);}
             org.json.JSONArray expected=p.getJSONArray("nodes");
             if(expected.length()!=owned.names.size())throw new Engine.Problem("节点数量与订阅不一致，请更新订阅");
             Set<String> remaining=new HashSet<>(owned.names);
@@ -209,6 +230,7 @@ public final class Tunnel extends VpnService {
 
     private synchronized void publish(JSONObject p){
         if(stopping||owner!=this)return;
+        if(p!=Profiles.cachedActive()){stop("启动期间订阅已变化，请重新连接");return;}
         if(!owned.alive()){stop("内核已退出");return;}
         startForeground(73,notice(p.optString("name")+" · 已连接"));
         since=android.os.SystemClock.elapsedRealtime();
@@ -272,38 +294,127 @@ public final class Tunnel extends VpnService {
             &&prefs.getBoolean(AUTO_SWITCH,false)&&"已连接".equals(state);
     }
 
-    // A controller error is not sufficient evidence of a bad route. Require a
-    // second probe, a healthy control plane and a positive alternative.
-    private static boolean failedProbe(Engine e,String node)throws Exception{
-        try{return e.delay(node,3200)<=0;}
+    // Only an explicit timeout/failed measurement counts. A controller failure,
+    // rate limit or cancellation must never authorize a change of route.
+    private static int probe(Engine e,String node)throws Exception{
+        try{return e.delay(node,3200);}
         catch(Engine.ResponseProblem response){
             if(!response.possibleProbeFailure())throw response;
-            return true;
+            return 0;
         }
+    }
+    private static final int PARALLEL=8;
+    // One sweep may cover five different policies. Reuse measurements, never
+    // a verdict: one 1800 ms response is healthy in stable mode, over threshold
+    // in another slot. Do not issue an all-provider probe for a restricted pool.
+    private static final class Sweep implements AutoCloseable {
+        final Engine engine;
+        final java.util.function.BooleanSupplier current;
+        final Map<String,Integer> first=new HashMap<>(),second=new HashMap<>(),delays=new HashMap<>();
+        private boolean complete;
+        private ExecutorService probes;
+        private long deadline;
+        Sweep(Engine engine,java.util.function.BooleanSupplier current){
+            this.engine=engine;this.current=current;
+        }
+        private void check(){
+            if(!current.getAsBoolean())throw new CancellationException();
+        }
+        String choose(String key,String node,RoutePolicy policy)throws Exception{
+            check();
+            if(!first.containsKey(node))first.put(node,probe(engine,node));
+            int a=first.get(node),b=a;
+            if(a<0)return null;
+            if(!policy.healthy(a)){
+                if(!second.containsKey(node)){
+                    check();
+                    if(!engine.healthy())return null;
+                    check();
+                    second.put(node,probe(engine,node));
+                }
+                b=second.get(node);
+            }
+            if(!policy.needsCandidates(node,a,b))return null;
+            check();
+            if(!complete&&engine.names.stream().allMatch(policy::eligible)){
+                delays.clear();
+                delays.putAll(engine.groupDelays(key,3200));
+                complete=true;
+            }
+            if(!complete){
+                if(RoutePolicy.STABLE.equals(policy.mode)){
+                    String known=policy.replacement(delays,node,a,b);
+                    if(known!=null&&RoutePolicy.region(node).equals(RoutePolicy.region(known)))return known;
+                    measure(policy,node,true);
+                    String local=policy.replacement(delays,node,a,b);
+                    if(local!=null&&RoutePolicy.region(node).equals(RoutePolicy.region(local)))return local;
+                }
+                measure(policy,node,false);
+            }
+            return policy.replacement(delays,node,a,b);
+        }
+        private void measure(RoutePolicy policy,String node,boolean localOnly)throws Exception{
+            String region=RoutePolicy.region(node);
+            List<String> batch=new ArrayList<>(PARALLEL);
+            for(String name:engine.names){
+                if(node.equals(name)||delays.containsKey(name)||!policy.eligible(name)
+                        ||localOnly&&!region.equals(RoutePolicy.region(name)))continue;
+                batch.add(name);
+                if(batch.size()==PARALLEL){
+                    // Stable IP needs one reachable peer. Do not hold a known
+                    // good same-region switch behind thousands of slower peers.
+                    if(measureBatch(batch)&&RoutePolicy.STABLE.equals(policy.mode))return;
+                    batch.clear();
+                }
+            }
+            if(!batch.isEmpty())measureBatch(batch);
+        }
+        private boolean measureBatch(List<String> batch)throws Exception{
+            check();
+            if(probes==null){
+                probes=Executors.newFixedThreadPool(PARALLEL,r->new Thread(r,"vpn-probe"));
+                deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(12);
+            }
+            // If the sweep times out, don't infer that the untested local
+            // candidates failed. Leave the previous selector intact.
+            List<Future<Integer>> pending=new ArrayList<>();
+            for(String name:batch)pending.add(probes.submit(()->{check();return probe(engine,name);}));
+            boolean reachable=false;
+            for(int i=0;i<batch.size();i++){
+                int ms=awaitProbe(pending.get(i));
+                if(ms<0)throw new Engine.Problem("候选节点测速未确认");
+                delays.put(batch.get(i),ms);
+                reachable|=ms>0;
+            }
+            return reachable;
+        }
+        private int awaitProbe(Future<Integer> task)throws Exception{
+            for(;;){
+                check();
+                long left=deadline-System.nanoTime();
+                if(left<=0)throw new TimeoutException();
+                try{return task.get(Math.min(left,TimeUnit.MILLISECONDS.toNanos(100)),TimeUnit.NANOSECONDS);}
+                catch(TimeoutException pending){/* Check stop and policy changes between polls. */}
+            }
+        }
+        @Override public void close(){if(probes!=null)probes.shutdownNow();}
     }
     private void maintain(Engine e,long epoch,android.content.SharedPreferences prefs){
         if(!allowed(e,epoch,prefs)||android.os.SystemClock.elapsedRealtime()-manualTouchAt<120000L)return;
         maintaining=true;
-        try{
+        try(Sweep sweep=new Sweep(e,()->allowed(e,epoch,prefs))){
             Profiles store=Profiles.get(this);
-            Map<String,Boolean> failures=new LinkedHashMap<>();
             List<String> changed=new ArrayList<>();
             for(int i=0;i<Engine.KEYS.length;i++){
                 if(!allowed(e,epoch,prefs))return;
                 String key=Engine.KEYS[i];
                 JSONObject p=store.active();
                 if(!automatic(prefs,p,key))continue;
+                RoutePolicy policy=RoutePolicy.read(prefs,p,key);
+                if(policy.regions.isEmpty())continue;
                 String current=e.selected(key);
                 if(!current.equals(p.getJSONObject("chosen").optString(key)))continue;
-                if(!failures.containsKey(current)){
-                    boolean bad=failedProbe(e,current);
-                    if(bad&&allowed(e,epoch,prefs)&&e.healthy())bad=failedProbe(e,current);
-                    else if(bad)return;
-                    failures.put(current,bad);
-                }
-                if(!failures.get(current)||!allowed(e,epoch,prefs))continue;
-                Map<String,Integer> candidates=e.groupDelays(key,3200);
-                String best=Engine.bestReplacement(candidates,current);
+                String best=sweep.choose(key,current,policy);
                 if(best==null||best.equals(current)||!allowed(e,epoch,prefs)||!e.healthy())continue;
                 store.route(e,p,key,best,()->rollbackFailed(e),current,
                     ()->allowed(e,epoch,prefs)&&automatic(prefs,p,key));

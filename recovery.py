@@ -1,7 +1,8 @@
 """Read-only recovery decisions; the app owns confirmation and serializes writes."""
 from dataclasses import dataclass, field
 
-from monitor import (RELIABILITY_ROUTES, ROUTE_ORDER, candidate_pool, group_policy, nested_choices, route_cooldown_remaining,
+from monitor import (RELIABILITY_ROUTES, ROUTE_ORDER, candidate_pool, group_policy, nested_choices,
+                     prefer_same_region, route_cooldown_remaining,
                      route_policy_support, StartupCheck, startup_pool_state, startup_region, startup_saved_node)
 from standalone import pair_policy
 from quality import node_fingerprint
@@ -175,7 +176,8 @@ class StartupRegions:
                 else:
                     entry.wait(now)
                 continue
-            pool = candidate_pool(data, group, group_policy(settings, group))
+            policy = group_policy(settings, group)
+            pool = candidate_pool(data, group, policy)
             saved = self.profile.selected.get(group) if self.profile else None
             origin = getattr(data, "origin", None)
             before = getattr(origin, "selected", None)
@@ -190,7 +192,7 @@ class StartupRegions:
                 self.cancel(group)
                 continue
             preferred = startup_saved_node(data, self.profile, group) if entry.edited_at is None else None
-            state = startup_pool_state(data, group, pool, slot, preferred=preferred)
+            state = startup_pool_state(data, group, pool, slot, preferred=preferred, mode=policy["mode"])
             if entry.edited_at is not None and state != 'outside':
                 self.cancel(group)
                 continue
@@ -382,6 +384,8 @@ def choose_offer(settings, data, slot, result):
     usable = [node for node in pool.nodes if node != pool.current and node not in reserved and healthy(node)]
     if not usable:
         return None
+    if policy["mode"] == "稳住 IP":
+        usable = prefer_same_region(usable, pool.current, pool.regions, data)
     target = min(usable, key=result.values.get)
     return NodeOffer(slot, group, pool.current, target, result.values[target],
                      node_fingerprint(data[pool.current]), node_fingerprint(data[target]))

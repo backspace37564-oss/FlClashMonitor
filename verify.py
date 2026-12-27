@@ -317,13 +317,26 @@ class FailoverTest(unittest.TestCase):
         self.delays["东京 02"] = [1800]
         self.run_check(group_modes=mode, regions=("日本",))
         self.assertEqual(self.changes, ["东京 02"])
-        # 单选切换到另一个国家后，应自动切到该国家节点并稳住
+        # 当前节点越界时，只在已选地区内寻找替代
         self.run_check(group_modes=mode, regions=("美国",))
         self.assertEqual(self.current, "US-03")
         self.assertEqual(self.changes, ["东京 02", "US-03"])
-        # 未指定地区时回退锁定当前节点所在地区
+        # 清空地区后不自动补选
         self.delays["US-03"] = [2500]
         self.run_check(group_modes=mode, regions=())
+        self.assertEqual(self.changes, ["东京 02", "US-03"])
+
+    def test_stable_ip_prefers_current_region_even_when_listed_second(self):
+        choices = dict(group_modes={"选择": "稳住 IP"}, regions=("美国", "日本"))
+        self.delays["JP/01"] = [0, 2100]
+        self.run_check(**choices)
+        self.assertEqual(self.changes, [])
+        self.assertEqual(self.probes.count("JP/01"), 2)
+        self.delays["JP/01"] = [0, 0]
+        self.run_check(**choices)
+        self.assertEqual(self.changes, ["东京 02"])
+        self.delays["东京 02"] = [0, 0]
+        self.run_check(**choices)
         self.assertEqual(self.changes, ["东京 02", "US-03"])
 
     def test_speed_first(self):

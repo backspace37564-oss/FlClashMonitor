@@ -45,7 +45,7 @@ class ClassicInventoryTests(unittest.TestCase):
             current=SimpleNamespace(name='A',identity=1), others=(SimpleNamespace(name='B',identity=2), SimpleNamespace(name='C',identity=3)))
         self.pane.refresh()
         labels = self.pane.profile_box.configure.call_args.kwargs['values']
-        self.assertEqual(labels[1:], ('当前配置 · A', '未启用 · B', '未启用 · C'))
+        self.assertEqual(labels[1:], ('当前配置 · A', '其他配置 · B', '其他配置 · C'))
         self.assertEqual(self.pane.source.configure.call_args.kwargs['values'], ('运行来源','源 · 附加节点源'))
         self.assertEqual(len(self.pane.groups), 1)
         self.pane.profile_box.current.return_value=2
@@ -56,14 +56,36 @@ class ClassicInventoryTests(unittest.TestCase):
         self.app.source_hub.choose.assert_called_once_with(2)
         self.app.manual_node.assert_not_called()
 
-    def test_fast_node_outside_stable_pool_cannot_trigger_switch(self):
+    def test_attached_profile_uses_active_marker_not_label_or_another_profiles_state(self):
+        self.pane.profile_box = Mock()
+        self.app._home_subscription = SimpleNamespace(
+            current=SimpleNamespace(identity=1, name='主配置'),
+            others=(SimpleNamespace(identity=2, name='源'), SimpleNamespace(identity=3, name='源')))
+        mounts = SimpleNamespace(current_profile_id=1, managed=True, extra_profile_ids=(3,))
+        self.app.source_hub = SimpleNamespace(multisub_state=mounts)
+        self.pane.refresh()
+        labels = self.pane.profile_box.configure.call_args.kwargs['values']
+        self.assertEqual(labels[1:], ('当前配置 · 主配置', '其他配置 · 源', '已挂载 · 源'))
+        self.assertNotIn('未启用', labels[0])
+        mounts.current_profile_id = 4
+        self.pane.refresh()
+        self.assertNotIn('已挂载', self.pane.profile_box.configure.call_args.kwargs['values'][0])
+
+    def test_all_selected_regions_are_switchable_in_stable_mode(self):
         pane = self.pane
         token = ('源', '美国 1')
         self.assertEqual(pane.tokens[token].delay, 8)
-        self.assertEqual(pane.tokens[token].state, '池外')
+        self.assertEqual(pane.tokens[token].state, '可切换')
         pane.switch(token)
+        self.app.manual_node.assert_called_once_with('美国 1')
+        self.app.manual_node.reset_mock()
+        self.app.data['甲']['all'].append('英国 1')
+        self.app.data['英国 1'] = {'type': 'SS', 'provider-name': '源'}
+        pane.refresh()
+        self.assertEqual(pane.tokens['源', '英国 1'].state, '池外')
+        pane.switch(('源', '英国 1'))
         self.app.manual_node.assert_not_called()
-        self.assertIn('日本', pane._notice)
+        self.assertIn('候选地区', pane._notice)
         pane.switch(('源', '日本 2'))
         self.app.manual_node.assert_called_once_with('日本 2')
 

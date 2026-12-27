@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import sys
+import time
 
 from .sources import Problem
 
@@ -27,6 +28,25 @@ class FlClash:
     verified: tuple = ()
     identity: str = field(default='', repr=False)
     born: int = field(default=0, repr=False)
+    service_owned: bool = False
+
+
+_CORE_NAMES = ('flclashcore.exe', 'flclash-core.exe')
+
+
+def _core_pid(tasks):
+    """Return zero for a confirmed absence. Reject partial or ambiguous snapshots."""
+    if not isinstance(tasks, dict) or not tasks:
+        raise ValueError
+    pid = 0
+    for name in _CORE_NAMES:
+        if name in tasks:
+            if pid or len(tasks[name]) != 1:
+                raise ValueError
+            pid, = tasks[name]
+            if type(pid) is not int or not 0 < pid < 2**32:
+                raise ValueError
+    return pid
 
 
 def _created(pid):
@@ -38,14 +58,33 @@ def _created(pid):
     kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
     handle = kernel.OpenProcess(0x1000, False, pid)
     if not handle:
-        raise OSError
+        raise ctypes.WinError(ctypes.get_last_error())
     try:
         times = [wintypes.FILETIME() for _ in range(4)]
         if not kernel.GetProcessTimes(handle, *(ctypes.byref(t) for t in times)):
-            raise OSError
+            raise ctypes.WinError(ctypes.get_last_error())
         return (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
     finally:
         kernel.CloseHandle(handle)
+
+
+def _read_configs(api, control, timeout):
+    reply = api.request('GET', '/configs', timeout=timeout)
+    if reply.status_code != 200:
+        raise ValueError
+    data = reply.json()
+    tun = data.get('tun') if isinstance(data, dict) else None
+    enabled = tun.get('enable') if isinstance(tun, dict) else None
+    if type(enabled) is not bool:
+        raise ValueError
+    ports = set()
+    for key in ('mixed-port', 'port'):
+        value = data.get(key, 0)  # Zero means that listener is disabled.
+        if type(value) is not int or not 0 <= value <= 65535 or value == control:
+            raise ValueError
+        if value:
+            ports.add(value)
+    return enabled, tuple(sorted(ports))
 
 
 def _runtime():
@@ -54,41 +93,59 @@ def _runtime():
     import flclash_setup
     from .engine import Controller
     tasks = flclash_setup._tasklist_pids()
-    names = ('flclashcore.exe', 'flclash-core.exe')
-    if not tasks or any(name in tasks and (not tasks[name] or any(
-            type(pid) is not int or not 0 < pid < 2**32 for pid in tasks[name])) for name in names):
-        raise ValueError
-    processes = set().union(*(tasks.get(name, ()) for name in names))
-    if not processes:
+    pid = _core_pid(tasks)
+    if not pid:
         return FlClash(), None
-    if len(processes) != 1:
-        raise ValueError
-    pid = next(iter(processes))
-    born = _created(pid)
-    path = flclash_setup._process_path(pid)
     exe = flclash_setup.find_executable()
-    if (not path or not exe or path.name.casefold() not in names
-            or not path.is_relative_to(exe.resolve().parent)):
+    if not exe:
         raise ValueError
+    denied = False
+    try:
+        born = _created(pid)
+        if type(born) is not int or born <= 0:
+            raise ValueError
+    except OSError as exc:
+        denied = isinstance(exc, PermissionError) or getattr(exc, 'winerror', None) == 5
+        born = 0
+    path = flclash_setup._process_path(pid)
+    # Never downgrade a known wrong image to the protected-service path.
+    if path is not None and (path.name.casefold() not in _CORE_NAMES
+                             or not path.is_relative_to(exe.resolve().parent)):
+        raise ValueError
+    service = not born or path is None
+    if service:
+        companion = any(type(other) is int and 0 < other < 2**32 and other != pid
+                        for name in ('flclashhelperservice.exe', 'flclash.exe')
+                        for other in tasks.get(name, ()))
+        if (not denied and elevated()) or not exe.is_file() or not companion:
+            raise ValueError
+        born = 0
     root = flclash_setup.find_client_root()
     _, config, patch = flclash_setup.read_preferences(root)
-    address = patch.get('external-controller') or flclash_setup.CONTROLLER
+    address = patch.get('external-controller') or ('' if service else flclash_setup.CONTROLLER)
     port = local_controller_port('http://' + address)
-    if (not port or address not in (f'127.0.0.1:{port}', f'localhost:{port}')
-            or _loopback_owners({port}).get(port) != pid or _created(pid) != born):
+    secret = patch.get('secret')
+    if (not root or not isinstance(secret, str) or not secret.strip()
+            or not port or address not in (f'127.0.0.1:{port}', f'localhost:{port}')
+            or _loopback_owners({port}).get(port) != pid or (born and _created(pid) != born)):
         raise ValueError
-    secret = patch.get('secret', '')
     api = Controller(Settings(api=f'http://127.0.0.1:{port}', secret=secret))
-    data = api.request('GET', '/configs', timeout=1.5).json()
-    enabled = data.get('tun', {}).get('enable')
-    ports = tuple(sorted({p for p in (data.get('mixed-port'), data.get('port'))
-                          if type(p) is int and 0 < p <= 65535 and p != port}))
+    enabled, ports = _read_configs(api, port, 1.5)
     owners = _loopback_owners({port, *ports})
-    if type(enabled) is not bool or owners.get(port) != pid or _created(pid) != born:
+    if owners.get(port) != pid:
         raise ValueError
-    stamp = (str(path), pid, born, port, str(root), config.get('currentProfileId'), secret, ports)
+    if service:
+        if not ports or _core_pid(flclash_setup._tasklist_pids()) != pid:
+            raise ValueError
+        process = ('service', pid)
+    else:
+        if _created(pid) != born:
+            raise ValueError
+        process = (str(path), pid, born)
+    stamp = (*process, port, str(root), config.get('currentProfileId'), secret, ports)
     identity = hashlib.sha256(json.dumps(stamp).encode()).hexdigest()
-    return FlClash(pid, port, enabled, ports, tuple(p for p in ports if owners.get(p) == pid), identity, born), api
+    verified = tuple(p for p in ports if owners.get(p) == pid)
+    return FlClash(pid, port, enabled, ports, verified, identity, born, service_owned=service), api
 
 
 def inspect_flclash():
@@ -105,23 +162,46 @@ def other_tun():
 def verify_listeners(peer):
     """Recheck both endpoints after any intervening local controller reads."""
     from egress_probe import _loopback_owners
+    import flclash_setup
     ports = {peer.control, *peer.ports}
-    owners = _loopback_owners(ports)
-    if (not peer.pid or not peer.born or any(owners.get(p) != peer.pid for p in ports)
-            or _created(peer.pid) != peer.born):
-        raise Problem('FlClash 进程或端口已变化，请重新核对。')
+    try:
+        owners = _loopback_owners(ports)
+        if not peer.pid or not owners or any(owners.get(p) != peer.pid for p in ports):
+            raise ValueError
+        if peer.service_owned and not peer.born:
+            if _core_pid(flclash_setup._tasklist_pids()) != peer.pid:
+                raise ValueError
+        elif not peer.born or _created(peer.pid) != peer.born:
+            raise ValueError
+    except (OSError, TypeError, ValueError, flclash_setup.SetupError):
+        raise Problem('FlClash 进程或端口已变化，请重新核对。') from None
 
 
 def _switch_external(expected, enabled, check):
     """One runtime-only PATCH. Never retry a lost response or edit preferences."""
     try:
         current, api = _runtime()
-        if (not api or not current.identity or current != expected or not elevated()
+        if (not api or not current.identity or current != expected or current.ports != current.verified
+                or not (current.service_owned or elevated())
                 or type(enabled) is not bool or current.tun is None or current.tun == enabled):
             raise ValueError
         check()
         verify_listeners(current)
         api.request('PATCH', '/configs', json={'tun': {'enable': enabled}}, timeout=4)
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            verify_listeners(current)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ValueError
+            actual, ports = _read_configs(api, current.control, min(1.5, remaining))
+            verify_listeners(current)
+            if ports != current.ports:
+                raise ValueError
+            if actual is enabled:
+                return
+            time.sleep(min(.15, max(0, deadline - time.monotonic())))
+        raise ValueError
     except Exception:
         raise Problem('FlClash TUN 操作未确认，已停止交接。请重新检测。') from None
 

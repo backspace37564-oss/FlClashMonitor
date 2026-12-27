@@ -121,8 +121,8 @@ class SubscriptionDates(unittest.TestCase):
         old = source(1, '自建', usage(f'upload=1; download=2; total=4; expire={MONTH_START}'))
         # Exercise the real metadata merge, keeping the commit entirely in memory.
         saved = {}
-        store = SimpleNamespace(items=[old], data={'active': 1},
-                                commit=lambda items, active: saved.update(items=items, active=active))
+        store = SimpleNamespace(items=[old], data={'active': 1}, revision=0,
+                                commit=lambda items, active, expected=None: saved.update(items=items, active=active))
         with patch('standalone.sources.time.time', return_value=MONTH_START + 60):
             fresh = Sources.refresh_metadata(store, old, '')
         self.assertEqual(saved['items'], [fresh])

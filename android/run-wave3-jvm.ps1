@@ -53,7 +53,13 @@ import android.content.*;
 import android.app.*;
 public class VpnService extends android.content.ContextWrapper {
     public static final java.util.concurrent.atomic.AtomicInteger prepares=new java.util.concurrent.atomic.AtomicInteger();
-    public static Intent prepare(Context c){prepares.incrementAndGet();return new Intent("consent");}
+    public static volatile Runnable beforeConsent;
+    public static Intent prepare(Context c){
+        prepares.incrementAndGet();
+        Runnable hook=beforeConsent;
+        if(hook!=null)hook.run();
+        return new Intent("consent");
+    }
     public VpnService(){super(null);}
     public <T> T getSystemService(Class<T> c){return c.cast(new NotificationManager());}
     public SharedPreferences getSharedPreferences(String name,int mode){throw new ClassCastException("policy fixture");}
@@ -218,7 +224,9 @@ public final class LabProvider extends Provider {
         generator.init(256);
         key=generator.generateKey();
         Security.addProvider(new LabProvider());
-        if(args.length>0&&"wave4".equals(args[0]))
+        if(args.length>0&&"wave6".equals(args[0]))
+            io.routewatch.mobile.Wave6AndroidParityAndFuzzChecks.main(Arrays.copyOfRange(args,1,args.length));
+        else if(args.length>0&&"wave4".equals(args[0]))
             io.routewatch.mobile.Wave4AndroidStressChecks.main(Arrays.copyOfRange(args,1,args.length));
         else io.routewatch.mobile.Wave3AndroidHardeningChecks.main(args);
     }
@@ -238,6 +246,7 @@ public final class LabProvider extends Provider {
     $wave4 = @('-ea','-classpath',"$shim;$main;$JsonJar;$AndroidJar",'LabProvider','wave4')
     if ($CoreExe) { $wave4 += (Get-Item -LiteralPath $CoreExe).FullName }
     Invoke-WaveJava java ($jvm + $wave4)
+    Invoke-WaveJava java ($jvm + @('-ea','-classpath',"$shim;$main;$JsonJar;$AndroidJar",'LabProvider','wave6'))
 } finally {
     $env:TEMP = $oldTemp
     $env:TMP = $oldTmp

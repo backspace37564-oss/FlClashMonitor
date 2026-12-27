@@ -91,8 +91,10 @@ class Preflight(unittest.TestCase):
         self.assertEqual(self.scan(regions=[], awaiting_initial_regions=True), [])
         self.assertEqual(self.scan(regions=[]), ['regions.empty'])
         self.assertEqual(self.scan(regions=['日本']), ['regions.none'])
-        self.assertEqual(self.scan(mode='稳住 IP', regions=['日本', '美国']), ['regions.none'])
+        self.assertEqual(self.scan(mode='稳住 IP', regions=['日本', '美国']), [])
+        self.assertEqual(self.scan(mode='稳住 IP', regions=['日本', '德国']), ['regions.none'])
         self.s.active['picks'][G] = UK
+        self.assertEqual(self.scan(mode='稳住 IP', regions=['美国', '英国']), [])
         self.assertEqual(self.scan(regions=['美国']), ['pick.outside'])
         self.s.active['picks'][G] = 'private-gone'
         self.assertEqual(self.scan(), ['pick.missing'])

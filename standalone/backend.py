@@ -427,7 +427,7 @@ class Backend:
                     if paused and not saved:
                         raise Problem(group+' 已暂停自动换点，新范围没有可恢复的选点，已保留原订阅。')
                     chosen = connection_choice(names, areas, areas_map, saved,
-                                               paused=paused, delays=delays,
+                                               paused=paused, delays=delays, stable=policy['mode'] == '稳住 IP',
                                                source_order=policy.get(SOURCE_PRIORITY, ()), sources=owners)
                     if chosen is None:
                         raise Problem(group+" 在指定范围内暂无可用节点，已保留原订阅。")
@@ -657,7 +657,7 @@ class Backend:
                     # Only a saved choice is a preference, not the provisional Core.start pick.
                     chosen = connection_choice(core.nodes, areas, core.exit_map, previous,
                                                paused=selection_paused(settings, group, core.source_groups),
-                                               delays=delays,
+                                               delays=delays, stable=policy['mode'] == '稳住 IP',
                                                source_order=policy.get(SOURCE_PRIORITY, ()),
                                                sources=core.source_owners)
                     if chosen is None:

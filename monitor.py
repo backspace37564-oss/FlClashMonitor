@@ -1,3 +1,4 @@
+from collections import Counter
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
@@ -28,7 +29,7 @@ from update_guard import (MAX_UPDATE_BYTES, normalize_digest, release_kind, rele
                           validate_download_url, validate_release_asset, verify_file_digest)
 
 
-APP_VERSION = "4.5.0"
+APP_VERSION = "4.6.0"
 DEFAULT_UPDATE_REPO = "backspace37564-oss/FlClashMonitor"
 CORE_MODES = ("rule", "global", "direct")
 CORE_MODE_LABELS = {"rule": "规则", "global": "全局", "direct": "直连"}
@@ -608,16 +609,27 @@ def route_policy_support(proxies, slot, group):
     return monitor, selector
 
 
-def route_group_options(proxies, slot):
-    """Return bindable groups for one route, excluding the global-mode selector."""
+def route_group_options(proxies, slot, *, settings=None, include_hidden=False):
+    """Show bound routes first, then other groups and finally manual submenus."""
     selectable = ("selector", *AUTO_GROUP_TYPES) if slot == "other" else ("selector",)
-    options = [
+    bindings = settings.known_bindings if settings is not None else DEFAULT_ROUTE_BINDINGS
+    bound = dict.fromkeys(bindings[key] for key in ROUTE_ORDER if key in bindings and key != "domestic")
+    children = set()
+    if settings is not None:
+        for parent in bound:
+            children.update(nested_choices(proxies, parent, settings))
+    visible = [
         name for name, item in proxies.items()
-        if str(item.get("type", "")).lower() in selectable and name != "GLOBAL"
+        if name not in ("GLOBAL", "DIRECT") and str(item.get("type", "")).lower() in selectable
+        and (include_hidden or item.get("hidden") is not True or name in bindings.values())
     ]
+    options = [name for name in bound if name in visible]
+    # Keep the controller's order within each section.
+    options.extend(name for name in visible if name not in bound and name not in children)
+    options.extend(name for name in visible if name in children and name not in bound)
     if slot == "other":
         options.append("DIRECT")
-    return tuple(dict.fromkeys(options))
+    return tuple(options)
 
 
 def group_policy(settings, group):
@@ -1276,6 +1288,14 @@ def region_candidates(names, areas, data, *, preferred=None, best_only=False):
     return tuple(measured + inferred)
 
 
+def prefer_same_region(names, current, areas, data):
+    """Narrow a healthy shortlist only when the old exit's selected region has a backup."""
+    area = region(current, data)
+    if area in areas:
+        return [name for name in names if region(name, data) == area] or names
+    return names
+
+
 _REGION_QUERIES = {area: area for area in (*NAMES.values(), '中国大陆', '其他')}
 _REGION_QUERIES.update({code.casefold(): area for code, area in NAMES.items()})
 _REGION_QUERIES.update({'未识别': '其他', '美國': '美国', 'usa': '美国', 'u.s.': '美国',
@@ -1858,13 +1878,23 @@ def members(proxies, group):
             if _proxy_node(proxies, n)]
 
 
-def nested_choices(data, group, settings):
-    """Read one level of manual submenus, never flatten them into writable nodes.
+def _nested_leaf(data, node, reserved):
+    """Only unambiguous proxies may be selected or measured through a submenu."""
+    if not valid_snapshot_name(node) or node in reserved:
+        return False
+    target = data.get(node, {})
+    kind = str(target.get("type") or "").lower().replace("-", "")
+    return bool(kind and kind not in NON_NODE_TYPES and kind != "smart"
+                and "all" not in target and not target.get("now"))
 
-    A parent is allowed to select a child label, never that child's SSH session.
-    Reject mixed selectors, ambiguous aliases, partial menus and sensitive routes.
-    """
-    slots = [key for key, target in settings.known_bindings.items() if target == group]
+
+def nested_choices(data, group, settings):
+    """Validate one level of manual submenus. A parent can select only a child label."""
+    return _nested_choices(data, group, settings.known_bindings)
+
+
+def _nested_choices(data, group, bindings):
+    slots = [key for key, target in bindings.items() if target == group]
     if len(slots) != 1 or slots[0] not in ("google", "codex", "other") or group == "GLOBAL":
         return {}
     root = data.get(group, {})
@@ -1873,7 +1903,8 @@ def nested_choices(data, group, settings):
             or not names or any(not valid_snapshot_name(n) for n in names)
             or len(set(names)) != len(names) or root.get("now") not in names):
         return {}
-    bound = set(settings.known_bindings.values()) | {"GLOBAL", "DIRECT", "REJECT"}
+    bound = set(bindings.values()) | {"GLOBAL", "DIRECT", "REJECT"}
+    reserved = bound.union(names)
     valid = {}
     for child in names:
         row = data.get(child, {})
@@ -1882,25 +1913,35 @@ def nested_choices(data, group, settings):
                 or not isinstance(options, (list, tuple))):
             return {}
         node = row.get("now")
-        if (not valid_snapshot_name(node) or node in bound or node in names
-                or options.count(node) != 1):
-            continue
-        target = data.get(node, {})
-        kind = str(target.get("type") or "").lower().replace("-", "")
-        if (not kind or kind in NON_NODE_TYPES or kind in ("smart", "rejectdrop", "passrule")
-                or "all" in target or target.get("now")):
+        if (not _nested_leaf(data, node, reserved) or options.count(node) != 1
+                or any(not valid_snapshot_name(option) for option in options)):
             continue
         valid[child] = node
     return valid
 
 
-def nested_members(data, branches):
-    """Direct leaves of validated submenus for display only. Never an automatic pool."""
-    return {name: child for child in branches for name in members(data, child)}
+def nested_members(data, branches, *, current="", reserved=()):
+    """Preserve first occurrence order, preferring the active path for shared leaves."""
+    owners = {}
+    for child in branches:
+        counts = Counter(data[child]["all"])
+        for node, count in counts.items():
+            if count == 1 and _nested_leaf(data, node, reserved) and (node not in owners or child == current):
+                owners[node] = child
+    return owners
+
+
+def nested_leaf_owners(data, group, settings):
+    """Map real leaves to validated child selectors, never to the parent itself."""
+    branches = nested_choices(data, group, settings)
+    if not branches:
+        return {}
+    reserved = set(settings.known_bindings.values()) | {"GLOBAL", "DIRECT", "REJECT"}
+    return nested_members(data, branches, current=data[group]["now"], reserved=reserved)
 
 
 def nested_node(data, group, settings):
-    """Actual leaf of the currently selected manual submenu, for observation only."""
+    """Actual leaf of the currently selected manual submenu."""
     current = data.get(group, {}).get("now")
     if not isinstance(current, str) or "all" not in data.get(current, {}):
         return ""
@@ -1913,6 +1954,49 @@ def nested_stamp(data, group, child, settings):
         return ()
     return (group, tuple(data[group]["all"]), child, tuple(data[child]["all"]),
             leaf, runtime_node_identity(data[leaf]))
+
+
+def switch_nested_leaf(api, live, child, node, *, valid=None, write_valid=None, controller=None):
+    """Select a validated child leaf under the caller's write lock. Return (snapshot, confirmed)."""
+    settings = api.s
+    group = settings.group
+    if nested_leaf_owners(live, group, settings).get(node) != child:
+        raise ProbeUnavailable("子组或候选节点已变化，请重新选择。")
+    parent = live[group]["now"]
+    active = nested_stamp(live, group, parent, settings)
+    stamp = (group, tuple(live[group]["all"]), child, tuple(live[child]["all"]),
+             node, runtime_node_identity(live[node]))
+
+    def authorized():
+        if valid is not None and not valid():
+            return False
+        if write_valid is not None and not write_valid():
+            raise ProbeUnavailable("设置已变化或暂不可读，已停止切换。")
+        return valid is None or valid()
+
+    if live[child]["now"] != node:
+        # A submenu can be shared. Changing its leaf also moves every active
+        # route using it, even if this parent has not been switched yet.
+        if any(other != group and live.get(other, {}).get("now") == child
+               and group_policy(settings, other)["pinned_node"]
+               for other in settings.known_bindings.values()):
+            raise ProbeUnavailable("另一路已锁定此子组的节点，未更改选点。")
+        if not authorized():
+            return live, False
+        (controller or Controller)(replace(settings, group=child)).switch(node)
+        # A rejected child write must never activate its previous, unrelated exit.
+        live, ok = confirm_manual_selection(api, child, node, live, valid=valid)
+        if (not ok or live.get(group, {}).get("now") != parent
+                or nested_stamp(live, group, child, settings) != stamp
+                or (parent != child and nested_stamp(live, group, parent, settings) != active)):
+            return live, False
+        if parent == child:
+            return live, True
+    if parent != child:
+        if not authorized():
+            return live, False
+        api.switch(child)
+    return confirm_manual_selection(api, group, child, live, valid=valid, submenu=stamp)
 
 
 def measurement_members(data, group, settings):
@@ -1945,13 +2029,23 @@ MODES = ("阈值切换", "稳住 IP", "速度优先")
 MODE_LABELS = {"阈值切换": "超限切换", "稳住 IP": "稳定优先", "速度优先": "速度优先"}
 
 
-def initial_regions(proxies, group, mode):
+def initial_regions(proxies, group, mode, *, settings=None):
+    """Infer defaults only for a new binding. Saved choices include an explicit clear."""
+    if settings is not None:
+        policy = group_policy(settings, group)
+        if policy["regions"] or (not policy.get("awaiting_initial_regions") and
+                                 (group in settings.group_regions or
+                                  "regions" in settings.group_policies.get(group, {}))):
+            return tuple(policy["regions"])
     nodes = members(proxies, group)
+    current = proxies.get(group, {}).get("now", "")
+    if not nodes and settings is not None:
+        nodes = nested_leaf_owners(proxies, group, settings)
+        current = nested_node(proxies, group, settings)
     if mode == "稳住 IP":
-        current = proxies.get(group, {}).get("now", "")
-        area = region(current,proxies) if current in nodes else "其他"
+        area = region(current, proxies) if current in nodes else "其他"
         return (area,) if area != "其他" else ()
-    return tuple(sorted({region(node,proxies) for node in nodes}))
+    return tuple(sorted({region(node, proxies) for node in nodes}))
 
 
 def active_mode(settings):
@@ -1979,8 +2073,15 @@ class CandidatePool(NamedTuple):
 
 
 def _pool_areas(policy):
-    areas = tuple(policy["regions"])
-    return areas[:1] if policy["mode"] == "稳住 IP" else areas
+    return tuple(policy["regions"])
+
+
+def nested_candidate_pool(data, group, policy, settings, *, owners=None):
+    """Build the selected-region pool without making any leaf a direct parent member."""
+    available = tuple(nested_leaf_owners(data, group, settings) if owners is None else owners)
+    areas = _pool_areas(policy)
+    candidates = tuple(node for node in available if region(node, data) in areas)
+    return CandidatePool(nested_node(data, group, settings), available, areas, candidates)
 
 
 class StartupCheck:
@@ -2056,10 +2157,12 @@ class StartupCheck:
             self.check_time(group)
         settings = self._current_settings()
         current = startup_region(settings, group)
+        policy = group_policy(settings, group)
         with self._lock:
             goal = self._pending.pop(group, None) if commit else self._pending.get(group)
         if (not goal or current != goal or (settings.api, settings.secret) != self._controller
-                or source_priority.stamp(group_policy(settings, group)) != self._source_orders[group]):
+                or source_priority.stamp(policy) != self._source_orders[group]
+                or (nested_node(self.observed, group, settings) and not policy["auto_switch_enabled"])):
             raise ProbeUnavailable("本组设置或冷却状态已变化，启动选点已取消。")
 
     def check_time(self, group):
@@ -2072,7 +2175,8 @@ class StartupCheck:
         return None
 
     def action(self, proxies, group, selection, slot):
-        return startup_pool_state(proxies, group, selection, slot, preferred=self.preferred(group))
+        mode = group_policy(self._current_settings(), group)["mode"]
+        return startup_pool_state(proxies, group, selection, slot, preferred=self.preferred(group), mode=mode)
 
     def verify(self, proxies, group, candidates):
         self.check_policy(group)
@@ -2084,6 +2188,12 @@ class StartupCheck:
                 or any(runtime_node_identity(self.observed.get(n, {})) != runtime_node_identity(proxies.get(n, {}))
                        for n in (*path[1:], *candidates))):
             raise ProbeUnavailable("启动核对期间当前节点或订阅发生变化，已停止换点。")
+        if len(path) == 3 and str(self.observed[path[1]].get("type", "")).lower() == "selector":
+            settings = self._current_settings()
+            owners = nested_leaf_owners(self.observed, group, settings)
+            fresh = nested_leaf_owners(proxies, group, settings)
+            if any(not owners.get(n) or owners[n] != fresh.get(n) for n in candidates):
+                raise ProbeUnavailable("启动核对期间候选节点所属子组已变化，已停止换点。")
 
 
 def startup_saved_node(observed, profile, group):
@@ -2111,11 +2221,18 @@ def startup_region(settings, group):
     return slots[0], areas
 
 
-def startup_pool_state(proxies, group, selection, slot, *, preferred=None):
-    """Resolve an indirect Other exit without ever granting writes to the child."""
+def startup_pool_state(proxies, group, selection, slot, *, preferred=None, mode=None):
+    """Read-only readiness hint. The worker checks all bindings and permissions again."""
     if not route_policy_support(proxies, slot, group)[1]:
         return "pending"
-    if (selection.state == "inside" and preferred and preferred != selection.current
+    # The startup observer passes a direct-members pool and only knows this slot.
+    # It can schedule a fresh check for a two-level selector, never authorize one.
+    if not selection.members and selection.state == "unavailable":
+        branches = _nested_choices(proxies, group, {slot: group})
+        leaf = branches.get(selection.current)
+        if leaf and any(region(n, proxies) in selection.regions for n in nested_members(proxies, branches)):
+            return "inside" if region(leaf, proxies) in selection.regions else "outside"
+    if (mode != "稳住 IP" and selection.state == "inside" and preferred and preferred != selection.current
             and preferred in selection.nodes and proxies[preferred].get("type")
             and proxies[selection.current].get("type")
             and preferred in region_candidates((selection.current, preferred), selection.regions,
@@ -2168,10 +2285,17 @@ def check(api, proxies, valid, progress, probe_all: bool = True, delay=None, *, 
         raise ProbeUnavailable("当前节点尚未加载，请刷新策略组")
     nested = nested_node(proxies, s.group, s)
     if nested:
-        # This is a hand-picked region/service. Its own controller owns A/B.
-        # In particular a stale startup pool must never displace the menu.
-        values = {} if startup else {nested: (delay or api.delay)(nested)}
-        return CheckResult(current, values, None)
+        # Old saved regions alone do not authorize probes of standby paths.
+        if (not policy["auto_switch_enabled"] or s.paused or policy["pinned_node"]
+                or policy.get("awaiting_initial_regions") or policy.get(pair_policy.FIELD)
+                or current_only or not allow_switch or getattr(api, "independent_controller", False) is True
+                or any(route_cooldown_remaining(s, slot) for slot, bound in s.known_bindings.items()
+                       if bound == s.group)):
+            values = {} if startup else {nested: (delay or api.delay)(nested)}
+            return CheckResult(current, values, None)
+        owners = nested_leaf_owners(proxies, s.group, s)
+        selection = nested_candidate_pool(proxies, s.group, policy, s, owners=owners)
+        current, pool = selection.current, selection.nodes
     if str(proxies[current].get("type", "")).lower() == "selector":
         raise ProbeUnavailable("当前选择属于子组，线路结构尚未核对。保留选点，请刷新策略组。")
     dedicated = any(s.route_bindings.get(key) == s.group for key in ("google", "codex", *RELIABILITY_ROUTES))
@@ -2317,6 +2441,12 @@ def check(api, proxies, valid, progress, probe_all: bool = True, delay=None, *, 
     choices = sorted((n for n in pool if healthy(n)), key=lambda n: (values[n], n != current))
     if keep_source:
         choices = [n for n in choices if sources.get(n) == sources[current]]
+    # Keep the region of the failed exit ahead of source, evidence and latency
+    # preferences. Only eligible, reachable nodes can block cross-region fallback.
+    if mode == "稳住 IP" and current in pool and not startup:
+        if healthy(current):
+            return CheckResult(current, values, None)
+        choices = prefer_same_region(choices, current, selection.regions, proxies)
     # Apply evidence priority after the group's health/threshold filter so an
     # unusable measured exit cannot suppress a reachable name-based fallback.
     choices = region_candidates(choices, selection.regions, proxies, preferred=preferred, best_only=True)
@@ -2355,13 +2485,25 @@ def check(api, proxies, valid, progress, probe_all: bool = True, delay=None, *, 
         live_group = live.get(s.group, {})
         actual = live_group.get("now", "")
         live_policy = group_policy(api.s, s.group)
-        live_pool = candidate_pool(live, s.group, live_policy)
+        if nested:
+            child = owners[target]
+            active = proxies[s.group]["now"]
+            live_owners = nested_leaf_owners(live, s.group, api.s)
+            live_pool = nested_candidate_pool(live, s.group, live_policy, api.s, owners=live_owners)
+            if (actual != active or live_owners.get(target) != child
+                    or any(nested_stamp(proxies, s.group, name, s) != nested_stamp(live, s.group, name, api.s)
+                           for name in {active, child})):
+                raise ProbeUnavailable("子组或选点已变化，未使用本轮旧结果。")
+            actual = live_pool.current
+        else:
+            live_pool = candidate_pool(live, s.group, live_policy)
         if fixed_pair and pair_policy.scoped(
                 getattr(getattr(api, "owner", None), "session_pairs", None),
                 actual, api.s, s.group, live_policy, live_pool.nodes) != pair:
             raise ProbeUnavailable(pair_policy.REVIEW)
-        if (order or fixed_pair) and any(route_cooldown_remaining(api.s, slot) for slot, bound in api.s.known_bindings.items()
-                         if bound == s.group):
+        if (nested or order or fixed_pair) and any(
+                route_cooldown_remaining(api.s, slot) for slot, bound in api.s.known_bindings.items()
+                if bound == s.group):
             return CheckResult(actual, values, None)
         if order and source_priority.snapshot_sources(
                 live, live_pool.nodes, order, scope, independent=independent) != sources:
@@ -2386,29 +2528,55 @@ def check(api, proxies, valid, progress, probe_all: bool = True, delay=None, *, 
         progress("正在切换")
         if not valid():
             return CheckResult(current, values, None)
-        if classic_order and source_priority.classic_scope(api.s) != scope:
-            raise ProbeUnavailable("核对期间来源已变化，保留当前节点。")
-        if not independent and hasattr(origin, "selected"):
-            from flclash_setup import selection_origin
-            fresh = selection_origin(api.s)
-            if (not fresh or fresh[:5] != origin[:5]
-                    or fresh.selected.get(s.group) != origin.selected.get(s.group)):
-                raise ProbeUnavailable("订阅或选点已变化，未使用本轮旧结果。")
+
+        def verify_source():
+            if classic_order and source_priority.classic_scope(api.s) != scope:
+                raise ProbeUnavailable("核对期间来源已变化，保留当前节点。")
+            if not independent and hasattr(origin, "selected"):
+                from flclash_setup import selection_origin
+                fresh = selection_origin(api.s)
+                if (not fresh or fresh[:5] != origin[:5]
+                        or fresh.selected.get(s.group) != origin.selected.get(s.group)):
+                    raise ProbeUnavailable("订阅或选点已变化，未使用本轮旧结果。")
+
+        verify_source()
         if startup:
             # Commit only after every profile check, still within the startup deadline.
             startup.check_policy(s.group, commit=True)
         if not valid():
             return CheckResult(current, values, None)
-        if write_valid is not None and (not write_valid() or not valid()):
-            raise ProbeUnavailable("设置已变化或暂不可读，本轮未换点。")
-        api.switch(target)
-        latest, confirmed = confirm_manual_selection(api, s.group, target, live, valid=valid)
+        if nested:
+            first_write = True
+
+            def nested_write_valid():
+                nonlocal first_write
+                if not first_write:
+                    # The child acknowledgement may arrive after a profile or rule change.
+                    if before_switch is not None:
+                        before_switch(api)
+                    verify_source()
+                first_write = False
+                if startup:
+                    startup.check_time(s.group)
+                return (not api.s.paused and api.s.group == s.group and group_policy(api.s, s.group) == policy
+                        and not any(route_cooldown_remaining(api.s, slot)
+                                    for slot, bound in api.s.known_bindings.items() if bound == s.group)
+                        and (write_valid is None or write_valid()))
+
+            latest, confirmed = switch_nested_leaf(api, live, child, target, valid=valid,
+                                                    write_valid=nested_write_valid)
+            reason += f"（经 {child}）"
+        else:
+            if write_valid is not None and (not write_valid() or not valid()):
+                raise ProbeUnavailable("设置已变化或暂不可读，本轮未换点。")
+            api.switch(target)
+            latest, confirmed = confirm_manual_selection(api, s.group, target, live, valid=valid)
     if not valid():
         return CheckResult(latest.get(s.group, {}).get("now", ""), values, None)
     info = SwitchInfo(current, target, values.get(current), values[target], f"{mode} · {reason}")
     if not confirmed:
         actual = latest.get(s.group, {}).get("now", "")
-        pending = PendingSelection(info, runtime_node_identity(live[target]))
+        pending = None if nested else PendingSelection(info, runtime_node_identity(live[target]))
         raise SwitchVerificationError("切换请求已提交，暂未确认目标节点", actual or current, values, pending)
     return CheckResult(target, values, info)
 
@@ -2445,16 +2613,20 @@ def check_groups(settings, groups, proxies, valid, progress, probe_all=True,
         release = startup
         try:
             item = proxies[group]
+            leaf = nested_node(proxies, group, settings)
             if startup:
                 goal = startup_region(settings, group)
-                if not goal or item.get("type", "").lower() != "selector":
+                policy = group_policy(settings, group)
+                if (not goal or item.get("type", "").lower() != "selector"
+                        or (leaf and not policy["auto_switch_enabled"])):
                     return GroupCheckResult(group, item.get("now", ""), {}, None, "")
-                pool = candidate_pool(proxies, group, group_policy(settings, group))
+                pool = (nested_candidate_pool(proxies, group, policy, settings) if leaf else
+                        candidate_pool(proxies, group, policy))
                 if startup.action(proxies, group, pool, goal[0]) in ("inside", "pending", "unavailable"):
                     # The provider can reload between UI dispatch and this GET.
                     # Re-observe on the next sync without spending a failed-read retry.
                     release = None
-                    return GroupCheckResult(group, pool.current, {}, None, "")
+                    return GroupCheckResult(group, item.get("now", ""), {}, None, "")
                 if group in startup.classic_groups and pool.current not in proxies:
                     old = startup.observed.get(group, {})
                     if (pool.current == old.get("now") and pool.current in old.get("all", ())
@@ -2492,12 +2664,18 @@ def check_groups(settings, groups, proxies, valid, progress, probe_all=True,
                 probe_all=probe_all,
                 delay=lambda node: measure(
                     api, node, copy=copies.get(node), fresh=current_only or decision or
-                    (node == item.get("now") and api.s.interval <= coordinator.ttl)),
+                    (node == (leaf or item.get("now")) and api.s.interval <= coordinator.ttl)),
                 remeasure=lambda node: measure(api, node, fresh=True, copy=copies.get(node), retry=True),
                 allow_switch=allow_switch, before_switch=before_switch, write_lock=write_lock,
                 current_only=current_only, probe_workers=probe_workers, startup=startup, write_valid=write_valid,
             )
-            return GroupCheckResult(group, result.current, result.values, result.switch, "")
+            # GroupCheckResult mirrors /proxies["now"] (the branch), whereas the
+            # switch history and delay keys refer to the actual leaf endpoints.
+            current = result.current
+            if leaf:
+                current = (nested_leaf_owners(proxies, group, settings)[result.switch.new]
+                           if result.switch else item["now"])
+            return GroupCheckResult(group, current, result.values, result.switch, "")
         except SwitchVerificationError as exc:
             return GroupCheckResult(group, exc.current, exc.values, None, str(exc), pending=exc.pending)
         except ProbeUnavailable as exc:
@@ -2591,11 +2769,23 @@ def checked_group_results(before, after, results, *, snapshot_error=False):
         # Its old leaf must not supply a reading to the newly selected path.
         branch = initial.get("now")
         child = before.get(branch, {})
-        if "all" in child and child.get("now") in result.values and not direct_member(before, group, child.get("now")):
+        nested_switch = (result.switch and result.current != result.switch.new
+                         and "all" in before.get(result.current, {}))
+        if nested_switch:
+            selected = after.get(result.current, {})
+            expected = before.get(result.current, {})
+            changed |= (bool(snapshot_error) or latest.get("now") != result.current
+                        or result.current not in latest.get("all", ())
+                        or selected.get("now") != result.switch.new
+                        or not _nested_leaf(after, result.switch.new, ())
+                        or str(selected.get("type")).lower() != "selector"
+                        or selected.get("all", ()).count(result.switch.new) != 1
+                        or any(selected.get(key) != expected.get(key) for key in ("type", "all")))
+        elif "all" in child and child.get("now") in result.values and not direct_member(before, group, child.get("now")):
             fresh = after.get(branch, {})
             changed |= (bool(snapshot_error) or latest.get("now") != branch or any(
                 fresh.get(key) != child.get(key) for key in ("type", "now", "all")))
-        superseded = result.switch and latest.get("now") != result.switch.new
+        superseded = result.switch and not nested_switch and latest.get("now") != result.switch.new
         if changed or superseded:
             result = result._replace(current=latest.get("now", ""), values={}, switch=None, pending=None,
                                      error=result.error or "测速期间分组或节点发生变化，旧结果已丢弃，请稍后重测。")
@@ -2818,8 +3008,10 @@ def reconcile_group_measurements(proxies, previous, updates, *, current_only=Fal
                 error=error,
             )
         available = set(item.get("all", ())) | {current, group}
+        policy = group_policy(settings, group) if settings else {}
         if settings and not automatic and (leaf := nested_node(proxies, group, settings)):
-            available = {leaf}
+            available = (set(nested_leaf_owners(proxies, group, settings))
+                         if policy.get("auto_switch_enabled") else {leaf})
         if group not in updates and result.pending and result.pending.confirmed(proxies, group):
             # A later sync proves the actual exit. Clear just this stale warning;
             # don't replay an old switch notification or overwrite another error.
@@ -2828,7 +3020,6 @@ def reconcile_group_measurements(proxies, previous, updates, *, current_only=Fal
         # Protected services never donate or consume references.
         scope = None
         if settings:
-            policy = group_policy(settings, group)
             # Ephemeral only. Compare directly instead of rehashing URLs on each idle sync.
             scope = (policy["probe_url"].partition("#")[0], policy["threshold"], group in protected)
         samples = measured(result.values, scope, identity)

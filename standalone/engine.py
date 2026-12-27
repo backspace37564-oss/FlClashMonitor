@@ -17,7 +17,7 @@ import requests
 import app_routes
 import app_rules
 from egress_probe import _loopback_owners
-from monitor import (Controller, DEFAULT_ROUTE_BINDINGS, Settings, _pool_areas, region_candidates,
+from monitor import (Controller, DEFAULT_ROUTE_BINDINGS, Settings, _pool_areas, prefer_same_region, region_candidates,
                      ProbeScopeChanged, ProbeUnavailable, controller_backoff, group_policy, region_label,
                      retry_after_seconds, valid_snapshot_name)
 from .live import CONNECTIONS, LiveRules, Pools, PREFIX, HEALTH, ProviderPending
@@ -357,14 +357,21 @@ def protect(process):
 
 
 def connection_choice(nodes, areas, areas_map, saved, *, paused, initial=None, delays=None,
-                      source_order=(), sources=None):
+                      source_order=(), sources=None, stable=False):
     """Choose among unpinned nodes, using only this provider's positive probes."""
     if paused and source_order and not saved:
         return None
     if paused and saved:
         nodes = (saved,) if saved in nodes else ()
     if delays is not None:
+        known_exit = stable and areas and saved in nodes
         nodes = [name for name in nodes if type(ms := delays.get(name)) is int and ms > 0]
+        if known_exit and saved in nodes and region_candidates((saved,), areas, areas_map):
+            # Positive probes confirm the saved exit. Another node having
+            # measured geography is not a failure of this one.
+            return saved
+        if known_exit and saved not in nodes:
+            nodes = prefer_same_region(nodes, saved, areas, areas_map)
     if areas:
         nodes = region_candidates(nodes, areas, areas_map, best_only=True)
     if not nodes:

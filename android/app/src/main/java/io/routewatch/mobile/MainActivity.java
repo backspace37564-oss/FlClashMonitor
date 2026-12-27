@@ -145,6 +145,7 @@ public class MainActivity extends Activity {
     boolean valid(JSONObject p){
         return p!=null&&db!=null&&!db.catalog.locked&&p==db.active()&&task.isEmpty()&&!Tunnel.busy;
     }
+    String sourceTitle(JSONObject p){return Profiles.sourceTitle(p,db.list());}
     boolean sameSource(String blob,Engine e){
         JSONObject active=db==null?null:db.active();
         return !isDestroyed()&&active!=null&&e==Tunnel.running&&blob.equals(active.optString("blob"));
@@ -481,7 +482,7 @@ public class MainActivity extends Activity {
         gap(l,9);
         l.addView(label(online?Tunnel.state:"已连接".equals(Tunnel.state)?"正在核对":Tunnel.state,25,Color.WHITE,true));
         gap(l,8);
-        TextView sub=label(p.optString("name"),14,0xffdbefec,false);
+        TextView sub=label(sourceTitle(p),14,0xffdbefec,false);
         sub.setMaxLines(2);l.addView(sub);
         boolean connecting=Tunnel.busy&&"正在连接".equals(Tunnel.state);
         TextView power=label(connecting?"取消":Tunnel.busy?"稍候":online?"断开":"连接",18,0xff0a3332,true);
@@ -562,17 +563,17 @@ public class MainActivity extends Activity {
         gap(body,16);
         LinearLayout guard=layout(true);guard.setBackground(rounded(card,20));pad(guard,16,15);
         LinearLayout guardText=layout(false);
-        guardText.addView(label("断线自动换点",16,ink,true));gap(guardText,4);
-        TextView guardNote=label("每 "+Tunnel.interval(prefs)+" 秒巡检。连续两次测速失败后，尝试同订阅的可用节点。手动选点后暂停 2 分钟。",13,dim,false);
+        guardText.addView(label("自动换点",16,ink,true));gap(guardText,4);
+        TextView guardNote=label("每 "+Tunnel.interval(prefs)+" 秒巡检。点策略组，在「选项」里设置模式和地区。手动选点后暂停 2 分钟。",13,dim,false);
         guardNote.setMaxLines(4);guardText.addView(guardNote);fill(guard,guardText);
         Switch guardSwitch=new Switch(this);
         guardSwitch.setChecked(prefs.getBoolean(Tunnel.AUTO_SWITCH,false));
-        guardSwitch.setContentDescription("断线自动换点");
+        guardSwitch.setContentDescription("自动换点");
         guardSwitch.setThumbTintList(android.content.res.ColorStateList.valueOf(autoSwitch?green:dim));
         guardSwitch.setTrackTintList(android.content.res.ColorStateList.valueOf(autoSwitch?tint:paper));
         guardSwitch.setOnCheckedChangeListener((button,enabled)->{
             prefs.edit().putBoolean(Tunnel.AUTO_SWITCH,enabled).apply();autoSwitch=enabled;
-            Tunnel.policyChanged();note="";screen.show(enabled?"已开启断线自动换点，已固定的线路保持不变":"已关闭断线自动换点",0);render();
+            Tunnel.policyChanged();note="";screen.show(enabled?"已开启自动换点，已固定的线路保持不变":"已关闭自动换点",0);render();
         });
         guardSwitch.setMinHeight(dp(48));guardSwitch.setMinWidth(dp(48));
         available(guardSwitch,task.isEmpty()&&!Tunnel.busy);
@@ -727,7 +728,12 @@ public class MainActivity extends Activity {
     private void sources(){
         JSONArray profiles=db.list();
         boolean onlineProfiles=false;
-        for(int i=0;i<profiles.length();i++)if(!profiles.optJSONObject(i).optString("link").isEmpty())onlineProfiles=true;
+        List<JSONObject> originals=new ArrayList<>();
+        for(int i=0;i<profiles.length();i++){
+            JSONObject row=profiles.optJSONObject(i);
+            if(!row.has("sourceGroups"))originals.add(row);
+            if(!row.optString("link").isEmpty())onlineProfiles=true;
+        }
         Configuration config=getResources().getConfiguration();
         boolean stack=config.screenWidthDp<320||config.fontScale>1.3f;
         LinearLayout actions=layout(!stack);
@@ -737,6 +743,10 @@ public class MainActivity extends Activity {
         if(onlineProfiles){
             gap(body,8);
             body.addView(button("更新所有在线订阅",false,()->{if(idle())updateAll();}));
+        }
+        if(originals.size()>=2){
+            gap(body,8);
+            body.addView(button("聚合多个来源的节点",false,()->{if(idle())aggregate(profiles,originals);}));
         }
         String[] retry=screen.retry;
         if(retry!=null){
@@ -753,20 +763,25 @@ public class MainActivity extends Activity {
         }
         JSONObject current=db.active();
         for(int i=0;i<profiles.length();i++){
-            JSONObject p=profiles.optJSONObject(i);String id=p.optString("id"),name=p.optString("name");
+            JSONObject p=profiles.optJSONObject(i);String id=p.optString("id"),name=Profiles.sourceTitle(p,profiles);
             boolean active=current!=null&&id.equals(current.optString("id"));
             gap(body,16);LinearLayout box=layout(false);
             box.setBackground(rounded(active?(night?0xff173733:0xffe9f7f2):card,20));pad(box,16,16);
             box.addView(label((active?"使用中    ":"")+name,17,active?green:ink,true));gap(box,8);
-            String line=p.optJSONArray("nodes").length()+" 个节点    "+(p.optString("link").isEmpty()?"本地导入":"在线订阅");
+            JSONArray groups=p.optJSONArray("sourceGroups");
+            String line=p.optJSONArray("nodes").length()+" 个节点    "+(groups!=null?"本地聚合":p.optString("link").isEmpty()?"本地导入":"在线订阅");
             if(p.optLong("time")>0)line+="\n更新于  "+new SimpleDateFormat("MM-dd HH:mm",Locale.CHINA).format(new Date(p.optLong("time")));
-            if(p.optLong("total")>0)line+=String.format(Locale.CHINA,"\n已用 %.2f / %.2f GB",(p.optLong("upload")+p.optLong("download"))/1073741824d,p.optLong("total")/1073741824d);
+            String usage=Profiles.usageSummary(p);
+            if(!usage.isEmpty())line+="\n"+usage;
             box.addView(label(line,14,dim,false));
-            if(p.optLong("expire")>0){
-                long expire=p.optLong("expire")*1000,now=System.currentTimeMillis();
+            if(Profiles.expiryMillis(p)>0){
+                long now=System.currentTimeMillis();
                 gap(box,5);
-                box.addView(label((expire<now?"已过期  ":"到期日  ")+
-                    new SimpleDateFormat("yyyy-MM-dd",Locale.CHINA).format(new Date(expire)),14,expire<now?alert:dim,false));
+                box.addView(label(Profiles.expirySummary(p,now),14,Profiles.expiryMillis(p)<=now?alert:dim,false));
+            }
+            if(groups!=null){
+                gap(box,5);
+                box.addView(label("独立副本。更新来源后，请重新聚合。",13,dim,false));
             }
             gap(box,14);
             LinearLayout row=layout(!stack);
@@ -774,14 +789,17 @@ public class MainActivity extends Activity {
                 box.addView(button("预选节点  ›",false,()->{if(idle())prepareNodes(p);}));
                 gap(box,8);
             }
-            if(!active)action(row,button("切换",true,()->{if(idle())job(Tunnel.online()?"正在验证新订阅的线路":"正在切换订阅",()->{db.switchTo(id);return "已切换至 "+name;});}));
+            if(!active)action(row,button("切换",true,()->{if(idle())job(Tunnel.online()?"正在验证新订阅的线路":"正在切换订阅",()->{
+                if(db.find(id)!=p)throw new Engine.Problem("订阅已改变，请重新确认切换");
+                db.switchTo(id);return "已切换至 "+name;
+            });}));
             if(!p.optString("link").isEmpty())action(row,button("更新",false,()->{
-                if(idle())importLink(name,p.optString("link"),p);
+                if(idle())importLink(p.optString("name"),p.optString("link"),p);
             }));
             if(!active||!Tunnel.online()){
                 TextView remove=button("删除",false,()->{
                     if(idle())dialog().setTitle("删除订阅？").setMessage("将从本机删除「"+name+"」及它的节点选择。")
-                        .setNegativeButton("取消",null).setPositiveButton("删除",(d,n)->job("正在删除",()->{db.remove(id);return "已从本机删除";})).show();
+                        .setNegativeButton("取消",null).setPositiveButton("删除",(d,n)->job("正在删除",()->{db.remove(p);return "已从本机删除";})).show();
                 });
                 remove.setTextColor(alert);
                 remove.setBackground(new RippleDrawable(android.content.res.ColorStateList.valueOf(0x22c44438),rounded(paper,17),null));
@@ -790,6 +808,30 @@ public class MainActivity extends Activity {
             if(row.getChildCount()>0)box.addView(row);
             body.addView(box);
         }
+    }
+    private void aggregate(JSONArray profiles,List<JSONObject> originals){
+        String[] titles=new String[originals.size()];
+        boolean[] selected=new boolean[titles.length];
+        int singles=0;
+        for(int i=0;i<titles.length;i++){
+            JSONObject row=originals.get(i);
+            int count=row.optJSONArray("nodes").length();
+            titles[i]=Profiles.sourceTitle(row,profiles)+" · "+count+" 个节点";
+            if(count==1){selected[i]=true;singles++;}
+        }
+        if(singles<2)Arrays.fill(selected,true);
+        AlertDialog dialog=dialog().setTitle("选择来源，生成独立副本")
+            .setMultiChoiceItems(titles,selected,(d,i,on)->selected[i]=on)
+            .setPositiveButton("聚合",null).setNegativeButton("取消",null).create();
+        dialog.show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
+            if(!idle())return;
+            List<JSONObject> sources=new ArrayList<>();
+            for(int i=0;i<titles.length;i++)if(selected[i])sources.add(originals.get(i));
+            if(sources.size()<2){Toast.makeText(this,"请至少选择两个来源",Toast.LENGTH_SHORT).show();return;}
+            dialog.dismiss();
+            inputJob("正在聚合并校验节点",job->added(db.aggregate(job,getApplicationContext(),sources)));
+        });
     }
     private void updateAll(){
         List<String> ids=new ArrayList<>();
@@ -853,6 +895,8 @@ public class MainActivity extends Activity {
             ClipData clip=manager==null?null:manager.getPrimaryClip();
             if(clip==null||clip.getItemCount()==0)return "";
             CharSequence value=clip.getItemAt(0).getText();
+            if(value!=null&&value.length()<=Profiles.LINK_LIMIT&&Subscription.nodeLink(value.toString()))
+                return value.toString();
             return Profiles.extractLink(value);
         }catch(Exception ignored){return "";}
     }
@@ -912,25 +956,28 @@ public class MainActivity extends Activity {
     private void addDialog(String presetName,String presetLink,String hint){
         if(!liveHost()||(importing!=null&&importing.isShowing()))return;
         LinearLayout form=layout(false);pad(form,20,8);
-        EditText label=input("订阅名称（选填）"),url=input("订阅链接 · https://…");
+        EditText label=input("订阅名称（选填）"),url=input("HTTPS 订阅或单个节点链接");
         url.setSaveEnabled(false);label.setSaveEnabled(false);
         // Never submit a silently truncated password-style URL.
         url.setFilters(new android.text.InputFilter[0]);
         label.setText(presetName==null?"":presetName);url.setText(presetLink==null?"":presetLink);
         url.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD);
         form.addView(label);gap(form,8);form.addView(url);gap(form,10);
-        TextView tip=label(hint==null||hint.isEmpty()?"请粘贴服务商提供的 HTTPS 订阅链接。":hint,13,dim,false);
+        TextView tip=label(hint==null||hint.isEmpty()?"支持 HTTPS 订阅。单个节点链接会作为本地来源导入，可与其他来源聚合。":hint,13,dim,false);
         tip.setMaxLines(4);form.addView(tip);gap(form,10);
         form.addView(button("读取剪贴板",false,()->{
             String link=clipboardLink();
-            if(link.isEmpty())Toast.makeText(this,"剪贴板里没有 HTTPS 订阅链接",Toast.LENGTH_SHORT).show();
-            else{url.setText(link);tip.setText("已读取剪贴板中的 HTTPS 订阅链接。");}
+            if(link.isEmpty())Toast.makeText(this,"剪贴板里没有可用的订阅或节点链接",Toast.LENGTH_SHORT).show();
+            else{
+                url.setText(link);
+                tip.setText(Subscription.nodeLink(link)?"已读取节点链接，将在本机校验。":"已读取剪贴板中的 HTTPS 订阅链接。");
+            }
         }),new LinearLayout.LayoutParams(-2,-2));
         gap(form,8);
         form.addView(label("请使用可信的 Clash 订阅。仅导入节点，不会执行订阅里的脚本。",13,dim,false));
         ScrollView fields=new ScrollView(this);
         fields.addView(form,-1,-2);
-        AlertDialog dlg=dialog().setTitle("导入订阅链接").setView(fields).setPositiveButton("导入",null)
+        AlertDialog dlg=dialog().setTitle("导入订阅或节点").setView(fields).setPositiveButton("导入",null)
             .setNegativeButton("取消",null).create();
         importing=dlg;
         captureDraft=()->screen.draft=new String[]{label.getText().toString(),
@@ -938,7 +985,19 @@ public class MainActivity extends Activity {
         dlg.setOnDismissListener(d->{if(importing==dlg){importing=null;captureDraft=null;}});
         dlg.show();dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
             if(url.length()>Profiles.LINK_LIMIT){url.setError("订阅链接不得超过 8192 个字符");return;}
-            String link=url.getText().toString().trim(),name=label.getText().toString().trim();
+            String entered=url.getText().toString();
+            if(entered.chars().anyMatch(Character::isISOControl)){url.setError("请仅粘贴一条完整链接");return;}
+            String link=entered.trim(),name=label.getText().toString().trim();
+            if(Subscription.nodeLink(link)){
+                if(!idle(true))return;
+                dlg.dismiss();screen.retry=null;
+                inputJob("正在校验节点",job->{
+                    byte[] data=link.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                    try{return added(db.importData(job,getApplicationContext(),name,"",null,data,null));}
+                    finally{Arrays.fill(data,(byte)0);}
+                });
+                return;
+            }
             try{Profiles.checked(link);}catch(Exception e){url.setError(Tunnel.explain(e,"请输入 HTTPS 订阅链接"));return;}
             if(!idle(true))return;
             dlg.dismiss();importLink(name,link,null);
@@ -947,7 +1006,7 @@ public class MainActivity extends Activity {
     private String added(JSONObject p){
         if(p!=db.active()){
             main.post(()->{if(!isDestroyed()&&tab==1)scroll.scrollTo(0,0);});
-            return "已保存 "+p.optString("name")+"，当前连接不变。点「切换」即可使用";
+            return "已保存 "+sourceTitle(p)+"，当前连接不变。点「切换」即可使用";
         }
         main.post(()->{if(!isDestroyed()&&tab==1){tab=0;scroll.scrollTo(0,0);}});
         return "已导入 "+p.optJSONArray("nodes").length()+" 个节点，请确认线路后连接";
@@ -982,13 +1041,12 @@ public class MainActivity extends Activity {
         LinearLayout state=layout(false);state.setBackground(rounded(card,20));pad(state,16,12);
         boolean online=Tunnel.online();
         stat(state,"VPN",online?"已连接":"未连接",online?green:dim);
-        stat(state,"订阅",p==null?"尚未导入":p.optString("name")+" · "+p.optJSONArray("nodes").length()+" 个节点",p==null?dim:ink);
-        if(p!=null&&p.optLong("expire")>0){
-            long expire=p.optLong("expire")*1000;
-            stat(state,"代理订阅",expire<System.currentTimeMillis()?"已过期":
-                new SimpleDateFormat("yyyy-MM-dd",Locale.CHINA).format(new Date(expire)),expire<System.currentTimeMillis()?alert:dim);
+        stat(state,"订阅",p==null?"尚未导入":sourceTitle(p)+" · "+p.optJSONArray("nodes").length()+" 个节点",p==null?dim:ink);
+        if(p!=null&&Profiles.expiryMillis(p)>0){
+            long now=System.currentTimeMillis();
+            stat(state,"代理订阅",Profiles.expirySummary(p,now),Profiles.expiryMillis(p)<=now?alert:dim);
         }
-        stat(state,"断线自动换点",autoSwitch?"已开启 · "+Tunnel.interval(prefs)+" 秒":"关闭",autoSwitch?green:dim);
+        stat(state,"自动换点",autoSwitch?"已开启 · "+Tunnel.interval(prefs)+" 秒":"关闭",autoSwitch?green:dim);
         body.addView(state);gap(body,12);
         LinearLayout actions=layout(true);
         fill(actions,button(checks.isEmpty()?"开始自查":"重新自查",true,()->runDiagnostics()));
@@ -1049,12 +1107,13 @@ public class MainActivity extends Activity {
                     byte[] raw=db.load(p);
                     if(raw.length>=8)out.add("ok|订阅文件完整 · "+p.optJSONArray("nodes").length()+" 个节点");
                     else out.add("error|订阅文件为空或损坏，请重新导入");
+                    Arrays.fill(raw,(byte)0);
                 }catch(Exception failure){out.add("error|订阅文件丢失或损坏，请重新导入或更新");}
                 int bad=db.invalidPicks(p);
                 if(bad==0)out.add("ok|五条代理线路均已选择有效节点");
                 else{out.add("error|有 "+bad+" 条线路选择了已移除节点，可点修复");repairable=true;}
-                long expire=p.optLong("expire",0);
-                if(expire>0)out.add(expire*1000<System.currentTimeMillis()?
+                long expire=Profiles.expiryMillis(p);
+                if(expire>0)out.add(expire<=System.currentTimeMillis()?
                     "warn|代理订阅已过期，请向订阅服务续期后更新":"ok|代理订阅仍在有效期内");
                 if(!online)out.add("warn|VPN 未连接，本轮只检查了本机订阅");
                 else if(inspecting==null||!inspecting.alive())out.add("error|本机内核未运行，请断开后重连");
@@ -1179,7 +1238,8 @@ public class MainActivity extends Activity {
                         return new ProfileIO.Payload(Engine.bytes(fd.createInputStream(),Profiles.LIMIT,input),name);
                     }
                 });
-                return added(db.importData(job,app,file.info,"",null,file.data,null));
+                try{return added(db.importData(job,app,file.info,"",null,file.data,null));}
+                finally{Arrays.fill(file.data,(byte)0);}
             });
         }
     }

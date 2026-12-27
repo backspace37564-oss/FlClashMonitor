@@ -35,7 +35,8 @@ final class NodePanel extends LinearLayout {
     private JSONObject profile;
     private Engine session;
     private String current="", report="";
-    private boolean stars,resetting;
+    private boolean stars,resetting,regionsOnly;
+    private int sourceFilter=-1;
     private int group;
     private volatile Batch active;
     private long lastTap;
@@ -126,6 +127,8 @@ final class NodePanel extends LinearLayout {
         if(saved!=null){
             restoreBlob=saved.getString("nodeBlob","");
             stars=saved.getBoolean("stars");
+            sourceFilter=saved.getInt("sourceFilter",-1);
+            regionsOnly=saved.getBoolean("regionsOnly");
             restoreOptions=saved.getBoolean("nodeOptions");
             query.setText(saved.getString("filter",""));
             restoreName=saved.getString("firstNode","");
@@ -156,6 +159,7 @@ final class NodePanel extends LinearLayout {
     void save(Bundle b){
         b.putString("nodeBlob",profile==null?restoreBlob:profile.optString("blob"));
         b.putString("filter",query.getText().toString());b.putBoolean("stars",stars);
+        b.putInt("sourceFilter",sourceFilter);b.putBoolean("regionsOnly",regionsOnly);
         b.putBoolean("nodeOptions",optionSheet.getVisibility()==VISIBLE);
         if(list.getChildCount()>0){
             int row=list.getFirstVisiblePosition();
@@ -177,6 +181,7 @@ final class NodePanel extends LinearLayout {
         a.prefs.edit().putInt(NodeBook.GROUP,index).apply();
         a.clearFeedback();
         if(profile!=null)current=a.pick(profile,Engine.KEYS[group]);
+        if(regionsOnly)cancel(false);
         paintGroups();refresh(false);
         if(optionSheet.getVisibility()==VISIBLE)drawOptions();
     }
@@ -198,6 +203,7 @@ final class NodePanel extends LinearLayout {
         boolean changed=!MainActivity.samePayload(profile,p);
         if(restoreBlob!=null&&!restoreBlob.equals(p.optString("blob"))){
             resetting=true;query.setText("");stars=false;resetting=false;
+            regionsOnly=false;sourceFilter=-1;
             restoreName=null;restoreOptions=false;
         }
         restoreBlob=null;
@@ -207,11 +213,11 @@ final class NodePanel extends LinearLayout {
             cancel(false);report="";
             if(changed&&profile!=null){
                 resetting=true;query.setText("");stars=false;resetting=false;
+                regionsOnly=false;sourceFilter=-1;
             }
         }
         profile=p;session=e;
         current=a.pick(profile,Engine.KEYS[group]);
-        source.setText(p.optString("name")+(Tunnel.online()?"  ·  已连接":"  ·  连接时生效"));
         if(!feedback.isEmpty()||report.equals(hostReport))report=feedback;
         hostReport=feedback;
         status.setTextColor(issue?a.alert:a.dim);
@@ -231,18 +237,23 @@ final class NodePanel extends LinearLayout {
         refresh(true);
     }
     void refresh(boolean top){
+        if(sourceFilter>=book.sources.size())sourceFilter=-1;
+        if(profile!=null)source.setText((sourceFilter<0?a.sourceTitle(profile):book.sources.get(sourceFilter))+
+            (regionsOnly?"  ·  所选地区":"")+(Tunnel.online()?"  ·  已连接":"  ·  连接时生效"));
         clear.setVisibility(query.length()==0?GONE:VISIBLE);
         favorite.setText(stars?"★":"☆");
         favorite.setSelected(stars);
         favorite.setContentDescription(stars?"查看全部节点":"只看收藏");
         surface(favorite,stars?a.tint:Color.TRANSPARENT,14);
-        visible.clear();visible.addAll(book.filter(query.getText().toString(),stars));
+        RoutePolicy policy=regionsOnly&&profile!=null?RoutePolicy.read(a.prefs,profile,Engine.KEYS[group]):null;
+        visible.clear();visible.addAll(book.filter(query.getText().toString(),stars,sourceFilter,policy));
         adapter.notifyDataSetChanged();if(top)list.setSelection(0);
         empty.setText(book.names.isEmpty()?"订阅里没有可选节点\n请检查订阅内容":
             stars&&query.length()==0?"还没有收藏，点节点右侧的星标添加\n点这里查看全部":"没有匹配的节点\n点这里清除筛选");
         updateStatus();
     }
     private void reset(){
+        sourceFilter=-1;regionsOnly=false;
         resetting=true;query.setText("");stars=false;resetting=false;hideInput();refilter();
     }
     private void locate(){
@@ -269,7 +280,7 @@ final class NodePanel extends LinearLayout {
         status.setText(state);status.setContentDescription(state);
         status.setOnClickListener(v->{
             if(profile!=null)a.dialog().setTitle(Engine.TITLES[group]).setMessage(
-                profile.optString("name")+"\n"+(online?"当前选择":"预选节点")+"  "+current+
+                a.sourceTitle(profile)+"\n"+(online?"当前选择":"预选节点")+"  "+current+
                 "\n\n"+status.getText()+"\n\n只测筛选到的节点。结果在当前连接的五条线路间共享，保留 10 分钟。")
                 .setPositiveButton("知道了",null).show();
         });
@@ -294,7 +305,7 @@ final class NodePanel extends LinearLayout {
         optionSheet.animate().cancel();optionSheet.setVisibility(GONE);
         optionCard.removeAllViews();
         options.setSelected(false);options.setText("选项");
-        options.setContentDescription("节点排序、列表密度和本组自动换点设置");
+        options.setContentDescription("本组模式、地区、节点来源和排序");
         surface(options,Color.TRANSPARENT,14);results.setVisibility(VISIBLE);
         return true;
     }
@@ -303,6 +314,19 @@ final class NodePanel extends LinearLayout {
         final int index=group;
         optionCard.removeAllViews();
         if(p==null)return;
+        drawPolicy(p,index);
+        if(!book.sources.isEmpty()){
+            TextView filter=command("来源 · "+(sourceFilter<0?"全部来源":book.sources.get(sourceFilter))+"  ›",a.green,false);
+            filter.setOnClickListener(v->{
+                List<String> titles=new ArrayList<>(book.sources);titles.add(0,"全部来源");
+                a.dialog().setTitle("按来源筛选列表")
+                    .setSingleChoiceItems(titles.toArray(new String[0]),sourceFilter+1,(d,i)->{
+                        d.dismiss();
+                        if(validOptions(p,index)){sourceFilter=i-1;refilter();}
+                    }).setNegativeButton("取消",null).show();
+            });
+            optionCard.addView(filter,-1,-2);
+        }
         Appearance.choices(a,optionCard,"节点排序",NodeBook.ORDERS,book.order,false,which->{
             if(book.order==which)return;
             book.order=which;a.prefs.edit().putInt(NodeBook.ORDER,which).apply();
@@ -321,7 +345,7 @@ final class NodePanel extends LinearLayout {
         String key=Tunnel.holdKey(p,Engine.KEYS[index]);
         boolean held=a.prefs.getBoolean(key,false);
         String auto=a.prefs.getBoolean(Tunnel.AUTO_SWITCH,false)?"已开启":"已关闭";
-        Appearance.choices(a,optionCard,LABELS[index]+"  ·  断线换点",new String[]{"跟随总开关","固定本组"},
+        Appearance.choices(a,optionCard,LABELS[index]+"  ·  自动换点",new String[]{"跟随总开关","固定本组"},
             held?1:0,false,which->{
                 if(!validOptions(p,index))return;
                 boolean hold=which==1;
@@ -342,6 +366,51 @@ final class NodePanel extends LinearLayout {
         profiles.setOnClickListener(v->a.switchTab(1));
         a.fill(row,unify);a.fill(row,profiles);
         optionCard.addView(new Space(a),1,a.dp(10));optionCard.addView(row,-1,-2);
+    }
+    private void drawPolicy(JSONObject p,int index){
+        String key=Engine.KEYS[index];
+        RoutePolicy policy=RoutePolicy.read(a.prefs,p,key);
+        Appearance.choices(a,optionCard,LABELS[index]+" · 切换模式",RoutePolicy.MODES,
+            Arrays.asList(RoutePolicy.MODES).indexOf(policy.mode),false,which->
+                savePolicy(p,index,RoutePolicy.MODES[which],policy.regions));
+        String hint=RoutePolicy.STABLE.equals(policy.mode)?
+            "健康时保持当前节点。连续两次失败后，先试所选地区中的同区节点，再尝试其他已选地区。":
+            RoutePolicy.SPEED.equals(policy.mode)?
+            "在所选地区中优先选择速度快的节点。当前节点达标时，至少快 "+RoutePolicy.SPEED_DELTA_MS+" ms 才切换。":
+            "当前节点连续两次失败或超过 "+RoutePolicy.LIMIT_MS+" ms 后，在所选地区中选择达标节点。";
+        optionCard.addView(new Space(a),1,a.dp(8));
+        optionCard.addView(a.label(hint,13,a.dim,false));
+        Set<String> areas=RoutePolicy.available(p);
+        LinearLayout row=a.layout(true);
+        TextView choose=command("地区 "+policy.regions.size()+"/"+areas.size()+" ›",a.green,false);
+        choose.setContentDescription("多选地区，已选 "+policy.regions.size()+" 个");
+        choose.setOnClickListener(v->{
+            String[] titles=areas.toArray(new String[0]);
+            boolean[] selected=new boolean[titles.length];
+            for(int i=0;i<titles.length;i++)selected[i]=policy.regions.contains(titles[i]);
+            a.dialog().setTitle(LABELS[index]+" · 多选地区")
+                .setMultiChoiceItems(titles,selected,(d,i,on)->selected[i]=on)
+                .setPositiveButton("保存",(d,i)->{
+                    Set<String> next=new TreeSet<>();
+                    for(int j=0;j<titles.length;j++)if(selected[j])next.add(titles[j]);
+                    savePolicy(p,index,policy.mode,next);
+                }).setNegativeButton("取消",null).show();
+        });
+        TextView all=command("全选",a.green,false),clearAreas=command("清空",a.green,false);
+        all.setOnClickListener(v->savePolicy(p,index,policy.mode,areas));
+        clearAreas.setOnClickListener(v->savePolicy(p,index,policy.mode,Collections.emptySet()));
+        a.fill(row,choose);row.addView(all);row.addView(clearAreas);optionCard.addView(row,-1,-2);
+        String regions=policy.regions.isEmpty()?"未选择地区，本组暂停自动换点":String.join("、",policy.regions);
+        TextView summary=a.label(regions,13,a.dim,false);
+        summary.setMaxLines(3);summary.setEllipsize(TextUtils.TruncateAt.END);optionCard.addView(summary);
+        Appearance.choices(a,optionCard,"列表范围",new String[]{"所有地区","仅所选地区"},regionsOnly?1:0,false,which->{
+            if(validOptions(p,index)){regionsOnly=which==1;refilter();}
+        });
+    }
+    private void savePolicy(JSONObject p,int index,String mode,Set<String> regions){
+        if(!validOptions(p,index))return;
+        RoutePolicy.save(a.prefs,p,Engine.KEYS[index],mode,regions);
+        cancel(false);report="";refresh(true);drawOptions();
     }
     private boolean validOptions(JSONObject p,int index){
         if(optionSheet.getVisibility()==VISIBLE&&a.valid(p)&&group==index&&session==Tunnel.running)return true;

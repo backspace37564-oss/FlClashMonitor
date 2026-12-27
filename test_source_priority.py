@@ -342,10 +342,10 @@ class LocalPriority(unittest.TestCase):
         backend.sources, backend.core, backend.selection_cancel = store, None, None
         backend.root = Path("work")
         second, third = US + " 〔2〕", US + " 〔3〕"
-        names = (US, second, third)
+        names = (US, second, GB + " 〔2〕", third, GB + " 〔3〕")
         picks = {g: US for g in engine.GROUPS}
         core = SimpleNamespace(settings=s, pools=SimpleNamespace(), nodes=names, start=Mock(), close=Mock(),
-                               picks=picks.copy, choose=picks.__setitem__,
+                               owned=lambda: True, picks=picks.copy, choose=picks.__setitem__,
                                delay_map=lambda _: {US: 52, second: 310, third: 3},
                                api=SimpleNamespace(proxies=lambda: {g: {"now": n, "all": names}
                                                                     for g, n in picks.items()}))

@@ -14,7 +14,7 @@ MODULES = ("routewatch", "standalone.mode", "standalone.windows_tun", "standalon
            "standalone.sources", "standalone.flcache", "standalone.proxy", "main", "monitor", "app_rules", "app_routes", "app_routes_ui", "app_connections", "app_traffic", "traffic_watch",
            "diagnostics", "egress_probe", "leakguard", "quality", "quality_feedback", "all_nodes", "catalog_probe", "exit_regions",
            "desk_preferences", "inventory_grid", "landing", "local_provider", "standalone.poolset",
-           "subscription_strip", "system_proxy", "traffic_panel",
+           "subscription_strip", "classic_multisub", "system_proxy", "traffic_panel",
            "standalone.group_plan", "standalone.policy_scope", "standalone.offline_check", "standalone.preflight",
            "flclash_setup", "config_store", "update_guard", "ui_kit", "surface_art", "file_ops",
            "observations", "route_insights", "overview", "overview_state", "subscription_summary", "github_cli", "tun_policy", "network_care", "recovery")

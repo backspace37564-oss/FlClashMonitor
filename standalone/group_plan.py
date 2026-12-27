@@ -65,27 +65,17 @@ def uses(settings, source, origins):
 
 
 def region_change(settings, group, key, offered, *, original=()):
-    """Only the opening selection can authorize undo for a missing region."""
+    """None selects available regions, '' clears, and only original missing regions can be restored."""
     if group not in available(settings) or not offered:
         raise ValueError('地区列表已变化，请重新展开。')
     policy = group_policy(settings, group)
     before = _pool_areas(policy)
-    if policy['mode'] == '稳住 IP':
-        if key is None:
-            raise ValueError('稳住 IP 仅可选一个地区。')
-        if key not in offered:
-            raise ValueError('请改选有节点的地区。')
-        names = [key]
-        if list(before) != names:
-            policy.pop('previous_multi_regions', None)
-    elif key is None:
+    if key is None:
         names = list(dict.fromkeys((*before, *offered)))
+    elif key == '':
+        names = []
     elif key in before:
         names = [area for area in before if area != key]
-        if not names:
-            raise ValueError('请至少保留一个地区。更换时可先添加新地区。')
-        if key in offered and not any(area in offered for area in names):
-            raise ValueError('请先选中另一个有节点的地区。')
     elif key in offered:
         names = [*before, key]
     elif key in original:
@@ -96,6 +86,7 @@ def region_change(settings, group, key, offered, *, original=()):
     else:
         raise ValueError('地区列表已变化，请重新展开。')
     policy.pop('awaiting_initial_regions', None)
+    policy.pop('previous_multi_regions', None)
     policy['regions'] = names
     updates = dict(group_policies={**settings.group_policies, group:policy},
                    group_regions={**settings.group_regions, group:names})
@@ -243,9 +234,11 @@ class GroupPlan(ScrollArea):
         self.grid_box.bind('<Configure>', self.wrap)
         self.every = PillButton(self.editor, text='选中全部地区', command=lambda:self.change(None),
                                 variant='tonal', padx=11, pady=4)
+        self.clear = PillButton(self.editor, text='清空', command=lambda:self.change(''),
+                                variant='ghost', padx=8, pady=4)
         self.unpin = PillButton(self.editor, text='解除锁定', command=self.unlock,
                                 variant='tonal', padx=11, pady=4)
-        app._themed_widgets.extend((self.every, self.unpin))
+        app._themed_widgets.extend((self.every, self.clear, self.unpin))
         self.actions = app._row(card.body,
             ('连接并启用系统代理',app._toggle,'primary'),
             ('仅开本机端口',lambda:app._toggle(system=False),'tonal'),
@@ -376,7 +369,6 @@ class GroupPlan(ScrollArea):
         if not self.editor.winfo_manager() or not self.edit_stamp or self.edit_stamp[0] != self.editing:
             self.editor.pack(after=label.master, fill='x', padx=(26,0), pady=(0,10))
         policy = group_policy(app.s, group)
-        single = policy['mode'] == '稳住 IP'
         selected = _pool_areas(policy)
         stamp = self.stamp(group)
         if stamp != self.edit_stamp:
@@ -387,7 +379,7 @@ class GroupPlan(ScrollArea):
         else:
             names = tuple(self.chips)
         offered = set(names)
-        missing = tuple(a for a in self.original if a not in offered) if names and not single else ()
+        missing = tuple(a for a in self.original if a not in offered) if names else ()
         if missing:
             if not self.missing_box.winfo_manager():
                 self.missing_note.pack(before=self.explain, fill='x', pady=3)
@@ -396,13 +388,15 @@ class GroupPlan(ScrollArea):
         else:
             self.missing_note.pack_forget()
             self.missing_box.pack_forget()
-        messages = ['稳住 IP · 仅选一个地区' if single else '可多选 · 点击即保存']
+        messages = ['可多选 · 点击即保存']
         if not names:
             messages = ['请先到「全部节点」勾选要使用的节点。']
-        elif single and selected and selected[0] not in offered:
-            messages.append(selected[0] + '暂无节点，请改选')
         elif missing:
             messages = ['有节点的地区 · 可多选，点击即保存']
+        if names and not selected and preselection_policy(app.s, group)[-1]:
+            messages.append('已清空候选地区，不自动改选')
+        elif names and selected and offered.isdisjoint(selected):
+            messages.append('所选地区暂无节点，请调整')
         if policy['pinned_node']:
             messages.append('已锁定节点，锁定优先于地区')
         if app.inventory.dirty:
@@ -414,7 +408,7 @@ class GroupPlan(ScrollArea):
         self.sync_chips(self.grid_box, self.chips, names, checked, enabled)
         self.wrap()
         self.every.set_text('全选有节点地区' if missing else '选中全部地区')
-        for button, show in ((self.every, not single and bool(names)), (self.unpin, policy['pinned_node'])):
+        for button, show in ((self.every, bool(names)), (self.clear, bool(names)), (self.unpin, policy['pinned_node'])):
             button.configure(state='normal' if enabled else 'disabled')
             if show and not button.winfo_manager():
                 button.pack(side='left', padx=(0,7), pady=2)

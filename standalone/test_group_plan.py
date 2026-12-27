@@ -47,16 +47,24 @@ class RegionEdits(unittest.TestCase):
 
     def test_limits(self):
         for areas, key, offered in [
-                (['日本'], '日本', LIVE), (['英国', '日本'], '英国', LIVE),
                 (['英国'], '德国', LIVE), (['英国', '日本'], '日本', ()),
-                (['英国'], None, ())]:
+                (['英国'], None, ()), (['英国'], '', ())]:
             with self.subTest(areas=areas, key=key), self.assertRaises(ValueError):
                 region_change(settings(areas), G, key, offered)
-        s = settings(['日本'], mode='稳住 IP')
-        for key in ('日本', None):
-            with self.assertRaises(ValueError):
-                region_change(s, G, key, LIVE, original=('日本',))
-        self.assertEqual(region_change(s, G, '英国', LIVE)['regions'], ('英国',))
+
+    def test_stable_toggle_select_all_and_explicit_clear_for_every_group(self):
+        for group in Settings().known_bindings.values():
+            if group == 'DIRECT':
+                continue
+            with self.subTest(group=group):
+                s = Settings(group=group, group_policies={
+                    group: dict(mode='稳住 IP', regions=['英国'], previous_multi_regions=['日本', '英国'])})
+                for key, expected in [('美国', LIVE), ('英国', ('美国',)), ('美国', ()), (None, LIVE), ('', ())]:
+                    s = replace(s, **region_change(s, group, key, LIVE))
+                    self.assertEqual(s.regions, expected)
+                    self.assertEqual(s.group_regions[group], list(expected))
+                    self.assertEqual(s.group_policies[group]['regions'], list(expected))
+                    self.assertNotIn('previous_multi_regions', s.group_policies[group])
 
     def test_chips_survive_save_and_reject_stale_actions(self):
         self.addCleanup(gc.collect)
@@ -81,9 +89,14 @@ class RegionEdits(unittest.TestCase):
                               backend=SimpleNamespace(sources=store, core=None), active_page=0,
                               inventory=SimpleNamespace(dirty=False), palette=THEMES['light'],
                               config_read_failed=False, local_task='', status=Mock(),
-                              s=settings(('英国', *old)), save=Mock(side_effect=save))
+                              s=settings(('英国', *old), mode='稳住 IP'), save=Mock(side_effect=save))
         plan = GroupPlan(app)
         plan.open_group(G)
+        self.assertTrue(plan.every.winfo_manager())
+        self.assertTrue(plan.clear.winfo_manager())
+        plan.chips['美国']._on_click()
+        self.assertEqual(app.s.regions, ('英国', *old, '美国'))
+        plan.chips['美国']._on_click()
         chip = plan.missing[old[8]]
         with patch.object(plan.missing_box, 'winfo_width', return_value=110):
             plan.wrap()
@@ -102,6 +115,10 @@ class RegionEdits(unittest.TestCase):
         plan.toggle('codex')
         plan.open_group(G)
         self.assertNotIn(old[8], plan.missing)
+        plan.clear._on_click()
+        self.assertEqual(app.s.regions, ())
+        plan.every._on_click()
+        self.assertEqual(set(app.s.regions), set(LIVE))
         app.save.reset_mock()
         for owner, field, value in ((app, 'local_task', 'busy'), (app, 'config_read_failed', True),
                                     (app.backend, 'core', object()), (app, 'active_page', 1)):

@@ -14,7 +14,7 @@ from standalone.source_groups import display as display_sources, SourceGroups
 from ui_kit import SegmentedControl, wheel_units, NodeTableLayout
 from monitor import (members, region, region_details, region_label, region_query, match_node, group_policy,
                      route_group_options, local_controller_port, _proxy_node, _pool_areas,
-                     nested_choices, nested_members, nested_node)
+                     nested_leaf_owners, nested_node)
 from ui_kit import CardFrame, FONT_TITLE, FONT_SM, FONT_BOLD, PillButton, NavRailItem
 
 
@@ -58,11 +58,51 @@ def origin(app, name):
         from standalone.poolset import source_label
         p = app.backend.sources.active
         return source_label(p) if p else '本机订阅'
-    provider = meta.get('provider-name')
+    return _classic_origin(app, meta.get('provider-name'))
+
+
+def _classic_origin(app, provider):
     if provider and provider != 'default':
         return provider if '://' not in provider and len(provider) <= 80 else '外部来源'
     current = getattr(getattr(app, '_home_subscription', None), 'current', None)
     return current.name if current else 'FlClash · 当前配置'
+
+
+def classic_sources(app):
+    """Group the full live catalog before filtering. Provider identities stay on the nodes."""
+    providers = defaultdict(list)
+    for name, meta in app.data.items():
+        if _proxy_node(app.data, name):
+            providers[meta.get('provider-name') or 'default'].append(name)
+    profile = providers.pop('default', [])
+    singles = [names[0] for names in providers.values() if len(names) == 1]
+    groups, choices, used = [], [], set()
+
+    def add(label, names, kind, option=None):
+        # The profile, providers and the aggregate can have the same display name.
+        key = label
+        index = 1
+        while key in used:
+            index += 1
+            key = f'{label} ({index})'
+        used.add(key)
+        groups.append((key, f'{key} · {kind}', names))
+        if option is None:
+            option = kind
+        choices.append(f'{key} · {option}' if option else key)
+
+    if profile:
+        add(_classic_origin(app, 'default'), profile, '配置节点')
+    for provider, names in providers.items():
+        if len(names) == 1 and len(singles) >= 2:
+            continue
+        # Keep the generic picker label for controllers exposing only one external source.
+        sole = not profile and len(providers) == 1
+        add(_classic_origin(app, provider), names, '附加订阅' if len(names) >= 2 else '附加节点源',
+            '附加节点源' if sole else None)
+    if len(singles) >= 2:
+        add('自建附加节点', singles, '本地附加源', '')
+    return groups, tuple(choices)
 
 
 def source_titles(app):
@@ -84,10 +124,15 @@ def node_source_titles(app, names):
     return result
 
 
-def profile_lines(summary):
+def profile_lines(summary, mounts=None):
     active = getattr(summary, 'current', None)
     lines = ['当前配置 · ' + active.name] if active else ['当前配置待确认']
-    lines.extend('未启用 · ' + p.name for p in getattr(summary, 'others', ()))
+    # A named runtime provider need not be a profile of the same name.
+    # Only the active profile's managed marker can identify attached profiles.
+    attached = (mounts.extra_profile_ids if active and mounts and mounts.managed
+                and mounts.current_profile_id == active.identity else ())
+    lines.extend(('已挂载 · ' if p.identity in attached else '其他配置 · ') + p.name
+                 for p in getattr(summary, 'others', ()))
     if getattr(summary, 'truncated', False):
         lines.append('仅显示部分配置')
     return tuple(lines)
@@ -145,6 +190,7 @@ class AllNodes:
 
         self.scope = 'all'
         self.groups, self.shown = [], []
+        self._classic_choices, self._leaf_owners = (), {}
         self.live, self.tokens = {}, {}
         self.ids, self.skip, self.baseline_skip = [], {}, {}
         self.plan_open = False
@@ -191,6 +237,7 @@ class AllNodes:
         if not self.local:
             bar = row()
             button(bar, '一键修复订阅', self.repair_sources)
+            button(bar, '多订阅设置', lambda: app.select_page(6))
             self.profile_box = combo(bar, (), 24, self.review_profile)
             self.profile_box.pack_configure(fill='x', expand=True)
         search = self.search = row()
@@ -486,7 +533,7 @@ class AllNodes:
         if current not in self.live.values():
             meta = app.data.get(current)
             if (not meta or not _proxy_node(app.data,current) or not any(
-                    label == origin(app,current)
+                    (not self.local or label == origin(app,current))
                     and (meta.get('rw-original',current) if self.local else current) in names
                     for _,label,names in self.groups)):
                 self.tell('当前是嵌套策略组、系统规则或未载入的节点。已保留筛选。')
@@ -752,18 +799,18 @@ class AllNodes:
         else:
             if hasattr(self, 'profile_box'):
                 info = getattr(app, '_home_subscription', None)
-                lines = profile_lines(info)
+                mounts = getattr(getattr(app, 'source_hub', None), 'multisub_state', None)
+                lines = profile_lines(info, mounts)
                 self._profile_options = tuple(getattr(p,'identity',None) for p in
                                               (info.current, *info.others)) if getattr(info,'current',None) else ()
-                names = [s.split(' · ', 1)[1] for s in lines if s.startswith('未启用 · ')]
-                summary = lines[0] + ('　未启用 · ' + '、'.join(names) if names else '')
+                summary = lines[0]
+                for label in ('已挂载 · ', '其他配置 · '):
+                    names = [s.removeprefix(label) for s in lines[1:] if s.startswith(label)]
+                    if names:
+                        summary += '　' + label + '、'.join(names)
                 self.profile_box.configure(values=(summary, *lines))
                 self.profile_box.current(0)
-            by_source = defaultdict(list)
-            names = [n for n in app.data if _proxy_node(app.data,n)]
-            for name in names:
-                by_source[origin(app,name)].append(name)
-            self.groups = [(k,k,v) for k,v in by_source.items()]
+            self.groups, self._classic_choices = classic_sources(app)
         self.render(message)
 
     def render(self,message=''):
@@ -803,14 +850,13 @@ class AllNodes:
             pref = preferred(app.s, app.backend.sources, route, origins)
             self._preferred_token = origins.get(pref)
         else:
-            options = route_group_options(app.data,'google')
+            options = route_group_options(app.data, 'google', settings=app.s)
             self.target.configure(values=options,state='readonly' if options and not app.connection_stale else 'disabled')
             self.target.set(route if options else '连接后选组' if self._small else '连接后可切换')
         self.locate_btn.set_text('定位' if self._small else '定位预选' if planning else '定位当前')
-        nodes = set(members(app.data,route))
-        branches = nested_choices(app.data, route, app.s) if not self.local and not nodes else {}
-        children = nested_members(app.data, branches)
-        selected_node = branches.get(app.current, app.current)
+        self._leaf_owners = {} if self.local else nested_leaf_owners(app.data, route, app.s)
+        nodes = set(members(app.data, route)) | set(self._leaf_owners)
+        selected_node = nested_node(app.data, route, app.s) if self._leaf_owners else app.current
         policy = group_policy(app.s,route)
         pair_tag = policy.get('ssh_pair')
         bound = ()
@@ -829,12 +875,9 @@ class AllNodes:
             self._source_key = None
         self._keys = keys
         titles = source_titles(app)
-        if not self.local:
-            titles = {label: label + (' · 附加节点源' if all(
-                app.data[n].get('provider-name') not in (None, '', 'default') for n in names)
-                else ' · 配置节点') for _, label, names in self.groups}
-        self.source.configure(values=('所有来源' if self.local else '运行来源',
-                                      *(titles.get(label, label) for k, label, _ in self.groups if k not in view.owners)))
+        choices = (tuple(titles.get(label, label) for k, label, _ in self.groups if k not in view.owners)
+                   if self.local else self._classic_choices)
+        self.source.configure(values=('所有来源' if self.local else '运行来源', *choices))
         self.source.current(0 if self._source_key is None else 1+keys.index(self._source_key))
         filters = query, self.scope, self._source_key, order
         follow = False
@@ -904,7 +947,8 @@ class AllNodes:
                     if place.casefold() not in places and place_label.casefold() not in places:
                         continue
                 elif query and not match_node(name,query,geo_data,
-                        section_label + (' 自建' if token in view.hosted else '')):
+                        section_label + (' 自建' if token in view.hosted else '')
+                        + ('' if self.local else ' ' + origin(app, name))):
                     continue
                 alias = live.get((label,name)) if self.local else name
                 scope = favorite_scope(app, key, name)
@@ -913,7 +957,7 @@ class AllNodes:
                     star = any(star_key(*t) in app.views.stars for t in view.members(token))
                 if self.scope == 'fav' and not star:
                     continue
-                if self.scope == 'on' and not (active if self.local else alias in nodes or alias in children):
+                if self.scope == 'on' and not (active if self.local else alias in nodes):
                     continue
                 if alias:
                     self.live[token] = alias
@@ -937,8 +981,6 @@ class AllNodes:
                     state = '上次读取'
                 elif current:
                     state = '当前节点'
-                elif alias in children:
-                    state = '子组管理'
                 elif alias not in nodes:
                     state = '其他组'
                 elif self.local and pair_tag and alias not in bound:
@@ -1026,8 +1068,6 @@ class AllNodes:
                 hint = '≈ 延迟来自其他组，≈ 地区按名称推测。'
             elif readings:
                 hint = '手测仅供参考，本组复测后更新，最长保留 10 分钟。'
-        if branches and seen:
-            hint = f'本组 {len(children)} 个节点。选点请先在左上角选择对应子组。'
         if self._tight and self.dirty:
             hint = f'新增 {added}，移除 {removed}。' if chosen else '至少保留一个节点。'
         if app.data or self.probe.job:
@@ -1337,33 +1377,38 @@ class AllNodes:
                     self.render('正在核对并保存预选节点…')
             return 'break'
         alias = self.live.get(row)
-        policy = group_policy(app.s, app.s.group)
+        group = app.s.group
+        child = self._leaf_owners.get(alias)
+        policy = group_policy(app.s, group)
         pin = policy.get('pinned_node')
+        areas = _pool_areas(policy)
+        manual_only = not areas and not pin and not policy['auto_switch_enabled']
         if self.dirty or not alias or app.connection_stale or (self.local and not app._live()):
             self.hint.configure(text='请先应用勾选并连接，再切换节点。' if self.local else '请先刷新 FlClash 状态。')
-        elif alias not in members(app.data,app.s.group):
-            children = nested_members(app.data, nested_choices(app.data, app.s.group, app.s))
-            if alias in children:
-                self.tell(f'此节点由「{children[alias]}」管理。请在左上角选择该子组后再切换。')
-            else:
-                self.hint.configure(text='当前组不包含这个节点，请在左上角选择对应策略组。')
+        elif self._id_context[1] != group:
+            self.refresh(message='策略组已变化，请重新选择节点。')
+        elif not child and alias not in members(app.data, group):
+            self.hint.configure(text='当前组不包含这个节点，请在左上角选择对应策略组。')
         elif self.local and pin and pin != alias:
             self.hint.configure(text='当前组已锁定其他节点，请在设置中解除锁定。')
-        elif (not _pool_areas(policy) and not pin and not policy['auto_switch_enabled']
-              and self._id_context[1] == app.s.group):
-            app.manual_node(alias, inventory_group=app.s.group)
-        elif region(alias,app.data) not in _pool_areas(policy):
-            if policy['mode'] == '稳住 IP' and policy['regions']:
-                self.tell(f"稳住 IP 仅使用「{policy['regions'][0]}」，请到「策略组」调整候选地区。")
-            else:
-                self.tell(f'「{region_label(alias,app.data)}」不在「{app.s.group}」的候选地区内，请到「策略组」调整。')
-        elif pin and pin != alias:
-            if messagebox.askyesno('更换锁定节点',
-                    f'「{app.s.group}」已锁定「{pin}」。切换成功后将改为锁定「{alias}」。继续吗？',
-                    parent=app.root, default='no') and self._fresh(row):
-                if (app.s.group == self._id_context[1] and not app.connection_stale
-                        and alias == self.live.get(row) and group_policy(app.s,app.s.group).get('pinned_node') == pin):
-                    app.manual_node(alias)
+        elif not manual_only and region(alias,app.data) not in areas:
+            self.tell(f'「{region_label(alias,app.data)}」不在「{app.s.group}」的候选地区内，请到「策略组」调整。')
         else:
-            app.manual_node(alias)
+            if pin and pin != alias:
+                if not messagebox.askyesno('更换锁定节点',
+                        f'「{group}」已锁定「{pin}」。切换成功后将改为锁定「{alias}」。继续吗？',
+                        parent=app.root, default='no'):
+                    return 'break'
+                if (not self._fresh(row) or app.s.group != group or app.connection_stale
+                        or alias != self.live.get(row) or group_policy(app.s,group).get('pinned_node') != pin):
+                    return 'break'
+            # A shared leaf can move to another selector while the dialog is open.
+            if child and nested_leaf_owners(app.data, group, app.s).get(alias) != child:
+                self.refresh(message='节点所属子组已变化，请重新选择。')
+                return 'break'
+            if child or manual_only:
+                # An explicit inventory pick does not expand the automatic pool.
+                app.manual_node(alias, inventory_group=group)
+            else:
+                app.manual_node(alias)
         return 'break'

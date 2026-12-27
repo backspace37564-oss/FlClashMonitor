@@ -3,6 +3,7 @@
 Run on a worker. A snapshot describes the confirmation dialog, never permission
 to skip a live check. No PAC, remote proxy, preference or process management.
 """
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 import hashlib
 import json
@@ -18,6 +19,10 @@ from .sources import Problem, seal
 
 CHANGED = '确认期间接管状态或端口归属已变化，请重新检测。'
 PENDING = '交接记录已保留。请在接管中心重新检测，再尝试还给 FlClash。'
+
+# Only a new, explicitly confirmed TUN transaction can set this. An existing
+# journal (including one from a previous process) never grants permission.
+_tun_commit = ContextVar('tun_commit', default=None)
 
 
 def _digest(value):
@@ -88,7 +93,7 @@ class CaptureState:
             return '请先切到仅本机端口。'
         if self.external.ports != self.external.verified:
             return 'FlClash 的代理端口归属未核实，不能交接。'
-        if self.external.tun and not self.admin:
+        if self.external.tun and not (self.admin or self.external.service_owned):
             return '交接 TUN 需管理员权限，也可先在 FlClash 关闭 TUN。'
         if not self.writable:
             return '当前账户无权修改 Windows 系统代理。'
@@ -103,8 +108,9 @@ class CaptureState:
                  f'端口 {self.port} 已核实' if self.owned else '端口归属待核对')
         if self.session:
             local += '，TUN ' + {True: '开', False: '关', None: '未知'}[self.tun]
+        service = '（系统服务）' if peer.service_owned else ''
         external = ('归属待核对' if peer.tun is None else '未发现运行内核' if not peer.pid else
-                    f'控制器 {peer.control}，TUN ' + ('开' if peer.tun else '关'))
+                    f'控制器 {peer.control}{service}，TUN ' + ('开' if peer.tun else '关'))
         if peer.ports:
             external += '，代理端口 ' + '、'.join(str(p) + (' 已核实' if p in peer.verified else ' 未核实')
                                                for p in peer.ports)
@@ -219,6 +225,38 @@ def _require(backend, state):
         raise Problem(CHANGED)
 
 
+def check_handoff_for_elevation(backend, state):
+    """Revalidate the user's choice, leaving FlClash intact throughout UAC."""
+    _validate(backend, state, confirmed=True)
+    if state.blocker or state.admin or not state.external.service_owned or state.external.tun is not True:
+        raise Problem(CHANGED)
+    windows_tun.verify_listeners(state.external)
+    _check_local(backend, state)
+
+
+def _check_routes(core, strict_before):
+    from monitor import read_strict_route
+    if read_strict_route(core.api, core.api.configs()) != strict_before:
+        raise Problem(CHANGED)
+
+
+def consume_tun_commit(backend, core):
+    """Called once inside LocalController.set_tun, immediately before its guarded PATCH."""
+    commit = _tun_commit.get()
+    if commit is None:
+        return False
+    _tun_commit.set(None)
+    state, strict_before = commit
+    if (not state.record or state.session != id(core) or core is not backend.core
+            or state.proxy != 'off' or state.external.tun is not False or not windows_tun.elevated()):
+        raise Problem(CHANGED)
+    _require(backend, state)
+    windows_tun.verify_listeners(state.external)
+    _check_routes(core, strict_before)
+    _check_local(backend, state)
+    return True
+
+
 def _finish(backend, token):
     path = _record(backend)
     if token != _tag(path):
@@ -231,7 +269,8 @@ def _restore(backend, state, plan):
     peer = state.external
     if (not peer.identity or plan['identity'] != peer.identity or peer.tun is None
             or peer.verified != peer.ports or (plan['proxy'] and plan['proxy'] not in peer.verified)
-            or state.pac is not False or not state.writable or (plan['tun'] and not peer.tun and not state.admin)
+            or state.pac is not False or not state.writable
+            or (plan['tun'] and not peer.tun and not (state.admin or peer.service_owned))
             or (peer.tun and not plan['tun']) or state.session and (not state.owned or state.tun is not False)):
         raise Problem(CHANGED)
     if state.lease:
@@ -304,8 +343,9 @@ def archive_handoff(backend, expected, *, confirmed=False):
     """Allow an explicitly retired client to be replaced without changing the network."""
     with backend._connection_lock:
         _validate(backend, expected, confirmed)
-        if not expected.record or expected.lease or expected.record == 'invalid':
-            raise Problem('请先还原本软件的系统代理并重新检测。')
+        if (not expected.record or expected.lease or expected.tun
+                or (expected.session and expected.tun is not False) or expected.record == 'invalid'):
+            raise Problem('请先解除本软件的接管并重新检测。')
         path = _record(backend)
         path.rename(path.with_name('capture-archived-' + expected.record[:16] + '.bin'))
         return '旧交接记录已加密归档，未修改网络。'
@@ -313,10 +353,26 @@ def archive_handoff(backend, expected, *, confirmed=False):
 
 def handoff(backend, expected, *, confirmed=False):
     """Switch FlClash runtime capture to the guarded local system proxy."""
+    return _handoff(backend, expected, confirmed)
+
+
+def handoff_tun(backend, expected, *, confirmed=False, strict_before):
+    """Start a new handoff only after elevation and fresh user confirmation."""
+    from tun_policy import StrictRoute
+    if not isinstance(strict_before, StrictRoute):
+        raise Problem(CHANGED)
+    return _handoff(backend, expected, confirmed, strict_before)
+
+
+def _handoff(backend, expected, confirmed, strict_before=None):
     with backend._connection_lock:
         _validate(backend, expected, confirmed)
         if expected.blocker:
             raise Problem(expected.blocker)
+        if strict_before is not None:
+            if not expected.admin or expected.external.tun is not True:
+                raise Problem(CHANGED)
+            _check_routes(backend.core, strict_before)
         raw = backend.lease.registry.read()
         if _digest(raw) != expected.registry:
             raise Problem(CHANGED)
@@ -328,10 +384,13 @@ def handoff(backend, expected, *, confirmed=False):
         atomic_write(_record(backend), packet, expected=None)
         state = replace(expected, record=hashlib.sha256(packet).hexdigest())
         acquired = None
+        pausing = False
         try:
             _require(backend, state)
             if state.external.tun:
+                pausing = True
                 _tun(backend, state, False)
+                pausing = False
                 state = replace(state, external=replace(state.external, tun=False))
                 _require(backend, state)
             if manual:
@@ -340,6 +399,14 @@ def handoff(backend, expected, *, confirmed=False):
                 _require(backend, state)
             _check_local(backend, state)
             windows_tun.verify_listeners(state.external)
+            if strict_before is not None:
+                token = _tun_commit.set((state, strict_before))
+                try:
+                    backend.core.api.set_tun(True)
+                finally:
+                    _tun_commit.reset(token)
+                _require(backend, replace(state, tun=True))
+                return '本软件已接管 TUN。要还给 FlClash，请先切到「仅本机端口」。'
             backend.take_proxy()
             acquired = backend._lease_tag
             live = inspect_capture(backend)
@@ -352,6 +419,10 @@ def handoff(backend, expected, *, confirmed=False):
             plan['lease'] = acquired
             atomic_write(_record(backend), seal(json.dumps(plan).encode()), expected=packet)
         except Exception:
+            if pausing:
+                # Even a stale "on" read after a timeout cannot prove that the
+                # controller did not receive the pause. Keep the recovery plan.
+                raise Problem('未确认 FlClash TUN 已暂停。' + PENDING) from None
             try:
                 live = inspect_capture(backend)
                 if (acquired and live.lease == acquired == backend._lease_tag and live.proxy == 'ours'

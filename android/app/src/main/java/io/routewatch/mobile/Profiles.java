@@ -10,6 +10,7 @@ import javax.net.ssl.SSLSocketFactory;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.text.ParseException;
 import java.text.SimpleDateFormat;
 import java.util.*;
@@ -25,6 +26,7 @@ final class Profiles {
     final Catalog catalog;
     private final File cooldownFile;
     private final Map<String,Long> cooldowns=new HashMap<>();
+    private final Set<String> retired=new HashSet<>();
     // Published snapshots are immutable. A file sync or a slow inactive
     // subscription must not block the UI thread reading the current selection.
     private volatile JSONObject db;
@@ -32,7 +34,9 @@ final class Profiles {
         this(ctx,new AndroidKeyStoreVault());
     }
     Profiles(Context ctx,KeyVault keys)throws Exception{
-        dir=new File(ctx.getNoBackupFilesDir(),"sources");dir.mkdirs();
+        dir=new File(ctx.getNoBackupFilesDir(),"sources");
+        ProfileVault.noLink(dir);
+        if(!dir.isDirectory()&&!dir.mkdirs())throw new IOException("Cannot create profile directory");
         cooldownFile=new File(dir,"cooldowns.json");
         catalog=new Catalog(dir,Catalog::bytes,keys);
         db=catalog.open();
@@ -45,6 +49,7 @@ final class Profiles {
             }
         }
         try{
+            ProfileVault.noLink(cooldownFile);
             JSONObject saved=new JSONObject(Engine.text(new FileInputStream(cooldownFile),65536));
             long now=System.currentTimeMillis();
             for(Iterator<String> it=saved.keys();it.hasNext();){
@@ -81,10 +86,12 @@ final class Profiles {
         }
         db=next;
         revision++;
+        cleanupRetired();
     }
     synchronized int recover(boolean empty)throws Exception{
         editable();
         db=catalog.recover(this,empty);
+        retired.clear();
         revision++;
         return list().length();
     }
@@ -92,7 +99,7 @@ final class Profiles {
         stable();
         if(catalog.locked)throw new Engine.Problem("请先恢复本机订阅目录");
         if(!catalog.unsynced)return;
-        try{catalog.resync();}
+        try{catalog.resync();cleanupRetired();}
         catch(Engine.Problem reason){throw reason;}
         catch(IOException failure){throw new Engine.Problem("副本仍未同步，主目录未改动，请检查存储空间后重试");}
     }
@@ -103,7 +110,9 @@ final class Profiles {
     }
     private void requireUsable(JSONObject row)throws Exception{
         if(invalidPicks(row)>0)throw new Engine.Problem("有失效的线路选择，请先在自查中修复");
-        load(row);
+        byte[] raw=load(row);
+        try{Subscription.checkNames(raw,row.getJSONArray("nodes"));}
+        finally{Arrays.fill(raw,(byte)0);}
     }
     JSONArray list(){return db.optJSONArray("sources");}
     JSONObject active(){
@@ -156,10 +165,17 @@ final class Profiles {
             next=new JSONObject(db.toString()).put("active",id);
         }
         if(invalidPicks(item)>0)throw new Engine.Problem("订阅的线路选择失效，请重新预选节点");
-        swap(session,load(item),item,before,next);
+        byte[] raw=load(item);
+        try{swap(session,raw,item,before,next);}
+        finally{Arrays.fill(raw,(byte)0);}
         Tunnel.switched(session,item);
     }
 
+    synchronized void remove(JSONObject expected)throws Exception{
+        String id=expected.getString("id");
+        if(find(id)!=expected)throw new Engine.Problem("订阅已改变，请重新确认删除");
+        remove(id);
+    }
     synchronized void remove(String id)throws Exception{
         stable();
         if(Tunnel.running!=null&&id.equals(db.optString("active")))
@@ -181,7 +197,22 @@ final class Profiles {
             next.put("active",fallback);
         }
         commit(next);
-        try{new File(dir,old.getString("blob")).delete();}catch(Exception ignored){}
+        deleteBlob(old);
+    }
+    // The old encrypted replica may still name this file after a successful
+    // primary commit. Preserve it until both catalog copies are synchronized.
+    private synchronized void deleteBlob(JSONObject old){
+        retired.add(old.optString("blob"));
+        cleanupRetired();
+    }
+    private void cleanupRetired(){
+        if(retired.isEmpty()||catalog.unsynced||catalog.locked||catalog.uncertain)return;
+        JSONArray rows=list();
+        for(int i=0;i<rows.length();i++)retired.remove(rows.optJSONObject(i).optString("blob"));
+        for(Iterator<String> it=retired.iterator();it.hasNext();){
+            try{Files.deleteIfExists(ProfileVault.nodeFile(dir,it.next()).toPath());it.remove();}
+            catch(Exception failure){Engine.cleanupLog("obsolete subscription",failure);}
+        }
     }
     synchronized void preselect(JSONObject item,String key,String node)throws Exception{
         stable();
@@ -266,6 +297,52 @@ final class Profiles {
             if(raw.matches("[0-9]{1,15}"))p.put(key,Long.parseLong(raw));
         }
     }
+    private static long usage(JSONObject row,String key){
+        String raw=row.optString(key,"");
+        return raw.matches("[0-9]{1,15}")?Long.parseLong(raw):-1;
+    }
+    private static String amount(long bytes){
+        String[] units={"B","KiB","MiB","GiB","TiB","PiB"};
+        double value=bytes;int scale=0;
+        while(value>=1024&&scale+1<units.length){value/=1024;scale++;}
+        return String.format(Locale.CHINA,scale==0?"%.0f %s":"%.2f %s",value,units[scale]);
+    }
+    static String usageSummary(JSONObject row){
+        long up=usage(row,"upload"),down=usage(row,"download"),total=usage(row,"total");
+        if(up<0&&down<0)return total>0?"总流量 "+amount(total):"";
+        long used=Math.max(0,up)+Math.max(0,down);
+        String line=up<0?"已下载 "+amount(down):down<0?"已上传 "+amount(up):"已用 "+amount(used);
+        if(total>0){
+            line+=" / "+amount(total);
+            if(up>=0&&down>=0)line+=used>total?" · 已超出 "+amount(used-total):" · 剩余 "+amount(total-used);
+        }
+        return line;
+    }
+    static long expiryMillis(JSONObject row){
+        long seconds=usage(row,"expire");
+        return seconds>0&&seconds<=253402300799L?seconds*1000:0;
+    }
+    static String expirySummary(JSONObject row,long now){
+        long expires=expiryMillis(row);
+        if(expires==0)return "";
+        return (expires<=now?"已过期  ":"到期日  ")+
+            new SimpleDateFormat("yyyy-MM-dd",Locale.CHINA).format(new Date(expires));
+    }
+    private static String sourceLabel(JSONObject row){
+        String title=row.optString("name","").trim();
+        if(title.isEmpty()||title.length()>60||title.contains("://")||!Engine.validName(title))title="我的订阅";
+        return title;
+    }
+    static String sourceTitle(JSONObject row,JSONArray rows){
+        String title=sourceLabel(row);
+        int position=0,count=0;
+        for(int i=0;i<rows.length();i++){
+            JSONObject other=rows.optJSONObject(i);
+            if(title.equals(sourceLabel(other)))count++;
+            if(row.optString("id").equals(other.optString("id")))position=i+1;
+        }
+        return count>1?title+" ("+position+")":title;
+    }
     int invalidPicks(JSONObject p){
         if(p==null)return Engine.KEYS.length-1;
         JSONArray nodes=p.optJSONArray("nodes");
@@ -315,25 +392,32 @@ final class Profiles {
         }
     }
 
-    byte[] load(JSONObject p)throws Exception{
+    byte[] load(JSONObject p)throws Exception{return load(p,false);}
+    byte[] load(JSONObject p,boolean legacy)throws Exception{
         String key=p.getString("blob");
-        if(!key.matches("[A-Za-z0-9_-]{1,96}\\.nodes"))throw new Engine.Problem("订阅文件名无效");
-        File file=new File(dir,key);
-        if(!file.isFile()||Files.isSymbolicLink(file.toPath()))throw new Engine.Problem("缺少本机订阅文件，请更新订阅");
+        if(!ProfileVault.validBlob(key))throw new Engine.Problem("订阅文件名无效");
+        File file=ProfileVault.nodeFile(dir,key);
+        if(!file.isFile())throw new Engine.Problem("缺少本机订阅文件，请更新订阅");
         byte[] stored=Engine.bytes(new FileInputStream(file),LIMIT+ProfileVault.OVERHEAD);
         byte[] raw;
-        try{raw=catalog.vault.open(stored,ProfileVault.nodes(key));}
+        String scope=ProfileVault.nodes(key);
+        try{raw=legacy?catalog.vault.openLegacy(stored,scope):catalog.vault.open(stored,scope);}
         catch(Exception failure){
             if(!catalog.locked)catalog.verifyKey();
             throw new Engine.Problem("无法解密订阅，请重新打开应用核对密钥或重置订阅目录");
         }
-        if(raw.length<8||(p.has("sha256")&&!Catalog.digest(raw).equals(p.optString("sha256"))))
+        if(raw.length<8||(p.has("sha256")&&!MessageDigest.isEqual(
+                Catalog.digest(raw).getBytes(StandardCharsets.US_ASCII),p.optString("sha256").getBytes(StandardCharsets.US_ASCII)))){
+            Arrays.fill(raw,(byte)0);
             throw new Engine.Problem("订阅文件校验失败，请更新订阅或重新导入");
+        }
         return raw;
     }
     private static String uuid(){return UUID.randomUUID().toString();}
     static String checked(String link)throws Exception{
         if(link==null||link.length()>LINK_LIMIT)throw new Engine.Problem("订阅链接为空或过长");
+        if(Pattern.compile("(?i)%(?:0[0-9a-f]|1[0-9a-f]|7f)").matcher(link).find())
+            throw new Engine.Problem("订阅链接包含无效字符");
         try {
             URI u=new URI(link);
             String h=u.getHost();
@@ -436,12 +520,13 @@ final class Profiles {
             try{
                 JSONObject saved=new JSONObject();
                 for(Map.Entry<String,Long> entry:cooldowns.entrySet())saved.put(entry.getKey(),entry.getValue());
-                File stage=new File(dir,"cooldowns.json.tmp-"+uuid());
-                Files.write(stage.toPath(),saved.toString().getBytes(StandardCharsets.UTF_8));
-                try{Files.move(stage.toPath(),cooldownFile.toPath(),StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING);}
-                catch(java.nio.file.AtomicMoveNotSupportedException unsupported){
-                    Files.move(stage.toPath(),cooldownFile.toPath(),StandardCopyOption.REPLACE_EXISTING);
-                }
+                ProfileVault.noLink(dir);
+                ProfileVault.noLink(cooldownFile);
+                File stage=File.createTempFile("cooldowns.json.tmp-",".tmp",dir);
+                try{
+                    Files.write(stage.toPath(),saved.toString().getBytes(StandardCharsets.UTF_8));
+                    Files.move(stage.toPath(),cooldownFile.toPath(),StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING);
+                }finally{stage.delete();}
             }catch(Exception ignored){}
         }
     }
@@ -477,7 +562,8 @@ final class Profiles {
             http.setSSLSocketFactory(new PublicTls(http.getSSLSocketFactory()));
             return http;
         }));
-        return importData(job,c,label,clean,result.info,result.data,previous);
+        try{return importData(job,c,label,clean,result.info,result.data,previous);}
+        finally{Arrays.fill(result.data,(byte)0);}
     }
     interface Connection { HttpURLConnection open(URL url)throws IOException; }
     ProfileIO.Payload fetchOnly(ProfileIO.Input input,String clean,Connection connection)throws Exception{
@@ -549,19 +635,69 @@ final class Profiles {
         return new ProfileIO.Payload(data,info);
     }
     JSONObject importData(ProfileIO job,Context c,String label,String link,String info,byte[] raw,JSONObject previous)throws Exception{
-        List<String> verified=job.read(input->verify(c,link,raw,previous,input));
-        return store(job,label,link,info,raw,previous,verified);
+        if(!"".equals(link))checked(link);
+        byte[] clean=job.read(input->Subscription.sanitize(raw));
+        try{
+            List<String> verified=job.read(input->verify(c,link,clean,previous,input));
+            return store(job,label,link,info,clean,previous,verified);
+        }finally{Arrays.fill(clean,(byte)0);}
     }
     JSONObject add(Context c,String label,String link,String info,byte[] raw,JSONObject previous)throws Exception{
         stable();
-        return store(null,label,link,info,raw,previous,verify(c,link,raw,previous,null));
+        if(!"".equals(link))checked(link);
+        byte[] clean=Subscription.sanitize(raw);
+        try{return store(null,label,link,info,clean,previous,verify(c,link,clean,previous,null));}
+        finally{Arrays.fill(clean,(byte)0);}
+    }
+    // A local snapshot. Originals, update links, usage and their selections stay independent.
+    JSONObject aggregate(ProfileIO job,Context c,List<JSONObject> selected)throws Exception{
+        List<JSONObject> sources=new ArrayList<>(selected);
+        if(sources.size()<2||sources.size()>64)throw new Engine.Problem("请至少选择两份不同的订阅");
+        JSONObject snapshot=db;
+        JSONArray rows=snapshot.getJSONArray("sources"),groups=new JSONArray();
+        byte[] clean=job.read(input->{
+            List<byte[]> payloads=new ArrayList<>();
+            List<String> labels=new ArrayList<>();
+            Set<String> seen=new HashSet<>();
+            int remaining=LIMIT;
+            try{
+                for(JSONObject row:sources){
+                    input.check();
+                    String id=row.getString("id");
+                    if(!seen.add(id)||lookup(snapshot,id)!=row||row.has("sourceGroups"))
+                        throw new Engine.Problem("订阅已改变，请重新选择原始订阅");
+                    byte[] raw=load(row);
+                    payloads.add(raw);
+                    if(raw.length>remaining)throw new Engine.Problem("合并内容超过 8 MB，请减少订阅数量");
+                    remaining-=raw.length;
+                    // Counts alone cannot prove that two sources retained their
+                    // boundaries when a legacy payload is normalized.
+                    Subscription.checkNames(raw,row.getJSONArray("nodes"));
+                    String title=sourceTitle(row,rows);
+                    groups.put(Engine.obj("name",title,"count",row.getJSONArray("nodes").length()));
+                    labels.add(title);
+                }
+                return Subscription.combine(payloads,labels);
+            }finally{for(byte[] raw:payloads)Arrays.fill(raw,(byte)0);}
+        });
+        try{
+            List<String> verified=job.read(input->verify(c,"",clean,null,input));
+            int count=0;
+            for(int i=0;i<groups.length();i++)count+=groups.getJSONObject(i).getInt("count");
+            if(verified.size()!=count)throw new Engine.Problem("部分来源的节点已变化，请先更新再合并");
+            return store(job,"聚合节点 · "+groups.length()+" 个来源","",null,clean,null,verified,snapshot,groups);
+        }finally{Arrays.fill(clean,(byte)0);}
     }
     // A null result denotes the exact previous payload, already verified on import.
     private List<String> verify(Context c,String link,byte[] raw,JSONObject previous,ProfileIO.Input input)throws Exception{
         if(catalog.locked)throw new Engine.Problem("请先恢复本机订阅目录");
         if(raw.length<8||raw.length>LIMIT)throw new Engine.Problem("文件为空或超过 8 MB");
         if(previous!=null&&link.equals(previous.optString("link"))){
-            try{if(Arrays.equals(raw,load(previous)))return null;}
+            try{
+                byte[] prior=load(previous);
+                try{if(MessageDigest.isEqual(raw,prior))return null;}
+                finally{Arrays.fill(prior,(byte)0);}
+            }
             catch(IOException missing){
                 if(catalog.locked)throw missing;
                 // A damaged individual blob can still be rebuilt from a valid update.
@@ -570,12 +706,19 @@ final class Profiles {
         try(Engine verify=new Engine(c)){
             if(input!=null)input.track(verify::abortSafely);
             verify.open(c,raw,null);
+            Subscription.checkNames(raw,new JSONArray(verify.names));
             return verify.names;
         }
     }
     private JSONObject store(ProfileIO job,String label,String link,String info,byte[] raw,JSONObject previous,List<String> names)throws Exception{
+        return store(job,label,link,info,raw,previous,names,null,null);
+    }
+    private JSONObject store(ProfileIO job,String label,String link,String info,byte[] raw,JSONObject previous,List<String> names,
+                             JSONObject snapshot,JSONArray groups)throws Exception{
         String blob=names==null?previous.getString("blob"):uuid()+".nodes";
         File stage=names==null?null:new File(dir,blob+".tmp-"+uuid());
+        ProfileVault.noLink(dir);
+        if(stage!=null&&!stage.createNewFile())throw new IOException("Subscription staging conflict");
         try{
             if(job!=null)job.check();
             if(stage!=null){
@@ -589,12 +732,13 @@ final class Profiles {
             }
             String digest=Catalog.digest(raw);
             java.util.concurrent.Callable<JSONObject> commit=()->
-                install(label,link,info,raw,previous,names,blob,stage,digest);
+                install(label,link,info,raw,previous,names,blob,stage,digest,snapshot,groups);
             return job==null?commit.call():job.commit(commit);
         }finally{if(stage!=null)stage.delete();}
     }
     private JSONObject install(String label,String link,String info,byte[] raw,JSONObject previous,
-                               List<String> names,String blobName,File stage,String digest)throws Exception{
+                               List<String> names,String blobName,File stage,String digest,
+                               JSONObject snapshot,JSONArray groups)throws Exception{
         stable();
         if(catalog.locked)throw new Engine.Problem("请先恢复本机订阅目录");
         final Engine session=Tunnel.running;
@@ -608,21 +752,24 @@ final class Profiles {
         if(previous!=null&&invalidPicks(previous)>0)
             throw new Engine.Problem("原订阅的选点不完整，请先在自查中修复或重新预选");
         JSONObject picks=retainedPicks(previous,names);
-        if(label.contains("://")||label.length()>60)label="";
+        if(label==null||label.contains("://")||label.length()>60||!Engine.validName(label))label="";
         JSONObject p=Engine.obj("id",id,"name",label.isEmpty()?"我的订阅 "+(list().length()+1):label,
             "link",link,"blob",blobName,"sha256",digest,"chosen",picks,
             "nodes",new JSONArray(names),"time",System.currentTimeMillis());
-        boolean metadata=info!=null&&!info.trim().isEmpty();
+        if(groups!=null)p.put("sourceGroups",groups);
+        boolean metadata=info!=null&&info.length()<=4096&&!info.trim().isEmpty();
         if(metadata)for(String token:info.split(";")){
             String[] v=token.trim().split("=",2);
-            if(v.length==2&&v[0].trim().matches("expire|upload|download|total")&&v[1].trim().matches("\\d{1,15}"))
-                p.put(v[0].trim(),Long.parseLong(v[1].trim()));
+            String key=v[0].trim().toLowerCase(Locale.ROOT);
+            if(v.length==2&&key.matches("expire|upload|download|total")&&v[1].trim().matches("[0-9]{1,15}"))
+                p.put(key,Long.parseLong(v[1].trim()));
         }
         inheritUsage(p,previous);
         final JSONObject before,next;
         synchronized(this){
             stable();
             before=db;
+            if(snapshot!=null&&snapshot!=before)throw new Engine.Problem("订阅已改变，请重新选择来源");
             next=new JSONObject(db.toString());
             JSONArray sources=next.getJSONArray("sources");
             if(previous==null&&sources.length()>=64)throw new Engine.Problem("请先删除不再使用的订阅");
@@ -636,13 +783,11 @@ final class Profiles {
             publish(before,next,session);
             return p;
         }
-        File blob=new File(dir,p.getString("blob"));
+        File blob=ProfileVault.nodeFile(dir,p.getString("blob"));
+        if(blob.exists())throw new IOException("Subscription file conflict");
         boolean live=session!=null&&id.equals(before.optString("active"));
+        Files.move(stage.toPath(),blob.toPath(),StandardCopyOption.ATOMIC_MOVE);
         try{
-            try{Files.move(stage.toPath(),blob.toPath(),StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING);}
-            catch(java.nio.file.AtomicMoveNotSupportedException unsupported){
-                Files.move(stage.toPath(),blob.toPath(),StandardCopyOption.REPLACE_EXISTING);
-            }
             if(live)swap(session,raw,p,before,next);
             else publish(before,next,session);
         }
@@ -651,7 +796,7 @@ final class Profiles {
             throw e;
         }
         if(live)Tunnel.switched(session,p);
-        if(previous!=null)try{new File(dir,previous.getString("blob")).delete();}catch(Exception ignored){}
+        if(previous!=null)deleteBlob(previous);
         return p;
     }
 }

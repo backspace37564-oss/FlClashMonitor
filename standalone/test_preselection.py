@@ -84,11 +84,15 @@ class Preselection(unittest.TestCase):
         before = self.snapshot()
         with self.assertRaisesRegex(Problem, '锁定'):
             self.choose(self.b2, US, settings=locked)
-        for areas in ([], ['英国'], ['英国', '美国']):
+        for areas in ([], ['英国'], ['英国', '日本']):
             policy = {G: dict(mode='稳住 IP', regions=areas)}
             with self.assertRaisesRegex(Problem, '候选地区'):
                 self.choose(self.a, US, settings=replace(self.s, group_policies=policy))
         self.assertEqual(self.snapshot(), before)
+        policy = {G: dict(mode='稳住 IP', regions=['英国', '美国'])}
+        with patch('standalone.backend.inspect', return_value=(US, UK)):
+            self.choose(self.a, US, settings=replace(self.s, group_policies=policy))
+        self.assertEqual(Sources(self.home).picks[G], US)
 
     def test_file_identity_and_actual_membership(self):
         before = self.snapshot()
@@ -114,12 +118,13 @@ class Preselection(unittest.TestCase):
                 self.choose(self.a, US)
         self.assertEqual(Sources(self.home).picks, {G: UK})
 
-    def test_startup_uses_first_region_and_never_treats_stale_picks_as_locks(self):
+    def test_startup_uses_all_regions_and_never_treats_stale_picks_as_locks(self):
         policy = dict(mode='稳住 IP', regions=['美国', '英国'])
-        self.assertEqual(startup_preference(policy, (UK, US), 'missing', UK), US)
-        self.assertEqual(startup_preference(policy, (UK, US), UK, UK), US)
+        self.assertEqual(startup_preference(policy, (UK, US), 'missing', UK), UK)
+        self.assertEqual(startup_preference(policy, (UK, US), UK, US), UK)
+        self.assertEqual(startup_preference(policy, (UK,), UK, UK), UK)
         with self.assertRaisesRegex(Problem, '调整地区'):
-            startup_preference(policy, (UK,), UK, UK)
+            startup_preference(policy, ('日本 1',), UK, UK)
         self.assertEqual(startup_preference(dict(policy, pinned_node=UK), (UK, US), US, US), UK)
         with self.assertRaisesRegex(Problem, '锁定'):
             startup_preference(dict(policy, pinned_node=UK), (US,), US, US)
@@ -131,10 +136,10 @@ class Preselection(unittest.TestCase):
         for checked in (False, True):
             with patch.object(Core, 'delay_map', return_value={UK: 2, US: 41}):
                 self.b.connect(settings, dedicated=checked)
-            self.assertEqual(self.b.core.picks()[G], US)
+            self.assertEqual(self.b.core.picks()[G], UK)
             self.b.disconnect()
         before = self.snapshot()
-        bad = replace(settings, group_policies={G:dict(mode='稳住 IP', regions=['日本','美国'])})
+        bad = replace(settings, group_policies={G:dict(mode='稳住 IP', regions=['日本','德国'])})
         with self.assertRaisesRegex(Problem, '调整地区'):
             self.b.connect(bad, dedicated=False)
         self.assertIsNone(self.b.core)

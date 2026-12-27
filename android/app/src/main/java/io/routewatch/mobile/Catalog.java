@@ -41,7 +41,17 @@ final class Catalog {
             return new String(hex);
         }catch(java.security.NoSuchAlgorithmException impossible){throw new IOException(impossible);}
     }
+    // AtomicFile may rename a backup during openRead, or write to .new on
+    // newer Android versions. Check every path before either operation.
+    private static void checkPaths(AtomicFile file)throws IOException{
+        File base=file.getBaseFile();
+        ProfileVault.noLink(base.getParentFile());
+        ProfileVault.noLink(base);
+        ProfileVault.noLink(new File(base+".bak"));
+        ProfileVault.noLink(new File(base+".new"));
+    }
     private static FileInputStream input(AtomicFile file)throws IOException {
+        checkPaths(file);
         try{return file.openRead();}
         catch(FileNotFoundException e){
             if(file.getBaseFile().exists()||new File(file.getBaseFile()+".bak").exists())throw e;
@@ -64,7 +74,8 @@ final class Catalog {
                 vault.archive(new DigestInputStream(in,hash),path);
             }else{
                 byte[] buf=new byte[16384];
-                for(int n;(n=in.read(buf))!=-1;)hash.update(buf,0,n);
+                try{for(int n;(n=in.read(buf))!=-1;)hash.update(buf,0,n);}
+                finally{Arrays.fill(buf,(byte)0);}
             }
         }
         return hash.digest();
@@ -73,15 +84,17 @@ final class Catalog {
         return Engine.obj("sources",new JSONArray(),"active","");
     }
     private JSONObject parse(byte[] stored)throws Exception {
-        byte[] data=vault.open(stored,"catalog");
-        JSONObject json=new JSONObject(new String(data,StandardCharsets.UTF_8));
+        byte[] data=vault.openLegacy(stored,"catalog");
+        JSONObject json;
+        try{json=new JSONObject(new String(data,StandardCharsets.UTF_8));}
+        finally{if(data!=stored)Arrays.fill(data,(byte)0);}
         JSONArray rows=json.getJSONArray("sources");
         Set<String> ids=new HashSet<>(),blobs=new HashSet<>();
         if(rows.length()>64)throw new IOException();
         for(int i=0;i<rows.length();i++){
             JSONObject row=rows.getJSONObject(i);
             String id=row.getString("id"),blob=row.getString("blob");
-            if(id.isEmpty()||!ids.add(id)||!blob.matches("[A-Za-z0-9_-]{1,96}\\.nodes")
+            if(id.isEmpty()||!ids.add(id)||!ProfileVault.validBlob(blob)
                     ||!blobs.add(blob))throw new IOException();
             JSONArray nodes=row.getJSONArray("nodes");
             if(nodes.length()==0||nodes.length()>Engine.MAX_NODES)throw new IOException();
@@ -99,6 +112,7 @@ final class Catalog {
     }
     JSONObject open()throws Exception {
         try{
+            ProfileVault.noLink(marker);
             try{expected=bytes(index);}
             catch(Engine.Problem tooLarge){
                 largeHash=stream(index,false);
@@ -146,7 +160,7 @@ final class Catalog {
         // An interrupted conversion can leave a plaintext index pointing at
         // ciphertext. Authenticate it before creating a key or rewriting files.
         if(legacy)vault.verifyMigrated(directory,loaded.getJSONArray("sources"));
-        vault.migrateFiles(directory);
+        vault.migrateFiles(directory,legacy?null:loaded.getJSONArray("sources"));
         if(expected==null)return;
         if(legacy)publish(loaded);
         else if(unsynced){
@@ -155,11 +169,13 @@ final class Catalog {
         }
     }
     private void unchanged()throws Exception{
-        boolean same=largeHash!=null?Arrays.equals(largeHash,stream(index,false)):Arrays.equals(expected,bytes(index));
+        ProfileVault.noLink(marker);
+        boolean same=largeHash!=null?MessageDigest.isEqual(largeHash,stream(index,false)):Arrays.equals(expected,bytes(index));
         if(!same||(conflictCopy!=null&&!Arrays.equals(conflictCopy,bytes(backup))))
             throw new Engine.Problem("订阅文件已改变，请重新打开应用再试");
     }
     private void write(AtomicFile file,byte[] data)throws IOException{
+        checkPaths(file);
         FileOutputStream out=file.startWrite();
         try{
             out.write(data);out.getFD().sync();
@@ -210,7 +226,7 @@ final class Catalog {
     // Never publish a fresh index over blobs belonging to the previous key.
     void verifyKey()throws Engine.Problem{
         if(expected==null||!ProfileVault.sealed(expected))return;
-        try{vault.open(expected,"catalog");}
+        try{Arrays.fill(vault.open(expected,"catalog"),(byte)0);}
         catch(Exception unavailable){
             locked=true;
             throw new Engine.Problem("无法解密本机目录，请恢复副本或重置订阅目录");
@@ -226,10 +242,13 @@ final class Catalog {
         }
         doc.put("catalogVersion",base+1);
         byte[] data=doc.toString().getBytes(StandardCharsets.UTF_8);
-        if(data.length>Profiles.LIMIT)throw new Engine.Problem("订阅目录过大，请先移除不用的订阅");
         // Seal exactly once. All comparisons, including uncertain readback and
         // replica repair, use these exact bytes rather than a fresh random IV.
-        data=vault.protect(data,"catalog");
+        byte[] plain=data;
+        try{
+            if(plain.length>Profiles.LIMIT)throw new Engine.Problem("订阅目录过大，请先移除不用的订阅");
+            data=vault.protect(plain,"catalog");
+        }finally{Arrays.fill(plain,(byte)0);}
         parse(data);
         unchanged();
         // Explicit recovery has already validated and archived conflicting files.
@@ -283,6 +302,7 @@ final class Catalog {
         if(uncertain)throw unknown();
         unchanged();
         byte[] raw=startEmpty?null:bytes(backup);
+        boolean legacy=!startEmpty&&!ProfileVault.sealed(raw);
         JSONObject next;
         if(startEmpty){
             vault.prepareReset();
@@ -295,16 +315,19 @@ final class Catalog {
                 // version of an intact primary. Check again before restoring.
                 if(expected!=null&&!Arrays.equals(expected,raw)){
                     JSONObject primary=candidate(expected);
-                    if(primary!=null&&version(primary)>version(next))next=primary;
+                    if(primary!=null&&version(primary)>version(next)){
+                        next=primary;
+                        legacy=!ProfileVault.sealed(expected);
+                    }
                 }
                 JSONArray rows=next.getJSONArray("sources");
-                for(int i=0;i<rows.length();i++)profiles.load(rows.getJSONObject(i));
+                for(int i=0;i<rows.length();i++)Arrays.fill(profiles.load(rows.getJSONObject(i),legacy),(byte)0);
             }catch(Exception bad){throw new Engine.Problem("副本不完整或节点文件已损坏。未更改原文件");}
         }
         stream(index,true);
         if(startEmpty||conflictCopy!=null||(raw!=null&&!Arrays.equals(raw,expected)))stream(backup,true);
         unchanged();
-        vault.migrateFiles(directory);
+        vault.migrateFiles(directory,legacy?null:next.getJSONArray("sources"));
         publish(next);
         return next;
     }

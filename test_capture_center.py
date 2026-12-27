@@ -349,6 +349,7 @@ class ExternalIdentity(TestCase):
         self.born = self.enterContext(patch.object(wt, '_created', return_value=11))
         self.owners = self.enterContext(patch('egress_probe._loopback_owners', return_value={9090:12, 7890:12}))
         self.api = self.enterContext(patch('standalone.engine.Controller')).return_value
+        self.api.request.return_value.status_code = 200
         self.api.request.return_value.json.return_value = {'tun': {'enable':True}, 'mixed-port':7890}
         self.enterContext(patch.object(wt, 'elevated', return_value=True))
 
@@ -384,5 +385,9 @@ class ExternalIdentity(TestCase):
         self.api.request.assert_not_called()
 
     def test_only_runtime_tun_is_patched(self):
+        self.api.request.return_value.json.side_effect = [
+            {'tun': {'enable': enabled}, 'mixed-port': 7890} for enabled in (True, True, False)]
         wt._switch_external(wt.inspect_flclash(), False, lambda: None)
-        self.api.request.assert_called_with('PATCH','/configs',json={'tun':{'enable':False}},timeout=4)
+        calls = self.api.request.call_args_list
+        self.assertEqual([c.args for c in calls], [(verb, '/configs') for verb in ('GET', 'GET', 'PATCH', 'GET')])
+        self.assertEqual(calls[2].kwargs, {'json': {'tun': {'enable': False}}, 'timeout': 4})

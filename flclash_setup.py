@@ -20,6 +20,7 @@ import time
 import requests
 import yaml
 
+import classic_multisub
 from app_rules import FileBatch
 from file_ops import atomic_write, retry_if_busy
 from monitor import (
@@ -459,7 +460,7 @@ def previous_override(db, root, profile, script_id, *, check_content=False):
     row = db.execute("SELECT label FROM scripts WHERE id=?", (script_id,)).fetchone()
     if not row:
         raise SetupError("原订阅关联的覆写脚本记录缺失，请检查 FlClash 覆写设置。")
-    source = (root / "scripts" / f"{script_id}.js").read_text(encoding="utf-8-sig")
+    source = classic_multisub.read_script(root, script_id)
     header = source.split("\n", 1)[0]
     if row[0] in (LABEL, *LEGACY_LABELS) and header.startswith(MARKER):
         saved = json.loads(header[len(MARKER):])
@@ -921,11 +922,15 @@ def start_flclash(executable):
 
 
 def change_override(root, script, *, restore=False, expected_profile=None, managed_only=False,
-                    selections=None, expected_legacy="", apps=None):
+                    selections=None, expected_legacy="", apps=None, multisub=None):
     """Update only the current profile. Caller must hold FlClash's lock."""
     from app_routes import bootstrap, detach_recognition
     if restore and apps is not None:
         raise SetupError("不能同时恢复原规则并启用应用分流。")
+    if restore and multisub is not None:
+        raise SetupError("不能同时还原原覆写并挂载订阅。")
+    if multisub is not None:
+        classic_multisub.guard_store(root)
     prefs, config, patch = read_preferences(root)
     prefs_path = root / "shared_preferences.json"
     db_path = root / "database.sqlite"
@@ -963,6 +968,13 @@ def change_override(root, script, *, restore=False, expected_profile=None, manag
                     write_atomic(prefs_path, old_prefs)
                 raise
             _discard_backup(old_backup)
+            try:
+                if classic_multisub.extract_multisub_marker(current) is not None:
+                    shared = classic_multisub.other_mounts(root, db, profile)
+                    classic_multisub.cleanup_managed_providers(root, keep=shared)
+            except (OSError, ValueError, sqlite3.Error):
+                # A damaged reference on another profile must not undo a restore.
+                pass
             if removed.rowcount == 1:
                 try:
                     raw = retry_if_busy(managed.read_bytes)
@@ -1022,7 +1034,21 @@ def change_override(root, script, *, restore=False, expected_profile=None, manag
         original_mode, original_id = baseline if baseline is not None else (mode, script_id)
         staged = script_written = prefs_written = False
         app_files = FileBatch()
+        provider_files = classic_multisub.ProviderBatch(root)
         try:
+            payload = classic_multisub.extract_multisub_marker(old_managed_text or "")
+            if multisub is not None:
+                sources = classic_multisub.read_state(root, db, profile, selected=multisub.extra_profile_ids)
+                provider_files.shared = classic_multisub.other_mounts(root, db, profile)
+                payload = classic_multisub.stage_multisub(root, sources, multisub, provider_files)
+            if payload is not None:
+                # Domain and app edits keep the confirmed snapshots. Do not
+                # silently import a newer copy of an extra subscription here.
+                classic_multisub.validate_mounts(root, payload)
+                script = classic_multisub.inject_multisub_marker(script, payload)
+                if ((payload.get("flattenPrivate") or not payload.get("keepPrivate", True))
+                        and classic_multisub.legacy_private(root, previous)[0]):
+                    previous = ""  # The original association stays in the header.
             script, recognition_changed = bootstrap(
                 root, db, state, patch, old_managed_text, script, apps, app_files)
             merged = merged_script(profile, original_mode, original_id, previous, script,
@@ -1058,6 +1084,8 @@ def change_override(root, script, *, restore=False, expected_profile=None, manag
             # Each file is replaced atomically. Only undo completed writes.
             # A locked preference file must not prevent a separate script rollback.
             incomplete = []
+            if not provider_files.undo():
+                incomplete.append("多订阅节点文件")
             if not app_files.undo():
                 incomplete.append("应用分流文件")
             if prefs_written:
@@ -1082,6 +1110,12 @@ def change_override(root, script, *, restore=False, expected_profile=None, manag
             raise
         if old_backup != backup_path:
             _discard_backup(old_backup)
+        if multisub is not None and payload is not None:
+            try:
+                classic_multisub.cleanup_managed_providers(
+                    root, keep=provider_files.shared.union(payload.get("profileIds", ())))
+            except (OSError, ValueError):
+                pass
         return history_verified
 
 
@@ -1102,13 +1136,14 @@ def listener_matches(listeners, name, port, group):
     return item.get("proxy") == group and not item.get("rule")
 
 
-def verify_live(root, bindings=None, *, settings=None):
+def verify_live(root, bindings=None, *, settings=None, on_connected=None):
     """Read the local controller and verify all four published listener mappings."""
     bindings = bindings or {}
     cfg_path = root / "config.yaml"
     if not cfg_path.is_file():
         raise SetupError("正在等待 FlClash 加载当前订阅。")
-    raw = cfg_path.read_text(encoding="utf-8-sig")
+    raw = (classic_multisub._read(classic_multisub._path(root, "config.yaml")).decode("utf-8-sig")
+           if on_connected else cfg_path.read_text(encoding="utf-8-sig"))
     api, secret = parse_yaml_controller(raw)
     if not local_controller_port(api):
         raise SetupError("正在等待 FlClash 的本地控制器启动。")
@@ -1139,7 +1174,12 @@ def verify_live(root, bindings=None, *, settings=None):
             ]
             if codex_rules != expected:
                 raise SetupError("Codex 专用端口的国产直连或国际分流顺序与设置不符。")
-    data = Controller(Settings(api=api, secret=secret)).proxies()
+    controller = Controller(Settings(api=api, secret=secret))
+    data = controller.proxies()
+    # First establish that the restarted core is online. A selector may have
+    # no members at all until its rewritten File providers have been loaded.
+    if on_connected and on_connected(api, secret):
+        data = controller.proxies()
     for name, group, port in ROUTES:
         slot = LISTENER_SLOT[name]
         group = bindings.get(slot, group)
@@ -1155,12 +1195,12 @@ def verify_live(root, bindings=None, *, settings=None):
     return api, secret, data
 
 
-def wait_verify(root, cancel, progress, bindings=None, *, settings=None):
+def wait_verify(root, cancel, progress, bindings=None, *, settings=None, on_connected=None):
     deadline = time.monotonic() + 40
     last_reason = ""
     while not cancel.is_set():
         try:
-            return verify_live(root, bindings, settings=settings)
+            return verify_live(root, bindings, settings=settings, on_connected=on_connected)
         except SetupError as exc:
             reason = str(exc)
         except (OSError, requests.RequestException, ValueError, KeyError, TypeError):

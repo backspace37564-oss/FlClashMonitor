@@ -16,10 +16,50 @@ from recovery import StartupRegions
 from ui_kit import CardFrame, PillButton, NavRailItem, ScrollArea, FONT, FONT_SM, FONT_TITLE, FONT_HERO
 from .backend import Backend, detached
 from .policy_scope import plan_restore, tag_changes
-from .engine import local_controller_scope, LocalController
+from .engine import local_controller_scope, LocalController, PORTS
 from . import windows_tun, takeover
 from .flcache import FileSnapshot, LocalFile, preview as preview_copy, repair_choices, select_file, update_choice
 from .sources import Problem, valid_link
+
+
+_PORT_WARNING = '部分专用端口未启用，请检查端口占用后重新连接。'
+_RETURN_TUN = '本软件的 TUN 正在接管整机流量。要恢复 FlClash，请先点「仅本机端口」，再到接管中心点「还给 FlClash」。'
+
+
+def _dedicated_port_hint(core, peer, *, pending=False):
+    """Worker only. Attribute missing listeners to the same verified controller."""
+    from egress_probe import _loopback_owners
+    missing = set(PORTS.values()).difference(entry['port'] for entry in core.listeners)
+    if not missing:
+        return ''
+    if not peer.pid or not peer.identity:
+        return _PORT_WARNING
+    try:
+        owners = _loopback_owners({peer.control, *missing})
+    except OSError:
+        return _PORT_WARNING
+    if not owners or owners.get(peer.control) != peer.pid:
+        return _PORT_WARNING
+    held = sorted(p for p in missing if owners.get(p) == peer.pid)
+    if not held:
+        return _PORT_WARNING
+    ports = '17890–17893' if len(held) == len(PORTS) else '、'.join(map(str, held))
+    note = f'专用端口 {ports} 正由运行中的 FlClash 占用'
+    if pending:
+        return note + '。退出 FlClash 前，请先按接管中心的提示「还给 FlClash」。'
+    next_step = ('退出 FlClash 后重连即可全部接管。' if len(held) == len(missing) else
+                 '请同时核对其余专用端口的占用情况，再重新连接。')
+    return f'主端口 {core.port} 已就绪，接管系统代理或 TUN 即可独立上网。{note}，{next_step}'
+
+
+def _inspect_connection(backend):
+    """Cache the port diagnosis with the worker's capture snapshot, never on redraw."""
+    snapshot = takeover.inspect_capture(backend)
+    core = backend.core
+    if core and snapshot.session == id(core):
+        core.dedicated_hint = (_dedicated_port_hint(core, snapshot.external, pending=bool(snapshot.record))
+                               if snapshot.owned else _PORT_WARNING)
+    return snapshot
 
 
 @dataclass(frozen=True)
@@ -532,8 +572,8 @@ class Desktop(main.App):
                 detail+='   ·   两种接管同时开启，请核对应用分流'
             if getattr(core,'external_tun',False) is not False:
                 detail+='\n'+(windows_tun.CONFLICT if core.external_tun else windows_tun.UNKNOWN)
-            if len(core.listeners)!=4:
-                detail+='\n部分专用端口未启用，请检查其他代理是否正在运行。'
+            if len(core.listeners) != len(PORTS):
+                detail += '\n' + getattr(core, 'dedicated_hint', _PORT_WARNING)
         else:
             detail=('系统代理适用于遵循 Windows 设置的应用。仅开端口时，需在应用中指定代理。'
                     if item else '可粘贴链接、选择文件，或从 FlClash 复制已下载的订阅。导入后再选择是否启用系统代理。')
@@ -541,7 +581,7 @@ class Desktop(main.App):
             detail='目录丢失或无法读取。已暂停导入和连接，原订阅文件仍在本机。请先尝试恢复。'
         handoff_pending = getattr(self, '_handoff_pending', False)
         if handoff_pending:
-            detail += '\n' + takeover.HANDOFF_PENDING
+            detail += '\n' + (_RETURN_TUN if tun else takeover.HANDOFF_PENDING)
         self.local_info.configure(text=detail)
         self.render_capture_center()
         if message is not None:
@@ -1006,7 +1046,11 @@ class Desktop(main.App):
         if snapshot and snapshot.session == (id(core) if core else 0):
             result = snapshot.public()
             if getattr(self, '_handoff_pending', False):
-                result.update(pending=True, can_handoff=False, blocker=takeover.HANDOFF_PENDING)
+                hint = _RETURN_TUN if snapshot.tun else takeover.HANDOFF_PENDING
+                if snapshot.proxy == 'ours' and snapshot.tun is False:
+                    hint = ('可继续使用本软件的系统代理。要切换到 TUN，请先点「还给 FlClash」，'
+                            '核对原接管状态后再点「TUN 接管」。')
+                result.update(pending=True, can_handoff=False, blocker=hint)
             if self.local_task or self.runtime_busy or result['stale'] or (core and self._port_misses):
                 result.update(stale=True, can_handoff=False)
             return result
@@ -1034,6 +1078,12 @@ class Desktop(main.App):
         self.render_capture_center()
         self._inspect_capture()
 
+    def _offer_capture_center(self, reason):
+        if messagebox.askyesno('核对 FlClash 接管状态',
+                reason + '\n\n现在打开接管中心重新核对吗？仅核对不会更改网络。',
+                parent=self.root, default='no') and not self.closing:
+            self.open_capture_center()
+
     def render_capture_center(self):
         """Redraw an expanded panel from cache, without navigating or starting a probe."""
         if not getattr(self, '_capture_open', False):
@@ -1048,12 +1098,14 @@ class Desktop(main.App):
         self.center_port_btn.configure(state='normal' if ready and self.backend.sources.active else 'disabled')
         keep = status['pending'] or status['external_tun'] or status['proxy'] == 'flclash'
         self.keep_btn.set_text('还给 FlClash' if status['pending'] else '继续让 FlClash 管')
-        self.keep_btn.configure(state='normal' if ready and keep else 'disabled')
+        return_blocked = status['pending'] and status['tun'] is True
+        self.keep_btn.configure(state='normal' if ready and keep and not return_blocked else 'disabled')
         self.handoff_btn.configure(state='normal' if ready and status['can_handoff'] else 'disabled')
         self.capture_refresh_btn.configure(state='disabled' if self.local_task or self.runtime_busy else 'normal')
         if status['pending']:
             self.archive_btn.master.pack(fill='x', pady=(8,0))
-            self.archive_btn.configure(state='normal' if ready and not self._capture_state.lease else 'disabled')
+            self.archive_btn.configure(state='normal' if ready and not return_blocked
+                                       and not self._capture_state.lease else 'disabled')
         else:
             self.archive_btn.master.pack_forget()
 
@@ -1061,9 +1113,9 @@ class Desktop(main.App):
         if self.local_task or self.runtime_busy or self.closing:
             self._local_view('请等待当前操作完成后重新核对。')
             return
-        self._work('capture_check','正在核对端口和接管状态',lambda:takeover.inspect_capture(self.backend))
+        self._work('capture_check','正在核对端口和接管状态',lambda:_inspect_connection(self.backend))
 
-    def _capture_action(self, kind):
+    def _capture_action(self, kind, *, tun=False):
         state = self._capture_state
         if not state or self.capture_status()['stale']:
             self._inspect_capture()
@@ -1071,17 +1123,34 @@ class Desktop(main.App):
         if self.backend.core and not self._live():
             self._local_view('本机连接状态待核对，请先检查连接。')
             return
+        options = {}
+        revision = getattr(self, 'runtime_revision', None)
         if kind == 'handoff':
             if state.blocker:
                 self._local_view(state.blocker)
                 return
             changes = '、'.join(name for name, yes in (
                 ('FlClash 的运行中 TUN', state.external.tun), ('FlClash 的系统代理', state.proxy == 'flclash')) if yes)
-            title = '交给本软件'
-            detail = (f'将关闭{changes}，把当前账户的系统代理切到 127.0.0.1:{state.port}。'
-                      '不修改 FlClash 配置文件，不会重启 FlClash。切换期间可能短暂直连。'
-                      '断开只解除本软件接管。需要还原时，请在原 FlClash 内核运行期间点「还给 FlClash」。')
-            operation = takeover.handoff
+            if tun:
+                if (not state.admin or state.external.tun is not True or self._current_tun() is not False
+                        or getattr(self, 'connection_stale', False) or getattr(self, '_home_failed_runtime', False)):
+                    self._offer_capture_center('接管权限或 FlClash 的 TUN 状态已变化。')
+                    return
+                options['strict_before'] = self._strict_route
+                operation = takeover.handoff_tun
+                title = '将 TUN 交给本软件'
+                detail = (f'将保存恢复记录，暂停{changes}，由本软件的 TUN 接管整机流量。'
+                          '沿用当前自动路由和严格路由设置。严格路由可能限制 DNS 查询或影响虚拟机联网。'
+                          '需要恢复时，请在原 FlClash 内核运行期间先点「仅本机端口」，再点「还给 FlClash」。')
+            else:
+                operation = takeover.handoff
+                title = '交给本软件'
+                detail = (f'将关闭{changes}，把当前账户的系统代理切到 127.0.0.1:{state.port}。'
+                          '断开只解除本软件接管。需要还原时，请在原 FlClash 内核运行期间点「还给 FlClash」。')
+            detail += '\n\n不修改 FlClash 配置文件，不会重启 FlClash。切换期间可能短暂直连。'
+        elif state.record and state.tun:
+            self._local_view(_RETURN_TUN)
+            return
         elif kind == 'archive':
             title = '归档旧交接记录'
             detail = '仅在原客户端已更换或已自行恢复时使用。归档后无法再一键还原上次交接，当前网络不会改变。'
@@ -1097,18 +1166,21 @@ class Desktop(main.App):
         if not messagebox.askyesno(title, state.summary+'\n\n'+detail+'继续吗？',parent=self.root,default='no'):
             return
         if (self._capture_state is not state or self._restore_blocked() or self.closing
+                or (tun and (self._strict_route != options['strict_before'] or self._current_tun() is not False
+                             or getattr(self, 'runtime_revision', None) != revision
+                             or getattr(self, 'connection_stale', False) or getattr(self, '_home_failed_runtime', False)))
                 or self.capture_status()['stale'] or (self.backend.core and not self._live())):
             self._local_view('确认期间状态已变化，请重新核对。')
             return
 
         def change():
             try:
-                note = operation(self.backend, state, confirmed=True)
+                note = operation(self.backend, state, confirmed=True, **options)
             except Problem as exc:
                 note = str(exc)
             except Exception:
                 note = '操作未确认，请重新核对接管状态和恢复记录。'
-            return takeover.inspect_capture(self.backend), note
+            return _inspect_connection(self.backend), note
         self._work(kind, '正在核对并执行「'+title+'」', change)
 
     def _capture_blocked(self):
@@ -1186,6 +1258,11 @@ class Desktop(main.App):
         elif not self._live():
             self.display('未确认端口归属，未启用系统代理。', '#deab22')
             return
+        elif (getattr(self, '_external_tun', False) is not False or getattr(self, '_home_proxy', False) is True
+              or self.capture_status()['proxy'] in ('other', 'flclash')):
+            self._offer_capture_center('请在接管中心核对 FlClash 的 TUN 和系统代理。'
+                                       '核实归属后点「交给本软件」，即可切换系统代理并保留恢复记录。')
+            return
         else:
             before = self._current_tun()
             if before is None or self._home_failed_runtime:
@@ -1239,7 +1316,7 @@ class Desktop(main.App):
                     except Exception as error:
                         note=str(error) if isinstance(error,Problem) else '系统代理未启用，请核对 Windows 设置。'
                 core.proxy_note = note if system else ''
-                core.capture_snapshot = takeover.inspect_capture(self.backend)
+                core.capture_snapshot = _inspect_connection(self.backend)
                 core.external_tun = core.capture_snapshot.external.tun
                 return settings,data,note
             self._work('start','正在逐个复测已选节点' if individual else '正在连接并检测可用节点',start)
@@ -1554,6 +1631,8 @@ class Desktop(main.App):
             self.proxy_bar.refresh(True)
         if kind in ('add','cached','delete','select','start','stop','switch'):
             self.local_area.canvas.yview_moveto(0)
+        if kind == 'port' and getattr(self, '_handoff_pending', False) and self._capture_open:
+            self._inspect_capture()
         if kind in ('add','cached'):
             for entry in (self.name_entry,self.link_entry):
                 entry.delete(0,'end')
@@ -1967,7 +2046,25 @@ class Desktop(main.App):
         if enabling and not self._live():
             self.display('本机连接已变化，请重新检测后再开启 TUN。','#deab22')
             return
-        if not enabling or windows_tun.elevated():
+        if not enabling:
+            return super()._request_runtime_change(kind,target)
+        admin = windows_tun.elevated()
+        handoff = None
+        external = getattr(self, '_external_tun', False)
+        if external is not False:
+            state = getattr(self, '_capture_state', None)
+            if (kind != 'tun' or external is not True or not state or state.external.tun is not True
+                    or state.admin != admin or not (admin or state.external.service_owned)
+                    or not self.capture_status()['can_handoff']):
+                reason = ('FlClash 正在接管 TUN。' if external else windows_tun.UNKNOWN)
+                self._offer_capture_center(reason + '核对后可点「交给本软件」使用系统代理。'
+                                           '如需独立 TUN，也可先在 FlClash 关闭 TUN 和系统代理，'
+                                           '重新核对后再点「TUN 接管」。')
+                return
+            handoff = state
+        if admin:
+            if handoff:
+                return self._capture_action('handoff', tun=True)
             return super()._request_runtime_change(kind,target)
         if (getattr(self, 'override_cancel', None) is not None
                 or getattr(getattr(self, 'file_source', None), 'busy', False)
@@ -1984,23 +2081,36 @@ class Desktop(main.App):
             self.display('请先确认设置已经保存。','#deab22')
             return
         core=self.backend.core
-        if getattr(self,'_external_tun',False) is not False:
-            self.display('请在「连接与订阅」点「重新检测」，确认 FlClash 的 TUN 已关闭。','#deab22')
-            return
-        if not messagebox.askyesno('独立 TUN 需要管理员权限',
+        if handoff:
+            decision = messagebox.askyesnocancel('FlClash 正在接管 TUN',
+                handoff.summary + '\n\n选择「是」申请 Windows 管理员权限（UAC）并重启本软件。'
+                '本机端口会短暂中断，应用可能直连。重启后再确认是否暂停 FlClash 的接管并开启独立 TUN。'
+                '取消授权不会更改 FlClash。'
+                '\n\n选择「否」打开接管中心，可点「交给本软件」改用系统代理，无需提权。'
+                '\n选择「取消」保持当前连接。', parent=self.root, default='cancel')
+            if decision is False:
+                if not self.closing:
+                    self.open_capture_center()
+                return
+        else:
+            decision = messagebox.askyesno('独立 TUN 需要管理员权限',
                 'Windows 需要管理员权限才能创建虚拟网卡。将申请本次授权并重新启动节点监控，'
                 '现有连接会短暂中断。取消授权会保留当前连接。\n\n'
                 '重启后先确认连接。原来由本程序接管的系统代理会先请求恢复，再单独确认开启 TUN。'
                 '确认连接前应用可能直连。严格路由需另行确认。继续吗？',
-                parent=self.root,default='no'):
+                parent=self.root,default='no')
+        if decision is not True:
             self.display('已取消，连接保持不变。','gray')
             return
-        if self.backend.core is not core or not self._live() or self._restore_blocked() or self.closing:
+        if (self.backend.core is not core or not self._live() or self._restore_blocked() or self.closing
+                or (handoff and (self._capture_state is not handoff or not self.capture_status()['can_handoff']))):
             self.display('连接已变化，请刷新后重试。','#deab22')
             return
         def authorize():
             try:
-                approval = windows_tun.request_restart(core.capture.before_elevation())
+                system = (core.capture.before_elevation(handoff=handoff) if handoff else
+                          core.capture.before_elevation())
+                approval = windows_tun.request_restart(system)
             except Problem:
                 raise
             except (OSError, ValueError, TypeError, KeyError):
@@ -2172,9 +2282,10 @@ class Desktop(main.App):
             self._handoff_pending = True
             if not messagebox.askyesno('仍有 FlClash 交接记录',
                     '退出会解除本软件的接管，不会自动恢复 FlClash，部分应用可能直连。\n\n'
-                    '选「否」打开「连接与订阅 → 接管中心」，可点「还给 FlClash」。'
-                    '选「是」保留加密记录并退出。下次进入独立模式仍可从这里恢复，'
-                    '恢复时需要原 FlClash 内核仍在运行。\n\n仍要退出吗？',
+                    '选「否」打开「连接与订阅 → 接管中心」。若本软件的 TUN 已开启，'
+                    '请先点「仅本机端口」，再点「还给 FlClash」。\n'
+                    '选「是」保留加密记录并退出。要恢复时，请保持原 FlClash 内核运行，'
+                    '用相同的账户和权限重新进入独立模式。\n\n仍要退出吗？',
                     parent=self.root, default='no'):
                 self.root.deiconify()
                 self.open_capture_center()

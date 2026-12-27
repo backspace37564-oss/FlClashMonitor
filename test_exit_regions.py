@@ -19,7 +19,7 @@ from standalone.sources import Problem
 
 class RegionSelection(unittest.TestCase):
     def setUp(self):
-        self.policy = dict(mode='稳住 IP', regions=['美国', '英国'])
+        self.policy = dict(mode='稳住 IP', regions=['美国'])
         self.nodes = ('美国 01', '美国 02', '英国 03', '美国 04', 'US 05', '线路 06')
         until = time.time() + 300
         self.data = {
@@ -49,6 +49,30 @@ class RegionSelection(unittest.TestCase):
         self.assertEqual(region_label('线路 06', self.data), '未识别')
         self.assertTrue(match_node('线路 06', '未识别', self.data))
         self.assertNotIn('线路 06', candidate_pool(self.data, 'g', self.policy).nodes)
+
+    def test_measured_exit_in_second_selected_region_remains_eligible(self):
+        policy = dict(self.policy, regions=['美国', '英国'])
+        pool = candidate_pool(self.data, 'g', policy)
+        self.assertEqual(pool.state, 'inside')
+        self.assertEqual(pool.regions, ('美国', '英国'))
+        self.assertEqual(pool.nodes, ('美国 02', '英国 03', '线路 06', '美国 01', '美国 04', 'US 05'))
+        self.assertEqual(engine.startup_preference(policy, self.nodes, '美国 02', '英国 03', self.data),
+                         '美国 02')
+
+    def test_stable_reconnect_keeps_healthy_exit_then_tries_local_backup_before_measured_alternative(self):
+        def checked(delays, areas=('英国', '美国')):
+            return engine.connection_choice(self.nodes, areas, self.data, '美国 01',
+                                            paused=False, stable=True, delays=delays)
+
+        # The first exit is inferred. The second has a measured British exit,
+        # and the local backup is inferred. Only this round's probes count.
+        delays = {'美国 01': 900, '美国 02': 1, 'US 05': 30}
+        self.assertEqual(checked(delays), '美国 01')
+        self.assertEqual(checked(delays, ('英国',)), '美国 02')
+        delays['美国 01'] = 0
+        self.assertEqual(checked(delays), 'US 05')
+        delays['US 05'] = 0
+        self.assertEqual(checked(delays), '美国 02')
 
     def test_probe_order_keeps_fallbacks_and_only_promotes_within_tier(self):
         pool = candidate_pool(self.data, 'g', self.policy)

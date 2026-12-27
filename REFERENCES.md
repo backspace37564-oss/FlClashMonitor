@@ -1,5 +1,10 @@
 # 参考项目与来源记录
 
+## 2026-12-27 · 多订阅补载与全出站地区选择
+
+- 继续使用已锁定的 Mihomo v1.19.34 和已有 FlClash 本地文件提供器兼容接口，没有新增外部服务或依赖。Windows 文件占用、硬链接以及本地控制器仅在隔离测试中使用回环地址和虚构订阅。
+- 主要回归入口：`test_classic_multisub.py`、`test_classic_multiregion_and_groups.py`、`test_classic_provider_inventory.py`、`standalone/test_windows_tun_service_handoff.py` 和 `android/tests/Wave6AndroidParityAndFuzzChecks.java`。真实管理员 TUN 与 Android 设备尚待验证；未运行攻击性订阅模糊测试。
+
 ## 2026-12-24 · 分层策略组、多来源和 SSH 会话
 
 - 对照用户现有的两种本地线路结构。一种让多个用途共享同一个地区子组，另一种给两个地区各建三个独立用途，每个用途有两条会话。只保留结构和测试方法。没有复制服务器脚本、地址、订阅、密钥或账号。

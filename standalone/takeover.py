@@ -5,8 +5,9 @@ write failed: check the same core again before any compensating action.
 """
 from contextlib import contextmanager
 from . import windows_tun
-from .capture_center import (CaptureState, inspect_capture, handoff, restore_handoff,
-                             keep_flclash, archive_handoff, _record, _tag)
+from .capture_center import (CaptureState, inspect_capture, handoff, handoff_tun, restore_handoff,
+                             keep_flclash, archive_handoff, check_handoff_for_elevation,
+                             consume_tun_commit, _record, _tag)
 from .sources import Problem
 from file_ops import atomic_write
 
@@ -186,10 +187,16 @@ class Capture:
             pass
         return unknown
 
-    def before_elevation(self):
+    def before_elevation(self, *, handoff=None):
         """Do not ask the current instance to quit for an already blocked change."""
         require_no_handoff(self.backend)
         self._check()
+        if handoff is not None:
+            # Elevate before touching FlClash. The new process connects port-only
+            # and must obtain separate consent against its own fresh snapshot.
+            check_handoff_for_elevation(self.backend, handoff)
+            require_no_handoff(self.backend)
+            return False
         owned = self._lease()
         if not owned:
             self._free()
@@ -206,6 +213,9 @@ class Capture:
     @contextmanager
     def enabling_tun(self):
         """Shared by settings, connection page and protection changes."""
+        if consume_tun_commit(self.backend, self.core):
+            yield
+            return
         require_no_handoff(self.backend)
         self._check()
         if self._tun():

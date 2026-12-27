@@ -550,7 +550,9 @@ public final class Wave4AndroidStressChecks {
             put(e,"live",live);
             List<String> first=names(3500),second=new ArrayList<>(first);
             Collections.reverse(second);
-            byte[] a=payload(first,server.getLocalPort()),b=payload(second,server.getLocalPort());
+            // Exercise the same bounded provider format that reaches the Android core.
+            byte[] a=Subscription.sanitize(payload(first,server.getLocalPort()));
+            byte[] b=Subscription.sanitize(payload(second,server.getLocalPort()));
             Files.write(dir.toPath().resolve("nodes.yaml"),a);
             Files.write(dir.toPath().resolve("config.yaml"),Engine.configBytes(cfg));
             File log=new File(dir,"core.log");

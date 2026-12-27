@@ -1,4 +1,5 @@
 """Exercise actual Mihomo and TCP streams on loopback, without changing Windows settings."""
+from contextlib import contextmanager
 from dataclasses import replace
 import socket
 import unittest
@@ -311,15 +312,17 @@ class Switching(unittest.TestCase):
         self.assertEqual(self.b.sources.active['id'], self.a['id'])
         self.assertEqual(self.stream()(), b'B')
 
-    def test_strict_first_region_does_not_fall_through_during_live_switch(self):
-        self.b.sources.remember(self.core.picks())  # settle the last manual choice before the transaction
-        original = self.b.sources.index.read_bytes()
+    def test_stable_live_switch_accepts_second_selected_region(self):
+        self.b.sources.remember(self.core.picks())
+        previous = self.stream()
+        self.assertEqual(previous(), b'B')
         opts = replace(self.s, group_policies={GROUPS[0]:dict(mode='稳住 IP', regions=['日本','美国'])})
-        with self.assertRaisesRegex(Problem, '已保留'):
-            self.b.use(self.bitem, opts)
+        self.b.use(self.bitem, opts)
         self.assertIs(self.core, self.b.core)
-        self.assertEqual(self.b.sources.index.read_bytes(), original)
-        self.assertEqual(self.stream()(), b'B')
+        self.assertEqual(self.b.sources.active['id'], self.bitem['id'])
+        self.assertEqual(self.core.picks()[GROUPS[0]], 'US-test')
+        self.assertEqual(previous(), b'B')
+        self.assertEqual(self.stream()(), b'A')
 
     def test_unavailable_region_keeps_current(self):
         options = replace(self.s,group_policies={GROUPS[0]:{'regions':['日本']}})
@@ -499,7 +502,8 @@ class Switching(unittest.TestCase):
         self.assertEqual(updated['usage']['total'],123)
         self.assertIsNone(self.b.sources.active['usage']['expires'])
 
-    def test_desktop_preview_apply_and_change_back(self):
+    @contextmanager
+    def desktop(self):
         # Finalize Tk cycles here, before a subsequent HTTP worker triggers GC.
         import gc
         self.addCleanup(gc.collect)
@@ -527,6 +531,39 @@ class Switching(unittest.TestCase):
             app._handle_event(('independent','start',(self.s,self.core.api.proxies(),''),''))
             self.assertTrue(app._live())
             self.assertTrue(app.save(url=self.s.url))
+            yield app
+
+    def test_stable_region_controls_on_all_live_selectors(self):
+        from config_store import read_config_snapshot
+        picks = self.core.picks()
+        with self.desktop() as app:
+            app.select_page(0)
+            for group in GROUPS:
+                with self.subTest(group=group):
+                    app.activate_group(group)
+                    self.assertEqual(app.s.group, group)
+                    app.select_mode('速度优先')
+                    app.bulk_buttons[0]._command()
+                    app.select_mode('稳住 IP')
+                    self.assertTrue(all(b.winfo_manager() for b in app.bulk_buttons))
+                    self.assertEqual(set(app.s.regions), {'英国', '美国'})
+                    app.bulk_buttons[1]._command()
+                    self.assertEqual(app.s.regions, ())
+                    for area in ('英国', '美国'):
+                        app.region_chips[area]._on_click()
+                    self.assertEqual(set(app.s.regions), {'英国', '美国'})
+                    app.region_chips['美国']._on_click()
+                    self.assertEqual(app.s.regions, ('英国',))
+                    app.bulk_buttons[0]._command()
+            saved = read_config_snapshot(self.home / 'monitor.json')[0]
+            for group in GROUPS:
+                self.assertEqual(saved.group_policies[group]['mode'], '稳住 IP')
+                self.assertEqual(set(saved.group_regions[group]), {'英国', '美国'})
+            self.assertEqual(self.core.picks(), picks)
+
+    def test_desktop_preview_apply_and_change_back(self):
+        import main
+        with self.desktop() as app:
             def finish(kind):
                 event = app.events.get(timeout=15)
                 self.assertEqual(event[:2],('independent',kind))

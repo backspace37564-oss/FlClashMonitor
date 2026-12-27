@@ -113,6 +113,31 @@ public final class PanelChecks {
         View v=find(parent,title);
         check(v!=null&&v.isEnabled()&&v.performClick(),"missing inline control: "+title);
     }
+    private static void regions(MainActivity a,NodePanel panel,View opts,JSONObject p){
+        java.util.Set<String> areas=RoutePolicy.available(p);
+        check(areas.size()>=2,"multi-region fixture required");
+        for(int index:new int[]{0,1,2,3,5}){
+            String slot=Engine.KEYS[index],prefix="policy."+p.optString("id")+"."+slot+".";
+            String oldMode=a.prefs.getString(prefix+"mode",null);
+            java.util.Set<String> oldAreas=a.prefs.getStringSet(prefix+"regions",null);
+            try{
+                panel.selectGroup(index);
+                tap(opts,"全选");
+                for(String mode:RoutePolicy.MODES){
+                    tap(opts,mode);
+                    RoutePolicy after=RoutePolicy.read(a.prefs,p,slot);
+                    check(mode.equals(after.mode)&&areas.equals(after.regions),"mode lost selection: "+slot);
+                    tap(opts,"清空");
+                    check(RoutePolicy.read(a.prefs,p,slot).regions.isEmpty(),"clear failed: "+slot);
+                    tap(opts,"全选");
+                    check(RoutePolicy.read(a.prefs,p,slot).regions.equals(areas),"select all failed: "+slot);
+                }
+            }finally{
+                a.prefs.edit().putString(prefix+"mode",oldMode).putStringSet(prefix+"regions",oldAreas).apply();
+                Tunnel.policyChanged();
+            }
+        }
+    }
     private static void options(MainActivity a,NodePanel panel,JSONObject p)throws Exception{
         int previous=(Integer)field(panel,"group");
         String[] keys={NodeBook.ORDER,NodeBook.COMPACT,NodeBook.FAVORITES_FIRST,
@@ -135,6 +160,8 @@ public final class PanelChecks {
             View opts=(View)field(panel,"optionCard");
             View sheet=(View)field(panel,"optionSheet"), rows=(View)field(panel,"results");
             check(rows.getVisibility()==View.GONE&&sheet.getVisibility()==View.VISIBLE,"options overlap");
+            regions(a,panel,opts,p);
+            panel.selectGroup(1);
             tap(opts,"延迟优先");tap(opts,"紧凑");tap(opts,"收藏置顶");
             NodeBook next=new NodeBook(a.prefs);
             check(next.order==1&&next.compact&&next.favoritesFirst,"display choices did not persist");

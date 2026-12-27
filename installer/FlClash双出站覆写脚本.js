@@ -48,6 +48,7 @@ const museDomains = /* MONITOR_MUSE_START */[
   "muse.ai"
 ]/* MONITOR_MUSE_END */;
 const monitorApps = /* MONITOR_APPS */null/* MONITOR_APPS_END */;
+const monitorMultiSub = /* MONITOR_MULTISUB */null/* MONITOR_MULTISUB_END */;
 const legacyManagedRules = /* MONITOR_LEGACY_RULES_START */[]/* MONITOR_LEGACY_RULES_END */;
 
 function main(config) {
@@ -92,10 +93,59 @@ function main(config) {
       subRules["codex-routing"][subRules["codex-routing"].length - 1] !== `MATCH,${codexTarget}`)) return config;
 
   const choices = [...new Set((config.proxies || []).map((node) => node.name).filter(Boolean))];
+  const mounted = new Set();
+  const privateRules = new Set();
+  if (monitorMultiSub && typeof monitorMultiSub === "object" && !Array.isArray(monitorMultiSub)) {
+    const files = { ...config["proxy-providers"] };
+    const keep = monitorMultiSub.keepPrivate !== false;
+    for (const source of [monitorMultiSub.providers, keep && monitorMultiSub.privateProviders]) {
+      if (!source || typeof source !== "object" || Array.isArray(source)) continue;
+      for (const name of Object.keys(source)) {
+        const item = source[name];
+        if (!name.trim() || name === "__proto__" || /[:/\\\x00-\x1f]|token|secret|bearer|password/i.test(name) ||
+            !item || item.type !== "file") continue;
+        const path = item.path;
+        if (typeof path !== "string" || !path.startsWith("./") || /[\\:*?"<>|\x00-\x1f]/.test(path) ||
+            path.slice(2).split("/").some((part) => !part || /[. ]$/.test(part) ||
+              /^(?:con|prn|aux|nul|com\d|lpt\d)(?:\.|$)/i.test(part))) continue;
+        let filter;
+        if (Object.prototype.hasOwnProperty.call(item, "filter") && item.filter !== undefined) {
+          if (typeof item.filter !== "string" || item.filter.length < 1 || item.filter.length > 128 ||
+              /[\x00-\x1f\r\n"'`]/.test(item.filter) ||
+              /([+*?]|\{\d+,?\d*\})\s*([+*?]|\{\d+,?\d*\})/.test(item.filter) ||
+              /\([^)]*[+*?][^)]*\)[+*?]/.test(item.filter)) continue;
+          try { new RegExp(item.filter); } catch (_err) { continue; }
+          filter = item.filter;
+        }
+        // A refreshed main subscription may have claimed this name in the meantime.
+        const old = Object.prototype.hasOwnProperty.call(files, name) ? files[name] : undefined;
+        if (old !== undefined && (!old || old.type !== "file" || old.path !== path ||
+            (old.filter || undefined) !== filter)) continue;
+        if (old === undefined) files[name] = filter ? { type: "file", path, filter } : { type: "file", path };
+        mounted.add(name);
+      }
+    }
+    if (mounted.size) config["proxy-providers"] = files;
+    if (keep && Array.isArray(monitorMultiSub.directRules)) {
+      for (const rule of monitorMultiSub.directRules) {
+        if (typeof rule !== "string") continue;
+        const match = /^IP-CIDR,((?:\d{1,3}\.){3}\d{1,3})\/([12]?\d|3[0-2]),DIRECT,no-resolve$/.exec(rule);
+        if (match && match[1].split(".").every((n) => Number(n) <= 255 && String(Number(n)) === n)) {
+          privateRules.add(rule);
+        }
+      }
+    }
+  }
   const providers = Object.keys(config["proxy-providers"] || {});
   if (!choices.length && !providers.length) return config;
+  const targets = new Set(routes.map((route) => route.group));
+  if (otherTarget !== "DIRECT") targets.add(otherTarget);
   config["proxy-groups"] = [
-    ...groups,
+    ...groups.map((group) => {
+      if (!mounted.size || group.type !== "select" || !targets.has(group.name)) return group;
+      const use = Array.isArray(group.use) ? group.use : [];
+      return { ...group, use: [...new Set([...use, ...mounted])] };
+    }),
     ...routes.filter((route) => !groups.some((group) => group.name === route.group)).map((route) => ({
       name: route.group, type: "select",
       ...(choices.length ? { proxies: choices } : {}),
@@ -170,8 +220,9 @@ function main(config) {
     "IP-CIDR6,::1/128,DIRECT,no-resolve",
     "DOMAIN,localhost,DIRECT",
   ];
+  for (const rule of loopback) privateRules.delete(rule);
   const existingRules = (config.rules || []).filter(
-    (rule) => !loopback.includes(rule) && !managedRules.includes(rule) &&
+    (rule) => !loopback.includes(rule) && !privateRules.has(rule) && !managedRules.includes(rule) &&
       !previousManagedRules.includes(rule)
   );
   // A refreshed subscription can drop or rename its fallback group. Keep its
@@ -181,9 +232,13 @@ function main(config) {
     if (fallback >= 0) existingRules[fallback] = `MATCH,${otherTarget}`;
     else existingRules.push(`MATCH,${otherTarget}`);
   }
+  // Active app routing verifies an exact prefix, including loopback. Keep
+  // local exceptions ahead of the subscription without splitting that prefix.
   config.rules = [
+    ...(firstApps.length ? [] : privateRules),
     ...loopback,
     ...managedRules,
+    ...(firstApps.length ? privateRules : []),
     ...existingRules,
   ];
   return config;

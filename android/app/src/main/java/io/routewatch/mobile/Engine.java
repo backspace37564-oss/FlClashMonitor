@@ -80,22 +80,27 @@ final class Engine implements Closeable {
         return bytes(in,limit,null);
     }
     static byte[] bytes(InputStream in,int limit,ProfileIO.Input input) throws IOException {
-        return bytes(in,limit,input,null);
+        return bytes(in,limit,input,null,0);
     }
-    private static byte[] bytes(InputStream in,int limit,ProfileIO.Input input,Engine controller)throws IOException{
+    private static byte[] bytes(InputStream in,int limit,ProfileIO.Input input,Engine controller,long deadline)throws IOException{
         try (InputStream s=in; ByteArrayOutputStream sink=new ByteArrayOutputStream()) {
             byte[] buf=new byte[16384];
             int n;
             while((n=s.read(buf))!=-1){
                 if(input!=null)input.check();
-                if(controller!=null)controller.budget(1);
-                if(sink.size()+n>limit)throw new Problem("文件太大，请选用小于 8 MB 的节点订阅");
+                if(controller!=null)controller.checkResponse(deadline);
+                if(n>limit-sink.size())throw new Problem("文件太大，请选用小于 8 MB 的节点订阅");
                 sink.write(buf,0,n);
             }
             return sink.toByteArray();
         }
     }
+    private void checkResponse(long deadline)throws Problem{
+        budget(1);
+        if(android.os.SystemClock.elapsedRealtime()>=deadline)throw new Problem("本机内核响应超时");
+    }
     JSONObject api(String path,String method,JSONObject payload,int timeout) throws Exception {
+        long deadline=android.os.SystemClock.elapsedRealtime()+budget(timeout)+900L;
         HttpURLConnection c=(HttpURLConnection)new URL(endpoint+path).openConnection(Proxy.NO_PROXY);
         try {
             c.setConnectTimeout(budget(900)); c.setReadTimeout(budget(timeout));
@@ -107,7 +112,7 @@ final class Engine implements Closeable {
                 try(OutputStream out=c.getOutputStream()){out.write(payload.toString().getBytes("UTF-8"));}
             }
             int code=c.getResponseCode();
-            budget(1);
+            checkResponse(deadline);
             if(code<200 || code>=300){
                 int retry=c.getHeaderFieldInt("Retry-After",0);
                 if(retry<=0&&c.getHeaderField("Retry-After")!=null){
@@ -117,15 +122,32 @@ final class Engine implements Closeable {
                 throw new ResponseProblem(code,retry);
             }
             if(code==204)return new JSONObject();
-            String data=new String(bytes(c.getInputStream(),16*1024*1024,null,this),StandardCharsets.UTF_8);
+            String data=new String(bytes(c.getInputStream(),16*1024*1024,null,this,deadline),StandardCharsets.UTF_8);
             JSONObject result=data.isEmpty()?new JSONObject():new JSONObject(data);
-            budget(1);
+            checkResponse(deadline);
             return result;
         } finally { c.disconnect(); }
     }
     JSONObject get(String path) throws Exception {return api(path,"GET",null,2500);}
 
-    void open(Context ctx, byte[] nodes, ParcelFileDescriptor vpn) throws Exception {
+    // Serialize process publication with close(). abort() remains lock-free so
+    // revoke can stop an in-flight launch even while a controller read blocks.
+    synchronized void open(Context ctx,byte[] nodes,ParcelFileDescriptor vpn)throws Exception{
+        if(process!=null)throw new Problem("内核已经启动");
+        boolean ready=false;
+        byte[] clean=null;
+        try{
+            budget(1);
+            clean=Subscription.sanitize(nodes);
+            start(ctx,clean,vpn);
+            ready=true;
+        }finally{
+            if(clean!=null)Arrays.fill(clean,(byte)0);
+            if(!ready)close();
+        }
+    }
+    private void start(Context ctx, byte[] nodes, ParcelFileDescriptor vpn) throws Exception {
+        budget(1);
         startingUntil=android.os.SystemClock.elapsedRealtime()+12000;
         String bind="127.0.0.1";
         try (ServerSocket s=new ServerSocket(0,1,InetAddress.getByName(bind))) {bind+=":"+s.getLocalPort();}
@@ -203,8 +225,9 @@ final class Engine implements Closeable {
             final FileDescriptor fd=(vpn!=null?vpn:dummy).getFileDescriptor();
             FutureTask<Void> pass=new FutureTask<>(()->{
                 try(LocalSocket peer=server.accept()){
-                    if(peer.getPeerCredentials().getUid()!=android.os.Process.myUid())
+                    if(cancelled||!fd.valid()||peer.getPeerCredentials().getUid()!=android.os.Process.myUid())
                         throw new IOException();
+                    peer.setSoTimeout(budget(1000));
                     peer.setFileDescriptorsForSend(new FileDescriptor[]{fd});
                     peer.getOutputStream().write(42);
                 } return null;
@@ -299,10 +322,21 @@ final class Engine implements Closeable {
         live.apply(key,chosen,names,expected,current,commit,unsafe);
     }
     static boolean validName(String name){
-        return name.length()<=256&&!name.trim().isEmpty()&&name.indexOf('\n')<0&&name.indexOf('\r')<0;
+        if(name==null||name.isEmpty()||name.length()>256)return false;
+        boolean visible=false;
+        for(int i=0;i<name.length();){
+            int c=name.codePointAt(i);
+            i+=Character.charCount(c);
+            if(Character.isISOControl(c)||Character.getType(c)==Character.SURROGATE||
+                c==0x2028||c==0x2029||(c>=0x202A&&c<=0x202E)||(c>=0x2066&&c<=0x2069))return false;
+            if(!Character.isSpaceChar(c)&&Character.getType(c)!=Character.FORMAT)visible=true;
+        }
+        return visible;
     }
     static boolean infoNode(String name){
-        return name!=null&&INFO_NODE.matcher(name).find();
+        if(name==null)return false;
+        int label=name.indexOf(" 〔");
+        return INFO_NODE.matcher(name).region(0,label>0?label:name.length()).find();
     }
     static String firstUsableNode(List<String> names){
         for(String name:names)if(!infoNode(name))return name;
@@ -323,11 +357,13 @@ final class Engine implements Closeable {
         return live.delays(Math.max(1000,Math.min(8000,timeout)));
     }
     void swap(byte[] raw,JSONObject target,LiveNodes.Commit commit)throws Exception{
+        budget(1);
         List<String> replacement=new ArrayList<>();
         JSONArray entries=target.getJSONArray("nodes");
         for(int i=0;i<entries.length();i++)replacement.add(entries.getString(i));
+        byte[] safe=Subscription.sanitize(raw);
         try{
-            live.swap(raw,replacement,target.getJSONObject("chosen"),()->{
+            live.swap(safe,replacement,target.getJSONObject("chosen"),()->{
                 if(this!=Tunnel.running||Tunnel.busy||!healthy())throw new IOException();
                 commit.save();
             },()->Tunnel.rollbackFailed(this));
@@ -337,18 +373,10 @@ final class Engine implements Closeable {
         }catch(Exception failure){
             if(!alive())throw new Problem("连接已中断，请检查 VPN 后重连");
             throw new Problem("未确认全部线路可用，已保留原订阅和节点");
-        }
+        }finally{Arrays.fill(safe,(byte)0);}
     }
     static String bestReplacement(Map<String,Integer> delays,String current){
-        Integer present=delays.get(current);
-        if(present!=null&&present>0)return null;
-        String best=null;int score=Integer.MAX_VALUE;
-        for(Map.Entry<String,Integer> item:delays.entrySet()){
-            String name=item.getKey();int ms=item.getValue();
-            if(ms<=0||name.equals(current)||infoNode(name))continue;
-            if(ms<score){best=name;score=ms;}
-        }
-        return best;
+        return RoutePolicy.unrestrictedReplacement(delays,current);
     }
     JSONObject inspectRoutes() throws Exception {
         JSONObject configs=get("/configs");
@@ -424,9 +452,12 @@ final class Engine implements Closeable {
     // could still own the passed TUN descriptor. Retry after a failed kill.
     boolean closed(){return closed;}
     boolean exited(){return exited;}
-    @Override public synchronized void close(){
-        if(closed||retryQueued)return;
+    @Override public void close(){
         cancelled=true;
+        reap();
+    }
+    private synchronized void reap(){
+        if(closed||retryQueued)return;
         Process p=process;
         boolean interrupted=Thread.interrupted();
         try{

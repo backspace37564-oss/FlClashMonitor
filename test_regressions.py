@@ -3326,7 +3326,7 @@ class PanelIntegrationTest(unittest.TestCase):
             self.assertIn("1 ms", text)
         self.assertNotIn("=1", diagnostics.redact_text("secret=1", s.secret))
 
-    def test_switching_modes_restores_multi_regions_across_group_and_config_reload(self):
+    def test_switching_modes_preserves_multi_regions_across_group_and_config_reload(self):
         app = self.app
         app.data["美国 A"] = {"type": "Vless"}
         app.data["香港 A"] = {"type": "Vless"}
@@ -3339,20 +3339,30 @@ class PanelIntegrationTest(unittest.TestCase):
         chosen = app.s.regions
         self.assertEqual(set(chosen), {"美国", "香港", "日本"})
         app.select_mode("稳住 IP")
-        self.assertEqual(app.s.regions, ("日本",))
+        self.assertEqual(app.s.regions, chosen)
+        self.assertEqual(monitor.candidate_pool(app.data, group, group_policy(app.s, group)).regions, chosen)
         app.activate_group(app.s.route_bindings["google"])
         app.s = config_store.decode_config(self.file.read_bytes())
         app.activate_group(group)
-        self.assertEqual(app.s.regions, ("日本",))
+        self.assertEqual(app.s.regions, chosen)
         app.select_mode("阈值切换")
         self.assertEqual(app.s.regions, chosen)
         self.assertEqual(config_store.decode_config(self.file.read_bytes()).regions, chosen)
-        # A deliberate new single-area choice supersedes the old preset.
+        # A deliberate toggle supersedes the old preset in every mode.
         app.select_mode("稳住 IP")
         app.on_chip_click("美国")
         app.select_mode("速度优先")
-        self.assertEqual(app.s.regions, ("美国",))
+        self.assertEqual(set(app.s.regions), {"日本", "香港"})
         self.assertFalse(group_policy(app.s, group)["auto_switch_enabled"])
+
+    def test_old_hidden_multi_selection_cannot_expand_the_visible_scope(self):
+        app = self.app
+        group = app.s.group
+        policy = dict(mode="稳住 IP", regions=["日本"], previous_multi_regions=["日本", "美国"])
+        app.s = replace(app.s, group_policies={group: policy})
+        app.select_mode("速度优先")
+        self.assertEqual(app.s.regions, ("日本",))
+        self.assertNotIn("previous_multi_regions", app.s.group_policies[group])
 
     def test_previous_worker_done_cannot_steal_idle_state_or_start_waiting_diagnostics(self):
         app = self.app
@@ -5343,12 +5353,21 @@ class PanelIntegrationTest(unittest.TestCase):
         app.data["GLOBAL"] = selector("日本 1")
         app.activate_group("Test")
         self.assertEqual(set(app.s.regions), {"日本", "香港"})
+        app.select_mode("稳住 IP")
+        app.select_all(False)
+        app.on_chip_click("日本")
+        app.on_chip_click("香港")
+        self.assertEqual(set(app.s.regions), {"日本", "香港"})
+        self.assertFalse(group_policy(app.s, "Test")["auto_switch_enabled"])
         app.activate_group("GLOBAL")
         self.assertEqual(app.s.group, "Test")
         app.activate_group("Codex 出站")
         self.assertEqual(app.s.regions, ())
         app.accept(("bind_result", app.generation, app.data))
         self.assertNotIn("GLOBAL", app.group["values"])
+        app.activate_group("Test")
+        self.assertEqual(set(app.s.regions), {"日本", "香港"})
+        self.assertEqual(group_policy(app.s, "Test")["mode"], "稳住 IP")
 
     def test_group_switch_and_mode_use_saved_regions_even_on_legacy_data(self):
         app = self.app
@@ -5363,7 +5382,7 @@ class PanelIntegrationTest(unittest.TestCase):
         app.select_mode("速度优先")
         self.assertEqual(app.s.regions, ("日本", "新加坡"))
         app.select_mode("稳住 IP")
-        self.assertEqual(app.s.regions, ("日本",))
+        self.assertEqual(app.s.regions, ("日本", "新加坡"))
         self.assertEqual(group_policy(app.s, "Codex 出站")["regions"], ["美国"])
         self.assertEqual(group_policy(app.s, "Claude 出站")["regions"], [])
 

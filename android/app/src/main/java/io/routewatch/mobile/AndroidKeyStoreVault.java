@@ -15,7 +15,7 @@ final class AndroidKeyStoreVault implements KeyVault {
             KeyStore store=KeyStore.getInstance(PROVIDER);
             store.load(null);
             Key key=store.getKey(ALIAS,null);
-            if(key instanceof SecretKey)return (SecretKey)key;
+            if(key instanceof SecretKey)return KeyVault.requireAes((SecretKey)key);
             if(!create||key!=null||store.containsAlias(ALIAS))
                 throw new InvalidKeyException("Profile key unavailable");
             return generate();
@@ -25,9 +25,10 @@ final class AndroidKeyStoreVault implements KeyVault {
         KeyGenerator generator=KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES,PROVIDER);
         generator.init(new KeyGenParameterSpec.Builder(ALIAS,
             KeyProperties.PURPOSE_ENCRYPT|KeyProperties.PURPOSE_DECRYPT)
-            .setKeySize(256).setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setKeySize(256).setRandomizedEncryptionRequired(true)
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
             .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build());
-        return generator.generateKey();
+        return KeyVault.requireAes(generator.generateKey());
     }
     // Only an explicitly confirmed reset can replace a permanently invalid key.
     // A bad GCM tag or temporary provider failure must never rotate a usable key.

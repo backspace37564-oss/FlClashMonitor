@@ -210,11 +210,15 @@ public class Lab extends Instrumentation {
                 step="catalog";
             }
             File nodes=new File(db.dir,p.getString("blob"));
-            byte[] intact=db.load(p);
+            // Restore the exact envelope, never the decrypted return value of load().
+            byte[] intact=Files.readAllBytes(nodes.toPath());
+            require(ProfileVault.sealed(intact),"unprotected fixture");
             byte[] swapped=intact.clone();swapped[swapped.length-1]^=1;
             Files.write(nodes.toPath(),swapped);
             try{db.load(p);throw new AssertionError("accepted different blob");}
             catch(IOException expected){}finally{Files.write(nodes.toPath(),intact);}
+            JSONObject provider=new JSONObject(new String(db.load(p),"UTF-8"));
+            require(provider.length()==1&&provider.getJSONArray("proxies").length()==2,"imported non-provider fields");
             JSONObject corrupt=new JSONObject(p.toString());
             corrupt.getJSONObject("chosen").put("codex","missing-node");
             require(db.invalidPicks(corrupt)==1,"invalid pick not detected");
