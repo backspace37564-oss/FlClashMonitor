@@ -43,11 +43,12 @@ def _digest(path, seen, *, verify=True):
         return file_digest(stream, 'sha256').digest() if verify else stream.read(1)
 
 
-def verify_mix_resume(settings, previous, proposed, *, groups=None):
+def verify_mix_resume(settings, previous, proposed, *, groups=None, changing_primary=False):
     """Before offline commit, require paused picks to survive propose's origin remap."""
     for group in GROUPS:
         # propose already checked pins. A surviving pick may have lost its source suffix.
-        if (previous.get(group) and not proposed.get(group) and selection_paused(settings, group, groups)
+        if (previous.get(group) and not proposed.get(group)
+                and selection_paused(settings, group, groups, changing_primary=changing_primary)
                 and not settings.group_policies.get(group, {}).get('pinned_node')):
             raise Problem(f'「{group}」已暂停自动换点，新的勾选会移除上次选点。'
                           '请保留原节点，或先在原组合中预选要保留的节点。')

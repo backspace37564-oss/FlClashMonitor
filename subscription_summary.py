@@ -160,6 +160,9 @@ class Subscriptions:
     current: Profile | None = None
     others: tuple[Profile, ...] = ()
     truncated: bool = False
+    # Process-local invalidation hint only. A refreshed YAML may keep its
+    # caption, usage counter and node names. Commit checks the full digest.
+    catalog_stamp: int = field(default=0, repr=False)
 
     @property
     def active(self):
@@ -180,7 +183,7 @@ def _display_name(label, number, local):
     return " ".join(label.split())
 
 
-def _read_profiles(db, active, *, all_profiles):
+def _read_profiles(db, active, *, all_profiles, root=None):
     # No dependency on the optional label, order or type columns in old databases.
     # Interpolate only our own fixed column expressions, never schema text.
     columns = {row[1] for row in db.execute("PRAGMA table_info(profiles)")}
@@ -204,12 +207,25 @@ def _read_profiles(db, active, *, all_profiles):
         if not row:
             return Subscriptions()
         numbered.append((0, row))
+    mounted = set()
+    if (all_profiles and root is not None and {"script_id", "extend_type"} <= columns
+            and any(pid != active and isinstance(kind, str) and kind.lower() in ("file", "local")
+                    for pid, kind, _, _ in rows)):
+        # Include only local files owned by this profile's verified mount.
+        # An unavailable script must not hide the ordinary subscription summary.
+        from classic_multisub import _active_mounts
+        try:
+            mounts = _active_mounts(root, active, reader=db)
+            if mounts:
+                mounted.update(mounts[3].values())
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, sqlite3.Error):
+            pass
     profiles = []
     for number, (identity, kind_name, raw, info) in numbered:
         if type(identity) is not int:
             continue
         local = isinstance(kind_name, str) and kind_name.lower() in ("file", "local")
-        if local and identity != active:
+        if local and identity != active and identity not in mounted:
             continue
         name = _display_name(raw, number, local)
         profiles.append((number, Profile(identity, name, Subscription() if local else parse_subscription(info), local)))
@@ -224,7 +240,19 @@ def _read_profiles(db, active, *, all_profiles):
             current = profile
         else:
             others.append(profile)
-    return Subscriptions(current, tuple(others), truncated) if current else Subscriptions()
+    revision = 0
+    if current and all_profiles and root is not None:
+        stamps = []
+        for _, (pid, kind_name, _, _) in numbered:
+            if type(pid) is not int:
+                continue
+            try:
+                stat = (root / "profiles" / f"{pid}.yaml").lstat()
+                stamps.append((pid, kind_name, stat.st_ino, stat.st_size, stat.st_mtime_ns))
+            except OSError:
+                stamps.append((pid, kind_name, None))
+        revision = hash(tuple(stamps))
+    return Subscriptions(current, tuple(others), truncated, revision) if current else Subscriptions()
 
 
 def _profile_id(settings, root, port):
@@ -317,7 +345,7 @@ def read_subscriptions(settings, root=None, *, all_profiles=True):
         if profile is None:
             return Subscriptions()
         with _profile_reader(root) as db:
-            result = _read_profiles(db, profile, all_profiles=all_profiles)
+            result = _read_profiles(db, profile, all_profiles=all_profiles, root=root)
         if _profile_id(settings, root, port) == profile:
             return result
     except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError,

@@ -46,7 +46,9 @@ def startup_review(core, url, check):
 
 
 class NoConnection(Problem):
-    def __init__(self, detail, report=None, *, conflict=False, locked=False, unreported=False):
+    def __init__(self, detail, report=None, *, conflict=False, locked=False, unreported=False,
+                 health_state=None):
+        self.health_state = health_state or ('conflict' if conflict else 'offline')
         self.conflict = conflict
         self.unreported = unreported
         self.alternate = ''

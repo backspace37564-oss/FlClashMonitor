@@ -17,16 +17,38 @@ ACTIONS = {'start':'启动内核', 'stop':'断开内核', 'take':'启用系统�
            'port':'仅本机端口', 'mix':'应用节点选择', 'runtime':'更改运行设置', 'rules':'更新分流',
            'add':'导入订阅', 'cached':'导入副本', 'refresh':'更新订阅', 'select':'选择订阅',
            'quality':'质量评估', 'switch':'切换节点', 'elevate':'申请授权', 'review':'网络急救',
-           **START_CHECKS}
+           'handoff':'交给本软件', 'keep':'保留或还给 FlClash', 'archive':'归档交接记录',
+           'rollback':'接管失败后核对', 'capture_check':'核对接管状态', **START_CHECKS}
+CAPTURE_STATES = {
+    'started_external':'本机端口已就绪，FlClash 正在使用 TUN',
+    'started_unverified':'本机端口已就绪，FlClash 状态待核对',
+    'offline_external':'启动测速未通过，检测到 FlClash TUN 开启',
+    'offline_unverified':'启动测速未通过，FlClash 状态未确认',
+    'external_tun':'FlClash 正在使用 TUN', 'external_unknown':'无法确认 FlClash 归属或 TUN 状态',
+    'external_owner':'FlClash 进程或端口归属未核实',
+    'external_write':'FlClash TUN 切换结果未确认',
+    'external_proxy':'系统使用外部代理或 PAC', 'pac_active':'系统已有 PAC 自动配置',
+    'local_owner':'本机端口归属未确认', 'lease_changed':'系统代理归属已变化',
+    'capture_changed':'确认期间接管状态已变化', 'capture_denied':'读写权限不足，请核对系统代理和数据目录权限',
+    'capture_unknown':'接管状态未确认', 'proxy_unknown':'系统代理结果待核对', 'guard_failed':'异常退出时的代理还原保护未就绪',
+    'restore_pending':'未确认还原，请核对系统代理和 TUN', 'restored':'已核实原接管状态',
+    'proxy_released':'已撤销本次系统代理设置',
+    'handoff_pending':'交接记录待处理，请到接管中心核对',
+    'handoff_unknown':'交接结果待核对', 'archive_unknown':'未确认归档，请重新核对交接记录',
+    'handoff_admin':'交接当前 FlClash TUN 需要管理员权限',
+    'admin_required':'开启独立 TUN 需要管理员授权', 'uac_declined':'未获得管理员授权，原连接已保留',
+    'uac_unknown':'授权交接未完成，请核对原连接',
+    'capture_timeout':'等待接管状态超时，请重新核对', 'denied':'控制器拒绝访问',
+    'tun_unknown':'TUN 状态未确认', 'tun_mismatch':'TUN 回读与请求不符',
+}
 STATES = {'ok':'完成', 'error':'未完成', 'unknown':'未确认', 'paused':'暂停', 'limited':'限流',
           'offline':'启动测速未通过', 'conflict':'外部接管待核对', 'lost':'内核连接中断',
-          'external_tun':'FlClash 正在使用 TUN', 'external_proxy':'系统使用外部代理或 PAC',
+          **CAPTURE_STATES,
           'not_rule':'未使用规则模式', 'no_pool':'范围内没有候选节点',
           'cross_only':'仅对照目标有响应', 'unreachable':'抽样复测未连通',
           'current':'当前节点复测有响应', 'candidate':'候选有响应，当前节点未确认',
-          'current_failed':'当前节点未连通，候选有响应', 'denied':'控制器拒绝访问',
-          'sparse':'可达节点很少', 'incomplete':'部分读数无效', 'partial':'部分节点未连通',
-          'tun_unknown':'TUN 状态未确认', 'tun_mismatch':'TUN 回读与请求不符'}
+          'current_failed':'当前节点未连通，候选有响应',
+          'sparse':'可达节点很少', 'incomplete':'部分读数无效', 'partial':'部分节点未连通'}
 LIMIT = 64
 
 
@@ -150,7 +172,7 @@ def _row(record):
     if tun != -1 or proxy != -1:
         reason += f' · 上次读取 TUN {context[tun]}，系统代理{context[proxy]}'
     return ((time_text, ACTIONS[action], name, measure, reason),
-            'normal' if state in ('ok', 'current') else 'error')
+            'normal' if state in ('ok', 'current', 'restored', 'proxy_released', 'started_external') else 'error')
 
 
 class History:

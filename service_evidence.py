@@ -156,6 +156,13 @@ _ENTRY = {
     "service.transient": ("服务端暂时异常", "warn"),
     "controller.rate_limit": ("控制器限流", "warn"),
     "controller.permission": ("控制器拒绝测速", "warn"),
+    "route.unsupported": ("出口未就绪，未测速", "warn"),
+    "route.unsafe_terminal": ("未确认当前节点，未测速", "warn"),
+    "route.conflict": ("策略组重复，未测速", "warn"),
+    "domestic.invalid": ("无效域名已跳过", "warn"),
+    "domestic.conflict": ("域名冲突，未直连测速", "warn"),
+    "domestic.unselected": ("未勾选直连测速项", "muted"),
+    "probe.changed": ("线路已变化，请重测", "warn"),
     "domestic.paused": ("控制器暂停测速", "warn"),
     "domestic.cooldown": ("直连探测冷却中", "muted"),
     "probe.unverified": ("控制器未确认入口", "warn"),
@@ -177,32 +184,69 @@ _MODEL = {
 }
 
 
-def report_checks(report, now):
-    """Only current, recent full checks. No display-string parsing or raw report text."""
-    if not report or report.stale or report.routing_only or not report.evidence:
+@dataclass(frozen=True)
+class _ServiceEvidence:
+    time: datetime
+    scope: tuple
+    codes: frozenset
+    events: tuple
+
+
+def merge_service_reports(previous, report, now):
+    """Merge accepted results for one controller. Keep the original reports out of the card cache.
+
+    The caller clears the cache on rebind or settings changes. A routing-only
+    check can invalidate a changed path but cannot renew any probe timestamp.
+    """
+    if not report or report.stale or not report.evidence:
         return {}
-    if not 0 <= now - report.time.timestamp() <= 900:
-        return {}
-    checks = {}
+    scope = (report.independent, report.evidence, getattr(report.evidence, "path_key", ""))
+    merged = {slot: row for slot, row in previous.items()
+              if row.scope == scope and 0 <= now - row.time.timestamp() <= 900}
+    if report.routing_only or not 0 <= now - report.time.timestamp() <= 900:
+        return merged
     for slot in ROUTE_ORDER:
+        if report.service_slot and report.service_slot != slot:
+            continue
+        if slot in merged and merged[slot].time.timestamp() > report.time.timestamp():
+            continue
         items = [f for f in report.findings if f.service_slot == slot]
         if not items:
+            merged.pop(slot, None)
             continue
-        codes = {f.code for f in items}
-        entry, tone = next((label for code, label in _ENTRY.items() if code in codes),
-                           ("", "muted"))
-        if entry:
+        codes = frozenset(f.code for f in items if f.code in _ENTRY)
+        events = tuple((f.observed_at, f.code) for f in items if f.code in _MODEL and f.observed_at)
+        merged[slot] = _ServiceEvidence(report.time, scope, codes, events)
+    return merged
+
+
+def merged_checks(evidence, now):
+    """Age each entry and each model log event independently on every repaint."""
+    checks = {}
+    for slot, row in evidence.items():
+        if not 0 <= now - row.time.timestamp() <= 900:
+            continue
+        codes = row.codes
+        chosen = next((code for code in _ENTRY if code in codes), "")
+        entry, tone = _ENTRY.get(chosen, (Check.entry, "muted"))
+        if chosen:
             mixed = tone in ("warn", "danger") and any(
                 _ENTRY[code][1] in ("success", "text") for code in codes if code in _ENTRY)
-            entry = f"{report.time:%H:%M} · " + ("部分入口 · " if mixed else "") + entry
-        else:
-            entry = Check.entry
+            if chosen == "probe.delay":
+                entry = {"google": "Antigravity 入口测速通过", "codex": "ChatGPT 网页测速通过",
+                         "other": "通用测速通过"}.get(slot, entry)
+            entry = f"{row.time:%H:%M} · " + ("部分入口 · " if mixed else "") + entry
         model, model_tone = "模型回复未证实", "muted"
-        latest = max((f for f in items if f.code in _MODEL and f.observed_at
-                      and 0 <= now - f.observed_at.timestamp() <= 900),
-                     key=lambda f: f.observed_at.timestamp(), default=None)
+        latest = max(((at, code) for at, code in row.events if 0 <= now - at.timestamp() <= 900),
+                     key=lambda pair: pair[0].timestamp(), default=None)
         if latest:
-            model, model_tone = _MODEL[latest.code]
-            model = f"{latest.observed_at:%H:%M} · {model}"
+            at, code = latest
+            model, model_tone = _MODEL[code]
+            model = f"{at:%H:%M} · {model}"
         checks[slot] = Check(entry, tone, model, model_tone)
     return checks
+
+
+def report_checks(report, now):
+    """Render a single report without retaining any previous card state."""
+    return merged_checks(merge_service_reports({}, report, now), now)

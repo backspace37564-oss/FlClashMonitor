@@ -4,6 +4,7 @@
 import sys
 sys.path.insert(0, str(SPECPATH))
 from standalone.build import core
+from installer.verify_bundle import application_resource
 
 engine = core('windows-amd64-compatible')
 a = Analysis(
@@ -47,6 +48,7 @@ exe = EXE(
     runtime_tmpdir=None,
     console=False,
     icon='installer/app.ico',
+    version=application_resource() if sys.platform == 'win32' else None,
     disable_windowed_traceback=False,
     argv_emulation=False,
     target_arch=None,

@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import winreg
 from .sources import Problem, atomic, seal
+from .capture_errors import CaptureProblem
 
 KEY = r'Software\Microsoft\Windows\CurrentVersion\Internet Settings'
 NAMES = ('ProxyServer', 'ProxyOverride', 'ProxyEnable')
@@ -93,18 +94,18 @@ class Lease:
 
     def _acquire(self, port, start_guard):
         if self.path.exists():
-            raise Problem("上次会话的代理设置尚未还原，请先断开。")
+            raise CaptureProblem('restore_pending', "上次会话的代理设置尚未还原，请先断开。")
         original = self.registry.read()
         if (original.get('AutoConfigURL') or [''])[0]:
-            raise Problem("系统已有 PAC 自动配置，已保留。请使用本机端口。")
+            raise CaptureProblem('pac_active', "系统已有 PAC 自动配置，已保留。请使用本机端口。")
         if (original.get('ProxyEnable') or [0])[0]:
-            raise Problem("其他应用已开启系统代理，未覆盖。请先关闭原系统代理，或使用本机端口。")
+            raise CaptureProblem('external_proxy', "其他应用已开启系统代理，未覆盖。请先关闭原系统代理，或使用本机端口。")
         target = {'ProxyServer': [f"127.0.0.1:{port}", winreg.REG_SZ],
                   'ProxyOverride': ["localhost;127.*;[::1];<local>", winreg.REG_SZ],
                   'ProxyEnable': [1, winreg.REG_DWORD]}
         snapshot = seal(json.dumps([original, target]).encode())
         if len(snapshot) > LEASE_LIMIT:
-            raise Problem('原系统代理配置过大，无法保存完整的还原记录。请使用本机端口。')
+            raise CaptureProblem('guard_failed', '原系统代理配置过大，无法保存完整的还原记录。请使用本机端口。')
         tag = hashlib.sha256(snapshot).hexdigest()
         atomic(self.path, snapshot)
         attempted = False
@@ -114,14 +115,14 @@ class Lease:
             expected = original.copy()
             for name in NAMES:
                 if self.registry.read() != expected or self.path.read_bytes() != snapshot:
-                    raise Problem("系统代理在连接过程中发生变化，请核对后重试。")
+                    raise CaptureProblem('lease_changed', "系统代理在连接过程中发生变化，请核对后重试。")
                 # A failed call may already have reached the registry.
                 attempted = True
                 self.registry.write(name, target[name])
                 expected[name] = target[name]
             self.registry.notify()
             if self.registry.read() != expected or self.path.read_bytes() != snapshot:
-                raise Problem("未能确认系统代理生效。")
+                raise CaptureProblem('proxy_unknown', "未能确认系统代理生效。")
         except Exception:
             if attempted:
                 self._release(tag)
@@ -175,12 +176,12 @@ class Lease:
                         for snap in prefixes
                     ]
                     if current not in allowed:
-                        raise Problem(
+                        raise CaptureProblem('lease_changed',
                             "系统代理或 PAC 已变化，已保留现状及原租约。请核对 Windows 代理设置后重试。"
                         )
                     expected = current.copy()
                 if current != expected or self.path.read_bytes() != snapshot:
-                    raise Problem("切换时系统代理已变化，已停止修改。")
+                    raise CaptureProblem('lease_changed', "切换时系统代理已变化，已停止修改。")
                 # A replacement server may share our bypass list. Leave both intact.
                 if current.get('ProxyServer') != mine['ProxyServer']:
                     break
@@ -212,12 +213,12 @@ class Lease:
             self.registry.notify()
         current = self.registry.read()
         if self.path.read_bytes() != snapshot:
-            raise Problem('代理租约已变化，已保留新记录。请重新核对。')
+            raise CaptureProblem('lease_changed', '代理租约已变化，已保留新记录。请重新核对。')
         if any(current.get(k) != old[k] for k in NAMES):
             # Never discard the only encrypted original on a partial restore.
             # It must not be treated as an active lease by the next session.
             if current.get('ProxyServer') == mine['ProxyServer'] and current.get('ProxyEnable') == mine['ProxyEnable']:
-                raise Problem("系统代理还未还原，请重试断开。")
+                raise CaptureProblem('restore_pending', "系统代理还未还原，请重试断开。")
             os.replace(self.path, self.path.with_name('proxy-before-'+tag[:16]+'.bin'))
             return "检测到系统代理已被其他程序修改，已保留当前设置及加密的原设置备份。"
         self.path.unlink(missing_ok=True)

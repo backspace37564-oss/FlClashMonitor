@@ -12,22 +12,24 @@ import subprocess
 import sys
 import time
 from threading import Lock
+from urllib.parse import urlsplit
 
 from app_rules import AppRuleError
-from monitor import _pool_areas, group_policy, DEFAULT_ROUTE_BINDINGS
+from monitor import _pool_areas, group_policy, DEFAULT_ROUTE_BINDINGS, route_cooldown_remaining
 from subscription_summary import StartupProfile
-from .engine import Core, GROUPS, connection_choice, inspect, prepare_registry, selection_region_note
+from .engine import Core, GROUPS, ROUTES, connection_choice, inspect, prepare_registry, selection_region_note
 from .live import select
 from source_priority import FIELD as SOURCE_PRIORITY, stamp as source_stamp
 from .policy_scope import (compatible, connection_policy, verify_pins, preselection_label,
                            preselection_policy, selection_paused, target_sources, source_owners, staged_groups)
-from .poolset import propose, prepare, returning_picks, validate_transition
+from .poolset import propose, prepare, remapped_picks, validate_transition
 from exit_regions import target_areas
 import app_routes
 import app_rules
 from .proxy import Lease
 from .sources import Problem, Sources, catalog_guard, fetch, LIMIT
 from . import pair_policy, session_pairs
+from .capture_errors import CaptureProblem
 from .startup_health import measure, startup_delays
 
 DISCONNECTED = 'http://127.0.0.1:1'
@@ -35,6 +37,25 @@ DISCONNECTED = 'http://127.0.0.1:1'
 
 def detached(settings):
     return replace(settings, api=DISCONNECTED, secret='')
+
+
+def _cooling_probe(settings, url):
+    """A shared or custom probe can point at a different group's cooling service."""
+    if not settings.route_cooldowns:
+        return False
+    host = (urlsplit(url).hostname or '').lower().rstrip('.')
+    for slot, group in settings.known_bindings.items():
+        if not route_cooldown_remaining(settings, slot):
+            continue
+        domains = (*ROUTES['domains'].get(slot, ()), *getattr(settings, slot + '_domains', ()))
+        for domain in domains:
+            suffix = domain.lower().rstrip('.')
+            if host == suffix or host.endswith('.' + suffix):
+                return True
+        probe = settings.group_policies.get(group, {}).get('probe_url')
+        if probe and host == (urlsplit(probe).hostname or '').lower().rstrip('.'):
+            return True
+    return False
 
 
 def _connection_edit(method):
@@ -246,19 +267,126 @@ class Backend:
             self._remember_current()
         revision = getattr(store, 'revision', None)
         mix = propose(store, ids, excluded, settings)
-        target, files = prepare(store, mix)
+        # The inventory passes the names even when the last checkbox was removed.
+        # Do not mistake a switch (the source is merely absent) for an explicit clear.
+        removed = set(store.selected).difference(mix['ids'])
+        cleared = {p['id'] for p in store.items if p['id'] in removed and p.get('names')
+                   and set(p['names']).issubset(excluded.get(str(p['id']), ()))}
+        self._apply_mix(mix, settings, revision, cleared=cleared)
+
+    def _apply_mix(self, mix, settings, revision, *, residents=None, single=False, switching=False,
+                   temporary=False, cleared=(), restoring=False):
+        # Caller holds _connection_lock. Install and publish the flag and selection together.
+        from .preflight import verify_mix_resume
+        from .resident import saved_picks, scope_for
+        store = self.sources
+        primary = mix['ids'][0]
+        if single:
+            target = next(p for p in store.items if p['id'] == primary)
+            files = store.read(target)[1]
+            target = dict(target, picks=mix['picks'])
+        else:
+            target, files = prepare(store, mix)
+        retained = target['picks']
+        changing = bool(switching and self.core and primary != store.data['active'])
+        if single or (residents is not None and (primary != store.data['active'] or scope_for(store, primary))):
+            # Prefer a surviving physical choice, then the new primary's own saved node.
+            row = next(p for p in store.items if p['id'] == primary)
+            saved = saved_picks(store, row, mix['excluded'].get(str(primary), ()))
+            target['picks'] = {**saved, **retained}
+        if restoring:
+            from .resident import previous_picks
+            # A newer in-scope pick wins. History cannot prove survival for pause or cooldown.
+            target['picks'] = {**target['picks'], **previous_picks(store, mix), **retained}
+        if settings is not None and (not self.core or residents is not None or single):
+            # A dormant pick never proves that the old paused origin survived.
+            verify_mix_resume(settings, store.picks, retained, groups=staged_groups(store),
+                              changing_primary=changing)
+
         def commit(picks):
-            store.commit(store.items, target['id'], mix=dict(mix, picks=dict(picks)), expected=revision)
+            rows = store.items
+            if single:
+                rows = [dict(p, picks=dict(picks)) if p['id'] == primary else p for p in rows]
+            selection = {} if single else dict(mix, picks=dict(picks))
+            options = {} if residents is None else {'residents': residents}
+            if temporary and self.core:
+                options['confirmed'] = picks
+            store.commit(rows, primary, mix=selection, expected=revision, temporary=temporary,
+                         cleared=cleared, **options)
+
         if not self.core:
-            from .preflight import verify_mix_resume
-            verify_mix_resume(settings, store.picks, target['picks'], groups=staged_groups(store))
             if pair_policy.bindings(settings):
                 pairs = session_pairs.discover(target, files, target_sources(store,target,files), store.items)
                 pair_policy.verify_picks(settings, pairs, target['picks'])
             self._check_selection()
             commit(target['picks'])
         else:
-            self._install(target, files, commit, settings)
+            if revision != getattr(store, 'revision', None):
+                raise Problem('订阅目录已变化，未覆盖新的选择。请刷新后重试。')
+            # Only a user changing primary can require a new node during cooldown.
+            # A retained resident must not rotate merely because its probe failed.
+            options = {}
+            if changing:
+                reselect = {g for slot, g in settings.known_bindings.items()
+                            if g in GROUPS and g not in retained and route_cooldown_remaining(settings, slot)}
+                if reselect:
+                    options['reselect'] = reselect
+            self._install(target, files, commit, settings, **options)
+
+    @_connection_edit
+    def set_resident(self, item, enabled, settings, *, expected=None):
+        from .resident import change
+        store = self.sources
+        revision = store.revision
+        if (type(enabled) is not bool or item not in store.items or type(item['id']) is not int
+                or (expected is not None and expected != revision)):
+            raise Problem('订阅目录已变化，请刷新后重新选择常驻来源。')
+        key = item['id']
+        if enabled == (key in store.resident_ids):
+            return
+        residents, ids, added = change(store, key, enabled)
+        if tuple(ids) == store.selected:
+            # Already checked manually, currently primary, or omitted by an explicit plan.
+            self._check_selection()
+            store.commit(store.items, store.data['active'], expected=revision, residents=residents)
+            return
+        self._resident_mix(ids, added, residents, settings, revision)
+
+    @_connection_edit
+    def restore_previous(self, settings, *, expected):
+        from .resident import plan_key
+        store = self.sources
+        revision = store.revision
+        previous = store.data.get('previous_mix')
+        if not previous or expected != plan_key(store):
+            raise Problem('之前的组合已变化，请刷新后再试。')
+        self._resident_mix(previous['ids'], previous.get('resident_added', ()), store.resident_ids,
+                           settings, revision, switching=True, previous=previous)
+
+    def _resident_mix(self, ids, added, residents, settings, revision, *, switching=False, previous=None):
+        from .resident import plan_key, selection
+        store = self.sources
+        self._check_selection()
+        with catalog_guard(store, revision):
+            plan = plan_key(store)
+            needed = set(store.selected).union(ids)
+        if any(not p.get('names') for p in store.items if p['id'] in needed):
+            self.index_names(needed)
+        if self.core:
+            self._remember_current()
+            settings = settings or self.core.settings
+        revision = store.revision
+        if plan != plan_key(store):
+            raise Problem('订阅目录已变化，未覆盖新的选择。请刷新后重试。')
+        mix, single = selection(store, ids, added, settings, switching=switching, previous=previous)
+        if previous:
+            # An explicit checkbox plan remains a plan, even for a single full row.
+            single = False
+            if not previous.get('resident_single'):
+                mix.pop('resident_single', None)
+        self._check_selection()
+        self._apply_mix(mix, settings, revision, residents=residents, single=single,
+                        switching=switching, restoring=bool(previous))
 
     def import_snapshot(self, selection, name="", *, keep_selection=True, old=None, settings=None):
         return self.add(name, snapshot=selection, old=old, settings=settings, keep_selection=keep_selection)
@@ -320,14 +448,22 @@ class Backend:
             lock.release()
 
     @_connection_edit
-    def use(self, target, settings):
-        if target not in self.sources.items:
+    def use(self, target, settings, *, keep_residents=True):
+        from .resident import can_use, primary_ids, scope_for
+        revision = self.sources.revision
+        if (target not in self.sources.items or type(target['id']) is not int
+                or type(keep_residents) is not bool):
             raise Problem("订阅已改变，请重新选择。")
-        if target == self.sources.active and not self.sources.mix:
+        if not can_use(self.sources, target, keep_residents):
+            return
+        residents = self.sources.resident_ids
+        if keep_residents and (residents or scope_for(self.sources, target['id'])):
+            ids = primary_ids(self.sources, target['id'])
+            self._resident_mix(ids, ids[1:], residents, settings, revision, switching=True)
             return
         if not self.core:
             self.sources.select(target, inspect=lambda raw: inspect(raw, self.root), settings=settings,
-                                check=self._check_selection)
+                                check=self._check_selection, temporary=not keep_residents)
             return
         if any(not row.get('names') for row in self.sources.items
                if row['id'] in (*self.sources.selected, target['id'])):
@@ -335,13 +471,11 @@ class Backend:
         self._remember_current()
         revision = self.sources.revision
         target = self._row(target)
-        before, after = validate_transition(self.sources, self.sources.items, [target['id']], {},
-                                            settings or self.core.settings)
-        restored = dict(target, picks=returning_picks(self.sources, target, before, after, settings or self.core.settings))
-        def commit(picks):
-            rows = [dict(p, picks=dict(picks)) if p == target else p for p in self.sources.items]
-            self.sources.commit(rows, target['id'], mix={}, expected=revision)
-        self._install(restored, self.sources.read(target)[1], commit, settings)
+        settings = settings or self.core.settings
+        ids = [target['id']]
+        before, after = validate_transition(self.sources, self.sources.items, ids, {}, settings)
+        mix = dict(ids=ids, excluded={}, picks=remapped_picks(self.sources.picks, before, after))
+        self._apply_mix(mix, settings, revision, single=True, switching=True, temporary=not keep_residents)
 
     def _stage(self, status):
         self.start_status = status
@@ -357,7 +491,7 @@ class Backend:
         if authorized is not None and not authorized():
             raise Problem('磁盘设置已变化，已停止操作。请重新读取配置后再试。')
 
-    def _install(self, target, raw, commit, settings, *, replacement=None):
+    def _install(self, target, raw, commit, settings, *, replacement=None, reselect=()):
         core = self.core
         revision = getattr(self.sources, 'revision', None)
         live, pools = core.live, core.pools
@@ -386,6 +520,8 @@ class Backend:
             pair_policy.verify_picks(settings, pairs, target['picks'])
             if physical and len(physical) != target['count']:
                 raise Problem('订阅目录与节点数量不一致，请先更新订阅。')
+            if _cooling_probe(settings, settings.url):
+                raise Problem('测速网址指向正在冷却的服务。请更换测速网址，或等冷却结束后再试。')
             bank, names = pools.stage(raw, physical or target['count'])
             self._check_selection()
             # Staged probes and routing share the proposed catalog. The active
@@ -407,14 +543,20 @@ class Backend:
             for group in GROUPS:
                 policy = group_policy(settings, group)
                 if policy.get(pair_policy.FIELD):
+                    # A cooled service cannot authorize a standby probe or a rotation.
+                    # Keep only the approved current session, checked by the shared probe.
+                    cooling = _cooling_probe(settings, policy['probe_url'])
+                    if cooling and target['picks'].get(group) not in delays:
+                        raise Problem(group+' 的测速服务正在冷却，且当前会话未测通，已保留原订阅。')
                     picks[group] = pair_policy.select(
                         core, pairs, target['picks'].get(group), settings, group, policy, names, areas_map,
-                        paused=selection_paused(settings, group, groups), check=self._check_selection, bank=bank)
+                        paused=selection_paused(settings, group, groups), check=self._check_selection,
+                        bank=bank, probe=not cooling)
                     if picks[group] != target['picks'].get(group):
                         recovered_pairs.append(group)
                     continue
                 policy = connection_policy(settings, group, target['picks'].get(group), delays, areas_map,
-                                           groups=groups)
+                                           groups=groups, changing_primary=group in reselect)
                 pin = policy.get('pinned_node')
                 areas = _pool_areas(policy)
                 if pin:
@@ -423,7 +565,7 @@ class Backend:
                     picks[group] = pin
                 else:
                     saved = target['picks'].get(group)
-                    paused = selection_paused(settings, group, groups)
+                    paused = selection_paused(settings, group, groups, changing_primary=group in reselect)
                     if paused and not saved:
                         raise Problem(group+' 已暂停自动换点，新范围没有可恢复的选点，已保留原订阅。')
                     chosen = connection_choice(names, areas, areas_map, saved,
@@ -518,7 +660,7 @@ class Backend:
             check()
             with catalog_guard(store, expected[1]):
                 previous = store.picks.get(group)
-                store.remember({**store.picks, group: label})
+                store.remember({**store.picks, group: label}, group=group)
             return dict(group=group, source_id=source_id, name=name, label=label,
                         previous=previous, changed=previous != label, warning=store.backup_warning)
         finally:
@@ -603,7 +745,8 @@ class Backend:
                 if external is not False:
                     raise NoConnection((failures + '。' if failures else '') +
                                          (windows_tun.CONFLICT if external else windows_tun.UNKNOWN),
-                                         conflict=True, locked=bool(locked), unreported=missing)
+                                         conflict=True, locked=bool(locked), unreported=missing,
+                                         health_state='offline_external' if external else 'offline_unverified')
                 if missing:
                     self._check_selection()
                     raise NoConnection(failures, unreported=True)
@@ -717,13 +860,13 @@ class Backend:
     def take_proxy(self):
         core = self.core
         if not core or not core.port or not core.owned():
-            raise Problem("请先启动并核对本机代理。")
+            raise CaptureProblem('local_owner', "请先启动并核对本机代理。")
 
         def prepare(tag):
             if self.guard:
                 self._start_guard(tag)
             if self.core is not core or not core.owned():
-                raise Problem("未确认端口归属，未修改系统代理。")
+                raise CaptureProblem('local_owner', "未确认端口归属，未修改系统代理。")
             self._lease_tag = tag
 
         try:
@@ -734,7 +877,7 @@ class Backend:
             raise
         if self.core is not core or not core.owned():
             self.release_proxy()
-            raise Problem("启用期间无法确认端口归属，已停止接管。")
+            raise CaptureProblem('local_owner', "启用期间无法确认端口归属，已停止接管。")
 
     def release_proxy(self, *, resume_if=None):
         tag = self._lease_tag
@@ -761,13 +904,13 @@ class Backend:
             enabled = (current.get('ProxyEnable') or [None])[0]
             listener = rf'(?:^|[=;\s])(?:https?://)?(?:127\.0\.0\.1|localhost|\[::1\]):0*{self.core.port}(?=$|[;/\s])'
             if enabled is None or (enabled and (not server or re.search(listener, server))):
-                raise Problem('系统代理仍可能指向本机端口，已保留内核。请核对系统代理后再断开。')
+                raise CaptureProblem('restore_pending', '系统代理仍可能指向本机端口，已保留内核。请核对系统代理后再断开。')
         return note
 
     def _start_guard(self, tag):
         self._guard_process = _start_guard(tag)
         if not self.core.owned():
-            raise Problem("内核已断开，未修改系统代理。")
+            raise CaptureProblem('local_owner', "内核已断开，未修改系统代理。")
 
     def disconnect(self):
         with self._connection_lock:
@@ -826,7 +969,7 @@ def _start_guard(tag, *, executable=None, env=None, classic=False):
     lib = _kernel()
     event = lib.CreateEventW(None, True, False, _ready_name(tag))
     if not event:
-        raise Problem("无法准备异常还原，未更改系统代理。")
+        raise CaptureProblem('guard_failed', "无法准备异常还原，未更改系统代理。")
     try:
         args = [executable or sys.executable]
         if not executable and not getattr(sys, 'frozen', False):
@@ -841,7 +984,7 @@ def _start_guard(tag, *, executable=None, env=None, classic=False):
                 break
             if result == 0:
                 return child
-        raise Problem("异常还原未就绪，未更改系统代理。可使用本机端口。")
+        raise CaptureProblem('guard_failed', "异常还原未就绪，未更改系统代理。可使用本机端口。")
     finally:
         lib.CloseHandle(event)
 

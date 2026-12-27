@@ -15,6 +15,7 @@ import re
 import secrets
 import socket
 import struct
+from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 import requests
@@ -23,7 +24,8 @@ import yaml
 from diagnostics import route_rule_findings
 from flclash_setup import find_root, listener_matches
 from leakguard import fingerprint_config, resolve_terminal
-from monitor import APP_VERSION, Controller, core_mode, members, retry_after_seconds, route_cooldown_remaining
+from monitor import (APP_VERSION, Controller, core_mode, local_controller_port, members, parse_yaml_controller,
+                     retry_after_seconds, route_cooldown_remaining)
 
 
 # One address family and one endpoint per baseline. Never compare IPv4 with IPv6.
@@ -67,13 +69,11 @@ def _loopback_owners(ports, *, distinguish_failure=False):
     return found
 
 
-def _read_listeners():
-    """Extract only the listeners block from the generated YAML, never credentials."""
+def _listener_rows(text):
+    """Legacy profiles can contain unrelated tags the YAML loader doesn't understand."""
+    import io
     block = []
-    import flclash_setup
-    if flclash_setup.local_backend is not None:
-        return flclash_setup.local_backend.listeners()
-    with (find_root() / "config.yaml").open(encoding="utf-8-sig") as stream:
+    with io.StringIO(text) as stream:
         for line in stream:
             if not block:
                 if not re.match(r"""^["']?listeners["']?\s*:""", line):
@@ -87,7 +87,61 @@ def _read_listeners():
     return data.get("listeners", []) if isinstance(data, dict) else []
 
 
-def verified_routes(settings, api):
+@dataclass
+class _ListenerCheck:
+    """Retain only the listener rows and non-secret identity for one pair of probes."""
+    identity: tuple = ()
+    mixed: int | None = None
+    rows: list | None = None
+
+    def current(self, settings):
+        import flclash_runtime
+        import flclash_setup
+        if not self.identity:
+            return True  # The independent backend supplies its own live listeners.
+        root, version, profile = self.identity
+        if find_root() != root or flclash_runtime.revision(root) != version:
+            return False
+        if self.mixed is None:
+            return flclash_setup.read_preferences(root)[1].get("currentProfileId") == profile
+        return flclash_setup.host_controller(root, self.mixed, profile, version) == (settings.api, settings.secret)
+
+
+def _read_listeners(settings=None, check=None):
+    import flclash_runtime
+    import flclash_setup
+    if flclash_setup.local_backend is not None:
+        return flclash_setup.local_backend.listeners()
+    if check is not None and check.rows is not None:
+        # current() still checks the header and HostSettings around the controller reads.
+        return check.rows
+    root = find_root()
+    version = flclash_runtime.revision(root)
+    if check is None:
+        return _listener_rows(flclash_runtime.read(root, version).decode("utf-8-sig"))
+    accepted = isinstance(version, flclash_runtime.Accepted)
+    profile = version.profile if accepted else flclash_setup.read_preferences(root)[1].get("currentProfileId")
+    raw = flclash_runtime.read(root, version, profile=profile)
+    text = raw.decode("utf-8-sig")
+    api, secret = parse_yaml_controller(text)
+    if api or secret:
+        if (accepted or not local_controller_port(api) or local_controller_port(api) != local_controller_port(settings.api)
+                or secret != settings.secret):
+            return []
+        rows = _listener_rows(text)
+    else:
+        import classic_multisub
+        config = classic_multisub._config(raw)
+        check.mixed = flclash_setup.separate_host_port(text, config, version)
+        if not check.mixed:
+            return []
+        rows = config.get("listeners", [])
+    check.identity = root, version, profile
+    check.rows = rows
+    return rows
+
+
+def verified_routes(settings, api, *, check=None):
     """Verify live terminal, configured listener and local process before an external request."""
     endpoint = urlsplit(settings.api)
     if endpoint.hostname not in ("127.0.0.1", "localhost"):
@@ -96,13 +150,22 @@ def verified_routes(settings, api):
     owners = _loopback_owners({control_port, *EGRESS_PORTS.values()})
     if control_port in EGRESS_PORTS.values() or not owners.get(control_port):
         return {}, "无法确认本机控制器的监听进程"
+    check = check or _ListenerCheck()
+    listeners = _read_listeners(settings, check)
+    if not listeners:
+        return {}, "未能核对当前运行配置的专用端口，请先自查"
+    if not check.current(settings):
+        return {}, "订阅或端口已变化，请重新连接后检查"
     runtime = api.configs()
+    if check.mixed is not None and "mixed-port" in runtime and runtime["mixed-port"] != check.mixed:
+        return {}, "混合端口已变化，请重新连接后检查"
     if core_mode(runtime) != "rule":
         return {}, "请先确认核心处于规则模式"
     proxies = api.proxies()
     rules = api.rules()
     findings = route_rule_findings(settings, rules)
-    listeners = _read_listeners()
+    if not check.current(settings):
+        return {}, "订阅或端口已变化，请重新连接后检查"
     approved = {}
     for slot, port in EGRESS_PORTS.items():
         group = settings.route_bindings.get(slot, "")
@@ -117,7 +180,7 @@ def verified_routes(settings, api):
     if not approved:
         return {}, "专用端口、域名规则、独立节点或冷却状态未通过核对，请先自查"
     key = fingerprint_config(runtime, rules, settings.route_bindings, proxies)
-    return approved, (owners[control_port], key)
+    return approved, (owners[control_port], key, check.identity)
 
 
 def run_verified_check(settings, *, cancelled=lambda: False):
@@ -125,7 +188,8 @@ def run_verified_check(settings, *, cancelled=lambda: False):
     retry = 0
     try:
         api = Controller(settings)
-        routes, before = verified_routes(settings, api)
+        check = _ListenerCheck()
+        routes, before = verified_routes(settings, api, check=check)
         if not routes:
             return {}, retry, before
         results = {}
@@ -134,7 +198,7 @@ def run_verified_check(settings, *, cancelled=lambda: False):
                 return {}, retry, "运行状态已变化，请重试"
             value, wait = probe_egress(port, return_meta=True)
             retry = max(retry, wait)
-            current, after = verified_routes(settings, api)
+            current, after = verified_routes(settings, api, check=check)
             if cancelled() or before != after or routes != current:
                 return {}, retry, "检查期间路由变化，已丢弃结果"
             results[slot] = value

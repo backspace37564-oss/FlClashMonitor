@@ -102,7 +102,7 @@ def _signature(api, secret):
 def _state(root, db, profile, patch):
     number, mode, sid, schema = profile
     source = ""
-    if sid is not None and (mode == "script" or schema == 26):
+    if fl.active_script_id(mode, sid, schema) is not None:
         baseline, _ = fl.previous_override(db, root, number, sid, check_content=True)
         if baseline is not None:
             source = (root / "scripts" / f"{sid}.js").read_text(encoding="utf-8-sig")

@@ -131,20 +131,24 @@ def source_owners(store, source_ids, groups=None):
     return {name: groups.owner(key) for name, key in source_ids.items()}
 
 
-def selection_paused(settings, group, groups=None):
+def selection_paused(settings, group, groups=None, *, changing_primary=False):
     if groups is not None and resolve(settings.group_policies.get(group, {}), True, groups.owners).blocked:
         return True
-    return settings.paused or any(route_cooldown_remaining(settings, slot)
-                                  for slot, bound in settings.known_bindings.items() if bound == group)
+    if settings.paused:
+        return True
+    # A user may replace a departed primary. This never clears the service cooldown.
+    return not changing_primary and any(route_cooldown_remaining(settings, slot)
+                                        for slot, bound in settings.known_bindings.items() if bound == group)
 
 
-def connection_policy(settings, group, saved, candidates, areas_map=None, *, groups=None):
+def connection_policy(settings, group, saved, candidates, areas_map=None, *, groups=None,
+                      changing_primary=False):
     """A cleared pool allows retention, never automatic substitution."""
     policy = group_policy(settings, group)
     state = resolve(policy, True, getattr(groups, 'owners', None))
     if FIELD in policy:
         policy[FIELD] = list(state.order)
-    if selection_paused(settings, group, groups) and not policy['pinned_node']:
+    if selection_paused(settings, group, groups, changing_primary=changing_primary) and not policy['pinned_node']:
         areas = _pool_areas(policy)
         if state.blocked and (saved not in candidates or (areas and region(saved, areas_map) not in areas)):
             raise Problem(f'「{group}」' + RECONFIRM)

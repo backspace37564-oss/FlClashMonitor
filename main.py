@@ -28,12 +28,13 @@ from PIL import ImageTk
 from app_rules import AppRuleError
 from app_routes import inspect_live, read_state
 from app_routes_ui import AppRoutesPane
-from classic_multisub import HydrationGuard
+from classic_multisub import ClassicMultiSubState, HydrationGuard, hydration_status, retry_hydration
 from config_store import (
     ConfigConflictError, config_revision, read_config_snapshot,
     decode_config, export_settings, install_backup, restore_candidate, write_config_json, write_user_export,
 )
 from diagnostics import (
+    SERVICE_SLOTS,
     LEVELS, NETWORK_CODES, Finding, RepairComparison, diagnostic_next_action, diagnostic_repair_plan, error_report, first_pool_readings, match_target, minimax_gap_finding,
     diagnostic_export_payload, diagnostic_share_summary, redact_text, require_current_evidence,
     route_rule_findings, run_diagnostics,
@@ -61,17 +62,19 @@ from monitor import (
     minimax_rule_missing, route_domain_conflicts, validate_route_domains, with_minimax_rule,
     quality_grade,
 )
-from observations import RouteWatch, path_identity, recent_series
+from observations import RouteWatch, current_sample, matching_trail, path_identity, recent_series
 from recovery import StartupRegions, can_offer, choose_offer, offer_current, target_for
 from overview import HomePage
 from overview_state import NAMES as HOME_NAMES, Signals
+from service_evidence import merge_service_reports, merged_checks
+from switching import SwitchingState
 from subscription_summary import StartupProfile, Subscription, Subscriptions, read_startup_profile, read_subscriptions
 from tun_policy import StrictChange, StrictRoute, capture_change, strict_change, strict_route_state
 from network_care import ProtectionPanel, protection_error
 from route_insights import ObservationPage
 from quality_feedback import History, Scan
 from quality import (
-    ProbeResult, QualitySnapshotChanged, QualityStore, node_fingerprint, probe_shard, subscription_signature,
+    ProbeResult, QualitySnapshotChanged, QualityStore, background_deferred_nodes, node_fingerprint, probe_shard, subscription_signature,
     layout_signature, quality_score, runtime_source_key, subscription_layout,
 )
 from ui_kit import (
@@ -348,9 +351,57 @@ class _SelectionSnapshot(dict):
     def __init__(self, data, origin, *, confirmed=None, unverified=(), manual=False):
         super().__init__(data)
         self.origin = origin
+        if hasattr(data, "priority_scope"):
+            self.priority_scope = data.priority_scope
         self.confirmed = dict(confirmed or {})
         self.manual = manual
         self.unverified = frozenset(unverified)
+
+
+def _classic_profile(data):
+    origin = getattr(data, "origin", None)
+    if origin:
+        return origin[1]
+    return getattr(getattr(data, "priority_scope", None), "profile", None)
+
+
+def _probe_profile(app):
+    # The first quota poll is often later than the controller snapshot. The
+    # first confirmation of the *same* ID must not interrupt a user's task.
+    known = getattr(app, "_subscription_identity", None)
+    if known is not None or getattr(app, "independent", False):
+        return known
+    observed = _classic_profile(getattr(app, "data", None))
+    if observed is not None:
+        return observed
+    startup = getattr(getattr(app, "_startup_regions", None), "profile", None)
+    return getattr(startup, "identity", None)
+
+
+def _same_selection_read(settings, origin, data):
+    """Check both ends of a Classic read, including the time spent on File hydration."""
+    if not origin:
+        return True
+    scope = getattr(data, "priority_scope", None)
+    if getattr(scope, "profile", origin[1]) != origin[1]:
+        return False
+    latest = selection_origin(settings)
+    return bool(latest and origin[:5] == latest[:5])
+
+
+def _with_source_scope(data, settings, valid):
+    """Attach local file evidence in a worker, including read-only measurements.
+
+    A manual refresh, a startup probe and an automatic pass can each be the
+    first snapshot after a profile change. Only the automatic pass may need
+    to repair File caches. All three need matching source identities.
+    """
+    if not isinstance(data, dict) or not valid():
+        return data
+    from source_priority import classic_scope
+    scoped = _SelectionSnapshot(data, getattr(data, "origin", None))
+    scoped.priority_scope = classic_scope(settings)
+    return scoped
 
 
 WORKER_UNAVAILABLE = "无法启动后台任务，请稍后重试。"
@@ -407,6 +458,7 @@ class App:
         self._remembered_selection_signature = None
         self._selection_memory_ready = not self.independent and CONFIG.exists()
         self.probe_coordinator = ProbeCoordinator()
+        self.switching = SwitchingState()
         self.route_next_due = {}
         self.group_retry_until = {}
         self.domestic_retry_until = 0
@@ -487,6 +539,7 @@ class App:
         self._hydration = None if self.independent else HydrationGuard()
         self.runtime_busy = False
         self.runtime_loading = False
+        self._runtime_job = None
         self.runtime_revision = 0
         self.active_page = 0
         self.last_status_color = "gray"
@@ -2788,6 +2841,10 @@ class App:
     def recover(self, scope=None):
         """Use only the current page and verified state, never parse user-facing log text."""
         scope = scope or self._recovery_target().scope
+        if scope == "quality" and not self.config_read_failed:
+            # The footer is a second entry to the same read-only evaluation.
+            self.launch_quality_evaluation()
+            return
         if self._recovery_confirming or self.diagnostic_repairing or self._restore_blocked():
             self.display("另一项操作正在处理，完成后再修复。", "gray")
             return
@@ -2817,9 +2874,6 @@ class App:
             return
         if scope == "update":
             self.check_updates(manual=True)
-            return
-        if scope == "quality":
-            self.launch_quality_evaluation()
             return
         if scope == "connect" or self.connection_stale or not self.data:
             if local_controller_port(self.s.api) and (self.connection_stale or not self.data):
@@ -2967,6 +3021,12 @@ class App:
             return {"routing_only": True}
         remaining = getattr(self, "domestic_retry_until", 0) - time.monotonic()
         options = {"domestic_retry_after": math.ceil(remaining)} if remaining > 0 else {}
+        # Home and the full report must consume the same model evidence.
+        # A quota read alone cannot assign a log event to the new exit.
+        if getattr(self, "_profile_confirming", False):
+            options["model_log_after"] = math.inf
+        elif getattr(self, "_google_log_after", None) is not None:
+            options["model_log_after"] = self._google_log_after
         startup = getattr(self, "_startup_regions", None)
         if startup and (status := startup.status()):
             options["startup_status"] = status
@@ -3136,7 +3196,40 @@ class App:
             return
         self.start_diagnostics(routing_only=True)
 
-    def start_diagnostics(self, after_repair=False, *, repair_scope="", routing_only=False):
+    def _cancel_service_wait(self):
+        """Release only a queued Home check, never a route check or repair."""
+        if not getattr(self, "_waiting_service", None) or not self.diagnostic_waiting:
+            return False
+        self._waiting_service = None
+        self.diagnostic_waiting = False
+        return True
+
+    def start_diagnostics(self, after_repair=False, *, repair_scope="", routing_only=False, service_slot=""):
+        # Quick service checks stay on Home. A queued request retains the
+        # precise slot and exit; it must never expand into the full scan.
+        waiting = getattr(self, "_waiting_service", None) if self.diagnostic_waiting else None
+        if waiting:
+            slot, generation, identity = waiting
+            if service_slot and service_slot != slot:
+                self.display(f"正在等待检查 {HOME_NAMES[slot]}，完成后可查其他入口。", "gray")
+                return
+            service_slot = slot
+            if generation != self.generation or identity != self._service_identity(slot):
+                self._cancel_service_wait()
+                self.display("当前出口或设置已变化，请重新检查服务入口。", "#deab22")
+                self._refresh_home()
+                return
+        if service_slot:
+            if (service_slot not in SERVICE_SLOTS or after_repair or repair_scope or routing_only
+                    or self.diagnostic_busy or (self.diagnostic_waiting and not waiting)):
+                self.display("已有检查任务，请完成后再试。", "gray")
+                return
+            if (self.override_cancel is not None or self.runtime_busy or self.config_read_failed
+                    or self.connection_stale or self.egress_busy):
+                if self._cancel_service_wait():
+                    self._refresh_home()
+                self.display("正在核对连接设置，请稍后再检查服务入口。", "#deab22")
+                return
         if getattr(self, "config_read_failed", False):
             self.quick_action()
             return
@@ -3148,7 +3241,7 @@ class App:
             return
         # Open only on the user's initial request. A queued completion must
         # not bring a window back after the user has minimized it.
-        if not self.diagnostic_waiting and not after_repair:
+        if not self.diagnostic_waiting and not after_repair and not service_slot:
             if not repair_scope and not routing_only:
                 self.root.deiconify()
                 self.root.lift()
@@ -3160,7 +3253,7 @@ class App:
             self._set_quick(text="一键自查", state="normal")
             self.show_diagnostics(error_report("正在应用设置，完成后请重新自查。"))
             return
-        if self.busy and self.last_launch_kind == "quality" and not self.pending:
+        if not service_slot and self.busy and self.last_launch_kind == "quality" and not self.pending:
             # The scan is read-only and may be waiting on a large subscription.
             self.invalidate()
             self.busy = False
@@ -3171,14 +3264,24 @@ class App:
         if after_repair and comparison:
             routing_only = comparison.routing_only
         self.diagnostic_waiting = self.busy
+        self._waiting_service = ((service_slot, self.generation, self._service_identity(service_slot))
+                                 if self.busy and service_slot else None)
         self._waiting_routes_only = self.busy and (routing_only or repair_scope in ("minimax", "routes"))
         if not after_repair:
             self._repair_comparison = None
         self._repair_request = (repair_scope, self._repair_state(scanning=True)) if repair_scope and not self.busy else None
         self._diagnostic_revision = self.evidence_revision
         narrow = routing_only or repair_scope in ("routes", "minimax")
-        self._set_quick(text="检查分流…" if narrow else "自查中…", state="disabled")
-        self.show_diagnostics(None)
+        if service_slot:
+            self._active_service = service_slot if not self.busy else ""
+            self.display(("空闲后检查 " if self.busy else "正在检查 ") + HOME_NAMES[service_slot]
+                         + " 服务入口，不切换节点。", "gray")
+            self._refresh_home()
+            if self.busy:
+                return
+        else:
+            self._set_quick(text="检查分流…" if narrow else "自查中…", state="disabled")
+            self.show_diagnostics(None)
         if narrow:
             self.diagnostic_title.set("正在核对连接、TUN 和规则，跳过测速…")
         if self.diagnostic_waiting:
@@ -3192,16 +3295,71 @@ class App:
         generation, revision = self.generation, self.runtime_revision
 
         options = self._diagnostic_options("routes" if routing_only else repair_scope)
+        if not service_slot and not self.independent and (load := hydration_status(self)):
+            options["subscription_status"] = load
+        self._service_start = None
+        if service_slot:
+            options["service_slot"] = service_slot
+            self._service_start = self._service_identity(service_slot)
 
         def worker():
             try:
                 report = run_diagnostics(settings, initial_pools=initial_pools, **options)
             except Exception:
                 report = replace(error_report("无法完成自查。请检查控制器是否仍然在线，再试一次。"),
-                                 routing_only=bool(options.get("routing_only")))
+                                 routing_only=bool(options.get("routing_only")), service_slot=service_slot,
+                                 independent=self.independent)
             self.events.put(("diagnostics_done", generation, revision, report, settings, job))
 
-        threading.Thread(target=worker, daemon=True).start()
+        if not start_worker(worker):
+            failed = replace(error_report(WORKER_UNAVAILABLE), routing_only=narrow,
+                             service_slot=service_slot, independent=self.independent)
+            self.events.put(("diagnostics_done", generation, revision, failed, settings, job))
+
+    def _service_identity(self, slot):
+        group = self.s.route_bindings.get(slot)
+        return (self._quality_session(), group, path_identity(self.data, group),
+                self.runtime_revision, self.evidence_revision)
+
+    def _finish_service_check(self, slot, report, previous, superseded):
+        self._active_service = ""
+        same_endpoint = previous and (previous.api, previous.secret) == (self.s.api, self.s.secret)
+        current = (same_endpoint and not superseded and report.service_slot == slot
+                   and self._diagnostic_revision == self.evidence_revision)
+        if not current or report.stale or self._service_start != self._service_identity(slot):
+            if same_endpoint:
+                self._record_diagnostic_limits(report, origin=previous)
+            if current:
+                # Either the controller saw a change before Home, or Home has
+                # already observed a new path but still holds the old evidence.
+                self._invalidate_evidence("检查期间出口或规则已变化，请重新自查。")
+                self.next_node_sync = 0
+            self.display("检查期间线路发生变化，本次结果未沿用。请重新检查入口。", "#deab22")
+            self._refresh_home()
+            return
+        report = self._record_diagnostic_limits(report)
+        issue = next((f for f in report.important_findings if f.level in ("error", "warning")), None)
+        if report.evidence and self.leak_fingerprint and report.evidence != self.leak_fingerprint:
+            self._invalidate_evidence("服务检查发现线路已变化，请重新自查。")
+            self.next_node_sync = 0
+            self.display("检测到新的出口或规则，正在同步，请核对后重试。", "#deab22")
+        elif report.evidence:
+            self.leak_fingerprint = report.evidence
+            now = time.time()
+            self._service_cache = merge_service_reports(getattr(self, "_service_cache", {}), report, now)
+            card = merged_checks(self._service_cache, now).get(slot)
+            if issue:
+                note, color = issue.detail, "#deab22"
+            elif card:
+                note = card.entry
+                color = "#219b67" if card.tone in ("success", "text") else "gray"
+            else:
+                note, color = "没有有效的入口结果，请重新检查。", "#deab22"
+            self.display(f"{HOME_NAMES[slot]} 服务入口 · {note}", color)
+        else:
+            getattr(self, "_service_cache", {}).pop(slot, None)
+            self.display(issue.detail if issue else "服务入口检查未完成，请核对连接。", "#db4444")
+        self._refresh_home()
 
     def _record_diagnostic_limits(self, report, *, origin=None):
         if not report.read_only:
@@ -3256,6 +3414,10 @@ class App:
                     unchanged = Finding("应用后规则仍未变化", "warning", detail, "settings", "route.repair_unchanged")
                     report = replace(report, findings=(unchanged, *report.findings))
             report = self._record_diagnostic_limits(report)
+            if report.evidence and getattr(self, "_profile_confirming", False):
+                report = report.expired("订阅节点尚未确认。本次结果仅供回顾，请同步后重新自查。")
+        if report:
+            self._service_cache = merge_service_reports(getattr(self, "_service_cache", {}), report, time.time())
         self._diagnostic_snapshot = None
         self._diagnostic_endpoint = (self.s.api, self.s.secret) if report else None
         self.diagnostic_report = report
@@ -3272,6 +3434,7 @@ class App:
         self.diagnostic_repair_btn.pack_forget()
         action_labels = {"bind": "重新连接", "settings": "打开设置", "recheck": "重新自查",
                          "apps": "查看应用分流", "network": "检查接管",
+                         "subscriptions": "核对订阅", "hydrate": "补载附加来源",
                          "google": "查看 Google", "codex": "查看 Codex", "claude": "查看 Claude",
                          "muse": "查看 Muse", "other": "其他流量", "domestic": "国产直连"}
         plan = diagnostic_repair_plan(report, independent=self.independent)
@@ -3453,7 +3616,9 @@ class App:
             self.egress_last.clear()
         return had_egress, *self._discard_diagnostics(keep_snapshot)
 
-    def _discard_diagnostics(self, keep_snapshot):
+    def _discard_diagnostics(self, keep_snapshot, *, keep_services=False):
+        if not keep_services:
+            self._service_cache = {}
         old = getattr(self, "diagnostic_report", None) or getattr(self, "_diagnostic_snapshot", None)
         endpoint = (self.s.api, self.s.secret)
         same = getattr(self, "_diagnostic_endpoint", endpoint) == endpoint
@@ -3464,8 +3629,35 @@ class App:
         self._diagnostic_snapshot = self._diagnostic_endpoint = self._capture_offer = None
         return old is not None, snapshot
 
-    def _expire_diagnostics(self, reason):
-        self._show_evidence_reset(reason, (False, *self._discard_diagnostics(True)))
+    def _expire_diagnostics(self, reason, *, keep_services=False):
+        self._show_evidence_reset(reason, (False, *self._discard_diagnostics(True, keep_services=keep_services)))
+
+    def _confirm_diagnostic_profile(self):
+        # Retire only checks started in the gap between the catalog change
+        # and the confirmed snapshot. Keep the previous read-only details.
+        self._google_log_after = time.time()
+        self._diagnostic_revision = None
+        if getattr(self, "diagnostic_report", None) or getattr(self, "_service_cache", None):
+            self._expire_diagnostics("订阅节点已同步，请重新自查。")
+
+    def _check_diagnostic_exits(self, old):
+        if not old:
+            return
+        # The public fingerprint deliberately omits runtime IDs. A replacement
+        # of the selected node still invalidates the old report and pending job.
+        replaced = False
+        for slot, group in self.s.known_bindings.items():
+            if slot == "domestic":
+                continue
+            node, kind = resolve_terminal(group, self.data)
+            rotated = (kind == "node" and resolve_terminal(group, old) == (node, kind)
+                       and runtime_source_key(old[node]) != runtime_source_key(self.data[node]))
+            if slot == "google" and (rotated or path_identity(old, group) != path_identity(self.data, group)):
+                self._google_log_after = time.time()
+            if rotated:
+                replaced = True
+        if replaced:
+            self._invalidate_evidence("当前出口节点已替换，请重新自查。")
 
     def _show_evidence_reset(self, reason, cleared):
         had_egress, had_report, snapshot = cleared
@@ -3587,7 +3779,13 @@ class App:
         if not self._shareable_diagnostics():
             return
         action = diagnostic_next_action(self.diagnostic_report)
-        if action == "network":
+        if action in ("hydrate", "subscriptions") and not self.independent:
+            profile = self.diagnostic_report.subscription_profile
+            self.select_page(6)
+            load = hydration_status(self)
+            if action == "hydrate" and load and load.profile_id == profile:
+                retry_hydration(self)
+        elif action == "network":
             self._open_network_care(offer=bool(self._capture_offer and self._capture_offer == self._network_offer()))
         elif action == "apps":
             self.app_routes.open(show=True)
@@ -3681,6 +3879,17 @@ class App:
         # Profile IDs and runtime proxy IDs are deliberately absent from the
         # on-disk quality signature. They still scope in-flight measurements.
         self._probe_epoch = getattr(self, '_probe_epoch', 0) + 1
+        self._priority_scope = None
+        if getattr(self, "_runtime_job", None) is not None:
+            # A refresh for the old profile must not block a new profile, nor
+            # clear its loading indicator when the older response arrives.
+            self._runtime_job = None
+            self.runtime_loading = False
+            self.runtime_next_due = 0
+        self._service_cache = {}
+        self.switching = SwitchingState()
+        self._quality_manual_requested = False
+        self._quality_deferred_count = 0
         self._quality_scan = Scan()
         self._quality_retry = None
         self._quality_cache = None
@@ -3700,11 +3909,19 @@ class App:
             self.sync_focused_node()
             self.render()
 
-    def _reset_subscriptions(self, *, new_session=True):
+    def _reset_subscriptions(self, *, new_session=True, keep_confirmation=False):
         # A caption or quota change invalidates the summary, not in-flight probes.
         if new_session:
+            waiting = keep_confirmation and self._quality_waiting_for_profile()
             self._new_probe_session()
-            self._subscription_identity = None
+            if waiting:
+                # Keep the ID the user clicked on. The still-visible proxy
+                # list may belong to the previous profile during a retry.
+                self._quality_manual_requested = True
+            else:
+                self._subscription_identity = None
+            if not keep_confirmation:
+                self._profile_confirming = False
         self._home_subscription = Subscription()
         self._subscription_due = 0.
         self._subscription_request = None
@@ -3731,7 +3948,9 @@ class App:
                 result = Subscriptions()
             self.events.put(("subscriptions", ticket, context, result))
 
-        threading.Thread(target=worker, daemon=True).start()
+        if not start_worker(worker):
+            self._subscription_request = None
+            self._subscription_due = now + 3
 
     def _accept_subscriptions(self, ticket, context, result):
         if ticket is not self._subscription_request:
@@ -3750,11 +3969,7 @@ class App:
         if result.current:
             # Keep the last confirmed ID across a temporary database lock. Two
             # subscriptions can have identical names, nodes and routing rules.
-            previous = self._subscription_identity
-            if previous is None and not self.independent:
-                origin = getattr(self.data, "origin", None)
-                profile = getattr(self._startup_regions, "profile", None)
-                previous = origin[1] if origin else getattr(profile, "identity", None)
+            previous = _probe_profile(self)
             self._subscription_identity = result.current.identity
             if previous is not None and previous != self._subscription_identity:
                 self._discard_profile_state()
@@ -3763,8 +3978,20 @@ class App:
     def _discard_profile_state(self, reason="代理订阅已更换，请重新自查。"):
         self.invalidate()
         self._new_probe_session()
+        # Quota and controller reads can finish in either order. A quota
+        # receipt alone does not make the previous provider list current.
+        self._profile_confirming = not self.independent
         self.route_results.clear()
         self.values = {}
+        self.domestic_health = {}
+        self.domestic_next_due = max(0, getattr(self, "domestic_retry_until", 0))
+        self.quality_last_full_scan = None
+        self.quality_skip_count = 0
+        self.quality_progress = {"completed": 0, "total": 0, "current": ""}
+        self.quality_next_due = max(getattr(self, "_quality_blocked_until", 0), time.monotonic() + 10)
+        self.quality_pending = True
+        self.route_next_due = {}
+        self._reference_nodes = set()
         self.initial_pools.clear()
         self._startup_regions = None
         self.watch.reset()
@@ -3772,6 +3999,9 @@ class App:
         if hasattr(self, "app_routes"):
             self.app_routes.reload(reset=True)
         self.runtime_next_due = self.next_node_sync = 0
+        panel = getattr(self, "source_priority", None)
+        if panel is not None and panel.winfo_manager():
+            panel.refresh()
 
     def _refresh_home(self):
         if getattr(self, 'active_page', None)==6 and hasattr(self,'source_hub'):
@@ -3785,7 +4015,8 @@ class App:
             problem = "控制器未连通"
         elif self._home_failed_runtime:
             problem = "未读到运行状态"
-        elif (getattr(self, "_watch_degraded", False) or self.override_cancel is not None
+        elif (getattr(self, "_profile_confirming", False)
+              or getattr(self, "_watch_degraded", False) or self.override_cancel is not None
               or self.runtime_busy or self.diagnostic_repairing
               or (self._home_runtime_read and tick - self._home_runtime_read > 95)):
             problem = "状态待同步"
@@ -3798,6 +4029,9 @@ class App:
             result = self.route_results.get(group)
             if result and result.error:
                 errors.add(slot)
+        service = getattr(self, "_active_service", "")
+        if getattr(self, "diagnostic_waiting", False) and getattr(self, "_waiting_service", None):
+            service = self._waiting_service[0]
         model = Signals(
             self.s, self.data, self.watch, self.quality_signature, time.time(), self._home_started, tick,
             mode=self.runtime.get("mode", ""), findings=self.route_evidence, errors=errors, waits=waits,
@@ -3805,12 +4039,22 @@ class App:
             config=CONFIG.exists(), failed=self.config_read_failed,
             checking=self.runtime_loading or self.busy or self.diagnostic_busy,
             system_proxy=self._home_proxy, tun=self._current_tun(), subscription=self._home_subscription,
-            temporary=self._pause_dirty, measuring=self._home_measuring, exit_note=self._home_exit_note,
+            quota_confirmed=bool(getattr(self, "_profile_confirming", False)
+                                 and getattr(self, "_subscription_identity", None) is not None
+                                 and getattr(getattr(self._home_subscription, "current", None),
+                                             "identity", None) == self._subscription_identity),
+            temporary=self._pause_dirty, measuring="service/"+service if service else self._home_measuring,
+            exit_note=self._home_exit_note,
             independent=self.independent,
         )
         snapshot = model.snapshot()
         if not self.independent:
             snapshot = self._classic_home_controls(snapshot)
+        if hasattr(self, "_service_cache"):
+            checks = {} if problem else merged_checks(self._service_cache, time.time())
+            if getattr(self.home.surface, "service_checks", {}) != checks:
+                self.home.surface.service_checks = checks
+                self.home.surface._schedule_paint()
         self.home.surface.present(snapshot)
 
     def _classic_home_controls(self, snapshot):
@@ -3869,11 +4113,19 @@ class App:
             self.focus_route(slot)
         elif key == "observe":
             self.open_observation(slot)
-        elif key == "measure":
+        elif key in ("measure", "service"):
+            before = self.home.surface.model.line(slot)
             self._refresh_home()
             state = self.home.surface.model.line(slot)
-            if not state.checkable:
+            if not state.checkable or (before.group, before.node) != (state.group, state.node):
                 self.display("线路状态已变化，请先核对当前策略组。", "#deab22")
+                return
+            if key == "service":
+                if self.independent and not self._live():
+                    self.display("本机连接尚未就绪，请连接后再检查服务入口。", "#deab22")
+                    return
+                if slot in SERVICE_SLOTS:
+                    self.start_diagnostics(service_slot=slot)
                 return
             if self.busy or self.override_cancel is not None:
                 self.display("当前任务完成后可复测本组，不会额外排队全量测速。", "gray")
@@ -4498,6 +4750,8 @@ class App:
         return getattr(getattr(self, "inventory", None), "dirty", False) is True
 
     def _change_blocked(self):
+        if getattr(self, "runtime_busy", False):
+            return "运行设置正在写入或回读，请完成后再更新或切换模式。"
         if isinstance(getattr(getattr(getattr(self,'inventory',None),'geo',None),'stop',None),threading.Event):
             return '正在识别地区，请等待完成或点击「停止识别」。'
         if self._has_inventory_draft():
@@ -5470,13 +5724,15 @@ class App:
             node_fingerprint(self.data.get(node, {})), now=time.time(),
         )
 
-    def _quality_groups(self):
+    def _quality_groups(self, *, background=False):
         protected = {self.s.route_bindings.get(slot) for slot in RELIABILITY_ROUTES}
         for slot in ROUTE_ORDER:
             if slot == "domestic" or slot in RELIABILITY_ROUTES:
                 continue
             group = self.s.route_bindings.get(slot, "")
             if group in protected or self.data.get(group, {}).get("type", "").lower() != "selector":
+                continue
+            if background and not group_policy(self.s, group)["monitor_enabled"]:
                 continue
             nodes = measurement_members(self.data, group, self.s)
             if nodes:
@@ -5486,7 +5742,7 @@ class App:
         cache = getattr(self, "_quality_cache", None)
         if cache and cache[0] == self.quality_signature and cache[1] > time.monotonic():
             return cache[2]
-        scored, total = [], 0
+        scored, total, recheck = [], 0, 0
         now = time.time()
         for slot, group, nodes in self._quality_groups():
             total += len(nodes)
@@ -5500,10 +5756,12 @@ class App:
                     policy["threshold"], self.quality_signature, node_fingerprint(meta), now=now)
                 if result["score"] is not None and not result.get("stale"):
                     scored.append(result["score"])
+                    if result.get("recent_text"):
+                        recheck += 1
         average = round(sum(scored) / len(scored)) if scored else None
         grade, label = quality_grade(average) if scored else ("—", "样本收集中")
         result = {"score": average, "grade": grade, "label": label,
-                  "count": len(scored), "total": total}
+                  "count": len(scored), "total": total, "recheck": recheck}
         self._quality_cache = self.quality_signature, time.monotonic() + 30, result
         return result
 
@@ -5521,21 +5779,45 @@ class App:
 
     def _quality_session(self):
         session = (self.s.api, hash(self.s.secret), getattr(self, '_probe_epoch', 0),
-                   getattr(self, '_subscription_identity', None))
+                   _probe_profile(self))
         if getattr(self, 'independent', False):
             from traffic_watch import ControllerSource
             session += (ControllerSource.capture(self),)
         return session
 
-    def launch_quality_evaluation(self):
+    def _quality_waiting_for_profile(self):
+        return (getattr(self, "_profile_confirming", False)
+                and getattr(self, "_quality_manual_requested", False))
+
+    def launch_quality_evaluation(self, *, automatic=False):
+        if getattr(self, "closing", False):
+            return
         if getattr(self, "config_read_failed", False):
             self.display("请先点「重新读取配置」，再进行质量评估。", "#db4444")
+            return
+        if getattr(self, "_profile_confirming", False):
+            # The catalog can advance before /proxies. Never start a scan of
+            # the previous nodes under the new profile, even if names match.
+            if not automatic:
+                self._quality_manual_requested = True
+                self.display("正在同步新订阅的节点，确认后继续评估。", "gray")
+            self.quality_pending = True
+            self.quality_next_due = max(time.monotonic() + 1, getattr(self, "_quality_blocked_until", 0))
+            return
+        if (not automatic and self.busy and getattr(self, "last_launch_kind", "") == "quality"
+                and getattr(self, "_manual_quality_run", None) == (self.generation, self._quality_session())):
+            # A second click is covered by this full scan. A cancelled worker
+            # or a background scan must still allow a new manual request.
+            self.display("正在评估节点，无需重复点击。", "gray")
             return
         remaining = getattr(self, "_quality_blocked_until", 0) - time.monotonic()
         if remaining > 0:
             self.quality_next_due = max(self.quality_next_due, self._quality_blocked_until)
             self.display(f"控制器要求稍后重试，{math.ceil(remaining)} 秒后可以继续评估。", "#deab22")
             return
+        if not automatic:
+            self._quality_manual_requested = True
+        automatic = automatic and not getattr(self, "_quality_manual_requested", False)
         if (self.busy or self.override_cancel is not None or self.runtime_busy or
                 getattr(self, "diagnostic_busy", False) or getattr(self, "egress_busy", False)):
             self.quality_pending = True
@@ -5550,7 +5832,20 @@ class App:
         s, data, generation, token = self.s, self.data, self.generation, self.cancel
         signature = subscription_signature(data, s.route_bindings)
         session = self._quality_session()
-        scan_groups = list(self._quality_groups())
+        resume = getattr(self, "_quality_retry", None)
+        if (automatic and resume and not getattr(self, "_quality_background", False)
+                and resume[0][0] == signature and resume[0][2] == session):
+            # A timer may be resuming an explicit scan. Keep its manual-only
+            # routes when validating the old plan, including after HTTP 429.
+            automatic = False
+        scan_groups = list(self._quality_groups(background=automatic))
+        if automatic and not scan_groups:
+            # "仅手动测速" also covers quality batches. Do not overwrite a
+            # previous manual result or fill the footer with idle messages.
+            self.quality_pending = False
+            self.quality_next_due = time.monotonic() + 60
+            self._quality_retry = None
+            return
         # A full quality scan can share nodes across routes. Defer the batch
         # while any included route is in backoff, leaving other monitoring free.
         retries = getattr(self, "group_retry_until", {})
@@ -5564,23 +5859,34 @@ class App:
         plan = self._quality_plan(scan_groups)
         if not plan:
             self.quality_pending = False
+            self._quality_manual_requested = False
+            self._quality_deferred_count = 0
             self.quality_next_due = time.monotonic() + 300
             self.quality_progress = {"completed": 0, "total": 0, "current": ""}
             self.display("没有可批量评估的组。Claude 和 Muse 仅测当前节点。", "gray")
             self.update_route_cards()
             return
-        resume = getattr(self, "_quality_retry", None)
-        if resume and resume[0] == (signature, plan, session):
+        if (resume and resume[0] == (signature, plan, session)
+                and (automatic or not getattr(self, "_quality_background", False))):
             start, previous = resume[1:]
+            automatic = getattr(self, "_quality_background", False)
         else:
             start, previous = 0, ()
             self._quality_retry = None
+        self._quality_manual_requested = False
+        self._quality_background = automatic
+        self._manual_quality_run = None if automatic else (generation, session)
+        # History belongs to the UI thread. The worker gets only the immutable plan.
+        wall = time.time()
+        deferred = {key: background_deferred_nodes(self.quality_store, s, groups, data, signature, now=wall)
+                    for key, groups, _stamp in plan} if automatic else {}
         self.busy = True
         self.active_worker_generation = generation
         self.quality_pending = False
         self.last_launch_kind = "quality"
         if not start and not previous:
             self.quality_skip_count = 0
+            self._quality_deferred_count = 0
             self._quality_scan = Scan()
         self.quality_progress = {"completed": start, "total": len(plan), "current": ""}
         self.display("正在评估节点，Claude 和 Muse 不参与批量测速。", "gray")
@@ -5598,8 +5904,9 @@ class App:
                     if not valid():
                         break
                     skipped = previous if completed == start + 1 else ()
+                    later = deferred.get((target_hash, _threshold), ())
                     results = probe_shard(s, list(groups), data, valid, Controller, expected_signature=signature,
-                                          skip_nodes=skipped)
+                                          skip_nodes=skipped, **({"deferred_nodes": later} if later else {}))
                     if not valid():
                         break
                     if not any(item.status in ("success", "timeout", "failed") for item in results.values()):
@@ -5617,7 +5924,12 @@ class App:
             finally:
                 self.events.put(("done", generation))
 
-        threading.Thread(target=worker, daemon=True).start()
+        if not start_worker(worker):
+            self.quality_pending = True
+            self._quality_manual_requested = not automatic
+            self.quality_next_due = time.monotonic() + 30
+            self.events.put(("done", generation))
+            self.display("暂时无法启动质量评估，30 秒后重试。", "#deab22")
 
     def toggle_quality_panel(self):
         expanded = not self.s.quality_panel_expanded
@@ -5666,6 +5978,32 @@ class App:
         else:
             self.quality_panel.pack_forget()
 
+    def _schedule_quality_expiry(self, deadline):
+        """Redraw at the first expiry even when polling is paused. Never request a probe."""
+        if not hasattr(self, '_quality_expiry_job'):
+            if deadline is None:
+                return
+            self._quality_expiry_job = None
+            self.quality_card.bind('<Destroy>', self._cancel_quality_expiry, add='+')
+        if self._quality_expiry_job is not None:
+            if deadline is not None and self._quality_expiry_at <= deadline:
+                return
+            self._cancel_quality_expiry()
+        if deadline is not None and not getattr(self, 'closing', False):
+            self._quality_expiry_at = deadline
+            delay = max(1, int((deadline - time.monotonic()) * 1000) + 1)
+            self._quality_expiry_job = self.quality_card.after(delay, self._expire_quality_display)
+
+    def _cancel_quality_expiry(self, _event=None):
+        if self._quality_expiry_job is not None:
+            self.quality_card.after_cancel(self._quality_expiry_job)
+            self._quality_expiry_job = None
+
+    def _expire_quality_display(self):
+        self._quality_expiry_job = None
+        if not getattr(self, 'closing', False):
+            self.update_route_cards()
+
     def update_route_cards(self, *, references=None):
         if getattr(self, "direct_note", None) is not None and self.s.probe_panel_expanded:
             self._direct_feedback()
@@ -5675,6 +6013,9 @@ class App:
         if references is None:
             references = self._catalog_reader()
         mode = self.runtime.get("mode")
+        now, tick = time.time(), time.monotonic()
+        watch = None if getattr(self, "_watch_degraded", False) else getattr(self, "watch", None)
+        expiry = None
         self._home_pools = {}
         for slot in ROUTE_ORDER:
             target = self.s.route_bindings.get(slot, ROUTE_SPECS[slot]["default_group"])
@@ -5761,7 +6102,7 @@ class App:
             delay_key = target if group_type in AUTO_GROUP_TYPES else branch or self.data[target].get("now")
             delay_value = values.get(delay_key)
             delay = ("未连通" if self.independent else "超时") if delay_key in values and delay_value is None else metric(delay_value)
-            if delay_value and delay_key not in getattr(values, 'own', values):
+            if delay_key in values and delay_key not in getattr(values, 'own', values):
                 delay = "参考 " + delay
             elif references and group_type == "selector" and delay_key not in values:
                 hint = references(target, delay_key)
@@ -5774,6 +6115,21 @@ class App:
                                status_color="#db4444", node=display_node or target,
                                delay="—", badges=("探测已暂停",), selected=self.s.group == target)
                 continue
+            sample = current_sample(self.data, self.s, result)
+            failed_exit = sample is not None and sample[1] is None
+            trail = matching_trail(watch, getattr(self, "quality_signature", None), slot,
+                                   self.data, target, policy)
+            point = trail.latest if trail else None
+            remaining = point.remaining(policy, now, tick) if point else None
+            expired = remaining is not None and remaining < 0
+            if remaining is not None and not expired:
+                expiry = tick + remaining if expiry is None else min(expiry, tick + remaining)
+            assessment = point is not None and point is trail.assessment and not expired
+            if expired:
+                delay, failed_exit = "待复测", False
+            elif assessment:
+                failed_exit = point.value is None
+                delay = "评估未连通" if failed_exit else f"评估 {metric(point.value)}"
             if group_type in AUTO_GROUP_TYPES:
                 labels = {
                     "urltest": ("自动测速", "FlClash 自动测速"),
@@ -5782,7 +6138,9 @@ class App:
                 }
                 status, badge = labels[group_type]
                 card.set_state(
-                    status=status, status_color="#219b67", node=display_node or target,
+                    status="测速未通过" if failed_exit else status,
+                    status_color="#db4444" if failed_exit else "gray" if expired else "#219b67",
+                    node=display_node or target,
                     delay=delay if monitored else "—",
                     badges=(badge, "锁定不适用" if policy["pinned_node"] else "监控中" if monitored else "仅手动测速"),
                     selected=self.s.group == target,
@@ -5794,7 +6152,8 @@ class App:
                 else:
                     status, color = "节点锁定", "#deab22"
             elif policy["monitor_enabled"]:
-                status, color = "监控中", latency_color(values, effective, policy["threshold"])
+                status = "监控中"
+                color = "gray" if expired or assessment else latency_color(values, effective, policy["threshold"])
             else:
                 status, color = "手动", "gray"
             badges = []
@@ -5815,6 +6174,10 @@ class App:
             elif not mode or (mode == "rule" and getattr(self, "live_rules", None) is None):
                 status, color = "路由待确认", "#deab22"
                 badges = ["仅测速" if monitored else "仅手动测速"]
+            elif failed_exit and not (policy["pinned_node"] and effective != policy["pinned_node"]):
+                status, color = "测速未通过", "#db4444"
+            elif assessment and not policy["pinned_node"]:
+                status, color = "评估有响应", "gray"
             if group_type == "selector":
                 state = (nested_candidate_pool(self.data, target, policy, self.s).state if branch
                          else pool_state(self.data, target, policy))
@@ -5829,6 +6192,11 @@ class App:
                 badges.append("已锁定")
                 if effective != policy["pinned_node"]:
                     badges.append("自动控制暂停")
+            if policy.get("source_priority") and status in ("监控中", "手动", "节点锁定"):
+                from priority_feedback import status as priority_status
+                source = priority_status(self, target)
+                if source:
+                    badges.insert(0, "首选来源" if source.using_preferred else "正在用备用")
             card.set_state(
                 status=status, status_color=color,
                 node=display_node or target, delay=delay,
@@ -5836,6 +6204,7 @@ class App:
             )
         if not hasattr(self, "quality_card"):
             return
+        self._schedule_quality_expiry(expiry)
         if hasattr(self, "watch"):
             recent = self.watch.trails
             now = time.time()
@@ -5853,11 +6222,18 @@ class App:
         color = "gray" if score is None else (
             "#219b67" if score >= 70 else ("#deab22" if score >= 55 else "#db4444")
         )
+        caption = "满 3 个样本后初评"
+        if score is not None:
+            if summary.get("recheck"):
+                caption = f"历史均分 {score} · {summary['recheck']} 项待复测"
+                if score >= 70:
+                    color = "#deab22"
+            else:
+                caption = f"历史均分 {score} · {summary['grade']} 级 · {summary['label']}"
         self.quality_card.set_state(
             status="评估中" if evaluating else ("质量总评" if score is not None else "样本收集中"),
             status_color=color,
-            node=(f"均分 {score} · {summary['grade']} 级 · {summary['label']}" if score is not None
-                  else "满 3 个样本后初评"),
+            node=caption,
             delay=f"已评 {summary['count']}/{summary['total']} 项",
             badges=("只读评分", "点击展开" if not self.s.quality_panel_expanded else "点击收起"),
             selected=self.s.quality_panel_expanded,
@@ -5865,9 +6241,13 @@ class App:
         progress = self.quality_progress
         last = self.quality_last_full_scan.strftime("%H:%M:%S") if self.quality_last_full_scan else "尚未完成"
         latest = self._quality_scan.summary() if hasattr(self, "_quality_scan") else ""
+        deferred_count = getattr(self, "_quality_deferred_count", 0)
+        deferred = (f"长期未连通 {deferred_count} 项已延后，点「评估节点」可立即全测。\n"
+                    if deferred_count else "")
         self.quality_detail_var.set(
             (f"本轮可达 · {latest}\n" if latest else "")
-            + "每组每节点满 3 个样本初评，满 5 个正式评分。Claude、Muse 不参与批量测速。\n"
+            + deferred
+            + "满 3 次初评，满 5 次正式评分。后台只评估开启监控的组。Claude、Muse 不参与批量测速。\n"
             f"本轮进度 {progress.get('completed', 0)}/{progress.get('total', 0)} 批 · "
             f"跳过 {self.quality_skip_count} 项 · 最近完成 {last} · 评分不触发切换。"
             + self._quality_explanation()
@@ -5935,6 +6315,7 @@ class App:
             if manual:
                 self.display("暂时无法刷新，请重新读取配置或等待当前任务结束。", "#deab22")
             return
+        job = self._runtime_job = (object(), self._quality_session())
         self.runtime_loading = True
         self.runtime_next_due = time.monotonic() + 30
         if manual:
@@ -5956,15 +6337,17 @@ class App:
                     except (OSError, ValueError, KeyError, TypeError):
                         pass
                 self.events.put(("runtime_loaded", generation, revision, manual, data,
-                                 read_windows_proxy_state(), rules, "", None, signature, strict))
+                                 read_windows_proxy_state(), rules, "", None, signature, strict, job))
             except Exception as exc:
                 error = str(exc)
                 if s.secret:
                     error = error.replace(s.secret, "•••")
-                self.events.put(("runtime_loaded", generation, revision, manual, None, None, None, error))
+                self.events.put(("runtime_loaded", generation, revision, manual, None, None, None,
+                                 error, None, signature, None, job))
 
         if not start_worker(worker):
-            self.events.put(("runtime_loaded", generation, revision, manual, None, None, None, WORKER_UNAVAILABLE))
+            self.events.put(("runtime_loaded", generation, revision, manual, None, None, None,
+                             WORKER_UNAVAILABLE, None, signature, None, job))
 
     def _current_tun(self):
         tun = self.runtime.get("tun")
@@ -6110,7 +6493,10 @@ class App:
     def apply_classic_multisub(self, plan):
         self.configure_override(multisub=plan)
 
-    def configure_override(self, restore=False, confirmed=False, *, repair_evidence=None, apps=None, multisub=None):
+    def configure_override(self, restore=False, confirmed=False, *, repair_evidence=None, apps=None, multisub=None,
+                           restore_preview=None):
+        if restore_preview is not None and (not restore or not restore_preview.managed):
+            return
         if multisub is not None and (restore or repair_evidence is not None or apps is not None):
             return
         if apps is not None and (restore or confirmed or repair_evidence is not None or self.override_cancel is not None):
@@ -6155,14 +6541,38 @@ class App:
             self.display(f"未应用分流，FlClash 保持运行。{exc}", "#db4444")
             return
         original = self.s
+        # Settings and the subscription page can both initiate a restore. Neither
+        # should act on a different profile selected during the confirmation.
+        restore_identity = None
+        if restore and restore_preview is None:
+            known = _probe_profile(self)
+            restore_identity = known if type(known) is int else None
+            shown = getattr(getattr(self, "source_hub", None), "multisub_state", None)
+            if (isinstance(shown, ClassicMultiSubState) and shown.managed
+                    and restore_identity in (None, shown.current_profile_id)):
+                restore_preview = shown
         action = "恢复原规则" if restore else "应用六路分流"
         note = ("仅还原本程序保存后未被更改的启动选点，后续手动选择会保留。"
                 "本订阅的应用分流也将停用，保留已保存的应用列表。" if restore else
                 "只把四个专用组已确认的池内选点记入本订阅。重启后会核对已选地区，"
                 "符合条件的组即使关闭日常换点也会尝试回到所选地区。")
+        if restore:
+            target = f"「{restore_preview.current.name}」" if restore_preview is not None else "当前主配置"
+            note = (f"只还原{target}的覆写，移除本程序在该配置添加的挂载。其他主配置不变。"
+                    "要在各主配置取消常驻，请在「常驻订阅」取消勾选，再点「应用多订阅到 FlClash」。\n\n" + note)
         if multisub is not None:
             action = getattr(multisub, "action_title", "应用多订阅到 FlClash")
             note = "\n\n".join(filter(None, (getattr(multisub, "confirm_note", ""), note)))
+            change = getattr(multisub, "resident", None)
+            if change:
+                active = change.catalog.recipients[0]
+                mounted = set(active.pins) | set(active.local)
+                removed = mounted.intersection(change.catalog.pins).difference(change.pins, change.local,
+                                                                                (active.profile,))
+                labels = "、".join(p.name for p in change.profiles if p.identity in removed)
+                if labels:
+                    note += f"\n本次取消常驻后，当前主配置将移除附加订阅「{labels}」。"
+                note += "\n「还原原覆写」只影响当前主配置，不会取消其他主配置的常驻设置。"
         if apps is not None:
             action = "启用当前订阅的应用分流"
             mode = ("并为 FlClash 开启按需进程识别（所有订阅共用）"
@@ -6175,6 +6585,15 @@ class App:
         ):
             return
         # Tk continues to dispatch timers and controller replies inside a native dialog.
+        if restore_identity is not None and restore_identity != _probe_profile(self):
+            self.display("确认期间已切换主订阅，未还原。请刷新后再次核对。", "#deab22")
+            return
+        if restore_preview is not None:
+            latest = self.source_hub.multisub_state
+            if (not latest or not latest.managed or latest.current != restore_preview.current
+                    or latest.script_revision != restore_preview.script_revision):
+                self.display("确认期间主配置或覆写已变化，未还原。请刷新后重新核对。", "#deab22")
+                return
         current = {k: var.get().strip() for k, var in self.fields.items()}
         if not restore:
             current.update(self._route_domain_updates())
@@ -6215,7 +6634,13 @@ class App:
             outcome = ("override_error", "分流设置未完成，请重新自查。")
             try:
                 root = find_root()
-                profile = check_current_profile(root, restore=restore, managed_only=bool(expected))
+                preview = {"restore_preview": restore_preview} if restore_preview is not None else {}
+                profile = check_current_profile(root, restore=restore, managed_only=bool(expected), **preview)
+                if restore_identity is not None and profile[0] != restore_identity:
+                    raise SetupError("FlClash 已切换主订阅，未执行还原。请刷新后再次核对。")
+                if getattr(multisub, "resident", None):
+                    from resident_sources import preflight
+                    preflight(root, multisub, profile[0])
                 if apps is not None:
                     apps.preflight(root)
                 if expected:
@@ -6249,6 +6674,7 @@ class App:
                     history_verified = change_override(
                         root, script, restore=restore, expected_profile=profile,
                         managed_only=bool(expected), selections=selections, expected_legacy=migration,
+                        **preview,
                         **({"apps": apps} if apps is not None else {}),
                         **({"multisub": multisub} if multisub is not None else {}),
                     )
@@ -6502,6 +6928,9 @@ class App:
         # A new operation never waits on a probe belonging to a cancelled generation.
         self.probe_coordinator = ProbeCoordinator()
         self.generation += 1
+        # A queued service belongs to that generation. Retire it even if
+        # the independent controller goes offline before the worker finishes.
+        self._cancel_service_wait()
         self.next_run = 0
 
     def _start_tray(self):
@@ -6714,8 +7143,9 @@ class App:
                 old.domestic_timeout_ms != s.domestic_timeout_ms):
             self.domestic_health.clear()
             self.domestic_next_due = 0
+            getattr(self, "_service_cache", {}).pop("domestic", None)
             if self.diagnostic_report:
-                self._expire_diagnostics("测速范围或超时已变化，请重新自查。")
+                self._expire_diagnostics("测速范围或超时已变化，请重新自查。", keep_services=True)
         if self.diagnostic_report and (old.paused != s.paused or any(
                 group_policy(old, g) != group_policy(s, g) for g in s.known_bindings.values())):
             self._expire_diagnostics("选点或监控设置已变化，请重新自查。")
@@ -7067,6 +7497,8 @@ class App:
         score, count = quality["score"], quality["count"]
         if score is None:
             return "", f"样本 {count}/3" if count else "—"
+        if score and (recent := quality.get("recent_text")):
+            return recent, f"{recent} · 历史 {score} 分"
         prefix = "初评" if count < 5 else "质量"
         return f"{prefix} {score} 分", f"{score}分 {quality['label']}"
 
@@ -7458,14 +7890,18 @@ class App:
             return data
         with self.switch_lock:
             if not valid() or self.override_cancel is not None or self.closing or not self._selection_authorized():
-                return data
+                # An unverified read must not inherit the last subscription's
+                # File or inline provider evidence from the UI.
+                unverified = _SelectionSnapshot(data, getattr(data, "origin", None))
+                unverified.priority_scope = None
+                return unverified
             result = guard.check(settings, controller=Controller, force=force, valid=valid,
-                                 reconnected=getattr(self, "connection_stale", False))
+                                 reconnected=getattr(self, "connection_stale", False), snapshot=data)
         if result and result.summary():
             emit("audit", "多订阅", result.summary(), None)
         if result and result.hydrated and valid():
-            return api.proxies()
-        return data
+            data = api.proxies()
+        return _with_source_scope(data, settings, valid)
 
     def launch_multi(self, probe_all=True, groups=None, *, allow_switch=True, only_slot=None, recovery=False,
                      startup=False):
@@ -7528,6 +7964,13 @@ class App:
         s, generation = self.s, self.generation
         token = self.cancel
         coordinator = self.probe_coordinator if allow_switch else ProbeCoordinator()
+        session = self._quality_session()
+        switching = None
+        if allow_switch and not startup and not probe_all and only_slot is None:
+            if not hasattr(self, "switching"):
+                self.switching = SwitchingState()
+            switching = self.switching.begin(history=getattr(self, "quality_store", None),
+                                             signature=getattr(self, "quality_signature", ""))
         active_group = requested_groups[0] if only_slot and requested_groups else ""
         expected = path_identity(self.data, active_group) if active_group else ()
         inspect_pool = bool(recovery and active_group and can_offer(s, self.data, only_slot))
@@ -7543,15 +7986,16 @@ class App:
                 options = {"extend": failed_direct} if failed_direct else {}
                 health = probe_domains(api, targets, timeout_ms=s.domestic_timeout_ms, valid=valid, **options)
             except ProbeUnavailable as exc:
-                self.events.put(("domestic_error", generation, max(1, exc.retry_after or 60)))
+                self.events.put(("domestic_error", generation, max(1, exc.retry_after or 60), session))
             except (OSError, ValueError, TypeError, RuntimeError):
-                self.events.put(("domestic_error", generation, 60))
+                self.events.put(("domestic_error", generation, 60, session))
             else:
                 if valid():
-                    self.events.put(("domestic_result", generation, health, only_slot or "", recovery))
+                    self.events.put(("domestic_result", generation, health, only_slot or "", recovery, session))
 
         def valid():
-            return not token.is_set() and (not startup or self._startup_regions is startup_window)
+            return (not token.is_set() and self._valid_probe_session(session)
+                    and (not startup or self._startup_regions is startup_window))
 
         def worker():
             offer = None
@@ -7567,8 +8011,16 @@ class App:
                         probe_domestic(api)
                     return
                 pick_origin = selection_origin(s) if getattr(self, '_selection_memory_ready', False) else None
-                data = (self._connected_proxies(api, s, valid, emit)
-                        if allow_switch and not startup else api.proxies())
+                if allow_switch and not startup:
+                    data = self._connected_proxies(api, s, valid, emit)
+                else:
+                    data = api.proxies()
+                    if not self.independent:
+                        data = _with_source_scope(data, s, valid)
+                if pick_origin and not startup and (
+                        session[3] not in (None, pick_origin[1]) or not _same_selection_read(s, pick_origin, data)):
+                    emit("selection_stale")
+                    return
                 if active_group and (not expected or path_identity(data, active_group) != expected):
                     emit("retest_moved", only_slot, data)
                     return
@@ -7585,6 +8037,8 @@ class App:
                 options = {"current_only": True} if only_slot and not inspect_pool else {}
                 if startup:
                     options["startup"] = startup_check
+                if switching:
+                    options["switching"] = switching
                 if allow_switch and getattr(self, "_config_revision", None) is not None:
                     options["write_valid"] = self._selection_authorized
                 # Keep the pre-GET profile with the probe snapshot. A provider
@@ -7602,10 +8056,19 @@ class App:
                     return
                 measured = data
                 data, snapshot_error = reconcile_group_snapshot(measured, results, api.proxies)
+                if data is not measured and not snapshot_error and hasattr(measured, "priority_scope"):
+                    data = _with_source_scope(_SelectionSnapshot(data, pick_origin), s, valid)
+                    if not _same_selection_read(s, pick_origin, data):
+                        emit("selection_stale")
+                        return
                 if active_group and not snapshot_error and path_identity(data, active_group) != expected:
                     emit("retest_moved", only_slot, data)
                     return
                 results = checked_group_results(measured, data, results, snapshot_error=snapshot_error)
+                if not valid():
+                    return
+                if switching and not snapshot_error:
+                    switching.commit(results)
                 for group, result in results.items():
                     if result.error:
                         emit("audit", group, result.error, None)
@@ -7620,7 +8083,7 @@ class App:
                         unverified={g for g, r in results.items() if r.pending or r.error},
                     )
                 emit("multi_result", data, results, snapshot_error, allow_switch, skipped,
-                     domestic_wait if not only_slot else 0, only_slot or "", inspect_pool, startup)
+                     domestic_wait if not only_slot else 0, only_slot or "", inspect_pool, startup, session)
                 if valid() and domestic_due:
                     probe_domestic(api)
             except Exception as exc:
@@ -7642,7 +8105,9 @@ class App:
                 else:
                     emit("done")
 
-        threading.Thread(target=worker, daemon=True).start()
+        if not start_worker(worker):
+            self.display("暂时无法启动测速，请稍后重试。", "#deab22")
+            self.events.put(("done", generation))
 
     def _offer_recovery_node(self, offer, origin):
         if ((self.active_page, self._recovery_target().scope) != origin or self._repair_blocked()
@@ -7756,6 +8221,10 @@ class App:
                 pick_origin = selection_origin(s) if getattr(self, '_selection_memory_ready', False) else None
                 data = (self._connected_proxies(api, s, valid, emit, force=mode == "refresh")
                         if mode in ("refresh", "sync") else api.proxies())
+                if (not startup and mode in ("sync", "refresh") and valid()
+                        and not _same_selection_read(s, pick_origin, data)):
+                    emit("selection_stale")
+                    return
                 if startup and mode in ("sync", "refresh") and valid():
                     source = read_startup_profile(s)
                     identity = getattr(source, "identity", None)
@@ -7828,11 +8297,19 @@ class App:
                                 except Exception:
                                     emit("audit", s.group, "未确认手动切换请求", None)
                                 data, confirmed = confirm_manual_selection(api, s.group, node, data, valid=valid)
-                            if valid() and not same_manual_profile(pick_origin):
-                                emit("selection_stale")
-                                return
                     if not valid():
                         return
+                    if classic:
+                        # One final origin read covers the PUT, selector
+                        # confirmation and the worker-side source lookup.
+                        data = _with_source_scope(data, s, valid)
+                        if not valid():
+                            return
+                        scope = getattr(data, "priority_scope", None)
+                        if (not same_manual_profile(pick_origin)
+                                or (pick_origin and getattr(scope, "profile", pick_origin[1]) != pick_origin[1])):
+                            emit("selection_stale")
+                            return
                     if current != node:
                         if confirmed:
                             confirmed_repair = repair_offer is not None
@@ -7866,7 +8343,9 @@ class App:
                 else:
                     emit("done")
 
-        threading.Thread(target=worker, daemon=True).start()
+        if not start_worker(worker):
+            self.events.put(("worker_unavailable", generation, mode))
+            self.events.put(("done", generation))
 
     def display(self, text, color, *, tray_suffix=""):
         self.status.set(text)
@@ -7905,8 +8384,22 @@ class App:
     def apply_node_snapshot(self, data, results=None, *, quiet=False, manual=False, degraded=False,
                             current_only=False):
         old = self.data
+        profile_changed = False
+        if not self.independent and not degraded:
+            observed = _classic_profile(data)
+            # A profile switch can happen while the subscription view is
+            # closed, even with identical labels, topology and node IDs.
+            if observed is not None and _probe_profile(self) not in (None, observed):
+                self._reset_subscriptions(new_session=False)
+                self._subscription_identity = observed
+                self._discard_profile_state()
+                profile_changed = True
         preserve_siblings = current_only and manual and not (degraded or self.connection_stale)
-        changed = (self.connection_stale or old.keys() != data.keys() or any(
+        # This request was made while waiting for THIS subscription, after
+        # invalidating the old one. A changed runtime id or node list below
+        # invalidates old measurements but must not drop the requested click.
+        queued_manual = self._quality_waiting_for_profile()
+        changed = (profile_changed or self.connection_stale or old.keys() != data.keys() or any(
             any(item.get(key) != old[name].get(key) for key in ("type", "now", "all", "hidden"))
             for name, item in data.items()
         ))
@@ -7946,7 +8439,7 @@ class App:
         if signature != self.quality_signature:
             changed = True
             if self.quality_signature:
-                self._reset_subscriptions()
+                self._reset_subscriptions(keep_confirmation=True)
                 self.runtime_next_due = 0
                 self._quality_cache = None
                 # A controller retry deadline still applies to a new subscription.
@@ -7963,6 +8456,7 @@ class App:
                 self.prune_quality_history(data)
             self.probe_coordinator = ProbeCoordinator()
         if changed:
+            self._check_diagnostic_exits(old)
             self._observe_evidence()
         was_stale = self.connection_stale
         self.connection_stale = False
@@ -7984,6 +8478,26 @@ class App:
                 self.runtime_next_due = min(self.runtime_next_due, startup.next_read)
         if not degraded:
             self._remember_node_choices(data)
+        if not self.independent:
+            previous_scope = getattr(self, "_priority_scope", None)
+            scope = getattr(data, "priority_scope", previous_scope)
+            if degraded:
+                scope = None
+            elif getattr(self, "_profile_confirming", False) and (
+                    _classic_profile(data) is not None or not getattr(self, "_selection_memory_ready", False)):
+                self._confirm_diagnostic_profile()
+                self._profile_confirming = False
+                if queued_manual:
+                    self._quality_manual_requested = self.quality_pending = True
+                    self.quality_next_due = max(now, self.quality_next_due, getattr(self, "_quality_blocked_until", 0))
+                changed = True
+            self._priority_scope = scope
+            if profile_changed and not degraded and scope is None:
+                # The profile was confirmed while FlClash was still writing
+                # its runtime YAML. Do not wait for the next tray interval.
+                self.next_node_sync = 0
+            if scope != previous_scope:
+                changed = True
         before_results = self.route_results
         self.route_results = reconcile_group_measurements(
             data, before_results, results or {}, current_only=preserve_siblings, settings=self.s)
@@ -7997,12 +8511,28 @@ class App:
             self._watch_degraded = degraded
             if not degraded and (changed or results or self.watch.signature != signature):
                 self.watch.observe(self.s, data, signature, results, manual=manual)
+        # An expired reading can already look expired in both snapshots. Keep
+        # the previous display labels, including the measured / inferred distinction.
+        areas = {name: region_label(name, data) for name, row in data.items()
+                 if row.get("_exit") or row.get("_region_name")}
+        if not changed and quiet:
+            changed = (areas != getattr(self, "_shown_node_areas", {})
+                       or any((row.get("_exit") or row.get("_region_name")) and name not in areas
+                              for name, row in old.items()))
+        self._shown_node_areas = areas
         if changed or not quiet:
             self.group["values"] = route_group_options(data, "google", settings=self.s)
             self.sync_focused_node()
             self.render()
             if self.active_page == 2:
                 self.refresh_route_settings()
+        status = getattr(getattr(self, "_hydration", None), "status", None)
+        if status != getattr(self, "_shown_hydration", None):
+            self._shown_hydration = status
+            if self.active_page == 6 and hasattr(self, "source_hub"):
+                self.source_hub.refresh()
+            elif self.active_page == getattr(getattr(self, "inventory", None), "index", -1):
+                self.inventory.refresh()
         return changed
 
     def accept(self, event):
@@ -8055,9 +8585,21 @@ class App:
                 self._set_quick(text="一键自查" if CONFIG.exists() else "一键连接", state="normal")
             return
         if kind == "selection_stale":
+            # A temporarily unreadable origin is not a confirmed change of
+            # profile. Only retain clicks made *after* confirmation began.
+            waiting_until = self.quality_next_due if self._quality_waiting_for_profile() else None
             self._reset_subscriptions(new_session=False)
             self._discard_profile_state("订阅状态暂未确认，请重新自查。")
+            if waiting_until is not None:
+                self._quality_manual_requested = True
+                self.quality_next_due = max(waiting_until, getattr(self, "_quality_blocked_until", 0))
             self.display("订阅已变化或暂时无法核实，正在刷新。请核对当前节点后再选择。", "#deab22")
+            return
+        if kind == "worker_unavailable":
+            self.next_node_sync = time.monotonic() + 3
+            if args and args[0] == "auto_bind":
+                self._set_quick(text="一键自查" if CONFIG.exists() else "一键连接", state="normal")
+            self.display(WORKER_UNAVAILABLE, "#deab22")
             return
         if kind == "startup_profile":
             startup, source = args
@@ -8077,6 +8619,7 @@ class App:
         if kind == "error":
             self.monitor_retry_at = time.monotonic() + 15
             self.connection_stale = True
+            self._priority_scope = None
             if hasattr(self, "protection"):
                 self.protection.render()
             self._reset_subscriptions()
@@ -8102,12 +8645,16 @@ class App:
             self.apply_node_snapshot(latest, quiet=True)
             self.display(f"{HOME_NAMES[slot]} 当前出口已变化，未沿用旧结果，请复测。", "#deab22")
         elif kind == "domestic_error":
+            if len(args) > 1 and not self._valid_probe_session(args[1]):
+                return
             self.domestic_health.clear()
             retry = args[0] if args else 60
             self.domestic_retry_until = self.domestic_next_due = time.monotonic() + retry
             self.update_route_cards()
             self.display(f"国产模型测速未完成，{retry} 秒后重试。其他策略组继续监控。", "#deab22")
         elif kind == "domestic_result":
+            if len(args) > 3 and not self._valid_probe_session(args[3]):
+                return
             self.domestic_health = dict(args[0])
             if hasattr(self, "watch"):
                 requested = args[1] if len(args) > 1 else getattr(self, "_home_measuring", "")
@@ -8138,6 +8685,9 @@ class App:
                 self.summary.set(f"{self.s.group or '未选择策略组'} · 当前出口已同步")
                 self.display(f"{self.s.group or 'FlClash'} · {self.current or '策略组已刷新'}", "#219b67")
         elif kind == "multi_result":
+            if len(args) > 9 and not self._valid_probe_session(args[9]):
+                self.next_node_sync = 0
+                return
             data, results = args[:2]
             snapshot_error = args[2] if len(args) > 2 else ""
             scheduled = args[3] if len(args) > 3 else True
@@ -8151,6 +8701,13 @@ class App:
             for group, result in results.items():
                 if result.retry_after:
                     self.group_retry_until[group] = max(self.group_retry_until.get(group, 0), now + result.retry_after)
+                # A failed startup restore tested only the saved exit. Keep the
+                # current exit's original due time, including any existing backoff.
+                if (startup and scheduled and not snapshot_error and not result.error and not result.retry_after
+                        and not result.switch and not result.pending and result.values
+                        and all(value is None for value in result.values.values())
+                        and current_sample(data, self.s, result) is None):
+                    continue
                 if scheduled or result.retry_after:
                     policy = group_policy(self.s, group)
                     delay = policy["interval"] if not result.error else max(15, policy["interval"])
@@ -8159,6 +8716,10 @@ class App:
                 self.next_node_sync = now + 1
             self.next_run = self.earliest_due()
             failures = [result for result in results.values() if result.error]
+            samples = {g: current_sample(data, self.s, item) for g, item in results.items()}
+            unreachable = [g for g, value in samples.items() if value is not None and value[1] is None]
+            unknown = sum(not item.error and samples[g] is None for g, item in results.items())
+            problems = len(failures) + len(unreachable)
             switches = [result.switch for result in results.values() if result.switch]
             state = "多组监控中"
             if startup:
@@ -8166,16 +8727,23 @@ class App:
                 state = "逐组核对启动地区" if pending_start else "启动地区已核对"
             elif not scheduled:
                 state = "手动测速完成"
-            self._set_rail_state("同步降级" if snapshot_error else ("部分异常" if failures else state),
-                                 "warn" if snapshot_error or failures else "success")
+            self._set_rail_state("同步降级" if snapshot_error else "部分异常" if problems else
+                                 "部分待确认" if unknown or skipped else state,
+                                 "warn" if snapshot_error or problems or unknown or skipped else "success")
             self.summary.set(
                 f"{len(results)} 路独立巡检 · {len(switches)} 次切换 · "
-                f"{len(failures)} 个异常" if results else (
+                f"{problems} 个异常" + (f" · {unknown} 组待确认" if unknown else "") if results else (
                     f"{skipped} 组等待重试" if skipped else "本轮没有可测速的策略组")
             )
-            color = "#db4444" if failures else ("#deab22" if snapshot_error else "#219b67")
+            color = "#db4444" if problems else ("#deab22" if snapshot_error or unknown or skipped else "#219b67")
             summary = (f"巡检完成 · {len(results)} 组 · {len(switches)} 次切换"
                        if scheduled else f"手动测速完成 · {len(results)} 组")
+            exit_warning = ""
+            if unreachable and not focus:
+                names = [HOME_NAMES[k] for k, g in self.s.route_bindings.items()
+                         if k in HOME_NAMES and g in unreachable]
+                label = "、".join(names) if names else f"{len(unreachable)} 组"
+                exit_warning = f" · {label} 当前出口测速未通过"
             if startup:
                 summary = "启动地区已核对，保留当前节点。" if results else "启动时策略组不可用，未换点。"
                 if switches:
@@ -8185,9 +8753,12 @@ class App:
                     summary = (summary + " · " if switches else "启动核对 · ") + failures[0].error
                 if pending_start:
                     summary += f" · 另有 {pending_start} 组待核对"
-                self.summary.set(summary)
+                self.summary.set(summary + exit_warning)
                 if not snapshot_error:
                     self.next_node_sync = min(self.next_node_sync, now + 2)
+            summary += exit_warning
+            if unknown and not startup and not focus:
+                summary += f" · {unknown} 组当前出口待确认"
             if skipped:
                 summary += f" · 已跳过 {skipped} 个等待重试的组"
             if not scheduled and len(args) > 5 and args[5]:
@@ -8197,8 +8768,8 @@ class App:
                     summary = f"{HOME_NAMES[focus]} 复测未成功 · 未切换节点"
                 elif results:
                     item = results.get(self.s.route_bindings.get(focus))
-                    if item and item.values:
-                        elapsed = item.values.get(item.current, next(iter(item.values.values())))
+                    if item and samples.get(item.group) is not None:
+                        _, elapsed = samples[item.group]
                         result_text = "超时" if elapsed is None else f"{elapsed} ms"
                         summary = f"{HOME_NAMES[focus]} 复测 · {result_text} · 未切换节点"
                         shown = self.route_results.get(item.group)
@@ -8426,10 +8997,23 @@ class App:
             if switch and self.s.notify:
                 self._notify_tray(selected, f"FlClash 已切换「{origin}」")
         elif kind == "quality_changed":
+            if (getattr(self, "active_worker_generation", None) != generation
+                    or self.last_launch_kind != "quality"):
+                return
             if len(args) > 1 and not self._valid_probe_session(args[1]):
                 self.next_node_sync = 0
                 return
-            self.apply_node_snapshot(args[0])
+            manual = (getattr(self, "_manual_quality_run", None) == (generation, self._quality_session())
+                      or getattr(self, "_quality_manual_requested", False))
+            if not self.independent and _probe_profile(self) is not None:
+                # A bare /proxies read cannot distinguish a new member from
+                # another profile. Let the normal sync verify the profile
+                # before lending the next scan the user's manual scope.
+                self._profile_confirming = True
+                self.next_node_sync = 0
+            else:
+                self.apply_node_snapshot(args[0])
+            self._quality_manual_requested = manual
             self._quality_retry = None
             self.quality_pending = True
             self.quality_next_due = time.monotonic() + 15
@@ -8453,25 +9037,34 @@ class App:
                               previous=(), session=None):
         if error:
             self._quality_backoff(session, plan, completed, retry)
-        if (signature != self.quality_signature or (session and not self._valid_probe_session(session))
-                or (plan and (plan != self._quality_plan(self._quality_groups())
+        if session and not self._valid_probe_session(session):
+            return  # Never displace a newer session's retry plan.
+        background = getattr(self, "_quality_background", False)
+        if (signature != self.quality_signature or (plan and (plan != self._quality_plan(self._quality_groups(background=background))
                               or signature != subscription_signature(self.data, self.s.route_bindings)))):
             self.quality_next_due = time.monotonic() + 15
             self._quality_retry = None
             return
         finished = set(previous)
+        if not error:
+            self._quality_deferred_count = (getattr(self, "_quality_deferred_count", 0)
+                                            + getattr(results, "deferred_count", 0))
         scan = getattr(self, "_quality_scan", None)
         if scan is None:
             scan = self._quality_scan = Scan()
         from quality import quality_url_hash
+        accepted = {}
         for (route, node), result in results.items():
             if (result.status not in ("success", "timeout", "failed")
+                    or (result.status == "success" and
+                        (type(result.delay) is not int or not 0 < result.delay <= 600000))
                     or (plan and quality_url_hash(result.url) != url)):
                 if not error:
                     self.quality_skip_count += 1
                     scan.add(route, node, "skipped")
                 continue
             scan.add(route, node, result.status)
+            accepted[route, node] = result
             self.quality_store.record(
                 route, self.data.get(node, {}).get("provider-name", ""), node, result.url,
                 result, signature, node_fingerprint(self.data.get(node, {})), source="full",
@@ -8482,8 +9075,13 @@ class App:
             self._quality_cache = None
         self._quality_retry = ((signature, plan, session), completed, tuple(sorted(finished)) if error else ())
         self.quality_progress = {"completed": completed, "total": total, "current": url}
+        # A paused shard already has verified results. A retry returns only the
+        # missing names, and must not give earlier samples a new timestamp.
+        if accepted and hasattr(self, "watch") and not getattr(self, "_watch_degraded", False):
+            self.watch.assess(self.s, self.data, signature, accepted, batch=scan, partial=bool(error))
         if not error:
-            current = {slot: self.data.get(group, {}).get('now') for slot, group in self.s.route_bindings.items()}
+            current = {slot: nested_node(self.data, group, self.s) or self.data.get(group, {}).get('now')
+                       for slot, group in self.s.route_bindings.items()}
             for batch in scan.finish_batch(current):
                 self._health_event("quality", batch.state, batch)
         if error:
@@ -8496,12 +9094,32 @@ class App:
         elif completed >= total:
             self._quality_retry = None
             self.quality_last_full_scan = datetime.now()
-            self.quality_pending = False
+            pending_manual = getattr(self, "_quality_manual_requested", False)
+            self.quality_pending = pending_manual
             interval = 3600 if self.root.state() in ("withdrawn", "iconic") else 1800
-            self.quality_next_due = time.monotonic() + interval
+            self.quality_next_due = time.monotonic() + (1 if pending_manual else interval)
             skipped = self.quality_skip_count
             summary = scan.summary()
+            if self._quality_deferred_count:
+                summary += f" · 延后 {self._quality_deferred_count} 项"
             failed = [b for b in scan.batches if b.none_reachable]
+            # Keep the original batch totals. Only a still-current failure
+            # can identify the exit for a warning or an automatic review.
+            missed = []
+            for slot, node in scan.failed_current.items():
+                if current.get(slot) != node:
+                    continue
+                if hasattr(self, 'watch'):
+                    group = self.s.route_bindings[slot]
+                    policy = group_policy(self.s, group)
+                    trail = matching_trail(self.watch, signature, slot, self.data, group, policy)
+                    point = trail.assessment if trail else None
+                    if (getattr(self, '_watch_degraded', False) or not point or point.value is not None
+                            or not point.fresh(policy, time.time(), time.monotonic())):
+                        continue
+                missed.append(slot)
+            if missed:
+                summary = "、".join(HOME_NAMES[k] for k in missed) + " 当前出口未连通 · " + summary
             if failed or any(b.sparse for b in scan.batches):
                 label = "本次可达" if failed else "仅少数节点可达"
                 self.display(f"{label} · {summary} · Ctrl+F8 网络急救", "#db4444" if failed else "#deab22")
@@ -8509,9 +9127,12 @@ class App:
                     enabled = {slot for slot, group in self.s.route_bindings.items()
                                if slot in ("google", "codex", "other") and group
                                and group_policy(self.s, group)["monitor_enabled"]}
+                    enabled.difference_update(scan.failed_current.keys() - set(missed))
                     slot = scan.review_slot(enabled, current)
                     if slot:
                         self.rescue.request(slot, automatic=True)
+            elif missed:
+                self.display(f"{summary} · 可复测本组", "#db4444")
             elif skipped:
                 self.display(f"质量评估 · {summary} · {skipped} 项缺少有效读数", "#deab22")
             elif any(b.success < b.total for b in scan.batches):
@@ -8609,6 +9230,10 @@ class App:
             self._set_quick(text="一键自查" if CONFIG.exists() else "一键连接", state="normal")
             previous = origin[0] if origin else None
             same_controller = previous is not None and (previous.api, previous.secret) == (self.s.api, self.s.secret)
+            if getattr(self, "_active_service", ""):
+                self._finish_service_check(self._active_service, report, previous,
+                                           generation != self.generation or revision != self.runtime_revision)
+                return
             if (report.stale or (previous is not None and not same_controller)
                     or generation != self.generation or revision != self.runtime_revision or
                     getattr(self, "_diagnostic_revision", self.evidence_revision) != self.evidence_revision):
@@ -8730,18 +9355,23 @@ class App:
             self._accept_subscriptions(*event[1:])
         elif event[0] == "runtime_loaded":
             _, generation, revision, manual, data, proxy, rules, err, *quota = event
+            job = quota[3] if len(quota) > 3 else None
+            if job is not getattr(self, "_runtime_job", None):
+                return
+            self._runtime_job = None
             self.runtime_loading = False
             if hasattr(self, "protection") and self.protection.checking:
                 self.protection.checking = False
                 self.protection.render()
-            if generation != self.generation or revision != self.runtime_revision:
+            if (generation != self.generation or revision != self.runtime_revision
+                    or (job is not None and not self._valid_probe_session(job[1]))):
                 self.runtime_next_due = 0
                 return
             if len(quota) > 1 and quota[1] and quota[1] != self.quality_signature:
                 self.runtime_next_due = 0
                 return
             if err or not quota:
-                self._reset_subscriptions()
+                self._reset_subscriptions(keep_confirmation=True)
             elif quota[0] is not None:
                 # Legacy combined replies supersede any in-flight local read.
                 self._subscription_request = None
@@ -8754,7 +9384,8 @@ class App:
             if err:
                 self._unconfirmed_runtime("运行状态读取失败，请重新自查。", f"运行状态读取失败：{err}")
                 if manual:
-                    self.display(f"读取 FlClash 运行状态失败：{err}", "#db4444")
+                    target = "本机内核" if self.independent else "FlClash"
+                    self.display(f"读取{target}运行状态失败：{err}", "#db4444")
             else:
                 previous_state = (self.runtime.get("mode"), self.active_other_target(), self.route_conflicts)
                 self.live_rules = rules
@@ -8776,7 +9407,7 @@ class App:
                 if self.active_page == 2:
                     self.refresh_route_settings()
                 if manual:
-                    self.display("FlClash 运行状态已刷新", "#219b67")
+                    self.display("本机内核运行状态已刷新" if self.independent else "FlClash 运行状态已刷新", "#219b67")
                 self._refresh_mode_desc()
         elif event[0] == "runtime_changed":
             _, generation, revision, data, message, err, *extra = event
@@ -8960,7 +9591,7 @@ class App:
         if (can_probe and self.override_cancel is None and not self.busy
                 and not self.runtime_busy and not self.diagnostic_busy
                 and now >= max(self.quality_next_due, self.monitor_retry_at, self._quality_blocked_until)):
-            self.launch_quality_evaluation()
+            self.launch_quality_evaluation(automatic=True)
         if (connected and not self.runtime_busy and self.override_cancel is None
                 and now >= self.runtime_next_due and not self.diagnostic_busy):
             self.refresh_runtime()
@@ -8973,7 +9604,12 @@ class App:
             if startup:
                 reserved = startup.reserved
                 due = tuple(group for group in due if group not in reserved)
-            if startup and now >= self.next_node_sync:
+            if getattr(self, "_profile_confirming", False):
+                # A due group still belongs to the old profile. Poll the new
+                # controller snapshot first, observing retries and backoff.
+                if now >= self.next_node_sync:
+                    self.launch("sync")
+            elif startup and now >= self.next_node_sync:
                 self.launch("sync")
             elif startup and (startup.waiting_first_sync(now) or (startup.pending and self.runtime_loading)):
                 # Let FlClash restore its saved selection before a slow poll of all routes.

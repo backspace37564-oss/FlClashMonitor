@@ -14,7 +14,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 from file_ops import atomic_write
 from source_priority import LOCAL_ID
-from standalone import probe_copies
+from standalone import pair_policy, probe_copies
 
 
 @dataclass(frozen=True)
@@ -209,7 +209,25 @@ def _evidence(samples, now):
     return values, stale
 
 
-def _assessment(values, threshold, stale, score):
+def _recent(values, stale):
+    """The last valid full scan is evidence about its target, not live traffic."""
+    if stale or not values:
+        return ('stale' if stale else 'unknown'), 0, ''
+    last = values[-1]['status']
+    if last == 'success':
+        if len(values) > 1 and values[-2]['status'] != 'success':
+            return 'recovering', 0, '刚恢复'
+        return last, 0, ''
+    streak = 0
+    for item in reversed(values):
+        if item['status'] == 'success':
+            break
+        streak += 1
+    reason = '超时' if all(item['status'] == 'timeout' for item in values[-streak:]) else '未连通'
+    return last, streak, ('上轮' if streak == 1 else f'连续 {streak} 轮') + reason
+
+
+def _assessment(values, threshold, stale, score, recent_text):
     """Assess observed connectivity only. No inference about bandwidth, IP or accounts."""
     count = len(values)
     delays = [item['delay'] if item['status'] == 'success' else None for item in values]
@@ -242,6 +260,8 @@ def _assessment(values, threshold, stale, score):
             ('browsing', browsing), ('interactive', interactive), ('continuous', continuous))}
         if not ok:
             purposes = dict.fromkeys(purposes, '未连通')
+        elif recent_text:
+            purposes = dict.fromkeys(purposes, '待复测')
         text = f'可达 {ok}/{count}'
         if center is not None:
             text += f' · 中位 {center:g} ms'
@@ -249,8 +269,11 @@ def _assessment(values, threshold, stale, score):
             text += f' · 波动 MAD {jitter:g} ms · 相邻稳定 {stability:.0%}'
         else:
             text += ' · 成功样本不足，暂不判断波动'
-        text += (f"。网页浏览{purposes['browsing']}，实时交互{purposes['interactive']}，"
-                 f"持续会话{purposes['continuous']}。")
+        if not recent_text:
+            text += (f"。网页浏览{purposes['browsing']}，实时交互{purposes['interactive']}，"
+                     f"持续会话{purposes['continuous']}。")
+    if recent_text:
+        text = f'最近完整评估 · {recent_text}，建议复测。' + text
     return dict(label=label, text=text, count=count, successes=ok, reachability=rate,
                 median_ms=center, jitter_ms=jitter, stability=stability, purposes=purposes,
                 score=score if count >= 5 and not stale else None)
@@ -269,7 +292,14 @@ def quality_score(samples, threshold, now=None):
     """Keep tentative scoring at three rounds and unlock purpose ratings at five."""
     values, stale = _evidence(samples, now)
     result = _score(values, threshold, stale)
-    result['assessment'] = _assessment(values, threshold, stale, result['score'])
+    status, streak, text = _recent(values, stale)
+    result.update(recent_status=status, failure_streak=streak, recent_text=text,
+                  history_recommend=result['recommend'])
+    if text:
+        result['recommend'] = False
+        if result['history_recommend'] or result['grade'] in ('A', 'B', 'C'):
+            result.update(grade='—', label=text)
+    result['assessment'] = _assessment(values, threshold, stale, result['score'], text)
     return result
 
 
@@ -553,11 +583,72 @@ class QualityStore:
         self.dirty = False
 
 
+BACKGROUND_RECHECK = 90 * 60
+
+
+def background_deferred_nodes(store, settings, groups, proxies, signature, *, now):
+    """Plan one automatic shard with wall time on the history owner's thread.
+
+    A shared node needs agreement from every route. Explicit checks omit this plan.
+    """
+    from monitor import (RELIABILITY_ROUTES, candidate_pool, group_policy, measurement_members,
+                         nested_node, prefer_same_region)
+
+    if not signature or not store.data:
+        return frozenset()
+    deferred, required = set(), set()
+    for route, group in groups:
+        names = measurement_members(proxies, group, settings)
+        policy = group_policy(settings, group)
+        if route in RELIABILITY_ROUTES or policy.get(pair_policy.FIELD) or nested_node(proxies, group, settings):
+            required.update(names)
+            continue
+        pool = candidate_pool(proxies, group, policy)
+        required.update((pool.current, policy['pinned_node']))
+        healthy, failed = set(), {}
+        for name in names:
+            meta = proxies.get(name, {})
+            rows = store.samples(route, meta.get('provider-name', ''), name, policy['probe_url'],
+                                 signature, node_fingerprint(meta))
+            values, stale = _evidence(rows, now)
+            if stale or not values:
+                continue
+            last = values[-1]
+            if last['status'] == 'success':
+                healthy.add(name)
+            elif (len(values) >= 5 and last['time'] - values[0]['time'] >= 2 * 3600
+                  and 0 <= now - last['time'] < BACKGROUND_RECHECK
+                  and all(v['status'] != 'success' for v in values)):
+                failed[name] = last['time']
+
+        if healthy.isdisjoint(pool.nodes if pool.regions else names):
+            required.update(names)
+            continue
+        # Keep a configured local alternative in rotation even if all of them failed.
+        alternatives = prefer_same_region([n for n in pool.nodes if n != pool.current],
+                                          pool.current, pool.regions, proxies)
+        if alternatives and all(n in failed for n in alternatives):
+            required.add(min(alternatives, key=failed.get))
+        required.update(n for n in names if n not in failed)
+        deferred.update(failed)
+    return frozenset(deferred - required)
+
+
+class ShardResults(dict):
+    """Only measured rows enter the scan. Count saved single requests once across routes."""
+    deferred_count = 0
+
+
 def probe_shard(settings, groups, proxies, valid, controller_cls, *, expected_signature=None, skip_nodes=(),
-                only_nodes=None, report=None, snapshot_guard=None, review_timeout_ms=None):
-    """Share a request only within a single target and timeout policy."""
+                only_nodes=None, report=None, snapshot_guard=None, review_timeout_ms=None, deferred_nodes=()):
+    """Share a request only within a single target and timeout policy.
+
+    Only scheduled full scans pass deferred_nodes. On completion read
+    getattr(results, 'deferred_count', 0) before copying the measured rows.
+    """
     from monitor import (ControllerHTTPError, ProbeUnavailable, RELIABILITY_ROUTES,
-                         bind_probe_snapshot, group_policy, measurement_members, nested_node, settings_for_group)
+                         bind_probe_snapshot, candidate_pool, group_policy, measurement_members,
+                         nested_node, settings_for_group)
 
     groups = tuple(groups)
     if not groups:
@@ -587,6 +678,17 @@ def probe_shard(settings, groups, proxies, valid, controller_cls, *, expected_si
         return {}
     if not valid():
         return {}
+    # Never turn a cheap group read into N requests. Delay only individual
+    # fallbacks; any positive result in the group response wins immediately.
+    deferred = union.intersection(deferred_nodes) if only_nodes is None and expected_signature else set()
+    for _, group in groups:
+        if not deferred:
+            break
+        policy = group_policy(settings, group)
+        if policy.get(pair_policy.FIELD) or nested_node(proxies, group, settings):
+            deferred.difference_update(by_group[group])
+        deferred.discard(proxies[group].get('now'))
+        deferred.discard(policy['pinned_node'])
     # A mixed group request would also test DIRECT and nested selectors.
     safe_groups = [pair for pair in groups if by_group[pair[1]] and
                    by_group[pair[1]] == set(proxies[pair[1]].get("all") or ())]
@@ -602,6 +704,7 @@ def probe_shard(settings, groups, proxies, valid, controller_cls, *, expected_si
         if expected_signature is not None and valid():
             fresh = api.proxies()
             if (subscription_signature(fresh, settings.route_bindings) != expected_signature
+                    or (deferred and any(fresh.get(g, {}).get('now') in deferred for _, g in groups))
                     or any((fresh.get(g, {}).get("now"), nested_node(fresh, g, settings)) != tracked
                            for g, tracked in paths.items())
                     or any(runtime_source_key(fresh.get(n, {})) != ident for n, ident in identities.items())
@@ -643,7 +746,7 @@ def probe_shard(settings, groups, proxies, valid, controller_cls, *, expected_si
         found = {}
 
     missing = sorted(union - found.keys())
-    results = {}
+    results = ShardResults()
     for route, group in groups:
         for node in by_group[group]:
             if node in found:
@@ -676,7 +779,8 @@ def probe_shard(settings, groups, proxies, valid, controller_cls, *, expected_si
     preferred.extend(proxies.get(group, {}).get('now') for _,group in groups)
     requests_by_name = probe_copies.batches(missing, copies, preferred)
     limit = min(5 if getattr(api,'independent_controller',False) is True else 8, len(requests_by_name))
-    remaining = iter(requests_by_name)
+    later = {n for n, peers in requests_by_name.items() if deferred.issuperset(peers)} if deferred else set()
+    remaining = (n for n in requests_by_name if n not in later)
     fallback_results, pending = {}, set()
     with ThreadPoolExecutor(max_workers=limit) as executor:
         while True:
@@ -686,7 +790,22 @@ def probe_shard(settings, groups, proxies, valid, controller_cls, *, expected_si
                     break
                 pending.add(executor.submit(fallback, node))
             if not pending:
-                break
+                if not later or stop.is_set() or not valid():
+                    break
+                # A good result on another route or outside the selected regions
+                # cannot hide an outage. Finish those routes in the same batch.
+                good = set(found)
+                good.update(n for n, sample in fallback_results.items() if sample.status == 'success')
+                required = set()
+                for _, group in groups:
+                    pool = candidate_pool(proxies, group, group_policy(settings, group))
+                    if good.isdisjoint(pool.nodes if pool.regions else by_group[group]):
+                        required.update(by_group[group])
+                retry = [n for n in later if not required.isdisjoint(requests_by_name[n])]
+                results.deferred_count = len(later) - len(retry)
+                later.clear()
+                remaining = iter(sorted(retry))
+                continue
             done, pending = wait(pending, return_when=FIRST_COMPLETED)
             for task in done:
                 if task.cancelled():

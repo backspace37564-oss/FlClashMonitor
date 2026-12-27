@@ -1,5 +1,12 @@
 # 参考项目与来源记录
 
+## 2026-12-27 · Windows v4.6.1 常驻订阅
+
+- 使用上游 [FlClash 0.9.6](https://github.com/concord-net/FlClash/releases/tag/v0.9.6) 和 [FlClash 0.9.7](https://github.com/concord-net/FlClash/releases/tag/v0.9.7) 的 Windows 客户端做隔离验证。分别覆盖运行 YAML 中控制器字段同时为空、切换到只保存新式运行记录的情形。客户端与订阅均不进入安装包。
+- 对照 [Concord 的 accepted.rs](https://github.com/concord-net/concord/blob/75f4014f32e149732979cf167485820199263400/crates/engine/src/accepted.rs) 检查元数据、正文分段、摘要和热更新的混合端口。新记录存在时，以通过核对的运行记录为准，避免误读残留 YAML。读取和版本兼容逻辑集中在 `flclash_runtime.py`。
+- 再次排查“勾选了却没有节点”时，先比较订阅缓存、托管快照、控制器实际加载数和组成员，再看切换主配置后来源归属。相关入口为 `test_accepted_provider.py`、`test_classic_provider_recovery.py`、`test_runtime_discovery.py`、`test_managed_regions.py` 和 `test_resident_transaction.py`。
+- 独立模式仍使用项目已锁定的 Mihomo 版本。复查组合和排除项时，从 `standalone/test_resident_boundary.py`、`standalone/test_hot_primary.py` 和 `standalone/test_resident_ui.py` 开始。双模式的操作步骤和实测边界见 [Windows 双模式验收](WINDOWS_RELIABILITY.md)。
+
 ## 2026-12-27 · 多订阅补载与全出站地区选择
 
 - 继续使用已锁定的 Mihomo v1.19.34 和已有 FlClash 本地文件提供器兼容接口，没有新增外部服务或依赖。Windows 文件占用、硬链接以及本地控制器仅在隔离测试中使用回环地址和虚构订阅。

@@ -1,6 +1,7 @@
 """One inventory for loaded FlClash members and the independent encrypted library."""
 import time
 from catalog_probe import CatalogProbe
+from classic_multisub import hydration_status, retry_hydration
 import tkinter as tk
 from tkinter import ttk
 from collections import defaultdict
@@ -124,13 +125,15 @@ def node_source_titles(app, names):
     return result
 
 
-def profile_lines(summary, mounts=None):
+def profile_lines(summary, mounts=None, status=None):
     active = getattr(summary, 'current', None)
     lines = ['当前配置 · ' + active.name] if active else ['当前配置待确认']
     # A named runtime provider need not be a profile of the same name.
     # Only the active profile's managed marker can identify attached profiles.
     attached = (mounts.extra_profile_ids if active and mounts and mounts.managed
                 and mounts.current_profile_id == active.identity else ())
+    if active and status and status.sources and status.profile_id == active.identity:
+        attached = tuple(s.profile_id for s in status.sources if s.profile_id is not None)
     lines.extend(('已挂载 · ' if p.identity in attached else '其他配置 · ') + p.name
                  for p in getattr(summary, 'others', ()))
     if getattr(summary, 'truncated', False):
@@ -236,10 +239,16 @@ class AllNodes:
             self._plan_options()
         if not self.local:
             bar = row()
-            button(bar, '一键修复订阅', self.repair_sources)
+            button(bar, '导入到独立模式', self.repair_sources)
             button(bar, '多订阅设置', lambda: app.select_page(6))
             self.profile_box = combo(bar, (), 24, self.review_profile)
             self.profile_box.pack_configure(fill='x', expand=True)
+            self.load_bar = row()
+            self.load_button = button(self.load_bar, '补载附加来源', lambda: retry_hydration(app))
+            self.load_note = label(self.load_bar, '')
+            app._wrap_text(self.load_note)
+            self.load_note.pack(side='left', fill='x', expand=True)
+            self.load_bar.pack_forget()
         search = self.search = row()
         self.target = combo(search,(),15,self.choose_group)
         self.query = tk.StringVar(master=page)
@@ -478,6 +487,15 @@ class AllNodes:
         self.query.set('')
         self.app.select_page(self.index)
         self.refresh(message='双击切换当前组。不会添加候选地区或开启自动切换。')
+
+    def show_preferred(self):
+        """A live filter, not a second selection plan. Never edit the user's draft."""
+        self._source_key = None
+        self.scope = 'on'
+        self.scope_seg.set('on')
+        self.query.set('来源:首选')
+        self.app.select_page(self.index)
+        self.refresh()
 
     def clear_filters(self):
         self.query.set('')
@@ -732,40 +750,105 @@ class AllNodes:
         finally:
             menu.grab_release()
 
-    def repair_sources(self, expected=''):
-        from standalone import flcache, mode
+    def _can_repair(self):
         app = self.app
         if app.closing:
-            return
+            return False
         if not self.local:
             problem = app._change_blocked()
             if problem or app.downloading_update or app._has_domain_draft():
                 self.tell(problem or '请先完成更新或保存分流修改。')
-                return
+                return False
         elif app.local_task or self.dirty or app.downloading_update or app.backend.sources.recovery_required:
             self.tell('请先完成当前操作、恢复目录或应用勾选再补齐。')
+            return False
+        return True
+
+    def repair_sources(self, expected=''):
+        from queue import SimpleQueue
+        from threading import Thread
+        from standalone import flcache
+        app = self.app
+        if getattr(self, '_repair_scan', False) or not self._can_repair():
             return
-        try:
-            options = flcache.repair_choices()
-        except Problem as exc:
-            self.tell(str(exc))
+        if expected and self.local:
+            # Restart with an already confirmed inventory. Recheck and import in
+            # the same existing desktop worker, never on the Tk thread.
+            backend, settings = app.backend, app.s
+            def fill():
+                options = flcache.repair_choices()
+                if flcache.batch_key(options) != expected:
+                    raise Problem('配置发生变化，未导入。请重新点「一键修复订阅」。')
+                return flcache.fill_missing(backend, options, settings=settings)
+            app._work('fill_sources', '正在核对并补齐订阅', fill)
             return
-        digest = flcache.batch_key(options)
-        if expected and digest != expected:
-            self.tell('配置发生变化，未导入。请重新点「一键修复订阅」。')
-            app.status.set(self._notice)
-            return
-        if not expected:
-            labels = '、'.join(p.label for p in options[:8])
-            if len(options) > 8:
-                labels += ' 等'
-            prompt = ('' if self.local else '经典模式只能切换当前配置的节点。将重启节点监控并切到独立模式，停止监控原客户端。\n')
-            extra = sum(isinstance(p, flcache.FileSnapshot) for p in options)
-            prompt += (f'检查 {len(options)-extra} 份配置、{extra} 个本地节点来源。\n{labels}\n\n'
-                       '将缺少的节点、HTTPS 订阅链接及本地节点密钥加密保存在本机。'
-                       '不会覆盖已有订阅、自动连接或修改 FlClash。继续吗？')
-            if not messagebox.askyesno('一键修复订阅', prompt, parent=app.root, default='no'):
+
+        result = SimpleQueue()
+        generation = app.generation
+        store = app.backend.sources if self.local else None
+        revision = store.revision if self.local else None
+        def read():
+            try:
+                options = flcache.repair_choices()
+                result.put((options, flcache.batch_key(options), ''))
+            except Problem as exc:
+                result.put((None, '', str(exc)))
+            except Exception:
+                result.put((None, '', '未能读取 FlClash 本机副本，请检查订阅后重试。'))
+
+        def current():
+            if not self._can_repair():
+                return False
+            if app.generation != generation or (self.local and (
+                    app.backend.sources is not store or store.revision != revision)):
+                self.tell('配置已变化，未导入。请重新核对订阅。')
+                return False
+            return True
+
+        def finish():
+            if not app.closing and result.empty():
+                app.root.after(75, finish)
                 return
+            try:
+                if app.closing or not current():
+                    return
+                options, digest, error = result.get()
+                if error:
+                    self.tell(error)
+                    return
+                self._confirm_repair(options, digest, current)
+            finally:
+                self._repair_scan = False
+
+        self._repair_scan = True
+        self.tell('正在读取 FlClash 本机副本…')
+        try:
+            Thread(target=read, daemon=True, name='repair-preview').start()
+        except (RuntimeError, OSError):
+            self._repair_scan = False
+            self.tell('无法启动后台任务，请稍后重试。')
+            return
+        app.root.after(75, finish)
+
+    def _confirm_repair(self, options, digest, current):
+        from standalone import flcache, mode
+        app = self.app
+        labels = '、'.join(p.label for p in options[:8])
+        if len(options) > 8:
+            labels += ' 等'
+        prompt = ('' if self.local else '将重启节点监控并切到独立模式，停止监控原客户端。\n'
+                  '只想在 FlClash 里混用多份订阅，请返回「多订阅设置」。\n')
+        extra = sum(isinstance(p, flcache.FileSnapshot) for p in options)
+        prompt += (f'检查 {len(options)-extra} 份配置、{extra} 个本地节点来源。\n{labels}\n\n'
+                   '将缺少的节点、HTTPS 订阅链接及本地节点密钥加密保存在本机。'
+                   '不会覆盖已有订阅、自动连接或修改 FlClash。继续吗？')
+        if not messagebox.askyesno('一键修复订阅' if self.local else '导入到独立模式',
+                                   prompt, parent=app.root, default='no'):
+            if not app.closing:
+                self.tell('已取消，未导入订阅。')
+            return
+        if not current():
+            return
         if not self.local:
             app.exit_app(change_mode=True)
             if getattr(app, 'restart_in_other_mode', False):
@@ -797,10 +880,29 @@ class AllNodes:
             from standalone.poolset import source_label
             self.groups = [(p['id'],source_label(p),p['names']) for p in store.items]
         else:
+            status = hydration_status(app)
+            if hasattr(self, 'load_bar'):
+                if status:
+                    note = status.short_hint()
+                    if status.reason and status.sources:
+                        note += '\n' + status.reason
+                    if hint := status.action_hint():
+                        note += '\n' + hint
+                    self.load_note.configure(text=note)
+                    if status.needs_check:
+                        self.load_button.set_text(status.action_label)
+                        if not self.load_button.winfo_manager():
+                            self.load_button.pack(side='right', padx=(5,0), before=self.load_note)
+                    else:
+                        self.load_button.pack_forget()
+                    if not self.load_bar.winfo_manager():
+                        self.load_bar.pack(before=self.search, fill='x', pady=(0,8))
+                else:
+                    self.load_bar.pack_forget()
             if hasattr(self, 'profile_box'):
                 info = getattr(app, '_home_subscription', None)
                 mounts = getattr(getattr(app, 'source_hub', None), 'multisub_state', None)
-                lines = profile_lines(info, mounts)
+                lines = profile_lines(info, mounts, status)
                 self._profile_options = tuple(getattr(p,'identity',None) for p in
                                               (info.current, *info.others)) if getattr(info,'current',None) else ()
                 summary = lines[0]
@@ -821,6 +923,12 @@ class AllNodes:
             places = {region_query(part) or part.strip() for part in query[3:].split('、')}
         order = app.views.values['sort']
         route = self._route()
+        # None means no source filter. An empty set must still hide every row.
+        preferred_names = None
+        if query in ('来源:首选', '来源：首选'):
+            from priority_feedback import status
+            feedback = status(app, route)
+            preferred_names = set(feedback.preferred_candidates) if feedback else set()
         planning = self._offline() and bool(app.backend.sources.active)
         panel = getattr(self, 'source_priority', None)
         if panel is not None:
@@ -904,11 +1012,11 @@ class AllNodes:
         sections = []
         total = chosen = added = removed = 0
         before = set(app.backend.sources.selected) if self.local else set()
-        preferred = [self._preferred_token]
+        preferred_tokens = [self._preferred_token]
         if view.aliases and not planning:
-            preferred.extend((k,n) for k,label,names in self.groups for n in names
-                             if live.get((label,n)) in (app.current,pinned) and live.get((label,n)))
-        hidden = view.hidden(self.ids, self.skip, preferred) if self.local else set()
+            preferred_tokens.extend((k,n) for k,label,names in self.groups for n in names
+                                    if live.get((label,n)) in (app.current,pinned) and live.get((label,n)))
+        hidden = view.hidden(self.ids, self.skip, preferred_tokens) if self.local else set()
         sections_by_id = {k:[] for k in keys}
         numbers = {p['id']:p['number'] for p in app.backend.sources.items} if view.manual else {}
         # Only a genuine one-node provider can replace its header with a card
@@ -946,11 +1054,13 @@ class AllNodes:
                 if places is not None:
                     if place.casefold() not in places and place_label.casefold() not in places:
                         continue
-                elif query and not match_node(name,query,geo_data,
+                elif preferred_names is None and query and not match_node(name,query,geo_data,
                         section_label + (' 自建' if token in view.hosted else '')
                         + ('' if self.local else ' ' + origin(app, name))):
                     continue
                 alias = live.get((label,name)) if self.local else name
+                if preferred_names is not None and alias not in preferred_names:
+                    continue
                 scope = favorite_scope(app, key, name)
                 star = scope is not None and star_key(scope,name) in app.views.stars
                 if self.local and not star and token in view.hosted:
@@ -1032,6 +1142,8 @@ class AllNodes:
         empty = '没有匹配的节点，请清空筛选。'
         if not total:
             empty = '在「连接与订阅」导入订阅。' if self.local else '请连接 FlClash 并刷新。'
+        elif not seen and preferred_names is not None:
+            empty = '本组暂无匹配的首选节点，请核对主备来源或候选地区。'
         elif not seen and self.scope=='fav' and not self.app.views.stars:
             empty = '点节点旁的星标即可收藏。'
         self._present_rows(sections, empty, filters)
@@ -1039,6 +1151,10 @@ class AllNodes:
             self._position_token(reveal, focus=False)
         self._stats = f'来源 {len({view.owner(k) for k in self.ids})}/{len(keys)} · 节点 {chosen}/{total}' if self.local else f'{len(self.groups)} 个运行来源 · {total} 个'
         self._abbr = f'{chosen}/{total}' if self.local else f'{total} 个'
+        if not self.local and getattr(app, '_profile_confirming', False):
+            self._stats = self._abbr = '正在同步新订阅'
+        elif not self.local and getattr(app, 'connection_stale', False):
+            self._stats = self._abbr = '待重新连接'
         filtered = query or self.scope != 'all' or self._source_key is not None
         self._filter_count = f'筛选 {seen}/{total}' if filtered else ''
         self._update_stats()
@@ -1070,6 +1186,8 @@ class AllNodes:
                 hint = '手测仅供参考，本组复测后更新，最长保留 10 分钟。'
         if self._tight and self.dirty:
             hint = f'新增 {added}，移除 {removed}。' if chosen else '至少保留一个节点。'
+        if preferred_names is not None and seen and not self.dirty and not self.probe.job:
+            hint = f'本组首选 · {seen} 个。可先测速，{gesture}节点切换。'
         if app.data or self.probe.job:
             if not self.measure_btn.winfo_manager():
                 self.measure_btn.pack(side='left',padx=(0,6),before=self.hint)

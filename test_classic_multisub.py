@@ -211,8 +211,6 @@ class ClassicStoreFixture(unittest.TestCase):
     def snapshot(self):
         return {p.relative_to(self.root): p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
 
-
-class ClassicStore(ClassicStoreFixture):
     def rewritten(self, ids=(EXTRA,), *, keep=False):
         payload = self.apply(ids, keep=keep)
         directory = self.root / "profiles" / "providers" / str(MAIN) / "proxies"
@@ -243,6 +241,8 @@ class ClassicStore(ClassicStoreFixture):
         return multi.hydrate_managed_providers(self.settings, controller=lambda _: self.api,
                                                root=self.root, **kwargs)
 
+
+class ClassicStore(ClassicStoreFixture):
     def test_hydration_uses_temporary_hardlinks_readonly_db_and_skips_loaded_sources(self):
         self.rewritten((EXTRA, AMAZON))
         # First use on an inline-only profile. No File cache tree exists yet.
@@ -917,10 +917,11 @@ class ClassicStore(ClassicStoreFixture):
         self.assertEqual(plan.extra_profile_ids, (EXTRA,))
         self.assertTrue(plan.keep_private and plan.flatten_private)
         self.assertEqual(plan.action_title, "应用多订阅到 FlClash")
-        for word in ("射手座", "53", "一毛机场", "22", "扁平", "还原"):
+        for word in ("射手座", "53", "一毛机场", "22", "14 个自建来源", "直接加入策略组", "还原"):
             self.assertIn(word, plan.confirm_note)
         self.assertNotIn("AMAZON", plan.confirm_note)
         checks[-1].invoke()
+        self.assertIn("应用后将从本配置移除", pane.multisub_summary["text"])
         pane.multisub_apply._on_click()
         plan = app.apply_classic_multisub.call_args.args[0]
         self.assertFalse(plan.keep_private)
@@ -930,9 +931,10 @@ class ClassicStore(ClassicStoreFixture):
         pane._show_multisub(self.state())
         self.assertTrue(pane.profile_vars[EXTRA].get())
         self.assertFalse(pane.keep_private.get())
+        self.assertIn("已排除自建来源", pane.multisub_summary["text"])
         self.assertTrue(pane.multisub_apply._disabled)
         pane.multisub_restore._on_click()
-        app.configure_override.assert_called_once_with(restore=True)
+        app.configure_override.assert_called_once_with(restore=True, restore_preview=pane.multisub_state)
         del app.apply_classic_multisub
         pane._show_multisub(self.state())
         pane.multisub_panel.winfo_children()[-1].invoke()

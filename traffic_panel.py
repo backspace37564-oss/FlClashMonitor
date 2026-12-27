@@ -8,7 +8,7 @@ import time
 
 from PIL import Image, ImageDraw
 from monitor import ROUTE_ORDER, local_controller_port
-from service_evidence import aggregate, report_checks
+from service_evidence import aggregate, merged_checks, report_checks
 from traffic_watch import ControllerSource, traffic_wait
 
 
@@ -177,9 +177,12 @@ class Meter:
             reading = Reading(note=f'控制器限流，{wait} 秒后恢复流量采样。')
         report = getattr(app, "diagnostic_report", None)
         checks = {}
-        if (home_visible and report and not app.connection_stale and not app.runtime_busy
-                and not app.config_read_failed and report.independent == app.independent
-                and app._shareable_diagnostics()):
+        # Respect Home's pending-sync state even when traffic sampling is off.
+        show_checks = (home_visible and not app.connection_stale and not app.runtime_busy
+                       and not app.config_read_failed and getattr(getattr(surface, "model", None), "connected", True))
+        if show_checks and hasattr(app, "_service_cache"):
+            checks = merged_checks(app._service_cache, time.time())
+        elif (show_checks and report and report.independent == app.independent and app._shareable_diagnostics()):
             checks = report_checks(report, time.time())
         if (surface.traffic_mode != mode or surface.traffic != reading
                 or getattr(surface, "service_checks", {}) != checks):

@@ -1513,13 +1513,13 @@ class OverrideTest(unittest.TestCase):
 
     @patch("flclash_setup.port_listening", return_value=False)
     def test_install_retry_restore(self, _):
-        for version in (23, 26):
+        for version in (23, 26, 27):
             with self.subTest(schema=version):
                 with closing(sqlite3.connect(self.db)) as db, db:
                     db.execute(f"PRAGMA user_version={version}")
                     # From schema 26 the script association governs execution.
                     db.execute("UPDATE profiles SET extend_type=? WHERE id=1",
-                               ("standard" if version == 26 else "script",))
+                               ("standard" if version in (26, 27) else "script",))
                 before = self.profiles()
                 change_override(self.root, self.source)
                 installed = self.profiles()
@@ -1729,10 +1729,10 @@ class OverrideTest(unittest.TestCase):
 
         baseline, old = self.profiles(), self.prefs.read_bytes()
 
-        def deny_preferences(path, payload):
+        def deny_preferences(path, payload, **kwargs):
             if path == self.prefs:
                 raise PermissionError("preferences locked")
-            write_atomic(path, payload)
+            write_atomic(path, payload, **kwargs)
 
         with patch("flclash_setup.write_atomic", side_effect=deny_preferences), \
                 self.assertRaises(PermissionError):
@@ -1769,12 +1769,12 @@ class OverrideTest(unittest.TestCase):
         self.live["Codex 出站"]["now"] = "日本 B"
         writes = []
 
-        def write_once(path, payload):
+        def write_once(path, payload, **kwargs):
             if path == script:
                 if writes:
                     raise PermissionError("rollback failed")
                 writes.append(path)
-            write_atomic(path, payload)
+            write_atomic(path, payload, **kwargs)
 
         with closing(sqlite3.connect(self.db)) as db, db:
             db.execute("CREATE TRIGGER deny_update BEFORE UPDATE ON scripts "
@@ -1797,10 +1797,10 @@ class OverrideTest(unittest.TestCase):
         before = self.profiles()
         raw = b" " + self.prefs.read_bytes() + b"\r\n"
         self.prefs.write_bytes(raw)
-        def fail_rollback(path, value):
+        def fail_rollback(path, value, **kwargs):
             if path == self.prefs and isinstance(value, bytes):
                 raise PermissionError("locked after preference change")
-            write_atomic(path, value)
+            write_atomic(path, value, **kwargs)
         def db(*args, **kwargs):
             return connect(*args, factory=FailCommit, **kwargs)
 
@@ -1820,10 +1820,10 @@ class OverrideTest(unittest.TestCase):
         before, prefs = self.profiles(), self.prefs.read_bytes()
         from flclash_setup import write_atomic
 
-        def fail_preferences(path, value):
+        def fail_preferences(path, value, **kwargs):
             if path == self.prefs and value != prefs.decode("utf-8"):
                 raise PermissionError("fixture")
-            write_atomic(path, value)
+            write_atomic(path, value, **kwargs)
 
         with patch("flclash_setup.write_atomic", side_effect=fail_preferences):
             with self.assertRaises(PermissionError):

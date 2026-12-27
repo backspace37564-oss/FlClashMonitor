@@ -4,7 +4,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from installer.verify_bundle import MODULES, check_versions
+from installer.verify_bundle import MODULES, application_version, check_versions, verify_release
 
 
 class BundleContract(unittest.TestCase):
@@ -14,7 +14,10 @@ class BundleContract(unittest.TestCase):
                     'probe_recheck', 'service_evidence', 'source_priority', 'standalone.capture_center',
                     'standalone.source_groups', 'standalone.subscription_update', 'standalone.startup_review',
                     'standalone.probe_copies', 'standalone.session_pairs', 'standalone.pair_policy',
-                    'standalone.pair_tools', 'standalone.startup_health', 'quality_feedback'}
+                    'standalone.pair_tools', 'standalone.startup_health', 'quality_feedback',
+                    'standalone.capture_errors', 'standalone.resident', 'switching',
+                    'resident_sources', 'resident_priority', 'priority_feedback', 'flclash_runtime',
+                    'classic_region_sources'}
         self.assertFalse(required.difference(MODULES))
 
     def test_version_must_match_both_product_and_setup_before_writing_hashes(self):
@@ -28,6 +31,31 @@ class BundleContract(unittest.TestCase):
                     check_versions('4.4.1', 'setup.exe')
                 read.return_value = (4, 4, 1, 0)
                 check_versions('4.4.1', 'setup.exe')
+
+    def test_invalid_windows_version_stops_the_build(self):
+        with TemporaryDirectory() as folder, patch('installer.verify_bundle.ROOT', Path(folder)):
+            source = Path(folder) / 'monitor.py'
+            for text in ('', '4.6', '4.6.1beta', '4.6.65536'):
+                with self.subTest(text=text):
+                    source.write_text(f'APP_VERSION = "{text}"\n', 'utf-8')
+                    with self.assertRaisesRegex(ValueError, 'APP_VERSION'):
+                        application_version()
+            source.write_text('APP_VERSION = "4.6.1"\n' * 2, 'utf-8')
+            with self.assertRaisesRegex(ValueError, 'APP_VERSION'):
+                application_version()
+
+    def test_portable_metadata_must_agree_before_writing_hashes(self):
+        with TemporaryDirectory() as folder, patch('installer.verify_bundle.ROOT', Path(folder)):
+            root = Path(folder)
+            (root / 'monitor.py').write_text('APP_VERSION = "4.6.1"\n', 'utf-8')
+            (root / 'release').mkdir()
+            with patch('installer.verify_bundle.setup_version', side_effect=[
+                    (4, 6, 1, 0), (4, 6, 0, 0)]) as read:
+                with self.assertRaisesRegex(ValueError, 'Portable EXE'):
+                    verify_release(root / 'FlClashMonitor.exe', '4.6.1')
+                self.assertEqual([c.args[0].name for c in read.call_args_list],
+                                 ['FlClashMonitor-Setup-v4.6.1.exe', 'FlClashMonitor-Portable-v4.6.1.exe'])
+            self.assertFalse(list((root / 'release').glob('*SHA256*')))
 
     def test_lab_stamp_tracks_resources_and_signed_target(self):
         with patch.object(Path, 'mkdir'):

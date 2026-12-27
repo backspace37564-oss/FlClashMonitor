@@ -18,8 +18,7 @@ from monitor import (
     route_policy_support,
     startup_region,
 )
-from observations import binding, route_path
-from quality import probe_url_hash
+from observations import backup_hint, binding, matching_trail, route_path
 from subscription_summary import Subscription, Subscriptions, format_bytes
 
 NAMES = {"google": "Google", "codex": "Codex", "claude": "Claude", "muse": "Muse",
@@ -50,6 +49,9 @@ class Line:
     action: str = "manage"
     controls: Controls | None = None
     one_off: bool = False
+    exit_failed: bool = False
+    alternate: str = ""
+    shared: str = ""
 
     @property
     def name(self):
@@ -159,6 +161,7 @@ class Signals:
     measuring: str = ""
     exit_note: str = ""
     independent: bool = False
+    quota_confirmed: bool = False
 
     @property
     def unavailable(self):
@@ -198,6 +201,17 @@ class Signals:
                     can_lock = selector and bool(line.node) and resolve_terminal(group, self.data)[1] == "node"
                     line = replace(line, controls=Controls(mode, selector, pin, can_lock, group in startup_groups))
             lines.append(line)
+        # Surface shared risk once, without guessing that another service failed.
+        for i, line in enumerate(lines):
+            if not line.node or line.node == "直连" or not line.checkable:
+                continue
+            peers = [other for other in lines if other.slot != line.slot and other.node == line.node
+                     and other.checkable and other.group != line.group]
+            if line.exit_failed and peers:
+                lines[i] = replace(line, shared="同一节点还用于 " + "、".join(r.name for r in peers))
+            elif any(r.exit_failed for r in peers):
+                names = "、".join(r.name for r in peers if r.exit_failed)
+                lines[i] = replace(line, shared=f"共用节点的 {names} 测速未通过，可单独复测本组")
         minutes = max(0, int((self.tick - self.started) // 60))
         up = f"{minutes // 60} 小时 {minutes % 60} 分" if minutes >= 60 else (
             f"{minutes} 分钟" if minutes else "不足 1 分钟")
@@ -206,7 +220,10 @@ class Signals:
         online = "本机已连接" if self.independent else "已连 FlClash"
         connection = online if connected else ("同步中" if pending else "未连接")
         no_default = connected and self.tun is False and self.system_proxy is False
-        subscription = self.subscription if connected else Subscription()
+        # The current subscription can be confirmed before its first controller
+        # read. Show the new quota while withholding the previous exit/health.
+        show_quota = connected or (self.quota_confirmed and self.problem == "状态待同步" and not self.failed)
+        subscription = self.subscription if show_quota else Subscription()
         profiles, truncated = (), False
         if isinstance(subscription, Subscriptions):
             if subscription.current:
@@ -308,20 +325,23 @@ class Signals:
             return line("danger", "锁定节点已变化", "出口与锁定节点不同，请到线路页确认。")
         if slot in self.errors:
             return line("danger", "巡检未完成", "未获得有效测速，可查看记录或复测。", "observe")
-        trail = self.watch.trails.get(slot)
-        expected = ((frozenset(domestic_probe_targets(s)), s.domestic_timeout_ms) if domestic
-                    else (group, group_type, probe_url_hash(policy["probe_url"])))
-        point = None
-        if (self.signature and self.signature == self.watch.signature and trail and trail.points
-                and trail.scope == expected and trail.path == path):
-            point = trail.points[-1]
+        if domestic:
+            trail = self.watch.trails.get(slot)
+            expected = frozenset(domestic_probe_targets(s)), s.domestic_timeout_ms
+            if (not self.signature or self.signature != self.watch.signature or not trail
+                    or trail.scope != expected or trail.path != path):
+                trail = None
+        else:
+            trail = matching_trail(self.watch, self.signature, slot, self.data, group, policy)
+        point = trail.latest if trail else None
+        assessment = trail and trail.assessment is not None
         fresh = False
         if point:
-            age = (self.tick - point.tick) if point.tick is not None else (self.now - point.at)
-            fresh = 0 <= age <= (600 if domestic else min(600, max(120, 2 * policy["interval"])))
+            age = point.age(self.now, self.tick)
+            fresh = 0 <= age <= 600 if domestic else point.fresh(policy, self.now, self.tick)
             if fresh:
                 ago = "刚刚" if age < 60 else f"{int(age // 60)} 分钟前"
-                sample = ("手动测速" if point.manual else "巡检") + " · " + ago
+                sample = ("质量评估" if assessment else "手动测速" if point.manual else "巡检") + " · " + ago
                 if domestic:
                     metric = f"{point.value}/{trail.total} 可达"
                 else:
@@ -329,6 +349,12 @@ class Signals:
             else:
                 sample = "上次结果已失效"
 
+        if fresh and not domestic and point.value is None:
+            note = ("当前出口不在候选内，请先复测。" if self.pools.get(slot) in ("outside", "unavailable")
+                    else "当前节点评估未连通，请复测本组。" if assessment
+                    else "请先复测本组，仍失败再检查线路。")
+            return replace(line("danger", "测速未通过", note, "measure"), exit_failed=True,
+                           alternate=backup_hint(s, self.data, group, trail, now=self.now, tick=self.tick))
         if self.pools.get(slot) in ("outside", "unavailable"):
             if self.pools[slot] == "unavailable":
                 note = "已选地区没有可用节点，请更新订阅或调整选择。"
@@ -350,8 +376,8 @@ class Signals:
                 return line("danger" if not point.value else "warn", "直连有异常",
                             "点「查看测速项」检查未通过的服务。")
             return line("success", "直连可达", "已勾选的服务均通过本次直连测试。", "observe")
-        if point.value is None:
-            return line("danger", "测速未通过", "请先复测本组，仍失败再检查线路。", "measure")
+        if assessment:
+            return line("muted", "评估有响应", "完整评估已有响应，可复测本组确认当前状态。", "measure")
         if point.value > policy["threshold"]:
             return line("warn", "延迟偏高", f"本次延迟超过 {policy['threshold']} ms，建议查看近期趋势。", "observe")
         manual = not policy["monitor_enabled"]

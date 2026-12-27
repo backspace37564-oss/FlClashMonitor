@@ -9,6 +9,7 @@ import sys
 import time
 
 from .sources import Problem
+from .capture_errors import CaptureProblem, failure_state
 
 
 def elevated():
@@ -29,6 +30,7 @@ class FlClash:
     identity: str = field(default='', repr=False)
     born: int = field(default=0, repr=False)
     service_owned: bool = False
+    check_state: str = field(default='', compare=False)
 
 
 _CORE_NAMES = ('flclashcore.exe', 'flclash-core.exe')
@@ -93,12 +95,15 @@ def _runtime():
     import flclash_setup
     from .engine import Controller
     tasks = flclash_setup._tasklist_pids()
-    pid = _core_pid(tasks)
+    try:
+        pid = _core_pid(tasks)
+    except ValueError:
+        raise CaptureProblem('external_owner', UNKNOWN) from None
     if not pid:
         return FlClash(), None
     exe = flclash_setup.find_executable()
     if not exe:
-        raise ValueError
+        raise CaptureProblem('external_owner', UNKNOWN)
     denied = False
     try:
         born = _created(pid)
@@ -111,14 +116,14 @@ def _runtime():
     # Never downgrade a known wrong image to the protected-service path.
     if path is not None and (path.name.casefold() not in _CORE_NAMES
                              or not path.is_relative_to(exe.resolve().parent)):
-        raise ValueError
+        raise CaptureProblem('external_owner', UNKNOWN)
     service = not born or path is None
     if service:
         companion = any(type(other) is int and 0 < other < 2**32 and other != pid
                         for name in ('flclashhelperservice.exe', 'flclash.exe')
                         for other in tasks.get(name, ()))
         if (not denied and elevated()) or not exe.is_file() or not companion:
-            raise ValueError
+            raise CaptureProblem('external_owner', UNKNOWN)
         born = 0
     root = flclash_setup.find_client_root()
     _, config, patch = flclash_setup.read_preferences(root)
@@ -128,19 +133,19 @@ def _runtime():
     if (not root or not isinstance(secret, str) or not secret.strip()
             or not port or address not in (f'127.0.0.1:{port}', f'localhost:{port}')
             or _loopback_owners({port}).get(port) != pid or (born and _created(pid) != born)):
-        raise ValueError
+        raise CaptureProblem('external_owner', UNKNOWN)
     api = Controller(Settings(api=f'http://127.0.0.1:{port}', secret=secret))
     enabled, ports = _read_configs(api, port, 1.5)
     owners = _loopback_owners({port, *ports})
     if owners.get(port) != pid:
-        raise ValueError
+        raise CaptureProblem('external_owner', UNKNOWN)
     if service:
         if not ports or _core_pid(flclash_setup._tasklist_pids()) != pid:
-            raise ValueError
+            raise CaptureProblem('external_owner', UNKNOWN)
         process = ('service', pid)
     else:
         if _created(pid) != born:
-            raise ValueError
+            raise CaptureProblem('external_owner', UNKNOWN)
         process = (str(path), pid, born)
     stamp = (*process, port, str(root), config.get('currentProfileId'), secret, ports)
     identity = hashlib.sha256(json.dumps(stamp).encode()).hexdigest()
@@ -151,8 +156,8 @@ def _runtime():
 def inspect_flclash():
     try:
         return _runtime()[0]
-    except Exception:
-        return FlClash(tun=None)
+    except Exception as exc:
+        return FlClash(tun=None, check_state=failure_state(exc, 'external_unknown'))
 
 
 def other_tun():
@@ -174,7 +179,7 @@ def verify_listeners(peer):
         elif not peer.born or _created(peer.pid) != peer.born:
             raise ValueError
     except (OSError, TypeError, ValueError, flclash_setup.SetupError):
-        raise Problem('FlClash 进程或端口已变化，请重新核对。') from None
+        raise CaptureProblem('external_owner', 'FlClash 进程或端口已变化，请重新核对。') from None
 
 
 def _switch_external(expected, enabled, check):
@@ -184,7 +189,7 @@ def _switch_external(expected, enabled, check):
         if (not api or not current.identity or current != expected or current.ports != current.verified
                 or not (current.service_owned or elevated())
                 or type(enabled) is not bool or current.tun is None or current.tun == enabled):
-            raise ValueError
+            raise CaptureProblem('capture_changed', 'FlClash 状态已变化，请重新核对。')
         check()
         verify_listeners(current)
         api.request('PATCH', '/configs', json={'tun': {'enable': enabled}}, timeout=4)
@@ -202,19 +207,20 @@ def _switch_external(expected, enabled, check):
                 return
             time.sleep(min(.15, max(0, deadline - time.monotonic())))
         raise ValueError
-    except Exception:
-        raise Problem('FlClash TUN 操作未确认，已停止交接。请重新检测。') from None
+    except Exception as exc:
+        raise CaptureProblem(failure_state(exc, 'external_write'),
+                             'FlClash TUN 操作未确认，已停止交接。请重新检测。') from None
 
 
-UNKNOWN = '无法确认 FlClash 内核或 TUN 归属。已保留现有网络，请在接管中心重新检测。'
+UNKNOWN = '无法确认 FlClash 内核或 TUN 归属。请在接管中心点「重新核对」。'
 
 
-CONFLICT = ('FlClash 的 TUN 仍在接管流量。可在接管中心选择保留、交接，或先在 FlClash 关闭 TUN 后复测。')
+CONFLICT = '检测到外部 TUN（FlClash）。可在接管中心核对后选择保留或交接，也可在 FlClash 关闭 TUN 后复测。'
 
 
 def request_restart(system):
     if not getattr(sys,'frozen',False):
-        raise Problem('请使用已打包版本，或以管理员身份启动后再连接。')
+        raise CaptureProblem('admin_required', '请使用已打包版本，或以管理员身份启动后再连接。')
     # Fixed command only. A cancelled UAC leaves all current connections intact.
     run = ctypes.WinDLL('shell32',use_last_error=True).ShellExecuteW
     run.argtypes = (wintypes.HWND,)+(wintypes.LPCWSTR,)*4+(ctypes.c_int,)
@@ -231,18 +237,18 @@ def request_restart(system):
     path = data_dir()/f'tun-resume-{os.getpid()}.bin'
     handle = kernel.CreateEventW(None, True, False, _handoff_event(token))
     if not handle:
-        raise Problem('未能建立授权交接，原连接已保留。')
+        raise CaptureProblem('uac_unknown', '未能建立授权交接，原连接已保留。')
     commit = kernel.CreateEventW(None, True, False, _handoff_event(token) + '.Commit')
     if not commit:
         kernel.CloseHandle(handle)
-        raise Problem('无法建立重启确认，原连接已保留。')
+        raise CaptureProblem('uac_unknown', '无法建立重启确认，原连接已保留。')
     try:
         atomic(path,seal(token.encode()))
         code = run(None,'runas',sys.executable,args,os.path.dirname(sys.executable),1)
         if not code or code <= 32:
-            raise Problem('未获得 Windows 管理员授权，原连接已保留。')
+            raise CaptureProblem('uac_declined', '未获得 Windows 管理员授权，原连接已保留。')
         if kernel.WaitForSingleObject(handle,15000) != 0:
-            raise Problem('未收到同一 Windows 账户的授权回执，原连接已保留。')
+            raise CaptureProblem('uac_unknown', '未收到同一 Windows 账户的授权回执，原连接已保留。')
         # Acknowledging UAC is not permission to reconnect. The main thread
         # must separately commit the shutdown after all exit guards pass.
         decision = RestartDecision(kernel, commit)

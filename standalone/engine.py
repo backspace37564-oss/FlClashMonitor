@@ -1,6 +1,6 @@
 """Mihomo as an owned child. A subscription is a file provider, never a root config."""
 import ctypes
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from ctypes import wintypes as wt
 from dataclasses import replace
 import hashlib
@@ -27,6 +27,7 @@ from . import probe_copies
 from . import pair_policy, session_pairs
 from .startup_health import PARALLEL as HEALTH_PARALLEL
 from .sources import Problem, atomic
+from .capture_errors import TunChangeError, external_state, failure_state
 
 BASE = Path(__file__).resolve().parent
 ROUTES = json.loads((BASE/'assets/routes.json').read_text(encoding='utf8'))
@@ -52,11 +53,10 @@ def baseline_dns():
             'fake-ip-filter-mode':'blacklist','cache-max-size':4096}
 
 
-class TunReadbackError(ValueError):
+class TunReadbackError(TunChangeError):
     """Keep a fixed journal code through the takeover recovery wrapper."""
     def __init__(self, message, *, unknown=False):
-        self.health_state = 'tun_unknown' if unknown else 'tun_mismatch'
-        super().__init__(message)
+        super().__init__('tun_unknown' if unknown else 'tun_mismatch', message)
 
 
 class PortBindProblem(Problem):
@@ -106,29 +106,37 @@ class LocalController(Controller):
         core = self.owner
         target = (payload.get('tun') or {}).get('enable')
         if isinstance(payload.get('tun'), dict) and (core is None or not core.owned()):
-            raise ValueError('无法确认独立内核归属，未更改 TUN。请重新检测。')
-        enabling = core and target is True
-        if enabling:
+            raise TunChangeError('local_owner', '无法确认独立内核归属，未更改 TUN。请重新检测。')
+        transition = nullcontext()
+        if core and target is True:
             from . import windows_tun
             if not windows_tun.elevated():
-                raise ValueError('启用独立 TUN 需要管理员权限，请点 TUN 开关申请授权。')
+                raise TunChangeError('admin_required', '启用独立 TUN 需要管理员权限，请点 TUN 开关申请授权。')
             external = windows_tun.other_tun()
             if external is not False:
-                raise ValueError(windows_tun.CONFLICT if external else windows_tun.UNKNOWN)
+                raise TunChangeError(external_state(external),
+                                     windows_tun.CONFLICT if external else windows_tun.UNKNOWN)
             from .takeover import Capture
             capture = getattr(core, 'capture', None)
             if isinstance(capture, Capture):
-                with capture.enabling_tun():
-                    return self._patch_checked(payload, core, target)
-        return self._patch_checked(payload, core, target)
+                transition = capture.enabling_tun()
+        try:
+            with transition:
+                return self._patch_checked(payload, core, target)
+        except (OSError, ValueError) as exc:
+            if type(target) is not bool or isinstance(exc, TunChangeError):
+                raise
+            # A lost PATCH response is not permission to repeat the write.
+            raise TunChangeError(failure_state(exc, 'tun_unknown'),
+                                 '无法确认 TUN 切换结果，请到接管中心点「重新核对」。') from exc
 
     def _patch_checked(self, payload, core, target):
         from . import windows_tun
         if type(target) is bool and (self.owner is not core or core is None or not core.owned()):
-            raise ValueError('独立内核已变化，未更改 TUN。')
+            raise TunChangeError('local_owner', '独立内核已变化，未更改 TUN。')
         data = super().patch_configs(payload)
         if type(target) is bool and (self.owner is not core or not core.owned()):
-            raise ValueError('独立内核已变化，无法核实 TUN 结果。')
+            raise TunChangeError('local_owner', '独立内核已变化，无法核实 TUN 结果。')
         def observed(config):
             tun = config.get('tun') if isinstance(config, dict) else None
             value = tun.get('enable') if isinstance(tun, dict) else None
@@ -139,10 +147,10 @@ class LocalController(Controller):
             for pause in (.15,.35,.55):
                 time.sleep(pause)
                 if self.owner is not core or not core.owned():
-                    raise ValueError('本机连接已变化，请重新检查 TUN 状态。')
+                    raise TunChangeError('local_owner', '本机连接已变化，请重新检查 TUN 状态。')
                 data = self.configs()
                 if self.owner is not core or not core.owned():
-                    raise ValueError('本机连接已变化，请重新检查 TUN 状态。')
+                    raise TunChangeError('local_owner', '本机连接已变化，请重新检查 TUN 状态。')
                 if observed(data) is target:
                     return data
             if observed(data) is None:

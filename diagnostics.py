@@ -30,6 +30,7 @@ from leakguard import (audit_capture, audit_match, audit_mode, audit_reliability
 from quality import layout_signature
 
 
+SERVICE_SLOTS = ("google", "codex", "claude", "muse", "domestic")
 LEVELS = {"error": "异常", "warning": "留意", "ok": "正常", "info": "信息"}
 READ_ERRORS = (RequestException, OSError, ValueError, KeyError, TypeError)
 
@@ -65,6 +66,8 @@ class DiagnosticReport:
     routing_only: bool = False
     independent: bool = False
     read_only: bool = field(default=False, compare=False)
+    service_slot: str = ""
+    subscription_profile: int | None = field(default=None, repr=False, compare=False)
 
     @property
     def stale(self):
@@ -77,14 +80,26 @@ class DiagnosticReport:
                         for item in self.findings if item.code != notice.code) if keep_details else ()
         return DiagnosticReport(self.time, (notice, *details) if reason else details,
                                 routing_only=self.routing_only, independent=self.independent,
-                                read_only=True, review=self.review if keep_details else "")
+                                read_only=True, review=self.review if keep_details else "", service_slot=self.service_slot)
 
     @property
     def headline(self):
         failures = sum(item.level == "error" for item in self.findings)
         warnings = sum(item.level == "warning" for item in self.findings)
         result = f"{failures} 项异常，{warnings} 项需留意" if failures or warnings else "已检查的项目未发现异常"
-        return ("只查分流（未测速） · " if self.routing_only else "") + result
+        if self.routing_only:
+            return "只查分流（未测速） · " + result
+        if self.service_slot in SERVICE_SLOTS:
+            if not failures and not warnings:
+                codes = {f.code for f in self.findings if f.service_slot == self.service_slot}
+                if codes.intersection({"service.cooldown", "domestic.cooldown"}):
+                    result = "冷却中，本次未测速"
+                elif "domestic.unselected" in codes:
+                    result = "未勾选测速项"
+                elif codes.intersection({"probe.delay", "domestic.probe_ok"}):
+                    result = "指定出口测速通过"
+            return f"{ROUTE_SPECS[self.service_slot]['title']} 入口检查 · {result}"
+        return result
 
     @property
     def action(self):
@@ -99,7 +114,7 @@ class DiagnosticReport:
             # Keep errors first. Among warnings, offer direct navigation to
             # the affected pool before generic settings or passive advisories.
             if item.level == "warning":
-                priority = {"pool.outside": 0, "pool.unavailable": 0, "pool.empty": 0,
+                priority = {"subscriptions.empty": 0, "pool.outside": 0, "pool.unavailable": 0, "pool.empty": 0,
                             "probe.unverified": 1, "leak.tun_strict_route": 3}.get(item.code, 2)
                 return 1, priority
             return {"error": 0, "ok": 2, "info": 3}.get(item.level, 3), 0
@@ -108,6 +123,8 @@ class DiagnosticReport:
 
     @property
     def important_findings(self):
+        if self.service_slot:
+            return self.ordered_findings
         return tuple(item for item in self.ordered_findings if item.level in ("warning", "error")
                      or item.code in ("service.cooldown", "service.skipped", "route.result_stale",
                                       "route.shared_submenu"))
@@ -197,7 +214,7 @@ class RepairComparison:
 
 def diagnostic_repair_plan(report, *, independent=False):
     """Return only repairs whose scope and ownership are known from the report."""
-    if not report or report.stale or not report.evidence:
+    if not report or report.stale or report.service_slot or not report.evidence:
         return None
     # Information can block an unsafe action, but cannot offer a repair.
     # Apply this per finding: an unrelated warning must not promote an optional entry.
@@ -381,7 +398,7 @@ def _shared_report(report, settings):
     findings = tuple(replace(item, title=clean(item.title), detail=shared_detail(item), history=clean(item.history))
                      for item in report.findings)
     return DiagnosticReport(report.time, findings, review=clean(report.review), routing_only=report.routing_only,
-                            independent=report.independent)
+                            independent=report.independent, service_slot=report.service_slot)
 
 
 def diagnostic_share_summary(report, settings):
@@ -602,7 +619,7 @@ def recent_antigravity_issue(path, now, max_age=timedelta(minutes=15)):
     return event.detail if event and event.level == "warning" else ""
 
 
-def _antigravity_event(path, now, max_age=timedelta(minutes=15)):
+def _antigravity_event(path, now, max_age=timedelta(minutes=15), *, after=None):
     """Return only an allowlisted outcome and time, never log lines or prompts."""
     try:
         with path.open("rb") as log:
@@ -611,16 +628,20 @@ def _antigravity_event(path, now, max_age=timedelta(minutes=15)):
     except OSError:
         return None
     for line in reversed(lines):
-        stamp = re.match(r"\s*[IWEF](\d{4}) (\d\d:\d\d:\d\d)", line)
+        stamp = re.match(r"\s*[IWEF](\d{4}) (\d\d:\d\d:\d\d)(?:\.(\d{1,6}))?", line)
         if not stamp or len(line) > 4096 or re.search(r'\b(prompt|messages|contents|user_input)\b["\s:=]', line, re.I):
             continue
         try:
-            event = datetime.strptime(f"{now.year}{stamp[1]} {stamp[2]}", "%Y%m%d %H:%M:%S").replace(tzinfo=now.tzinfo)
+            event = datetime.strptime(f"{now.year}{stamp[1]} {stamp[2]}", "%Y%m%d %H:%M:%S").replace(
+                tzinfo=now.tzinfo, microsecond=int((stamp[3] or "").ljust(6, "0")))
             if event - now > timedelta(days=1):
                 event = event.replace(year=event.year - 1)
         except ValueError:
             continue
         if not timedelta(0) <= now - event <= max_age:
+            continue
+        # An event tied with the switch cannot be attributed to the new exit.
+        if after is not None and event.timestamp() <= after:
             continue
         denied = re.search(r"LOCATION_NOT_ELIGIBLE|location is not (?:eligible|supported)", line, re.I)
         if denied or re.search(r"detected[_ ]location", line, re.I):
@@ -744,42 +765,9 @@ def _pool_status(settings, data, slot, group, policy, rules_ok):
     return warning, "pool." + state, detail, f"{POOL_LABELS[state]}（候选 {len(pool.nodes)} 个）"
 
 
-def run_diagnostics(settings, *, controller=Controller, windows_proxy=read_windows_proxy_state,
-                    port_open=port_listening, log_path=None, now=None, initial_pools=None, routing_only=False,
-                    domestic_retry_after=0, startup_status=None):
-    now = now or datetime.now()
-    api = controller(settings)
-    independent = getattr(api, "independent_controller", False) is True
-    owner = getattr(api, "owner", None) if independent else None
-    try:
-        # A detached LocalController would otherwise fall back to raw HTTP.
-        if independent and (owner is None or not owner.owned() or owner.live.failed):
-            raise ValueError("独立内核归属未确认")
-        data = api.proxies()
-        if not isinstance(data, dict):
-            raise ValueError("invalid proxy snapshot")
-    except READ_ERRORS as exc:
-        status = getattr(getattr(exc, "response", None), "status_code", None)
-        if type(status) is not int:
-            match = re.search(r"控制器返回\s*HTTP\s*(\d{3})(?!\d)", str(exc))
-            status = int(match[1]) if match else 0
-        if 500 <= status < 600:
-            return DiagnosticReport(now, (Finding(
-                "控制器连接", "error", f"读取代理列表时控制器返回 HTTP {status}。请稍后重新自查。",
-                "recheck", "controller.unavailable"),), routing_only=routing_only, independent=independent)
-        auth = status in (401, 403)
-        detail = "控制器拒绝认证。请重新绑定 FlClash，或检查手动填写的 Secret。" if auth else (
-            "无法读取代理列表。请确认 FlClash 已启动，再一键连接。")
-        if independent:
-            detail = "无法读取独立内核，请到「连接与订阅」核对本机连接。"
-        return DiagnosticReport(now, (Finding("控制器连接", "error", detail, "bind"),),
-                                routing_only=routing_only, independent=independent)
-
-    findings = [Finding("控制器连接", "ok", f"已读取 {len(data)} 个节点及策略组。")]
-    try:
-        runtime = api.configs()
-    except READ_ERRORS:
-        runtime = {}
+def _inspect_runtime(api, settings, data, runtime, findings, windows_proxy, port_open, owner):
+    """Full and routing-only checks include system capture, port and repair evidence."""
+    independent = owner is not None
     mode = core_mode(runtime)
     tun_config = runtime.get("tun")
     tun = tun_config.get("enable") if isinstance(tun_config, dict) else None
@@ -918,16 +906,124 @@ def run_diagnostics(settings, *, controller=Controller, windows_proxy=read_windo
                     "settings", "route.legacy_pair",
                 ))
 
+    return rules, route_checks, protection, upgrade, evidence
+
+
+def _service_rules(api, settings, mode, slot, findings):
+    """Inspect the selected route only. A node test never proves the application's path."""
+    if mode != "rule":
+        findings.append(Finding("服务分流", "info", "未确认规则模式，仅检查指定出口。", code="service.route_unknown"))
+        return None
+    try:
+        rules = api.rules()
+        route = route_rule_findings(settings, rules)[slot]
+    except READ_ERRORS:
+        findings.append(Finding("服务分流", "warning", "规则读取失败，未确认实际分流。", code="route.read_error"))
+        return None
+    findings.append(route)
+    if slot == "codex":
+        # A robots.txt delay cannot attest to the API route, much less a Codex session.
+        hosts = ("chatgpt.com", "api.openai.com")
+        targets = tuple(explicit_domain_target(rules, host) for host in hosts)
+        aligned = all(target == settings.route_bindings[slot] for target in targets)
+        note = ("两者的可读规则均指向 Codex 组。" if aligned else
+                "未确认两者都指向 Codex 组，请核对新连接。")
+        findings.append(Finding("ChatGPT 与 OpenAI API 分流", "info",
+                                f"chatgpt.com 和 api.openai.com：{note}未向 API 发起请求。",
+                                code="service.codex_rules" if aligned else "service.route_unknown"))
+    return rules
+
+
+def _subscription_finding(load):
+    # Keep source names, local paths and profile identifiers out of shareable text.
+    counts = load.short_hint()
+    if any(row.count == 0 and not row.reason for row in load.sources):
+        return Finding("附加来源", "warning", counts + "。可补载空来源，保留当前勾选和选点。",
+                       "hydrate", "subscriptions.empty")
+    if load.needs_check:
+        step = ("请核对订阅和过滤条件。已载入的来源不会被覆盖。" if any(
+            row.count_differs for row in load.sources) else "请到「连接与订阅」刷新并核对当前配置。")
+        return Finding("附加来源", "warning", counts + "。" + step, "subscriptions", "subscriptions.check")
+    return Finding("附加来源", "ok", counts + "。", code="subscriptions.loaded")
+
+
+def run_diagnostics(settings, *, controller=Controller, windows_proxy=read_windows_proxy_state,
+                    port_open=port_listening, log_path=None, now=None, initial_pools=None, routing_only=False,
+                    domestic_retry_after=0, startup_status=None, service_slot="", model_log_after=None,
+                    subscription_status=None):
+    """An explicit service check uses only built-in targets or the selected DIRECT list."""
+    if routing_only:
+        service_slot = ""
+    elif service_slot != "" and service_slot not in SERVICE_SLOTS:
+        raise ValueError("请选择支持入口检查的服务。")
+    now = now or datetime.now()
+    api = controller(settings)
+    independent = getattr(api, "independent_controller", False) is True
+    owner = getattr(api, "owner", None) if independent else None
+    try:
+        # A detached LocalController would otherwise fall back to raw HTTP.
+        if independent and (owner is None or not owner.owned() or owner.live.failed):
+            raise ValueError("独立内核归属未确认")
+        data = api.proxies()
+        if not isinstance(data, dict):
+            raise ValueError("invalid proxy snapshot")
+    except READ_ERRORS as exc:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        if type(status) is not int:
+            match = re.search(r"控制器返回\s*HTTP\s*(\d{3})(?!\d)", str(exc))
+            status = int(match[1]) if match else 0
+        if 500 <= status < 600:
+            return DiagnosticReport(now, (Finding(
+                "控制器连接", "error", f"读取代理列表时控制器返回 HTTP {status}。请稍后重新自查。",
+                "recheck", "controller.unavailable"),), routing_only=routing_only,
+                independent=independent, service_slot=service_slot)
+        auth = status in (401, 403)
+        detail = "控制器拒绝认证。请重新绑定 FlClash，或检查手动填写的 Secret。" if auth else (
+            "无法读取代理列表。请确认 FlClash 已启动，再一键连接。")
+        if independent:
+            detail = "无法读取独立内核，请到「连接与订阅」核对本机连接。"
+        return DiagnosticReport(now, (Finding("控制器连接", "error", detail, "bind"),),
+                                routing_only=routing_only, independent=independent,
+                                service_slot=service_slot)
+
+    findings = [Finding("控制器连接", "ok", f"已读取 {len(data)} 个节点及策略组。")]
+    subscription_profile = None
+    if subscription_status and not independent and not service_slot:
+        from classic_multisub import inspect_load
+        load = inspect_load(settings, api, subscription_status)
+        if load is not None:
+            findings.append(_subscription_finding(load))
+            subscription_profile = load.profile_id
+    try:
+        runtime = api.configs()
+    except READ_ERRORS:
+        runtime = {}
+    mode = core_mode(runtime)
+    bindings = settings.route_bindings
+    if service_slot:
+        rules = _service_rules(api, settings, mode, service_slot, findings)
+        route_checks, protection, upgrade = {}, None, ""
+        evidence = (_diagnostic_evidence(runtime, rules, settings, data)
+                    if mode and (mode != "rule" or rules is not None) else "")
+    else:
+        rules, route_checks, protection, upgrade, evidence = _inspect_runtime(
+            api, settings, data, runtime, findings, windows_proxy, port_open, owner)
+
     probe_tasks = []
     targets_seen = set()
     submenus_seen = set()
-    for slot in ROUTE_ORDER:
+    slots = (service_slot,) if service_slot else ROUTE_ORDER
+    for slot in slots:
         title = ROUTE_SPECS[slot]["title"]
         target = bindings[slot]
         item = data.get(target, {})
         kind = item.get("type", "").lower()
         status = (startup_status or {}).get((slot, target))
         progress = f"自查开始时正在核对启动地区，{status}。" if status else ""
+        if slot == "domestic" and target != "DIRECT":
+            findings.append(Finding(title, "error", "未绑定 DIRECT，已跳过直连测速。", "settings",
+                                    "route.unsupported", service_slot=slot))
+            continue
         if target == "DIRECT" and slot in ("domestic", "other"):
             endpoint = "DIRECT"
         elif upgrade and slot in ("claude", "muse"):
@@ -935,11 +1031,11 @@ def run_diagnostics(settings, *, controller=Controller, windows_proxy=read_windo
             continue
         elif kind not in ("selector", *(AUTO_GROUP_TYPES if slot == "other" else ())):
             findings.append(Finding(title, "error", f"「{target}」未加载或不支持这一流量用途。{progress}",
-                                    "settings", "route.unsupported"))
+                                    "settings", "route.unsupported", service_slot=service_slot))
             continue
-        elif target in targets_seen:
+        elif target in targets_seen or (service_slot and list(settings.known_bindings.values()).count(target) > 1):
             findings.append(Finding(title, "error", f"「{target}」已分配给另一条流量，组内选点会同时影响它们。",
-                                    "settings", "route.conflict"))
+                                    "settings", "route.conflict", service_slot=service_slot))
             continue
         elif leaf := nested_node(data, target, settings):
             targets_seen.add(target)
@@ -966,7 +1062,7 @@ def run_diagnostics(settings, *, controller=Controller, windows_proxy=read_windo
                     terminal_kind != "node" or endpoint != item.get("now")
                     or not direct_member(data, target, endpoint)):
                 findings.append(Finding(title, "error", f"「{target}」当前未选中组内独立代理节点，已跳过探测。请在「策略组」双击候选节点。",
-                                        slot, "route.unsafe_terminal"))
+                                        slot, "route.unsafe_terminal", service_slot=service_slot))
                 continue
             if slot == "other" and terminal_kind != "node":
                 endpoint = target
@@ -989,7 +1085,7 @@ def run_diagnostics(settings, *, controller=Controller, windows_proxy=read_windo
             can_switch = kind == "selector" and members(data, target)
             warning = (pinned and pinned != endpoint) or (policy["auto_switch_enabled"] and not can_switch)
             pool_detail, code, history = "", "", ""
-            if kind == "selector":
+            if not service_slot and kind == "selector":
                 issue, code, pool_detail, reading = _pool_status(
                     settings, data, slot, target, policy,
                     slot in route_checks and route_checks[slot].level == "ok",
@@ -1004,10 +1100,9 @@ def run_diagnostics(settings, *, controller=Controller, windows_proxy=read_windo
         if routing_only:
             continue
         if slot == "google":
-            probe_tasks.extend((
-                ("Google 通用连通", slot, endpoint, "https://www.gstatic.com/generate_204", "204"),
-                ("Antigravity 服务入口", slot, endpoint, "https://daily-cloudcode-pa.googleapis.com/", "404"),
-            ))
+            if not service_slot:
+                probe_tasks.append(("Google 通用连通", slot, endpoint, "https://www.gstatic.com/generate_204", "204"))
+            probe_tasks.append(("Antigravity 服务入口", slot, endpoint, "https://daily-cloudcode-pa.googleapis.com/", "404"))
         elif slot == "claude":
             probe_tasks.extend((
                 ("Claude 订阅入口", slot, endpoint, "https://claude.ai/", "200-499"),
@@ -1016,16 +1111,26 @@ def run_diagnostics(settings, *, controller=Controller, windows_proxy=read_windo
         elif slot == "muse":
             probe_tasks.append(("Muse Model API", slot, endpoint, "https://api.meta.ai/v1/models", "200-499"))
         elif slot == "domestic":
-            if slot in conflicts:
-                findings.append(Finding("国产接口检查", "warning", "域名与其他策略组重叠，已暂停直连测速。", "settings"))
+            if slot in route_domain_conflicts(settings):
+                findings.append(Finding("国产接口检查", "warning", "域名与其他策略组重叠，已暂停直连测速。",
+                                        "settings", "domestic.conflict", service_slot=slot))
                 continue
             selected = domestic_probe_targets(settings)
+            if not selected and service_slot:
+                findings.append(Finding("国产接口检查", "info", "未勾选国产测速项，直连规则保持不变。",
+                                        "domestic", "domestic.unselected", service_slot=slot))
+                continue
             if selected and domestic_retry_after > 0:
                 findings.append(Finding("国产接口检查", "info",
                                         f"控制器已暂停本轮直连测速，{math.ceil(domestic_retry_after)} 秒后可重试。",
                                         "domestic", "domestic.cooldown", service_slot=slot))
                 continue
             for domain in selected:
+                # A selected domain is not a URL, proxy address or IP literal.
+                if not re.fullmatch(r"(?:[a-zA-Z0-9-]+\.)+[a-zA-Z][a-zA-Z0-9-]*", domain):
+                    findings.append(Finding("国产接口检查", "warning", "已跳过无效的测速域名。", "domestic",
+                                            "domestic.invalid", service_slot=slot))
+                    continue
                 name = ("MiniMax · " if domain in MINIMAX_HOSTS else "") + domestic_probe_host(domain)
                 probe_tasks.append((f"国产接口 {name}", slot, endpoint, domestic_probe_url(domain), "200-499"))
             findings.append(Finding(
@@ -1034,10 +1139,15 @@ def run_diagnostics(settings, *, controller=Controller, windows_proxy=read_windo
             ))
         else:
             url = ROUTE_SPECS[slot]["probe_url"]
-            probe_tasks.append((f"{title}连通", slot, endpoint, url, "204" if slot == "other" else "200-499"))
+            label = "ChatGPT 网页入口" if slot == "codex" and service_slot else f"{title}连通"
+            probe_tasks.append((label, slot, endpoint, url, "204" if slot == "other" else "200-499"))
 
     def probe_one(item):
         title, slot, endpoint, url, expected = item
+        # The full ownership checks bracket the scan. Check the live instance
+        # between requests without enumerating Windows listeners per domain.
+        if independent and (api.owner is not owner or owner.live.failed):
+            raise ProbeScopeChanged("独立内核归属已变化")
         if slot in RELIABILITY_ROUTES:
             remaining = route_cooldown_remaining(settings, slot, now=datetime.now().timestamp())
             if remaining > 0:
@@ -1092,8 +1202,12 @@ def run_diagnostics(settings, *, controller=Controller, windows_proxy=read_windo
                 return Finding(title, "warning", "直连测速未获得有效延迟。可在「国产测速项」修复并复测，"
                                "未验证模型回复和账号权限。", slot, "domestic.probe_failed")
             return Finding(title, "warning", "未获得预期响应。可查看对应线路，再试一次自查。", slot, "probe.failed")
-        if slot == "domestic" and url.endswith(("/v1/models", "/v1/chat/completions")):
-            return Finding(title, "ok", f"API 入口直连可达，{delay} ms。未验证账号和模型回复。", code="domestic.probe_ok")
+        if slot == "domestic":
+            label = "API 入口直连可达" if url.endswith(("/v1/models", "/v1/chat/completions")) else "直连测速通过"
+            return Finding(title, "ok", f"{label}，{delay} ms。未验证账号和模型回复。", code="domestic.probe_ok")
+        if slot in ("google", "codex") and expected != "204":
+            return Finding(title, "ok", f"指定节点测速 {delay} ms。未验证服务 HTTP 状态、账号或模型回复。",
+                           code="probe.delay")
         return Finding(title, "ok", f"目标可达，{delay} ms。", code="probe.delay")
 
     domestic_stopped = Event()
@@ -1104,6 +1218,8 @@ def run_diagnostics(settings, *, controller=Controller, windows_proxy=read_windo
         except READ_ERRORS as exc:
             title, slot = item[:2]
             if isinstance(exc, ProbeScopeChanged):
+                if slot == "domestic":
+                    domestic_stopped.set()
                 return Finding(title, "info", "测速期间线路已变化，已丢弃旧结果，请重新自查。",
                                slot, "probe.changed")
             if slot == "domestic" and isinstance(exc, ProbeUnavailable):
@@ -1128,7 +1244,7 @@ def run_diagnostics(settings, *, controller=Controller, windows_proxy=read_windo
             if not (task[1] == "google" and task[4] == "204"):
                 result = replace(result, service_slot=task[1])
             results.append(result)
-            blocked = (result.code == "controller.permission" or
+            blocked = (result.code in ("controller.permission", "probe.changed") or
                        (result.retry_after > 0 and result.code != "service.cooldown"))
         return results
 
@@ -1147,18 +1263,24 @@ def run_diagnostics(settings, *, controller=Controller, windows_proxy=read_windo
         with ThreadPoolExecutor(max_workers=min(8, len(batches))) as executor:
             for results in executor.map(run_batch, batches.values()):
                 findings.extend(results)
-    if not routing_only and log_path is None and os.environ.get("APPDATA"):
+    check_log = not routing_only and service_slot in ("", "google")
+    if check_log and log_path is None and os.environ.get("APPDATA"):
         log_path = Path(os.environ["APPDATA"]) / "Antigravity" / "logs" / "language_server.log"
-    if not routing_only:
-        event = _antigravity_event(log_path, now) if log_path else None
+    if check_log:
+        event = None
+        if log_path and (model_log_after is None or model_log_after < now.timestamp()):
+            event = _antigravity_event(log_path, now, after=model_log_after)
         findings.append(event or Finding("Antigravity 模型", "info",
                                          "只验证服务入口，模型回复请在 Antigravity 内发短消息确认。"))
+    if not routing_only:
         findings.append(Finding("AI 服务检查范围", "info",
                                 "测速只核对入口，无法证实账号权限或模型回复。多个模型共用同一中转域名时，"
                                 "域名规则无法区分模型。请在首页选中服务并打开实时流量，核对新连接的去向。",
                                 code="service.scope"))
     if evidence:
         try:
+            if any(item.code == "probe.changed" for item in findings):
+                raise ValueError("测速期间线路已变化")
             if independent and (api.owner is not owner or not owner.owned() or owner.live.failed):
                 raise ValueError("独立内核归属已变化")
             require_current_evidence(api, settings, evidence)
@@ -1176,4 +1298,5 @@ def run_diagnostics(settings, *, controller=Controller, windows_proxy=read_windo
         names = {_mask_secret(name, settings.secret): alias for name, alias in names.items()}
     return DiagnosticReport(now, tuple(findings), evidence, tuple(names.items()), upgrade if evidence else "",
                             protection=protection if evidence else None, routing_only=routing_only,
-                            independent=independent)
+                            independent=independent, service_slot=service_slot,
+                            subscription_profile=subscription_profile)

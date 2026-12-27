@@ -29,7 +29,7 @@ from update_guard import (MAX_UPDATE_BYTES, normalize_digest, release_kind, rele
                           validate_download_url, validate_release_asset, verify_file_digest)
 
 
-APP_VERSION = "4.6.0"
+APP_VERSION = "4.6.1"
 DEFAULT_UPDATE_REPO = "backspace37564-oss/FlClashMonitor"
 CORE_MODES = ("rule", "global", "direct")
 CORE_MODE_LABELS = {"rule": "规则", "global": "全局", "direct": "直连"}
@@ -787,21 +787,23 @@ def _extract_json_controller(data):
 
 
 def default_controller_candidates():
+    from flclash_runtime import client_root
     appdata = os.environ.get("APPDATA", "")
-    localappdata = os.environ.get("LOCALAPPDATA", "")
     items = []
+    clash = client_root()
+    if clash:
+        concord = os.path.lexists(clash / "accepted.json")
+        if not concord:
+            items.append(("FlClash 运行配置", clash / "config.yaml"))
+        items.append(("FlClash 应用偏好", clash / "shared_preferences.json"))
+        if not concord:
+            items.append(("FlClash JSON 配置", clash / "config.json"))
     if appdata:
         base = Path(appdata)
         items.extend([
-            ("FlClash 运行配置", base / "com.follow" / "clash" / "config.yaml"),
-            ("FlClash 应用偏好", base / "com.follow" / "clash" / "shared_preferences.json"),
-            ("FlClash JSON 配置", base / "com.follow" / "clash" / "config.json"),
             ("Clash Verge 配置", base / "io.github.clash-verge-rev.clash-verge-rev" / "clash-verge.yaml"),
             ("Mihomo Party 配置", base / "mihomo-party" / "work" / "config.yaml"),
         ])
-    if localappdata:
-        base = Path(localappdata)
-        items.append(("FlClash 本地配置", base / "com.follow" / "clash" / "config.json"))
     return items
 
 
@@ -833,21 +835,21 @@ def read_strict_route(controller, runtime):
 
 
 def discover_controller(candidates=None):
-    items = default_controller_candidates() if candidates is None else candidates
     found_label = ""
-    for label, path in items:
-        path = Path(path)
-        if not path.is_file():
-            continue
+    for label, path, host in _discovery_files(candidates):
         if not found_label:
             found_label = label
         try:
+            if host:
+                from flclash_setup import discovery_endpoints
+                api, secret, _ = discovery_endpoints(path.parent, legacy=host == "legacy")
+                return api, secret, label
             text = path.read_text(encoding="utf-8-sig", errors="replace")
             if path.suffix.lower() == ".json":
                 api, secret = _extract_json_controller(json.loads(text))
             else:
                 api, secret = parse_yaml_controller(text)
-        except (OSError, ValueError, TypeError):
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
             continue
         if local_controller_port(api):
             return api, secret, label
@@ -922,14 +924,36 @@ def is_newer_version(latest, current=APP_VERSION):
     return a + (0,) * (size - len(a)) > b + (0,) * (size - len(b))
 
 
-def local_proxy_urls(candidates=None):
-    items = default_controller_candidates() if candidates is None else candidates
-    ports = []
-    for _, path in items:
+def _discovery_files(candidates):
+    """Treat a split FlClash store as one candidate, including when its two ports disagree."""
+    seen = set()
+    for label, path in default_controller_candidates() if candidates is None else candidates:
         path = Path(path)
         if not path.is_file():
             continue
+        root, host = path.parent, None
+        if path.name.lower() in ("shared_preferences.json", "config.yaml", "config.json", "accepted.json"):
+            if root in seen:
+                continue
+            if os.path.lexists(root / "accepted.json"):
+                host = "accepted"
+            elif (root / "config.yaml").is_file() and (root / "shared_preferences.json").is_file():
+                host = "legacy"
+            if host:
+                # Never retry with the preferences alone after a failed runtime check.
+                seen.add(root)
+        yield label, path, host
+
+
+def local_proxy_urls(candidates=None):
+    ports = []
+    for _, path, host in _discovery_files(candidates):
         try:
+            if host:
+                from flclash_setup import discovery_endpoints
+                _, _, confirmed = discovery_endpoints(path.parent, legacy=host == "legacy")
+                ports.extend(confirmed)
+                continue
             text = path.read_text(encoding="utf-8-sig", errors="replace")
             if path.suffix.lower() == ".json":
                 data = json.loads(text)
@@ -943,7 +967,7 @@ def local_proxy_urls(candidates=None):
                     match = re.search(rf"^{key}\s*:\s*(\d+)", text, re.M)
                     if match and 1 <= int(match.group(1)) <= 65535:
                         ports.append(int(match.group(1)))
-        except (OSError, ValueError, TypeError):
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
             continue
     return tuple(f"http://127.0.0.1:{port}" for port in dict.fromkeys(ports)
                  if port not in {17890, 17891, 17892, 17893})
@@ -1261,8 +1285,17 @@ def measured_area(name, data):
     return None
 
 
+def _guessed_region(name, data):
+    # Only the local snapshot reader produces this tuple. An arbitrary bracket
+    # in a name or a JSON field from a controller is not an alias binding.
+    original = (data.get(name) or {}).get('_region_name') if data else None
+    if isinstance(original, tuple) and len(original) == 1:
+        return name_region(original[0])
+    return name_region(name)
+
+
 def region(name, data=None):
-    return measured_area(name,data) or name_region(name)
+    return measured_area(name,data) or _guessed_region(name, data)
 
 
 def region_candidates(names, areas, data, *, preferred=None, best_only=False):
@@ -1277,7 +1310,7 @@ def region_candidates(names, areas, data, *, preferred=None, best_only=False):
     measured, inferred = [], []
     for name in names:
         area = measured_area(name, data)
-        if (area or name_region(name)) in allowed:
+        if (area or _guessed_region(name, data)) in allowed:
             tier = measured if area else inferred
             if name == preferred:
                 tier.insert(0, name)
@@ -1330,7 +1363,7 @@ def region_details(name, data):
     measured = measured_area(name, data)
     if measured:
         return measured, measured
-    guessed = name_region(name)
+    guessed = _guessed_region(name, data)
     return guessed, '未识别' if guessed == '其他' else '≈' + guessed
 
 
@@ -1956,6 +1989,20 @@ def nested_stamp(data, group, child, settings):
             leaf, runtime_node_identity(data[leaf]))
 
 
+def _protected_submenus(data, settings):
+    """Changing a shared child moves every route currently using it."""
+    protected = {}
+    for slot, other in settings.known_bindings.items():
+        child = data.get(other, {}).get("now")
+        if not child or other == settings.group:
+            continue
+        if group_policy(settings, other)["pinned_node"]:
+            protected[child] = "另一路已锁定此子组的节点，未更改选点。"
+        elif route_cooldown_remaining(settings, slot):
+            protected[child] = "共用此子组的另一路正在冷却，未更改选点。"
+    return protected
+
+
 def switch_nested_leaf(api, live, child, node, *, valid=None, write_valid=None, controller=None):
     """Select a validated child leaf under the caller's write lock. Return (snapshot, confirmed)."""
     settings = api.s
@@ -1975,12 +2022,8 @@ def switch_nested_leaf(api, live, child, node, *, valid=None, write_valid=None, 
         return valid is None or valid()
 
     if live[child]["now"] != node:
-        # A submenu can be shared. Changing its leaf also moves every active
-        # route using it, even if this parent has not been switched yet.
-        if any(other != group and live.get(other, {}).get("now") == child
-               and group_policy(settings, other)["pinned_node"]
-               for other in settings.known_bindings.values()):
-            raise ProbeUnavailable("另一路已锁定此子组的节点，未更改选点。")
+        if reason := _protected_submenus(live, settings).get(child):
+            raise ProbeUnavailable(reason)
         if not authorized():
             return live, False
         (controller or Controller)(replace(settings, group=child)).switch(node)
@@ -2171,7 +2214,15 @@ class StartupCheck:
 
     def preferred(self, group):
         if group in self.classic_groups and self._read_profile is not None:
-            return startup_saved_node(self.observed, self._profile, group)
+            saved = startup_saved_node(self.observed, self._profile, group)
+            settings = self._current_settings()
+            if saved and nested_node(self.observed, group, settings):
+                # FlClash remembers the parent's child name. Restore that
+                # branch only through its existing, unambiguous selection.
+                leaf = self.observed.get(saved, {}).get("now")
+                owners = nested_leaf_owners(self.observed, group, settings)
+                return leaf if owners.get(leaf) == saved else None
+            return saved
         return None
 
     def action(self, proxies, group, selection, slot):
@@ -2194,6 +2245,11 @@ class StartupCheck:
             fresh = nested_leaf_owners(proxies, group, settings)
             if any(not owners.get(n) or owners[n] != fresh.get(n) for n in candidates):
                 raise ProbeUnavailable("启动核对期间候选节点所属子组已变化，已停止换点。")
+            preferred = self.preferred(group)
+            if preferred in candidates:
+                child = owners[preferred]
+                if nested_stamp(self.observed, group, child, settings) != nested_stamp(proxies, group, child, settings):
+                    raise ProbeUnavailable("上次选择的子组选点已变化，已停止恢复。")
 
 
 def startup_saved_node(observed, profile, group):
@@ -2221,6 +2277,16 @@ def startup_region(settings, group):
     return slots[0], areas
 
 
+def _indirect_exit(proxies, group):
+    """Resolve the live route without granting write access to any descendant."""
+    chain = effective_group_chain(proxies, group)
+    if (len(chain) > 2 and _proxy_node(proxies, chain[-1])
+            and all(proxies.get(a, {}).get("now") == b and b in proxies[a].get("all", ())
+                    for a, b in zip(chain, chain[1:]))):
+        return chain[-1]
+    return ""
+
+
 def startup_pool_state(proxies, group, selection, slot, *, preferred=None, mode=None):
     """Read-only readiness hint. The worker checks all bindings and permissions again."""
     if not route_policy_support(proxies, slot, group)[1]:
@@ -2230,8 +2296,12 @@ def startup_pool_state(proxies, group, selection, slot, *, preferred=None, mode=
     if not selection.members and selection.state == "unavailable":
         branches = _nested_choices(proxies, group, {slot: group})
         leaf = branches.get(selection.current)
-        if leaf and any(region(n, proxies) in selection.regions for n in nested_members(proxies, branches)):
-            return "inside" if region(leaf, proxies) in selection.regions else "outside"
+        if leaf:
+            owners = nested_members(proxies, branches, current=selection.current)
+            saved_leaf = branches.get(preferred)
+            preferred = saved_leaf if owners.get(saved_leaf) == preferred else None
+            selection = CandidatePool(leaf, tuple(owners), selection.regions,
+                                      region_candidates(owners, selection.regions, proxies))
     if (mode != "稳住 IP" and selection.state == "inside" and preferred and preferred != selection.current
             and preferred in selection.nodes and proxies[preferred].get("type")
             and proxies[selection.current].get("type")
@@ -2240,11 +2310,9 @@ def startup_pool_state(proxies, group, selection, slot, *, preferred=None, mode=
         return "preferred"
     if slot != "other" or selection.state != "indirect":
         return selection.state
-    chain = effective_group_chain(proxies, group)
-    if (len(chain) > 2 and _proxy_node(proxies, chain[-1])
-            and all(proxies.get(a, {}).get("now") == b and b in proxies[a].get("all", ())
-                    for a, b in zip(chain, chain[1:]))):
-        return "inside" if region(chain[-1],proxies) in selection.regions else "outside"
+    leaf = _indirect_exit(proxies, group)
+    if leaf:
+        return "inside" if region(leaf, proxies) in selection.regions else "outside"
     return "indirect"
 
 
@@ -2270,15 +2338,44 @@ def candidate_pool(proxies, group, policy):
     return CandidatePool(current, available, areas, candidates)
 
 
+class _RoutineProbe:
+    """Keep an inconclusive controller response out of the negative evidence."""
+    def __init__(self, api):
+        self.api = api
+        self.s = api.s
+
+    def delay(self, node):
+        probe = getattr(self.api, "delay_result", None)
+        if probe is None:
+            # Legacy delay-only controllers use None for a completed negative
+            # and raise ProbeUnavailable for an incomplete measurement.
+            result = self.api.delay(node)
+            if result is None or (type(result) is int and result > 0):
+                return result
+        else:
+            result = probe(node)
+        if isinstance(result, ProbeResult) and result.url == self.s.url:
+            if result.status in ("failed", "timeout") and result.delay is None:
+                return None
+            if result.status == "success" and type(result.delay) is int and result.delay > 0:
+                return result.delay
+        raise ProbeUnavailable("控制器测速未完成，本轮不切换节点", 15)
+
+
 def check(api, proxies, valid, progress, probe_all: bool = True, delay=None, *, allow_switch=True,
           remeasure=None, before_switch=None, write_lock=None, current_only=False, probe_workers=10,
-          startup: StartupCheck | None = None, write_valid=None):
+          startup: StartupCheck | None = None, write_valid=None, switching=None):
     s = api.s
     policy = group_policy(s, s.group)
     selection = candidate_pool(proxies, s.group, policy)
     current, pool = selection.current, selection.nodes
     mode = policy["mode"]
     reliability = s.group in (s.route_bindings.get("claude"), s.route_bindings.get("muse"))
+    daily = switching is not None and not startup and not probe_all and not current_only
+    if daily and not policy.get(pair_policy.FIELD):
+        allow_switch = (allow_switch and policy["auto_switch_enabled"] and not policy["pinned_node"]
+                        and not any(route_cooldown_remaining(s, slot) for slot, bound in s.known_bindings.items()
+                                    if bound == s.group))
     if not valid():
         return CheckResult(current, {}, None)
     if not current or current not in proxies:
@@ -2301,6 +2398,14 @@ def check(api, proxies, valid, progress, probe_all: bool = True, delay=None, *, 
     dedicated = any(s.route_bindings.get(key) == s.group for key in ("google", "codex", *RELIABILITY_ROUTES))
     if dedicated and current not in selection.members:
         raise ProbeUnavailable("当前出口不是独立代理节点，已跳过探测。请先选择组内节点。")
+    # A Fallback remains the parent's selected member and probe target.
+    # Its terminal determines the region, never the name of the automatic group.
+    indirect = ""
+    if (s.route_bindings.get("other") == s.group and selection.state == "indirect"
+            and str(proxies[current].get("type", "")).lower() in AUTO_GROUP_TYPES):
+        indirect = _indirect_exit(proxies, s.group)
+        if not indirect and allow_switch and not current_only and not s.paused:
+            return CheckResult(current, {} if startup else {current: (delay or api.delay)(current)}, None)
     # Capture the subscription before even the first delay probe. The same
     # provider and node names can reappear immediately after a profile reload.
     independent = getattr(api, "independent_controller", False) is True
@@ -2320,6 +2425,7 @@ def check(api, proxies, valid, progress, probe_all: bool = True, delay=None, *, 
         mode = "同机备用"
         allow_switch = (allow_switch and policy["monitor_enabled"] and policy["auto_switch_enabled"]
                         and not policy["pinned_node"])
+    inside = current in pool or bool(indirect and region(indirect, proxies) in selection.regions)
     origin = getattr(proxies, "origin", None)
     groups = getattr(getattr(api, "owner", None), "source_groups", None) if independent else None
     priority = source_priority.resolve(policy, independent, getattr(groups, "owners", None))
@@ -2328,7 +2434,10 @@ def check(api, proxies, valid, progress, probe_all: bool = True, delay=None, *, 
     order = priority.order if allow_switch and not s.paused and not policy["pinned_node"] else ()
     classic_order = bool(order and not independent and not current_only)
     scope = source_priority.classic_scope(s) if classic_order else None
-    probe_delay = delay or api.delay
+    routine = None
+    if daily and not fixed_pair and allow_switch and not s.paused:
+        routine = switching.group(s, proxies, independent, valid)
+    probe_delay = delay or (_RoutineProbe(api).delay if routine else api.delay)
     goal = startup_region(s, s.group) if startup else None
     restore_saved = False
     if startup:
@@ -2360,15 +2469,20 @@ def check(api, proxies, valid, progress, probe_all: bool = True, delay=None, *, 
 
     if fixed_pair and healthy(current):
         return CheckResult(current, values, None)
-    if healthy(current) and current in pool and not probe_all and mode != "速度优先":
+    if healthy(current) and inside and not probe_all and mode != "速度优先":
         return CheckResult(current, values, None)
 
     if not startup and not healthy(current) and valid():
         progress("当前节点复测中")
+        if not valid():
+            return CheckResult(current, values, None)
+        first = values[current]
         values[current] = (remeasure or probe_delay)(current)
+        if routine and first is None and values[current] is None and valid():
+            routine.failed((current,))
         if fixed_pair and (healthy(current) or not allow_switch or s.paused):
             return CheckResult(current, values, None)
-        if healthy(current) and current in pool and not probe_all and mode != "速度优先":
+        if healthy(current) and inside and not probe_all and mode != "速度优先":
             return CheckResult(current, values, None)
 
     if reliability and (s.paused or not allow_switch):
@@ -2378,12 +2492,19 @@ def check(api, proxies, valid, progress, probe_all: bool = True, delay=None, *, 
         raise ProbeUnavailable(source_priority.RECONFIRM)
     if classic_order and (scope is None or (origin and local_controller_port(s.api) and origin[1] != scope)):
         raise ProbeUnavailable("暂时无法核实主备来源所属订阅，保留当前节点。")
-    sources = source_priority.snapshot_sources(proxies, pool, order, scope, independent=independent)
+
+    def candidate_sources(data, nodes):
+        if indirect and inside and healthy(current):
+            nodes = (*nodes, indirect)
+        return source_priority.snapshot_sources(data, nodes, order, scope, independent=independent)
+
+    sources = candidate_sources(proxies, pool)
     if order and pool and not sources:
         raise ProbeUnavailable("无法核实候选节点的来源，保留当前节点。")
     # A healthy backup must not switch back just because a primary recovered.
     # Speed mode can still optimize within the currently working source.
-    keep_source = (not startup and healthy(current) and current in sources
+    current_exit = indirect or current
+    keep_source = (not startup and healthy(current) and current_exit in sources
                    and bool(set(order).intersection(sources.values())))
 
     stop = threading.Event()
@@ -2400,9 +2521,35 @@ def check(api, proxies, valid, progress, probe_all: bool = True, delay=None, *, 
             raise
 
     preferred = startup.preferred(s.group) if startup else None
+
+    def shortlist(names, *, best_source=False):
+        if keep_source:
+            names = [n for n in names if sources.get(n) == sources[current_exit]]
+        if indirect and inside and healthy(current):
+            names = [n for n in names if n != indirect]
+        # Same region outranks measured evidence, which in turn outranks source.
+        if mode == "稳住 IP" and inside and not startup:
+            names = prefer_same_region(names, current_exit, selection.regions, proxies)
+        names = region_candidates(names, selection.regions, proxies, preferred=preferred, best_only=True)
+        return source_priority.ranked(names, order, sources, saved=preferred, best_only=best_source)
+
     # An already eligible exit authorizes only the saved node, never a race
     # between other candidates or a fallback to a third node.
     others = [preferred] if restore_saved else [n for n in pool if n != current]
+    if nested and others:
+        # Exclude inadmissible writes before batching, deferral and ranking.
+        # Selecting a child already on the requested leaf needs no child write.
+        protected = _protected_submenus(proxies, s)
+        if protected:
+            available = [n for n in others if owners[n] not in protected or proxies[owners[n]]["now"] == n]
+            if not available:
+                reason = protected[owners[others[0]]]
+                if startup:
+                    raise ProbeUnavailable(reason)
+                if not healthy(current):
+                    progress(reason)
+                return CheckResult(current, values, None)
+            others = available
     others = source_priority.ranked(others, order, sources)
     others = region_candidates(others, selection.regions, proxies, preferred=preferred)
     # Limit sharing to eligible candidates, after ranking and region filtering.
@@ -2418,16 +2565,34 @@ def check(api, proxies, valid, progress, probe_all: bool = True, delay=None, *, 
         workers = min(len(others), max(1, probe_workers))
         # Startup needs one reachable exit, not a benchmark of the whole subscription.
         batch_size = workers if startup else len(others)
+        deferred = []
+        if routine:
+            deferred = [n for n, peers in requests_by_name.items() if all(routine.deferred(p) for p in peers)]
+            if deferred:
+                waiting = set(deferred)
+                others = [n for n in others if n not in waiting]
         with ThreadPoolExecutor(max_workers=workers) as executor:
             def measure_batch(batch, retry=False):
                 for name, value in zip(batch, executor.map(lambda n:probe(n,retry), batch), strict=True):
+                    if routine and not valid():
+                        return
                     values.update(dict.fromkeys(requests_by_name[name], value))
+                    if routine and value is None:
+                        routine.failed(requests_by_name[name])
 
             for offset in range(0, len(others), batch_size):
                 batch = others[offset:offset + batch_size]
                 measure_batch(batch)
                 if not valid() or (startup and any(healthy(n) for n in batch)):
                     break
+            if deferred and valid() and (not healthy(current) or not inside):
+                # A lower tier may win only after trying the deferred exits ahead
+                # of it. One healthy peer in the best tier is sufficient.
+                possible = [n for n in pool if healthy(n)]
+                possible.extend(p for n in deferred for p in requests_by_name[n])
+                if not any(healthy(n) for n in shortlist(possible, best_source=True)):
+                    progress("正在复测近期失败的备用节点")
+                    measure_batch(deferred)
             if startup and not restore_saved and valid() and not any(healthy(n) for n in others):
                 # Providers can be listed before they accept traffic. Authentication,
                 # rate limits and rule failures raise earlier and never reach this retry.
@@ -2438,21 +2603,47 @@ def check(api, proxies, valid, progress, probe_all: bool = True, delay=None, *, 
                     progress("启动时首轮未测通，正在复测所选地区")
                     batch = others[:workers]
                     measure_batch(batch, retry=True)
-    choices = sorted((n for n in pool if healthy(n)), key=lambda n: (values[n], n != current))
-    if keep_source:
-        choices = [n for n in choices if sources.get(n) == sources[current]]
-    # Keep the region of the failed exit ahead of source, evidence and latency
-    # preferences. Only eligible, reachable nodes can block cross-region fallback.
-    if mode == "稳住 IP" and current in pool and not startup:
-        if healthy(current):
-            return CheckResult(current, values, None)
-        choices = prefer_same_region(choices, current, selection.regions, proxies)
-    # Apply evidence priority after the group's health/threshold filter so an
-    # unusable measured exit cannot suppress a reachable name-based fallback.
-    choices = region_candidates(choices, selection.regions, proxies, preferred=preferred, best_only=True)
-    choices = source_priority.ranked(choices, order, sources, saved=preferred)
+    if mode == "稳住 IP" and inside and not startup and healthy(current):
+        return CheckResult(current, values, None)
+
+    def ranked_choices():
+        return shortlist(sorted((n for n in pool if healthy(n)), key=lambda n: (values[n], n != current)))
+
+    choices = ranked_choices()
+    confirmed_speed = ()
+    if (routine and mode == "速度优先" and inside and healthy(current) and choices
+            and choices[0] != current and valid()
+            and values[current] - values[choices[0]] >= max(1, s.speed_delta)):
+        winner = choices[0]
+        aliases = {n: peers for peers in requests_by_name.values() if len(peers) > 1 for n in peers} if keys else {}
+
+        def needs_confirmation(node):
+            return any(routine.needs_confirmation(n) for n in aliases.get(node, (node,)))
+
+        if needs_confirmation(winner):
+            peers = aliases.get(winner, (winner,))
+            # One extra request at most. Re-rank using the slower reading and
+            # never replace a healthy exit with an unconfirmed second recovery.
+            progress("候选节点近期测速失败，正在复核提速幅度")
+            if not valid() or api.s.paused or group_policy(api.s, s.group) != policy:
+                return CheckResult(current, values, None)
+            second = probe(peers[0], retry=True)
+            if not valid():
+                return CheckResult(current, values, None)
+            if second is None:
+                routine.failed(peers)
+            conservative = max(values[winner], second) if type(second) is int and second > 0 else None
+            values.update(dict.fromkeys(peers, conservative))
+            confirmed_speed = peers
+            choices = []
+            for name in ranked_choices():
+                if name == current or name in peers or not needs_confirmation(name):
+                    choices = [name]
+                    break
     if startup and not restore_saved and not choices and valid():
         raise ProbeUnavailable("启动时所选地区的节点均未测通，保留当前出口。请检查订阅或稍后复测。")
+    if routine and not choices and pool and valid() and all(n in routine.negatives for n in pool):
+        progress("本轮所选地区的节点均未测通，保留当前出口")
     if not choices or choices[0] == current or s.paused or policy["pinned_node"] or not allow_switch or not valid():
         return CheckResult(current, values, None)
     target = choices[0]
@@ -2460,7 +2651,7 @@ def check(api, proxies, valid, progress, probe_all: bool = True, delay=None, *, 
         reason = ("启动时恢复上次选点" if restore_saved else "启动时回到所选地区") + f" · {region(target,proxies)}"
         if mode == "阈值切换" and values[target] > policy["threshold"]:
             reason += "（延迟超过日常切换阈值）"
-    elif current not in pool:
+    elif not inside:
         # Hysteresis compares two allowed nodes. A fast fallback after a
         # subscription reload is never an alternative to the selected pool.
         reason = "当前节点不在候选地区内"
@@ -2471,6 +2662,8 @@ def check(api, proxies, valid, progress, probe_all: bool = True, delay=None, *, 
         if improvement <= 0 or improvement < s.speed_delta:
             return CheckResult(current, values, None)
         reason = f"延迟降低 {improvement} ms（差值阈值 {s.speed_delta} ms）"
+        if target in confirmed_speed:
+            reason += " · 近期失败节点已复测"
     else:
         return CheckResult(current, values, None)
 
@@ -2497,6 +2690,10 @@ def check(api, proxies, valid, progress, probe_all: bool = True, delay=None, *, 
             actual = live_pool.current
         else:
             live_pool = candidate_pool(live, s.group, live_policy)
+            if indirect and (_indirect_exit(live, s.group) != indirect
+                             or _display_route(live, current) != _display_route(proxies, current)
+                             or (region(indirect, live) in live_pool.regions) != inside):
+                raise ProbeUnavailable("自动组出口已变化，未使用本轮旧结果。")
         if fixed_pair and pair_policy.scoped(
                 getattr(getattr(api, "owner", None), "session_pairs", None),
                 actual, api.s, s.group, live_policy, live_pool.nodes) != pair:
@@ -2505,8 +2702,7 @@ def check(api, proxies, valid, progress, probe_all: bool = True, delay=None, *, 
                 route_cooldown_remaining(api.s, slot) for slot, bound in api.s.known_bindings.items()
                 if bound == s.group):
             return CheckResult(actual, values, None)
-        if order and source_priority.snapshot_sources(
-                live, live_pool.nodes, order, scope, independent=independent) != sources:
+        if order and candidate_sources(live, live_pool.nodes) != sources:
             raise ProbeUnavailable("候选来源已变化，未使用本轮旧结果。")
         if order and independent:
             latest_groups = getattr(getattr(api, "owner", None), "source_groups", None)
@@ -2583,7 +2779,7 @@ def check(api, proxies, valid, progress, probe_all: bool = True, delay=None, *, 
 
 def check_groups(settings, groups, proxies, valid, progress, probe_all=True,
                  coordinator=None, max_workers=4, *, allow_switch=True, before_switch=None, write_lock=None,
-                 current_only=False, startup: StartupCheck | None = None, write_valid=None):
+                 current_only=False, startup: StartupCheck | None = None, write_valid=None, switching=None):
     """Probe and switch independently managed groups without sharing failures."""
     coordinator = coordinator or ProbeCoordinator()
     copy_round = probe_copies.ProbeRound()
@@ -2599,6 +2795,14 @@ def check_groups(settings, groups, proxies, valid, progress, probe_all=True,
     def measure(api, node, *, fresh=False, copy=None, retry=False):
         item = proxies.get(node, {})
         identity = json.dumps(_display_identity(proxies, node), sort_keys=True, ensure_ascii=False, default=str)
+        if isinstance(api, _RoutineProbe):
+            # Each endpoint has one first probe and one distinctly later retry
+            # per tick. Late groups share phase one, never another group's retry.
+            endpoint = (copy, item.get("rw-revision")) if copy is not None else (node, identity)
+            key = ("daily", endpoint, api.s.url, api.s.threshold, retry)
+            if retry:
+                return copy_round.run(key, lambda: api.delay(node))
+            return copy_round.run(key, lambda: coordinator.delay(api, node, fresh=True, identity=identity))
         # A user may allow minutes for routine checks. Startup cannot block on one such probe.
         if copy is not None:
             timeout = 5000 if startup and api.s.threshold > 5000 else None
@@ -2657,17 +2861,22 @@ def check_groups(settings, groups, proxies, valid, progress, probe_all=True,
             # A decision must not compare a newly measured exit to a previous
             # round's cached candidate. In-flight probes are still coalesced.
             decision = allow_switch and not api.s.paused
+            probe_api = api
+            if (switching is not None and decision and not startup and not current_only and not probe_all
+                    and not group_policy(api.s, group).get(pair_policy.FIELD)):
+                probe_api = _RoutineProbe(api)
             copies = probe_copies.runtime_keys(api, proxies)
             result = check(
                 api, proxies, valid,
                 lambda message, g=group: progress(f"{g} · {message}"),
                 probe_all=probe_all,
                 delay=lambda node: measure(
-                    api, node, copy=copies.get(node), fresh=current_only or decision or
+                    probe_api, node, copy=copies.get(node), fresh=current_only or decision or
                     (node == (leaf or item.get("now")) and api.s.interval <= coordinator.ttl)),
-                remeasure=lambda node: measure(api, node, fresh=True, copy=copies.get(node), retry=True),
+                remeasure=lambda node: measure(probe_api, node, fresh=True, copy=copies.get(node), retry=True),
                 allow_switch=allow_switch, before_switch=before_switch, write_lock=write_lock,
                 current_only=current_only, probe_workers=probe_workers, startup=startup, write_valid=write_valid,
+                switching=switching,
             )
             # GroupCheckResult mirrors /proxies["now"] (the branch), whereas the
             # switch history and delay keys refer to the actual leaf endpoints.

@@ -402,7 +402,7 @@ class ClassicPanel(unittest.TestCase):
         self.assertEqual(set(inv.live.values()), {"AMAZON-0", "AMAZON-1"})
         buttons = {w.label.cget("text"): w for w in inv.profile_box.master.winfo_children()
                    if isinstance(w, main.PillButton)}
-        self.assertIn("一键修复订阅", buttons)
+        self.assertIn("导入到独立模式", buttons)
         self.assertEqual(buttons["多订阅设置"]._variant, "tonal")
         with patch.object(app, "select_page") as select:
             buttons["多订阅设置"]._command()

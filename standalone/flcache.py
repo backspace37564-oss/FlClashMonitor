@@ -199,12 +199,20 @@ def _file_signature(root_key, key, filename, info, literal):
 def _file_providers(root, profile, skipped=None):
     """Keep the filter in the reader. Only its effect on the signature reaches the UI."""
     import yaml
-    path = root/'config.yaml'
-    if type(profile) is not int or not 0 <= profile <= 2**63 - 1 or not os.path.lexists(path):
+    import flclash_runtime
+    if type(profile) is not int or not 0 <= profile <= 2**63 - 1:
         return
     try:
-        config = yaml.load(_read_checked(path, _plain_stat(path), 16*1024*1024).decode('utf-8-sig'),
-                           Loader=UniqueLoader)
+        if os.path.lexists(root/'accepted.json'):
+            raw = flclash_runtime.read(root, flclash_runtime.revision(root), profile=profile)
+        elif os.path.lexists(root/'config.yaml'):
+            path = root/'config.yaml'
+            raw = _read_checked(path, _plain_stat(path), 16*1024*1024)
+            if os.path.lexists(root/'accepted.json'):
+                raise ValueError
+        else:
+            return
+        config = yaml.load(raw.decode('utf-8-sig'), Loader=UniqueLoader)
     except (yaml.YAMLError, RecursionError, ValueError, TypeError, LookupError,
             AttributeError, OverflowError, OSError):
         raise Problem('无法解析本机运行配置，请在 FlClash 核对当前配置。') from None

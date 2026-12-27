@@ -47,6 +47,28 @@ class HealthLog(TestCase):
             self.assertIsNotNone(self.history.append('take','error'))
             self.assertFalse(self.history.saved)
 
+    def test_legacy_and_new_capture_rows_keep_the_seven_field_format(self):
+        import json
+        legacy = [[1800000000,'start','conflict',-1,-1,[],[]],
+                  [1800000001,'take','error',0,0,[],[]]]
+        self.history.path.write_text(json.dumps(legacy))
+        history = History(self.folder)
+        for action, state in (('start','offline_unverified'), ('take','pac_active'),
+                              ('handoff','external_owner'), ('rollback','handoff_pending'),
+                              ('keep','ok'), ('archive','ok'), ('elevate','uac_declined')):
+            self.assertIsNotNone(history.append(action,state))
+        self.assertIsNone(history.append('take','https://private.invalid/?secret'))
+        self.assertIsNone(history.append('handoff',{'secret':1}))
+        rows = json.loads(history.path.read_bytes())
+        self.assertEqual(rows[:2],legacy)
+        self.assertTrue(all(len(row) == 7 for row in rows))
+        self.assertNotIn('private',repr(rows))
+        again = History(self.folder)
+        self.assertEqual(history.rows(),again.rows())
+        self.assertIn('PAC',again.rows()[3][0][-1])
+        self.assertIn('接管中心',again.rows()[5][0][-1])
+        self.assertEqual(again.rows()[-1][1],'error')
+
     def test_same_totals_are_not_the_same_target_or_members(self):
         scan = Scan()
         scan.add('google','a','failed')

@@ -302,7 +302,8 @@ class ObservationPage(ScrollArea):
         ink = "gray" if held else card._status_color
         subtitle = " · ".join((LABELS[slot], status))
         if full and series.grade:
-            subtitle += f"   {series.grade} 级 · {series.score} 分"
+            grade = "" if series.grade == "—" else f"{series.grade} 级 · "
+            subtitle += f"   历史 {grade}{series.score} 分"
         title = path[-1] if path else "正在等待节点加载"
         if slot == "domestic":
             title = "国产模型 · 直连"

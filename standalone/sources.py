@@ -396,6 +396,8 @@ class Sources:
                 valid(isinstance(entries, dict))
                 for names in entries.values():
                     valid(isinstance(names, list) and all(isinstance(n, str) for n in names))
+        from .resident import validate
+        validate(data, ids)
         valid(isinstance(data.get('retired', []), list))
         for key in data.get('retired', []):
             self.file(dict(blob=key))
@@ -651,6 +653,10 @@ class Sources:
             self._legacy_digests[item['blob']] = digest
 
     @property
+    def resident_ids(self):
+        return tuple(self.data.get('resident_ids', ()))
+
+    @property
     def selected(self):
         return tuple(self.mix.get('ids', ())) or ((self.active['id'],) if self.active else ())
 
@@ -658,11 +664,12 @@ class Sources:
     def picks(self):
         return self.mix.get('picks', {}) if self.mix else (self.active or {}).get('picks', {})
 
-    def commit(self, items, active, *, mix=None, expected=_UNSET):
+    def commit(self, items, active, *, mix=None, expected=_UNSET, residents=None, temporary=False, cleared=(),
+               confirmed=None):
         with catalog_guard(self, expected):
-            self._commit(items, active, mix)
+            self._commit(items, active, mix, residents, temporary=temporary, cleared=cleared, confirmed=confirmed)
 
-    def _commit(self, items, active, mix):
+    def _commit(self, items, active, mix, residents=None, *, temporary=False, cleared=(), confirmed=None):
         ids = {p['id'] for p in items}
         if (len(ids) != len(items) or any(type(i) is not int for i in ids)
                 or active is not None and (type(active) is not int or active not in ids)):
@@ -680,6 +687,8 @@ class Sources:
                                               if k in selected and v})
         if self.recovery_required:
             raise Problem('请先在「连接与订阅」恢复目录。原文件已保留。')
+        from .resident import preserve
+        preserve(self, data, ids, residents, temporary=temporary, cleared=cleared, confirmed=confirmed)
         # Only previously indexed, explicitly retired blobs may be collected.
         active_keys = {p['blob'] for p in items}
         retired = {p['blob'] for p in self.items} - active_keys
@@ -689,7 +698,7 @@ class Sources:
             data['retired'] = sorted(retired)
         self._publish(data)
 
-    def select(self, item, *, inspect=None, settings=None, check=None):
+    def select(self, item, *, inspect=None, settings=None, check=None, temporary=False):
         from copy import copy
         from .poolset import validate_transition
         revision = self.revision
@@ -719,7 +728,7 @@ class Sources:
         rows = [dict(p, picks=picks) if p['id']==item['id'] else p for p in rows]
         if check:
             check()
-        self.commit(rows, item['id'], mix={}, expected=revision)
+        self.commit(rows, item['id'], mix={}, expected=revision, temporary=temporary)
 
     def _cleanup_blob(self, item):
         self._wg_evidence.pop(item['blob'], None)
@@ -778,7 +787,9 @@ class Sources:
         items = [{k:v for k,v in p.items() if k != 'display_parent'}
                  if p.get('display_parent') == item['id'] else p for p in items]
         active = self.active
+        mix = None
         if item == active:
+            from .resident import fallback_mix
             active = None
             for candidate in items:
                 try:
@@ -790,13 +801,18 @@ class Sources:
                         picks = candidate.get('picks') or {}
                         if any(isinstance(v, str) and v and v not in names for v in picks.values()):
                             continue
+                    mix = fallback_mix(self, candidate)
                 except (Problem, OSError, ValueError, KeyError, TypeError):
                     continue
                 active = candidate
                 break
+            if active and settings is not None and self.picks:
+                from .policy_scope import staged_groups
+                from .preflight import verify_mix_resume
+                verify_mix_resume(settings, self.picks, {}, groups=staged_groups(self))
         if check:
             check()
-        self.commit(items, active and active['id'], expected=revision)
+        self.commit(items, active and active['id'], mix=mix, expected=revision)
         self._cleanup_blob(item)
 
     @staticmethod
@@ -904,7 +920,9 @@ class Sources:
             if 'cached_at' in saved:
                 item['cached_at'] = saved['cached_at']
         if old is None:
-            items, active = [*self.items, item], number if (activate and not self.mix) or not self.active else self.active['id']
+            # Importing a new row must not silently displace a resident primary.
+            activate = activate and not self.mix and not self.resident_ids
+            items, active = [*self.items, item], number if activate or not self.active else self.active['id']
             if active == number and self.active and any(
                     p.get('pinned_node') for p in getattr(settings, 'group_policies', {}).values()):
                 raise Problem('当前存在锁定节点。请先解除锁定，或仅导入而不切换。')
@@ -991,20 +1009,26 @@ class Sources:
             self._cleanup_blob(old)
         return item
 
-    def remember(self, picks):
+    def remember(self, picks, *, group=None):
         # Attach legacy digests only to the selection confirmed by the core.
+        from .resident import confirmed_plan
         revision = self.revision
         selected = set(self.selected)
         rows = [dict(p, blob_sha256=self._legacy_digests[p['blob']])
                 if p['id'] in selected and 'blob_sha256' not in p and p['blob'] in self._legacy_digests
                 else p for p in self.items]
-        if not self.active or (rows == self.items and picks == self.picks):
+        # An offline preselection confirms one group, not all dormant choices
+        # copied from the same row. A controller readback confirms every group.
+        confirmed = picks if group is None else {group: picks[group]}
+        if not self.active or (rows == self.items and picks == self.picks
+                               and confirmed_plan(self.data, confirmed) == self.data.get('previous_mix')):
             return
         key = self.data['active']
         if self.mix:
             self.commit(rows, key, mix=dict(self.mix, picks=dict(picks)), expected=revision)
         else:
-            self.commit([dict(p, picks=dict(picks)) if p['id'] == key else p for p in rows], key, expected=revision)
+            self.commit([dict(p, picks=dict(picks)) if p['id'] == key else p for p in rows], key,
+                        expected=revision, confirmed=confirmed)
 
     def summary(self):
         from .poolset import source_captions, source_label

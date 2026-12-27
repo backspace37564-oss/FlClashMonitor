@@ -254,6 +254,8 @@ def scan_raw(folder, raw, names, stop, report):
 
 def classic_catalog(settings):
     """Map running provider IDs to confirmed, read-only source snapshots."""
+    import classic_region_sources
+    import flclash_runtime
     import flclash_setup
     from subscription_summary import _profile_id
     from standalone import flcache
@@ -264,6 +266,9 @@ def classic_catalog(settings):
     active = _profile_id(settings,root,port)
     if active is None:
         return {}
+    runtime = flclash_runtime.revision(root)
+    if isinstance(runtime, flclash_runtime.Accepted) and runtime.profile != active:
+        return {}  # Preferences can move to B while the core still serves A.
     result = {}
     for opt in flcache.repair_choices():
         if opt.identity == active:
@@ -277,13 +282,44 @@ def classic_catalog(settings):
                 result[label] = opt
             else:
                 result[label] = None
-    if _profile_id(settings,root,port)!=active:
+    classic_region_sources.merge(root, settings, active, result)
+    if _profile_id(settings,root,port)!=active or flclash_runtime.revision(root) != runtime:
         return {}
     return {k:v for k,v in result.items() if v}
 
 
 def classic_key(opt):
     return digest('classic',opt.signature.hex())
+
+
+def _inventory(settings, data, profile=None):
+    """Plain controller rows precede attribution. Explicitly unverified rows must wait."""
+    scope = getattr(data, 'priority_scope', None)
+    origin = getattr(data, 'origin', None)
+    if origin:
+        if not isinstance(origin, tuple) or len(origin)<2 or profile is not None and profile!=origin[1]:
+            return None
+        profile = origin[1]
+    if hasattr(data, 'priority_scope'):
+        if profile is None:
+            profile = getattr(scope, 'profile', None)
+        if profile is None or not hasattr(scope, 'matches') or not scope.matches(settings, profile, origin):
+            return None
+    return profile, scope
+
+
+def _node_key(key, row):
+    return digest(key, row['id']) if row.get('id') else key
+
+
+def _classic_target(option, key, name, row, scope, nodes):
+    from classic_region_sources import Managed, local_match
+    if isinstance(option, Managed):
+        if not option.matches(name, row, scope):
+            return None
+    elif not local_match(nodes, name, row):
+        return None
+    return _node_key(key, row)
 
 
 class ClassicBook(Book):
@@ -294,34 +330,145 @@ class ClassicBook(Book):
         self.lock = threading.Lock()
 
     def apply(self, settings, data):
-        for row in data.values():
+        aliases = False
+        for name, row in data.items():
             row.pop('_exit',None)
-        if not self.entries or not local_controller_port(settings.api) or not settings.secret:
+            row.pop('_region_name', None)
+            if row.get('provider-name') and name.startswith('['):
+                aliases = True
+        if not (self.entries or aliases) or not local_controller_port(settings.api) or not settings.secret:
             return
+        import classic_region_sources
         import flclash_setup
         try:
+            inventory = _inventory(settings, data)
+            if inventory is None:
+                return
+            profile, scope = inventory
             with self.lock:
                 root = flclash_setup.find_client_root()
                 def stamp(path):
-                    st = path.stat()
-                    return st.st_ino,st.st_size,st.st_mtime_ns
+                    try:
+                        st = path.stat()
+                        return st.st_ino,st.st_size,st.st_mtime_ns
+                    except FileNotFoundError:
+                        return None
+                import flclash_runtime
                 context = (settings.api,digest(settings.secret),root,stamp(root/'shared_preferences.json'),
-                           stamp(root/'config.yaml'))
+                           flclash_runtime.revision(root))
                 old = self.last
                 if (old and context==old[0] and time.monotonic()-old[1]<15
-                        and all(stamp(p)==v for p,v in old[3].items())):
-                    keys = old[2]
+                        and all(stamp(p)==v for p,v in old[3].items())
+                        and classic_region_sources.current(root, settings, old[2], context[-1])):
+                    records, indexes = old[2], old[4]
                 else:
                     records = classic_catalog(settings)
-                    keys = {k:classic_key(o) for k,o in records.items()}
                     paths = {o.path(root) for o in records.values()}
-                    self.last = context,time.monotonic(),keys,{p:stamp(p) for p in paths}
+                    indexes = {}
+                    self.last = context,time.monotonic(),records,{p:stamp(p) for p in paths},indexes
+                keys = {k:classic_key(o) for k,o in records.items()}
+                # One measured provider must not force a read of every other File.
+                pending = {k for k, opt in records.items() if k not in indexes
+                           and not isinstance(opt, classic_region_sources.Managed)}
+                if self.entries and pending:
+                    for name, row in data.items():
+                        label = row.get('provider-name') or 'default'
+                        if label not in pending or not self.get(_node_key(keys[label], row), name):
+                            continue
+                        pending.remove(label)
+                        try:
+                            opt = records[label]
+                            raw = classic_region_sources.read(settings, opt)
+                            indexes[label] = classic_region_sources.local_index(settings, opt, raw, context[-1])
+                        except (OSError, ValueError, Problem):
+                            indexes[label] = {}
+                        if not pending:
+                            break
             for name, row in data.items():
-                key = keys.get(row.get('provider-name') or 'default')
-                if key and (value:=self.get(key,name)):
+                label = row.get('provider-name') or 'default'
+                if label not in records or profile is not None and records[label].identity != profile:
+                    continue
+                opt = records[label]
+                key = _classic_target(opt, keys[label], name, row, scope, indexes.get(label, {}))
+                if not key:
+                    continue
+                if isinstance(opt, classic_region_sources.Managed) and name in opt.aliases:
+                    row['_region_name'] = (opt.aliases[name],)
+                if value := self.get(key, name):
                     row['_exit'] = value
         except Exception:
             self.last = None  # A bad optional cache must not make the controller unavailable.
+
+
+def _scan_row(row):
+    return {k:row[k] for k in ('provider-name','name','id','type','server','port','all') if k in row}
+
+
+def _scan_sources(folder, settings, sources, flag, events, *, rows=None, scope=None, profile=None,
+                  store=None, items=None, resolved=None):
+    """Run against the captured inventory, not a later selection on the UI thread."""
+    import classic_region_sources
+    counts = [0]
+    outcomes = {}
+    lock = threading.Lock()
+    total = sum(map(len,sources.values()))
+    folder.mkdir(parents=True,exist_ok=True)
+    completed = {}
+    if store is None:
+        import flclash_runtime
+        import flclash_setup
+        root = flclash_setup.find_client_root()
+        runtime = flclash_runtime.revision(root)
+        if getattr(scope, 'revision', ()) and scope.revision[3] != runtime:
+            return {}
+        catalog = classic_catalog(settings)
+    for src,names in sources.items():
+        if flag.is_set():
+            break
+        try:
+            if store is not None:
+                item = items[src]
+                keys = dict.fromkeys(names, local_key(item))
+                raw = store.read(item)[1]
+            else:
+                opt = catalog[src]
+                if profile is not None and profile != opt.identity:
+                    continue
+                raw = classic_region_sources.read(settings, opt)
+                nodes = (None if isinstance(opt, classic_region_sources.Managed) else
+                         classic_region_sources.local_index(settings, opt, raw, runtime))
+                key = classic_key(opt)
+                keys = {n:_classic_target(opt,key,n,rows[n],scope,nodes) for n in names
+                        if (rows[n].get('provider-name') or 'default') == src}
+                names = [n for n in names if keys.get(n)]
+                if not names:
+                    continue
+                completed[src] = {n:keys[n] for n in names}
+            def report(name,code):
+                with lock:
+                    outcomes[digest(keys[name],name)] = code
+                    counts[0] += 1
+                    events.put(('exit_geo',flag,'progress',counts[0],total))
+            scan_raw(folder,raw,names,flag,report)
+        except Exception:
+            # An unavailable source must not erase valid readings from other sources.
+            continue
+    if store is None and completed:
+        latest = classic_catalog(settings)
+        if root != flclash_setup.find_client_root() or runtime != flclash_runtime.revision(root):
+            return {}
+        for src, targets in completed.items():
+            old, new = catalog[src], latest.get(src)
+            # Usage counters, and files outside this scan, are not endpoint identities.
+            same = (type(old) is type(new) and old.signature == new.signature
+                    and (not isinstance(old, classic_region_sources.Managed) or old == new))
+            for name, key in targets.items():
+                token = digest(key, name)
+                if not same:
+                    outcomes.pop(token, None)
+                elif resolved is not None and token in outcomes:
+                    resolved[name] = (key, _scan_row(rows[name]))
+    return outcomes
 
 
 class Scan:
@@ -340,8 +487,13 @@ class Scan:
         pane, app = self.pane, self.pane.app
         if pane.local:
             return tuple((p['id'],p['blob']) for p in app.backend.sources.items)
-        return (app.s.api,digest(app.s.secret),getattr(app,'_subscription_identity',None),
+        inventory = _inventory(app.s, app.data, getattr(app,'_subscription_identity',None))
+        return (app.s.api,digest(app.s.secret),inventory,
                 getattr(app,'quality_signature',None),getattr(app,'_probe_epoch',None))
+
+    def _pending(self):
+        app = self.pane.app
+        return not self.pane.local and (app.connection_stale or getattr(app,'_profile_confirming',False))
 
     def press(self):
         from tkinter import messagebox
@@ -351,17 +503,26 @@ class Scan:
             pane.tell('正在停止识别…')
             return
         if (pane.probe.job or getattr(app,'local_task',None) or app.downloading_update
-                or app._restore_blocked() or (not pane.local and app.connection_stale)):
+                or app._restore_blocked() or self._pending()):
             pane.tell('请先等待连接、测速或订阅操作完成。')
             return
         if not pane.shown:
             pane.tell('没有可识别的节点，请先清空筛选。')
             return
-        sources = {}
+        revision = self.context()
+        profile = scope = None
+        if not pane.local:
+            if revision[2] is None:
+                pane.tell('正在确认当前订阅，请刷新后再识别。')
+                return
+            profile, scope = revision[2]
+        sources, rows = {}, {}
         for key,name in pane.shown:
             src = key if pane.local else app.data.get(name,{}).get('provider-name') or 'default'
             sources.setdefault(src,[]).append(name)
-        revision = self.context()
+            if not pane.local:
+                row = app.data.get(name, {})
+                rows[name] = _scan_row(row)
         total = sum(map(len,sources.values()))
         if not messagebox.askyesno('识别实际出口地区',
                 f'从本机缓存逐条测试当前显示的 {total} 个节点，向 Cloudflare 发送 HTTPS 请求。'
@@ -370,7 +531,8 @@ class Scan:
                 '实测地区将用于筛选和后续自动换点。识别失败保留有效实测，没有实测时按名称暂选（≈）。继续吗？',
                 parent=app.root,default='no'):
             return
-        if self.context()!=revision or app.closing or self.stop or getattr(app,'local_task',None):
+        if (self.context()!=revision or app.closing or self.stop or getattr(app,'local_task',None)
+                or self._pending()):
             pane.tell('订阅或连接已变化，请重新识别。')
             return
         flag = self.stop = threading.Event()
@@ -382,39 +544,16 @@ class Scan:
         events, settings = app.events, app.s
         folder = self.book.path.parent
         def work():
-            from standalone import flcache
-            counts = [0]
             outcomes = {}
-            lock = threading.Lock()
+            resolved = {}
             try:
-                folder.mkdir(parents=True,exist_ok=True)
-                catalog = {} if store else classic_catalog(settings)
-                for src,names in sources.items():
-                    if flag.is_set():
-                        break
-                    try:
-                        if store:
-                            item = items[src]
-                            key,raw = local_key(item),store.read(item)[1]
-                        else:
-                            opt = catalog[src]
-                            key,raw = classic_key(opt),flcache.read(opt)[2]
-                        def report(name,code):
-                            with lock:
-                                outcomes[digest(key,name)] = code
-                                counts[0] += 1
-                                events.put(('exit_geo',flag,'progress',counts[0],total))
-                        scan_raw(folder,raw,names,flag,report)
-                    except Exception:
-                        # The missing source may have been removed after the confirmation.
-                        # Do not overwrite locations when its revision cannot be established.
-                        continue
-                if not store and catalog!=classic_catalog(settings):
-                    outcomes.clear()
+                outcomes = _scan_sources(folder, settings, sources, flag, events, rows=rows,
+                                         scope=scope, profile=profile, store=store, items=items,
+                                         resolved=resolved)
             except Exception:
                 outcomes.clear()
             finally:
-                events.put(('exit_geo',flag,'done',revision,outcomes,total))
+                events.put(('exit_geo',flag,'done',revision,outcomes,total,resolved))
         threading.Thread(target=work,name='exit-regions',daemon=True).start()
 
     def finish(self, flag, kind, *args):
@@ -428,12 +567,13 @@ class Scan:
         self.stop = None
         self.progress = ''
         pane.geo_btn.set_text('识别地区')
-        revision,outcomes,total = args
-        if flag.is_set() or revision!=self.context() or getattr(app,'local_task',None):
+        revision,outcomes,total,resolved = args
+        if flag.is_set() or revision!=self.context() or getattr(app,'local_task',None) or self._pending():
             pane.tell('识别已取消或来源已变化，本次未写入。')
             return
         if not outcomes:
-            pane.tell('未找到匹配的本机缓存，请先修复订阅或刷新来源。')
+            pane.tell('未找到匹配的本机缓存，请先修复订阅或刷新来源。' if pane.local else
+                      '暂未确认可用的节点配置，请刷新来源后重试。')
             return
         try:
             self.book.put(outcomes)
@@ -447,12 +587,18 @@ class Scan:
             annotate(app.data,data)
             app.group_plan.edit_stamp = None
         else:
-            self.book.last = None
-            self.book.apply(app.s,app.data)
+            # The worker already rechecked the source. Do not reopen every
+            # subscription or reparse the runtime on the UI thread.
+            for name, (key, observed) in resolved.items():
+                row = app.data.get(name)
+                if row and _scan_row(row) == observed and (value := self.book.get(key, name)):
+                    row['_exit'] = value
         ok = sum(bool(v) for v in outcomes.values())
         text = f'实测成功 {ok}/{total} · ≈ 名称推测'
         if ok != total:
             text = f'成功 {ok}/{total}，未成功 {total-ok} 个 · 请检查线路或刷新缓存后重试'
+        if not pane.local and len(outcomes) < total:
+            text = f'已检测 {len(outcomes)}/{total}，成功 {ok} 个 · 其余节点请刷新来源后重试'
         pane.refresh(message=text)
         if app.data and app.s.group in app.data:
             app.render()

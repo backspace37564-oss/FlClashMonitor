@@ -1,6 +1,6 @@
 """Reconnect a confirmed, local file provider after FlClash rewrites its path."""
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import os
 from pathlib import Path
@@ -12,10 +12,10 @@ import time
 from tkinter import messagebox
 from urllib.parse import quote
 
-import yaml
-
+import classic_multisub
+import flclash_runtime
 import flclash_setup as setup
-from monitor import Controller, ControllerHTTPError, ProbeUnavailable, local_controller_port, parse_yaml_controller
+from monitor import Controller, ControllerHTTPError, ProbeUnavailable, local_controller_port
 from standalone.mode import data_dir
 
 
@@ -31,10 +31,13 @@ class Mapping:
     profile: int
     controller: int
     stamp: tuple
+    # Keep the approval token of legacy, explicit-controller mappings stable.
+    host_port: int | None = field(default=None, repr=False)
 
     @property
     def token(self):
-        return hashlib.sha256(repr(self).encode('utf8')).hexdigest()
+        context = repr(self) if self.host_port is None else repr((self, self.host_port))
+        return hashlib.sha256(context.encode('utf8')).hexdigest()
 
 
 def plain_path(root, path):
@@ -186,18 +189,23 @@ def resolve(settings, root=None):
     port = local_controller_port(settings.api)
     if not port or not settings.secret:
         raise Unavailable('请先连接带密钥的本机 FlClash 控制器。')
-    path = root/'config.yaml'
-    if not plain_path(root,path) or path.stat().st_size > 16*1024*1024:
-        raise Unavailable('本地运行配置无法核对。')
-    raw = path.read_text('utf-8-sig')
-    if parse_yaml_controller(raw) != (settings.api,settings.secret):
-        raise Unavailable('当前控制器与 FlClash 配置不一致，未修改。')
     _, prefs, _ = setup.read_preferences(root)
     with closing(sqlite3.connect((root/'database.sqlite').as_uri()+'?mode=ro',uri=True,timeout=1)) as db:
         state = setup.open_profile(db,prefs)
         _, previous = setup.inspect_profile(db,root,state,restore=False)
     profile = state[0]
-    providers = yaml.safe_load(raw).get('proxy-providers',{})
+    try:
+        revision = flclash_runtime.revision(root)
+        content = flclash_runtime.read(root, revision, profile=profile, script=setup.active_script_id(*state[1:]))
+        runtime = classic_multisub._config(content)
+        raw = content.decode('utf-8-sig')
+    except (OSError, ValueError):
+        raise Unavailable('本地运行配置无法核对。') from None
+    if setup.runtime_controller(root, raw, config=runtime, profile=profile, revision=revision) != (
+            settings.api,settings.secret):
+        raise Unavailable('当前控制器与 FlClash 配置不一致，未修改。')
+    host_port = setup.separate_host_port(raw, runtime, revision)
+    providers = runtime.get('proxy-providers',{})
     directory = root/'profiles'/'providers'/str(profile)/'proxies'
     options = []
     for name, relative in original_files(previous):
@@ -212,7 +220,7 @@ def resolve(settings, root=None):
             continue
         info = source.stat()
         if 0 < info.st_size <= 8*1024*1024:
-            options.append(Mapping(name,source,target,profile,port,stamp(info)))
+            options.append(Mapping(name,source,target,profile,port,stamp(info),host_port))
     if len(options)!=1:
         raise Unavailable('未找到唯一缺失的本地来源。可切换到独立代理，将本地 YAML 作为另一份订阅导入。')
     return options[0]
@@ -228,6 +236,10 @@ def available(api, name):
 
 def reconnect(settings, plan, *, root=None):
     api = Controller(settings)
+    if plan.host_port is not None:
+        port = api.configs().get('mixed-port')
+        if type(port) is not int or port != plan.host_port:
+            raise Unavailable('FlClash 的混合端口与当前连接不一致，请重新连接。')
     names = available(api,plan.provider)
     if not names:
         if resolve(settings,root) != plan:

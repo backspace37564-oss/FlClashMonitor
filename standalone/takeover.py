@@ -9,6 +9,7 @@ from .capture_center import (CaptureState, inspect_capture, handoff, handoff_tun
                              keep_flclash, archive_handoff, check_handoff_for_elevation,
                              consume_tun_commit, _record, _tag)
 from .sources import Problem
+from .capture_errors import CaptureProblem, TunChangeError, external_state, failure_state
 from file_ops import atomic_write
 
 
@@ -30,7 +31,7 @@ def handoff_pending(backend):
 
 def require_no_handoff(backend):
     if handoff_pending(backend):
-        raise Problem(HANDOFF_PENDING)
+        raise CaptureProblem('handoff_pending', HANDOFF_PENDING)
 
 
 def prefer_advanced(root):
@@ -81,8 +82,15 @@ def tun_state(data):
     tun = data.get('tun') if isinstance(data, dict) else None
     value = tun.get('enable') if isinstance(tun, dict) else None
     if type(value) is not bool:
-        raise Problem('内核未返回 TUN 状态，请重新检测。')
+        raise CaptureProblem('tun_unknown', '内核未返回 TUN 状态，请重新检测。')
     return value
+
+
+def _require_external_off():
+    external = windows_tun.other_tun()
+    if external is not False:
+        raise CaptureProblem(external_state(external),
+                             windows_tun.CONFLICT if external else windows_tun.UNKNOWN)
 
 
 class Capture:
@@ -93,11 +101,15 @@ class Capture:
 
     def _check(self):
         if self.backend.core is not self.core or not self.core.owned():
-            raise Problem('本机代理已变化，已停止切换。请重新检测。')
+            raise CaptureProblem('local_owner', '本机代理已变化，已停止切换。请重新检测。')
 
     def _tun(self):
         self._check()
-        enabled = tun_state(self.core.api.configs())
+        try:
+            enabled = tun_state(self.core.api.configs())
+        except Exception as exc:
+            raise CaptureProblem(failure_state(exc, 'tun_unknown'),
+                                 '无法核对本软件的 TUN 状态，请到接管中心点「重新核对」。') from exc
         self._check()
         return enabled
 
@@ -107,13 +119,15 @@ class Capture:
             return False
         if (not self.backend._lease_tag or not lease.owns(self.core.port)
                 or _tag(lease.path) != self.backend._lease_tag):
-            raise Problem('系统代理归属已变化。请先核对 Windows 代理设置。')
+            raise CaptureProblem('lease_changed', '系统代理归属已变化。请先核对 Windows 代理设置。')
         return True
 
     def _free(self):
         state = self.backend.lease.registry.read()
-        if (state.get('AutoConfigURL') or [''])[0] or (state.get('ProxyEnable') or [0])[0]:
-            raise Problem('Windows 已有其他代理或 PAC，已保留原设置。')
+        if (state.get('AutoConfigURL') or [''])[0]:
+            raise CaptureProblem('pac_active', 'Windows 已有 PAC 自动配置，已保留。可使用「仅本机端口」。')
+        if (state.get('ProxyEnable') or [0])[0]:
+            raise CaptureProblem('external_proxy', 'Windows 已有其他系统代理，已保留。请在接管中心核对归属。')
 
     def _release(self, *, for_tun=False):
         if for_tun:
@@ -126,7 +140,8 @@ class Capture:
         else:
             note = self.backend.release_proxy()
         if note or self.backend.lease.path.exists():
-            raise Problem(note or '未确认系统代理已还原，已停止切换。')
+            raise CaptureProblem('lease_changed' if note else 'restore_pending',
+                                 note or '未确认系统代理已还原，已停止切换。')
         self._free()
 
     def _take_checked(self, expected_tun):
@@ -137,25 +152,32 @@ class Capture:
         tag = self.backend._lease_tag
         try:
             if self._tun() != expected_tun:
-                raise Problem('TUN 状态已变化，请核对接管方式。')
-            if windows_tun.other_tun() is not False:
-                raise Problem('外部 TUN 状态已变化，请到接管中心重新检测。')
+                raise CaptureProblem('capture_changed', 'TUN 状态已变化，请核对接管方式。')
+            _require_external_off()
             require_no_handoff(self.backend)
             self._check()
             if not self._lease() or self.backend._lease_tag != tag:
-                raise Problem('系统代理归属已变化，请重新检测。')
+                raise CaptureProblem('lease_changed', '系统代理归属已变化，请重新检测。')
         except Exception as exc:
             # Never release a replacement lease or undo a newly installed PAC.
             lease = self.backend.lease
+            released = False
             try:
                 if (tag and self.backend._lease_tag == tag and _tag(lease.path) == tag
                         and lease.owns(self.core.port)):
                     self._release()
+                    released = True
             except Exception:
-                raise Problem('系统代理未确认还原，请到接管中心重新检测。') from exc
+                raise CaptureProblem(failure_state(exc, 'proxy_unknown'),
+                                     '系统代理未确认还原，请到接管中心点「重新核对」。',
+                                     recovery='restore_pending') from exc
+            if released:
+                hint = str(exc) if isinstance(exc, CaptureProblem) else '接管未确认。'
+                raise CaptureProblem(failure_state(exc, 'proxy_unknown'), hint + '已撤销本次系统代理设置。',
+                                     recovery='proxy_released') from exc
             if isinstance(exc, Problem):
                 raise
-            raise Problem('未确认系统代理接管结果，请重新检测。') from exc
+            raise CaptureProblem(failure_state(exc, 'proxy_unknown'), '未确认系统代理接管结果，请重新检测。') from exc
 
     def _recover_proxy(self):
         # Never reacquire over another application or an unconfirmed TUN.
@@ -170,9 +192,9 @@ class Capture:
         unknown = '未确认恢复，当前应用可能直连，请到接管中心重新检测。'
         try:
             if self._tun():
-                return '原 TUN 仍开启。'
+                return '原 TUN 仍开启。', 'restored'
             if self._lease() or windows_tun.other_tun() is not False:
-                return unknown
+                return unknown, 'restore_pending'
             self._free()
             require_no_handoff(self.backend)
             self._check()
@@ -182,10 +204,10 @@ class Capture:
                 # The confirmation can be lost on the compensating write too.
                 pass
             if self._tun():
-                return '已恢复原 TUN。'
+                return '已恢复原 TUN。', 'restored'
         except Exception:
             pass
-        return unknown
+        return unknown, 'restore_pending'
 
     def before_elevation(self, *, handoff=None):
         """Do not ask the current instance to quit for an already blocked change."""
@@ -200,11 +222,9 @@ class Capture:
         owned = self._lease()
         if not owned:
             self._free()
-        external = windows_tun.other_tun()
-        if external is not False:
-            raise Problem(windows_tun.CONFLICT if external else windows_tun.UNKNOWN)
+        _require_external_off()
         if self._tun() or self._lease() != owned:
-            raise Problem('接管状态已变化，请重新检测。')
+            raise CaptureProblem('capture_changed', '接管状态已变化，请重新检测。')
         if not owned:
             self._free()
         require_no_handoff(self.backend)
@@ -232,8 +252,7 @@ class Capture:
                 require_no_handoff(self.backend)
                 self._release(for_tun=True)
             self._check()
-            if windows_tun.other_tun() is not False:
-                raise Problem('外部 TUN 状态发生变化，请到接管中心重新检测。')
+            _require_external_off()
             if not self._lease():
                 self._free()
             require_no_handoff(self.backend)
@@ -241,18 +260,22 @@ class Capture:
         except Exception as exc:
             if not restore and isinstance(exc, (Problem, ValueError)):
                 raise
+            recovery = 'restore_pending' if restore else ''
             note = '接管状态待核对，应用可能直连。请到接管中心检查 TUN 和系统代理。'
             try:
                 if self._tun():
+                    recovery = ''
                     note = '回读显示 TUN 已开启，其余设置待核对。请重新检测。'
                 elif restore and self._recover_proxy():
+                    recovery = 'restored'
                     note = '已恢复原系统代理。'
                 elif not restore:
                     note = '回读显示 TUN 未开启，请重新检测。'
             except Exception:
                 pass
-            cause = str(exc) if isinstance(exc, (Problem, ValueError)) else 'TUN 切换未确认。'
-            raise Problem(cause + ' ' + note) from exc
+            cause = str(exc) if isinstance(exc, (CaptureProblem, TunChangeError)) else 'TUN 切换未确认。'
+            raise CaptureProblem(failure_state(exc, 'tun_unknown'), cause + ' ' + note,
+                                 recovery=recovery) from exc
 
     def proxy(self, *, exclusive=None, expected_tun=None):
         """Switch to WinINet. Roll back only a TUN we actually disabled."""
@@ -261,20 +284,16 @@ class Capture:
             exclusive = not self.advanced
         before = self._tun()
         if expected_tun is not None and before != expected_tun:
-            raise Problem('确认期间 TUN 状态已变化，未执行切换。')
+            raise CaptureProblem('capture_changed', '确认期间 TUN 状态已变化，未执行切换。')
         if self._lease():
             if before and exclusive:
                 require_no_handoff(self.backend)
                 self._finish_off()
                 if not self._lease():
-                    raise Problem('系统代理已变化，应用可能直连，请重新检测。')
+                    raise CaptureProblem('lease_changed', '系统代理已变化，应用可能直连，请重新检测。')
             return
         self._free()
-        external = windows_tun.other_tun()
-        if external:
-            raise Problem(windows_tun.CONFLICT)
-        if external is None:
-            raise Problem(windows_tun.UNKNOWN)
+        _require_external_off()
         restore = before and exclusive
         try:
             if restore:
@@ -282,20 +301,21 @@ class Capture:
                 self.off()
             expected = before and not exclusive
             if self._tun() != expected:
-                raise Problem('TUN 状态已变化，请核对接管方式。')
-            if windows_tun.other_tun() is not False:
-                raise Problem('FlClash 状态已变化，请到接管中心重新检测。')
+                raise CaptureProblem('capture_changed', 'TUN 状态已变化，请核对接管方式。')
+            _require_external_off()
             self._take_checked(expected)
         except Exception as exc:
             if not restore:
                 raise
-            cause = str(exc) if isinstance(exc, Problem) else '系统代理启用失败。'
-            raise Problem(cause + ' ' + self._recover_tun()) from exc
+            cause = str(exc) if isinstance(exc, (CaptureProblem, TunChangeError)) else '系统代理启用失败。'
+            note, recovery = self._recover_tun()
+            raise CaptureProblem(failure_state(exc, 'proxy_unknown'), cause + ' ' + note,
+                                 recovery=recovery) from exc
 
     def off(self):
         self._check()
         if tun_state(self.core.api.set_tun(False)) or self._tun():
-            raise Problem('未确认 TUN 已关闭，请重新检测。')
+            raise CaptureProblem('tun_mismatch', '未确认 TUN 已关闭，请重新检测。')
 
     def _finish_off(self):
         """When disabling is the goal, confirm a lost reply without a second PATCH."""
@@ -307,7 +327,8 @@ class Capture:
                     return
             except Exception:
                 pass
-            raise Problem('未确认 TUN 已关闭，请重新检测接管状态。') from exc
+            raise CaptureProblem(failure_state(exc, 'tun_unknown'),
+                                 '未确认 TUN 已关闭，请重新检测接管状态。') from exc
 
     def port_only(self):
         self._lease()
@@ -317,5 +338,6 @@ class Capture:
             try:
                 self._release()
             except OSError as exc:
-                raise Problem('未确认系统代理已还原。请在「连接与订阅」重试断开。') from exc
+                raise CaptureProblem(failure_state(exc, 'restore_pending'),
+                                     '未确认系统代理已还原。请在「连接与订阅」重试断开。') from exc
         return '已解除本软件的接管。本机端口仍可用，其他应用可能直连。'

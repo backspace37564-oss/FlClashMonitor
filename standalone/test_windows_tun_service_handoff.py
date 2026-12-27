@@ -158,6 +158,49 @@ class ServiceHandoff(TestCase):
         self.assertIsNone(wt.other_tun())
         self.http.assert_not_called()
 
+    def test_ownership_and_controller_rejection_have_distinct_safe_hints(self):
+        def blocked(reason):
+            state = self.inspect()
+            self.assertEqual(state.external.check_state, reason)
+            self.assertEqual(state.proxy, 'other')
+            self.assertFalse(state.public()['can_handoff'])
+            self.assertEqual(state.block_reason[0], reason)
+            with self.assertRaises(Problem) as caught:
+                center.handoff(self.backend, state, confirmed=True)
+            self.assertEqual(caught.exception.health_state, reason)
+            self.assertEqual(self.reg.read(), self.before)
+            self.assertFalse(self.journal.exists() or self.backend.lease.path.exists())
+            return state
+
+        with patch.dict(self.owners.return_value, {9090: 42}):
+            state = blocked('external_owner')
+            self.assertIn('端口归属', state.blocker)
+            self.http.assert_not_called()
+        with patch.dict(self.settings, secret='wrong-key'):
+            state = blocked('denied')
+            self.assertIn('拒绝访问', state.blocker)
+            self.assertIn('已保留原设置', state.blocker)
+            self.assertNotIn('wrong-key', repr(state.public()))
+            self.assertTrue(self.http.called)
+            self.assertTrue(all(call.args[0] == 'GET' for call in self.http.call_args_list))
+        self.assertFalse(self.writes)
+        self.assertFalse(state.public()['can_handoff'])
+        self.assertTrue(self.inspect().public()['can_handoff'])
+
+    def test_denial_does_not_hide_a_pending_return_or_pac(self):
+        with patch.dict(self.settings, secret='wrong-key'):
+            with patch.dict(self.reg.values, AutoConfigURL=['private-pac',1]):
+                state = self.inspect()
+                self.assertEqual(state.block_reason[0], 'pac_active')
+                self.assertFalse(state.public()['can_handoff'])
+                self.assertNotIn('private-pac', repr(state.public()))
+            self.journal.write_bytes(b'pending')
+            state = self.inspect()
+            self.assertEqual(state.block_reason[0], 'handoff_pending')
+            self.assertFalse(state.public()['can_handoff'])
+            self.assertEqual(self.journal.read_bytes(), b'pending')
+            self.assertFalse(self.writes)
+
     def test_known_wrong_image_cannot_fall_back_to_service(self):
         self.image.return_value = self.root.parent/'unrelated'/'FlClashCore.exe'
         self.assertIsNone(wt.other_tun())
@@ -282,6 +325,8 @@ class ServiceHandoff(TestCase):
         with self.assertRaisesRegex(Problem, '记录已保留') as error:
             self.take()
         self.assertNotIn('fixture-key', str(error.exception))
+        self.assertEqual(error.exception.health_state, 'capture_timeout')
+        self.assertEqual(error.exception.recovery, 'handoff_pending')
         self.assertEqual(self.writes, [{'tun': {'enable': False}}])
         self.assertTrue(self.journal.is_file())
         self.assertEqual(self.reg.read(), self.before)
@@ -298,8 +343,10 @@ class ServiceHandoff(TestCase):
             return reply
 
         self.http.side_effect = replaced
-        with self.assertRaisesRegex(Problem, '记录已保留'):
+        with self.assertRaisesRegex(Problem, '记录已保留') as caught:
             self.take()
+        self.assertEqual(caught.exception.health_state, 'external_owner')
+        self.assertEqual(caught.exception.recovery, 'handoff_pending')
         self.assertEqual(self.writes, [{'tun': {'enable': False}}])
         self.assertTrue(self.journal.is_file())
         self.assertFalse(self.backend.lease.path.exists())
@@ -360,10 +407,26 @@ class ServiceHandoff(TestCase):
         self.assertFalse(self.journal.exists())
         self.assertFalse(self.backend.lease.path.exists())
 
+    def test_new_pac_on_return_is_preserved_and_recheck_can_succeed(self):
+        self.take()
+        with patch.dict(self.reg.values, AutoConfigURL=['private-pac',1]):
+            with self.assertRaises(Problem) as caught:
+                self.restore()
+            self.assertEqual(caught.exception.health_state, 'pac_active')
+            self.assertNotIn('private-pac', str(caught.exception))
+            self.assertEqual(self.reg.values['AutoConfigURL'], ['private-pac',1])
+            self.assertTrue(self.journal.is_file())
+            self.assertEqual(self.writes, [{'tun': {'enable': False}}])
+        self.restore()
+        self.assertFalse(self.journal.exists())
+        self.assertEqual(self.reg.read(), self.before)
+
     def test_profile_change_prevents_restore_and_preserves_lease(self):
         self.take()
-        with patch.dict(self.profile, currentProfileId=55), self.assertRaises(Problem):
+        with patch.dict(self.profile, currentProfileId=55), self.assertRaises(Problem) as caught:
             self.restore()
+        self.assertEqual(caught.exception.health_state, 'external_owner')
+        self.assertIn('原 FlClash 实例', str(caught.exception))
         self.assertTrue(self.journal.is_file())
         self.assertTrue(self.backend.lease.owns(17899))
         self.assertEqual(self.writes, [{'tun': {'enable': False}}])
@@ -494,8 +557,9 @@ class ServiceHandoff(TestCase):
         app = self.elevated_desktop()
         core = self.backend.core
         with patch.object(core.api, '_patch_checked', side_effect=OSError):
-            with self.assertRaisesRegex(Problem, '已核对并恢复'):
+            with self.assertRaisesRegex(Problem, '已核对并恢复') as caught:
                 center.handoff_tun(self.backend, app._capture_state, confirmed=True, strict_before=app._strict_route)
+        self.assertEqual(caught.exception.recovery, 'restored')
         self.assertEqual(self.writes, [{'tun': {'enable': False}}, {'tun': {'enable': True}}])
         self.assertFalse(self.local_tun or self.journal.exists())
         self.assertEqual(self.reg.read(), self.before)

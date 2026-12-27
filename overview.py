@@ -240,6 +240,8 @@ class Dashboard(PaintSurface):
             return key, self.model.connected, self.model.line("other").group
         if key == "attention":
             return key, self.slot, tuple(r.slot for r in self.model.issues)
+        if key in ("service", "measure"):
+            return key, self.slot, row.group, row.node, row.checkable, self.model.measuring
         if key == "entry":
             return key, self.slot, row.action, self.model.independent
         if key.startswith("pick/") or key in ("details", "pick-other"):
@@ -616,7 +618,11 @@ class Dashboard(PaintSurface):
         small, tiny = w < 555, w < 396
         cols = 3 if w < 636 else 6
         extra = 36 if tiny and d.connected else 0
-        hint_height = 32 if d.connected else 0
+        count = len(d.issues)
+        # On narrow windows the alert link gets its own row below the heading.
+        compact_alert = d.connected and count and w < 555
+        notice = row.alternate or row.shared
+        hint_height = (32 + 30 * bool(compact_alert) + 23 * bool(notice)) if d.connected else 0
         bottom = 221 + (46 if cols == 3 else 0) + extra + hint_height
         self._box(1, 3, w-1, bottom+2, 22, p["shade"])
         self._box(1, 1, w-1, bottom, 22, p["card"])
@@ -642,18 +648,23 @@ class Dashboard(PaintSurface):
         self._dot(pad+15, 33, 3.5, link)
         connection = "已连接" if d.connected and pill < 106 else d.connection
         self._text(pad+26, 33, connection, pill-30, 9, link, True)
-        count = len(d.issues)
         self._button("rescue", pad+pill+8, 33, min(102, end-pad-pill-8), "网络急救", dark=True)
         left = pad+pill+122
         if d.connected:
-            if count and end-left >= 60:
-                room = min(112, end-left)
+            if compact_alert:
+                left, end_alert = pad, w-pad
+            else:
+                end_alert = end
+            if count:
+                room = min(192 if compact_alert else 124, end_alert-left)
                 severe = sum(item.tone == "danger" for item in d.issues)
                 summary = f"{count} 项提示 ›" if room >= 74 else f"{count} 项 ›"
-                if severe and room >= 100:
-                    summary = f"{severe} 异常 {count-severe} 提示 ›" if severe < count else f"{count} 路异常 ›"
-                hot = self._hot("attention", left, 17, left+room, 49)
-                self._text(left+2, 33, summary, room-2, 9, "text" if hot else "warn", True,
+                if severe:
+                    summary = (f"{severe} 异常 {count-severe} 提示 ›" if severe < count and room >= 112
+                               else f"{severe} 异常 ›")
+                cy = 201 + extra + 23 * bool(notice) if compact_alert else 33
+                hot = self._hot("attention", left, cy-15, left+room, cy+15)
+                self._text(left+2, cy, summary, room-2, 9, "text" if hot else "danger" if severe else "warn", True,
                            tags="hint-attention")
         self._power(w, small)
         end -= globe
@@ -677,6 +688,8 @@ class Dashboard(PaintSurface):
             hot = self._hot("explain", pad, y-16, w-pad, y+16)
             self._text(pad, y, row.reason, w-2*pad-74, 9 if w < 490 else 10, "text")
             self._text(w-pad, y, "查看操作 ›", 72, 9, "text" if hot else "on_primary_container", True, "e")
+            if notice:
+                self._text(pad, y+24, notice, w-2*pad, 9, "on_primary_container" if row.alternate else "warn", True)
         else:
             hint = ("无需 FlClash，可导入订阅" if d.offer_import else
                     "检查本机代理" if d.independent else "检查 FlClash 连接")
@@ -993,7 +1006,10 @@ class Dashboard(PaintSurface):
         ]
         if row.slot in ("claude", "muse"):
             records.append(("出口 IP", d.exit_note or "可在「一键自查」核对"))
-        height = 187 + (48 if narrow else 0)
+        service = row.checkable and row.slot != "other" and d.connected
+        stacked = service and w < 510
+        top_offset = 43 * stacked
+        height = 187 + (48 if narrow else 0) + top_offset
         opened = self.tools and row.controls
         controls_height = 145 if w < 550 else 108
         if opened:
@@ -1004,10 +1020,14 @@ class Dashboard(PaintSurface):
             height += 52 + (73 if horizontal else 12+len(records)*36)
         self._box(1, y+2, w-1, y+height+2, 21, p["shade"])
         self._box(1, y, w-1, y+height, 21, p["card"])
-        self._sections["route"] = (y, y+187+(48 if narrow else 0))
+        self._sections["route"] = (y, y+187+(48 if narrow else 0)+top_offset)
         label = f"{row.name} · {row.rule}" if d.connected else "连接检查"
-        self._text(pad, y+31, label, w-2*pad-104, 11, "text", True)
+        self._text(pad, y+31, label, w-2*pad-(218 if service and not stacked else 104), 11, "text", True)
         self._button("quick", w-pad-98, y+31, 98, d.quick)
+        if service:
+            self._button("service", pad if stacked else w-pad-212, y+31+top_offset, 106,
+                         "入口检查中…" if d.measuring == "service/"+row.slot else "检查服务入口")
+        y += top_offset
         check = self.service_checks.get(row.slot, Check()) if d.connected else Check()
         model = check.model if row.slot != "other" else "按应用查看实际去向"
         for offset, name, value, color in ((65, "服务入口", check.entry, check.tone),
@@ -1019,6 +1039,10 @@ class Dashboard(PaintSurface):
                 "切换后仍有旧连接时，可在应用分流中核对。")
         if not d.connected:
             note = "连接后运行自查，核对服务入口。"
+        if row.shared:
+            note = row.shared
+        elif service and row.slot != "domestic":
+            note = "复测看节点延迟，检查入口看该服务的网络响应。"
         if row.action == "entry":
             local = self.launch
             if (d.independent and local and local.live and not local.interrupted

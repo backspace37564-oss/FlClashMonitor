@@ -21,6 +21,7 @@ import requests
 import yaml
 
 import classic_multisub
+import flclash_runtime
 from app_rules import FileBatch
 from file_ops import atomic_write, retry_if_busy
 from monitor import (
@@ -49,7 +50,16 @@ LISTENER_SLOT = {
     "muse": "muse",
 }
 CONTROLLER = "127.0.0.1:9090"
-SCHEMA_VERSIONS = (23, 26)
+SCHEMA_VERSIONS = (23, 26, 27)
+
+
+def active_script_id(mode, script_id, schema):
+    """FlClash 0.9.4+ runs the linked script even with the old 'standard' flag.
+
+    The v27 migration adds profiles.trust_inbounds. It neither changes the
+    script linkage nor grants the monitor permission to change that flag.
+    """
+    return script_id if mode == "script" or schema in (26, 27) else None
 
 
 class SetupError(ValueError):
@@ -86,11 +96,9 @@ def find_root():
 
 def find_client_root():
     """Actual FlClash location, also for an explicit, read-only snapshot import."""
-    roots = [Path(os.environ[key]) / "com.follow" / "clash"
-             for key in ("APPDATA", "LOCALAPPDATA") if os.environ.get(key)]
-    for root in roots:
-        if (root / "database.sqlite").is_file() and (root / "shared_preferences.json").is_file():
-            return root
+    root = flclash_runtime.client_root()
+    if root and (root / "database.sqlite").is_file() and (root / "shared_preferences.json").is_file():
+        return root
     raise SetupError("未找到 FlClash 本地数据。请先启动 FlClash 并选择订阅，或使用手动复制入口。")
 
 
@@ -112,7 +120,11 @@ def find_executable():
 
 
 def read_preferences(root):
-    prefs = json.loads(retry_if_busy((root / "shared_preferences.json").read_bytes).decode("utf-8-sig"))
+    return _decode_preferences(retry_if_busy((root / "shared_preferences.json").read_bytes))
+
+
+def _decode_preferences(raw):
+    prefs = json.loads(raw.decode("utf-8-sig"))
     config = json.loads(prefs["flutter.config"])
     patch = config["patchClashConfig"]
     if not isinstance(patch, dict):
@@ -128,8 +140,105 @@ def read_preferences(root):
     return prefs, config, patch
 
 
-def write_atomic(path, value):
-    atomic_write(path, value if isinstance(value, bytes) else value.encode("utf-8"))
+def runtime_controller(root, raw, *, config=None, profile=None, revision=None):
+    """Resolve FlClash's controller without treating a conflicting YAML as blank.
+
+    New FlClash builds pass HostSettings to the core separately. A running
+    config.yaml can therefore have *both* controller fields explicitly empty.
+    Only use the same store's enabled loopback endpoint for that exact shape.
+    A missing, partially written or non-local endpoint must not pick up a
+    credential from another source.
+    """
+    accepted = isinstance(revision, flclash_runtime.Accepted)
+    explicit = parse_yaml_controller(raw)
+    if explicit != ("", ""):
+        if accepted:
+            return "", ""
+        return explicit
+    try:
+        if config is None:
+            config = classic_multisub._config(raw.encode("utf-8"))
+        return host_controller(root, separate_host_port(raw, config, revision), profile, revision)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return explicit
+
+
+def separate_host_port(raw, config, revision=None):
+    """Return only the non-secret mixed port for the split HostSettings format."""
+    if any(config.get("external-controller-" + kind) for kind in ("tls", "unix", "pipe")):
+        return None
+    keys = re.findall(r"""^["']?(external-controller|secret|mixed-port)["']?\s*:""", raw, re.MULTILINE)
+    if isinstance(revision, flclash_runtime.Accepted):
+        # Concord removes host-owned keys entirely from the verified profile.
+        if ("external-controller" in config or "secret" in config
+                or keys.count("mixed-port") > 1):
+            return None
+        if revision.mixed_port is not None:
+            return revision.mixed_port or None
+    elif (config.get("external-controller") != "" or config.get("secret") != ""
+          or sorted(keys) != ["external-controller", "mixed-port", "secret"]):
+        return None
+    port = config.get("mixed-port")
+    return port if type(port) is int and 0 < port <= 65535 else None
+
+
+def host_controller(root, port, profile, revision=None):
+    """Check separately stored HostSettings again when using cached metadata."""
+    if type(port) is not int or not 0 < port <= 65535:
+        return "", ""
+    classic_multisub.guard_store(root)
+    _, prefs, patch = read_preferences(root)
+    active = prefs.get("currentProfileId")
+    secret = patch.get("secret")
+    # read_preferences permits only a local TCP controller and rejects the
+    # four dedicated listeners. Do not force legacy custom ports to 9090.
+    address = patch.get("external-controller")
+    if isinstance(revision, flclash_runtime.Accepted):
+        if ((revision.profile is not None and active != revision.profile)
+                or not revision.address or address != revision.address):
+            return "", ""
+    if (not classic_multisub._valid_id(active) or (profile is not None and profile != active)
+            or not address
+            or not isinstance(secret, str) or not secret.strip()
+            or type(patch.get("mixed-port")) is not int or patch["mixed-port"] != port):
+        return "", ""
+    return "http://" + address, secret
+
+
+def applied_host(root):
+    api, secret, ports = discovery_endpoints(root)
+    return api, secret, ports[0]
+
+
+def discovery_endpoints(root, *, legacy=False):
+    """Single source for automatic controller and update-proxy discovery."""
+    revision = flclash_runtime.revision(root)
+    accepted = isinstance(revision, flclash_runtime.Accepted)
+    if not accepted and not legacy:
+        raise SetupError("正在等待 FlClash 确认本次运行配置。")
+    content = flclash_runtime.read(root, revision, profile=revision.profile if accepted else None, discovery=True)
+    raw = content.decode("utf-8-sig")
+    api, secret = parse_yaml_controller(raw)
+    if accepted and (api or secret):
+        raise SetupError("运行记录与主机的控制器设置不一致。")
+    if not accepted and api:
+        # Older clients kept their controller in YAML, independent of HostSettings.
+        if not local_controller_port(api):
+            raise SetupError("请核对 FlClash 本地控制器。")
+        fields = dict(re.findall(r"^(mixed-port|port)\s*:\s*(\d{1,5})[ \t]*(?:#.*)?\r?$", raw, re.M))
+        ports = tuple(int(fields[k]) for k in ("mixed-port", "port") if k in fields and 0 < int(fields[k]) <= 65535)
+    else:
+        config = classic_multisub._config(content)
+        port = separate_host_port(raw, config, revision)
+        api, secret = host_controller(root, port, None, revision)
+        ports = (port,)
+    if not api or flclash_runtime.revision(root) != revision:
+        raise SetupError("请核对 FlClash 的本地控制器与混合端口。")
+    return api, secret, ports
+
+
+def write_atomic(path, value, **options):
+    atomic_write(path, value if isinstance(value, bytes) else value.encode("utf-8"), **options)
 
 
 def encode_preferences(prefs, config):
@@ -141,7 +250,7 @@ def open_profile(db, config):
     # Check the migration version before modifying FlClash's own database.
     schema = db.execute("PRAGMA user_version").fetchone()[0]
     if schema not in SCHEMA_VERSIONS:
-        raise SetupError("自动应用支持 FlClash 0.9.3–0.9.5。当前数据格式请使用手动复制入口。")
+        raise SetupError(f"尚未适配 FlClash 数据格式（数据库版本 {schema}）。请先用手动复制入口，原配置未修改。")
     profile = config.get("currentProfileId")
     if type(profile) is not int:
         raise SetupError("请先在 FlClash 选中要使用的订阅。")
@@ -151,13 +260,26 @@ def open_profile(db, config):
     return profile, row[1], row[2], schema
 
 
-def check_current_profile(root, *, restore=False, managed_only=False):
+def _check_restore_target(preview, state, restore, current, previous):
+    """Bind the destructive action to the exact managed and original overrides shown."""
+    recipients = getattr(preview.resident, "recipients", ())
+    first = recipients[0] if recipients else None
+    if (not restore or not preview.managed or preview.current_profile_id != state[0]
+            or (first and (first.profile, first.mode, first.sid, first.schema) != state)
+            or preview.script_revision != classic_multisub.script_revision(current, previous)):
+        raise SetupError("主订阅或覆写已变化，未执行还原。请刷新后核对要还原的主订阅。")
+
+
+def check_current_profile(root, *, restore=False, managed_only=False, restore_preview=None):
     """Catch recoverable setup errors while FlClash is still running."""
     _, config, _ = read_preferences(root)
     db_path = root / "database.sqlite"
     with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as db:
         state = open_profile(db, config)
         baseline, previous = inspect_profile(db, root, state, restore=restore, managed_only=managed_only)
+        if restore_preview is not None:
+            current = classic_multisub.read_script(root, state[2]) if baseline is not None else ""
+            _check_restore_target(restore_preview, state, restore, current, previous)
         if not restore and legacy_route_template(previous):
             _check_legacy_input((root / "profiles" / f"{state[0]}.yaml").read_bytes())
         if baseline is not None and not restore:
@@ -190,7 +312,7 @@ def _unique_keys(pairs):
 
 
 def _read_selections(db, profile):
-    """FlClash v0.9.3–0.9.5 uses a JSON string map, never coerce unknown formats."""
+    """Supported FlClash builds use a JSON string map. Do not coerce other formats."""
     if not any(row[1] == "selected_map" for row in db.execute("PRAGMA table_info(profiles)")):
         return None
     row = db.execute("SELECT selected_map FROM profiles WHERE id=?", (profile,)).fetchone()
@@ -434,14 +556,14 @@ def selection_feedback(settings, snapshot, live):
 def inspect_profile(db, root, state, *, restore, managed_only=False):
     """The same checks run before shutdown and again inside the write transaction."""
     profile, mode, script_id, schema = state
-    effective = script_id if mode == "script" or schema == 26 else None
+    effective = active_script_id(mode, script_id, schema)
     baseline, previous = previous_override(db, root, profile, effective, check_content=not restore)
     if managed_only and baseline is None:
         raise SetupError("当前订阅没有可确认的托管覆写，本次未修改。请核对订阅，首次配置请手动选择「应用六路分流」。")
     if restore and baseline is None:
         raise SetupError("当前订阅没有本程序创建的覆写。")
     if baseline is not None:
-        original = baseline[1] if baseline[0] == "script" or schema == 26 else None
+        original = active_script_id(*baseline, schema)
         nested, previous = previous_override(db, root, profile, original)
         if nested is not None:
             raise SetupError("原始覆写包含重复托管记录，已停止修改。")
@@ -674,8 +796,9 @@ def pending_legacy_upgrade(root, settings):
     """Bind the old pair to this controller, subscription and intact managed copy."""
     if not local_controller_port(settings.api):
         return ""
-    raw = (root / "config.yaml").read_text(encoding="utf-8-sig")
-    api, secret = parse_yaml_controller(raw)
+    revision = flclash_runtime.revision(root)
+    raw = flclash_runtime.read(root, revision).decode("utf-8-sig")
+    api, secret = runtime_controller(root, raw, revision=revision)
     if (local_controller_port(api) != local_controller_port(settings.api) or not secret
             or secret != settings.secret):
         return ""
@@ -921,23 +1044,93 @@ def start_flclash(executable):
     subprocess.Popen([str(executable)], cwd=executable.parent, close_fds=True)
 
 
+def _file_matches(path, expected):
+    if path.is_symlink():
+        return False
+    try:
+        return retry_if_busy(path.read_bytes) == expected
+    except FileNotFoundError:
+        return expected is None
+
+
+class _OverrideWrites:
+    """Track only our own replacements, including errors after a successful rename."""
+
+    def __init__(self):
+        self.written = []
+
+    def publish(self, path, before, text, label):
+        after = text.encode("utf-8")
+        if path.is_symlink():
+            raise SetupError(f"{label}的保存路径已变化，请刷新后重试。")
+        entry = (path, before, after, label)
+        try:
+            write_atomic(path, text, expected=before)
+        except FileExistsError:
+            # A conflicting create is not ours, even if the contents match.
+            raise
+        except Exception:
+            try:
+                published = _file_matches(path, after)
+            except OSError:
+                # If unreadable now, undo will check ownership again before writing.
+                published = True
+            if published:
+                self.written.append(entry)
+            raise
+        self.written.append(entry)
+
+    def check(self):
+        for path, _, after, label in self.written:
+            if not _file_matches(path, after):
+                raise SetupError(f"保存期间{label}已变化，请刷新后重试。")
+
+    def undo(self):
+        incomplete = []
+        for path, before, after, label in reversed(self.written):
+            try:
+                if _file_matches(path, before):
+                    continue
+                if before is None:
+                    _remove_written_script(path, after)
+                elif not path.is_symlink():
+                    write_atomic(path, before, expected=after)
+                else:
+                    raise OSError("path changed")
+            except Exception:
+                # An error cleaning up a staging file can follow a successful undo.
+                try:
+                    if _file_matches(path, before):
+                        continue
+                except OSError:
+                    pass
+                incomplete.append(label)
+        return incomplete
+
+
 def change_override(root, script, *, restore=False, expected_profile=None, managed_only=False,
-                    selections=None, expected_legacy="", apps=None, multisub=None):
-    """Update only the current profile. Caller must hold FlClash's lock."""
+                    selections=None, expected_legacy="", apps=None, multisub=None, restore_preview=None):
+    """Only an explicit, confirmed resident plan may touch other profiles."""
     from app_routes import bootstrap, detach_recognition
+    import resident_sources
+    resident = getattr(multisub, "resident", None)
+    original_template = script
     if restore and apps is not None:
         raise SetupError("不能同时恢复原规则并启用应用分流。")
     if restore and multisub is not None:
         raise SetupError("不能同时还原原覆写并挂载订阅。")
-    if multisub is not None:
+    if restore_preview is not None and not restore:
+        raise SetupError("还原预览只能用于还原当前订阅的覆写。")
+    if multisub is not None or restore_preview is not None:
         classic_multisub.guard_store(root)
-    prefs, config, patch = read_preferences(root)
     prefs_path = root / "shared_preferences.json"
+    old_prefs = retry_if_busy(prefs_path.read_bytes)
+    prefs, config, patch = _decode_preferences(old_prefs)
+    writes = _OverrideWrites()
     db_path = root / "database.sqlite"
     managed_file = None
     old_managed_text = old_managed_bytes = None
     created_file = False
-    old_prefs = None
     with closing(sqlite3.connect(db_path.as_uri() + "?mode=rw", uri=True)) as db, db:
         db.execute("BEGIN IMMEDIATE")
         state = open_profile(db, config)
@@ -947,7 +1140,10 @@ def change_override(root, script, *, restore=False, expected_profile=None, manag
         baseline, previous = inspect_profile(db, root, state, restore=restore, managed_only=managed_only)
         if restore:
             managed = root / "scripts" / f"{script_id}.js"
-            current = managed.read_text(encoding="utf-8-sig")
+            current_bytes = retry_if_busy(managed.read_bytes)
+            current = current_bytes.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
+            if restore_preview is not None:
+                _check_restore_target(restore_preview, state, restore, current, previous)
             # A lost optional selection backup must never prevent detaching
             # our override. Leave unverifiable selections and files untouched.
             selections_restored = True
@@ -958,16 +1154,21 @@ def change_override(root, script, *, restore=False, expected_profile=None, manag
             db.execute("UPDATE profiles SET extend_type=?, script_id=? WHERE id=?", (*baseline, profile))
             removed = db.execute("DELETE FROM scripts WHERE id=? AND NOT EXISTS "
                                  "(SELECT 1 FROM profiles WHERE script_id=?)", (script_id, script_id))
-            if detach_recognition(root, db, profile, patch, current):
-                old_prefs = retry_if_busy(prefs_path.read_bytes)
-                write_atomic(prefs_path, encode_preferences(prefs, config))
             try:
+                if detach_recognition(root, db, profile, patch, current):
+                    writes.publish(prefs_path, old_prefs, encode_preferences(prefs, config), "FlClash 偏好设置")
+                elif not _file_matches(prefs_path, old_prefs):
+                    raise SetupError("FlClash 偏好设置已变化，请刷新当前订阅后重试。")
+                if not _file_matches(managed, current_bytes):
+                    raise SetupError("还原期间覆写脚本已变化，请刷新后重试。")
+                writes.check()
                 db.commit()
-            except Exception:
-                if old_prefs is not None:
-                    write_atomic(prefs_path, old_prefs)
+            except Exception as exc:
+                if writes.undo():
+                    raise SetupError("还原失败，未能完整还原FlClash 偏好设置。已保留当前文件，请核对后重试。") from exc
                 raise
             _discard_backup(old_backup)
+            resident_sources.cleanup(root, profile)
             try:
                 if classic_multisub.extract_multisub_marker(current) is not None:
                     shared = classic_multisub.other_mounts(root, db, profile)
@@ -977,9 +1178,8 @@ def change_override(root, script, *, restore=False, expected_profile=None, manag
                 pass
             if removed.rowcount == 1:
                 try:
-                    raw = retry_if_busy(managed.read_bytes)
-                    if not managed.is_symlink() and managed_copy_unchanged(raw.decode("utf-8-sig")):
-                        _remove_written_script(managed, raw)
+                    if managed_copy_unchanged(current):
+                        _remove_written_script(managed, current_bytes)
                 except (OSError, UnicodeError):
                     # The DB is committed. Preserve an ambiguous leftover rather
                     # than trying to roll back the restored user association.
@@ -1032,19 +1232,35 @@ def change_override(root, script, *, restore=False, expected_profile=None, manag
             selection_hash = _digest(backup)
             backup_path = _selection_backup(root, profile, new_id, selection_hash)
         original_mode, original_id = baseline if baseline is not None else (mode, script_id)
-        staged = script_written = prefs_written = False
+        selection_writes = _OverrideWrites()
         app_files = FileBatch()
         provider_files = classic_multisub.ProviderBatch(root)
+        recipients = resident_sources.Batch(root)
         try:
             payload = classic_multisub.extract_multisub_marker(old_managed_text or "")
             if multisub is not None:
-                sources = classic_multisub.read_state(root, db, profile, selected=multisub.extra_profile_ids)
+                if resident:
+                    resident.check_plan(multisub, profile)
+                sources = (resident.verify(root, db, profile) if resident else
+                           classic_multisub.read_state(root, db, profile, selected=multisub.extra_profile_ids))
                 provider_files.shared = classic_multisub.other_mounts(root, db, profile)
-                payload = classic_multisub.stage_multisub(root, sources, multisub, provider_files)
+                # Even identical snapshots can diverge on refresh or need different
+                # node aliases. Split only the main being applied and keep its path.
+                scoped = bool(resident or (payload and payload.get("snapshotOwner") == profile)
+                              or provider_files.shared.intersection(multisub.extra_profile_ids))
+                payload = classic_multisub.stage_multisub(root, sources, multisub, provider_files, scoped=scoped)
+                recipients.keep[profile] = multisub.extra_profile_ids if scoped else ()
+                if resident:
+                    resident.mark(payload, resident.local, installed=resident.keep_automatic(sources, multisub))
+                    recipients.apply(db, resident, original_template, provider_files, new_id)
+            elif payload:
+                # An explicit edit to this profile takes precedence over automatic
+                # detachment when another profile later clears its pins.
+                payload.pop("residentOnly", None)
             if payload is not None:
                 # Domain and app edits keep the confirmed snapshots. Do not
                 # silently import a newer copy of an extra subscription here.
-                classic_multisub.validate_mounts(root, payload)
+                classic_multisub.validate_mounts(root, payload, profile=profile)
                 script = classic_multisub.inject_multisub_marker(script, payload)
                 if ((payload.get("flattenPrivate") or not payload.get("keepPrivate", True))
                         and classic_multisub.legacy_private(root, previous)[0]):
@@ -1060,10 +1276,8 @@ def change_override(root, script, *, restore=False, expected_profile=None, manag
                         not backup_path.is_file() or retry_if_busy(backup_path.read_bytes) != backup.encode("utf-8"))):
                     raise SetupError("启动选点备份文件内容不符，未覆盖已有文件。")
                 if not backup_path.exists():
-                    write_atomic(backup_path, backup)
-                    staged = True
-            write_atomic(managed_file, merged)
-            script_written = True
+                    selection_writes.publish(backup_path, None, backup, "启动选点备份")
+            writes.publish(managed_file, old_managed_bytes, merged, "覆写脚本")
             if created_file:
                 db.execute('INSERT INTO scripts (id,label,last_update_time) VALUES (?,?,?)',
                            (new_id, LABEL, int(time.time())))
@@ -1072,44 +1286,37 @@ def change_override(root, script, *, restore=False, expected_profile=None, manag
                 db.execute("UPDATE scripts SET label=?, last_update_time=? WHERE id=?",
                            (LABEL, int(time.time()), new_id))
             if recognition_changed or not patch.get("external-controller") or not patch.get("secret"):
-                old_prefs = retry_if_busy(prefs_path.read_bytes)
                 if not patch.get("external-controller"):
                     patch["external-controller"] = CONTROLLER
                 if not patch.get("secret"):
                     patch["secret"] = secrets.token_hex(16)
-                write_atomic(prefs_path, encode_preferences(prefs, config))
-                prefs_written = True
+                writes.publish(prefs_path, old_prefs, encode_preferences(prefs, config), "FlClash 偏好设置")
+            elif not _file_matches(prefs_path, old_prefs):
+                raise SetupError("FlClash 偏好设置已变化，请刷新当前订阅后重试。")
+            selection_writes.check()
+            writes.check()
             db.commit()
         except Exception as exc:
             # Each file is replaced atomically. Only undo completed writes.
             # A locked preference file must not prevent a separate script rollback.
             incomplete = []
+            if not recipients.undo():
+                incomplete.append("常驻订阅覆写")
             if not provider_files.undo():
                 incomplete.append("多订阅节点文件")
             if not app_files.undo():
                 incomplete.append("应用分流文件")
-            if prefs_written:
-                try:
-                    write_atomic(prefs_path, old_prefs)
-                except OSError:
-                    incomplete.append("FlClash 偏好设置")
-            if script_written:
-                try:
-                    if created_file:
-                        _remove_written_script(managed_file, merged.encode("utf-8"))
-                    else:
-                        write_atomic(managed_file, old_managed_bytes)
-                except OSError:
-                    incomplete.append("覆写脚本")
+            incomplete.extend(writes.undo())
+            if not incomplete:
+                incomplete.extend(selection_writes.undo())
             if incomplete:
                 # A staged backup may still be referenced by the surviving script.
                 raise SetupError("分流写入失败，未能完整还原" + "、".join(incomplete)
                                  + "。请保留现有备份，检查文件权限和当前订阅后再操作。") from exc
-            if staged:
-                _discard_backup(backup_path)
             raise
         if old_backup != backup_path:
             _discard_backup(old_backup)
+        recipients.finish()
         if multisub is not None and payload is not None:
             try:
                 classic_multisub.cleanup_managed_providers(
@@ -1139,12 +1346,14 @@ def listener_matches(listeners, name, port, group):
 def verify_live(root, bindings=None, *, settings=None, on_connected=None):
     """Read the local controller and verify all four published listener mappings."""
     bindings = bindings or {}
-    cfg_path = root / "config.yaml"
-    if not cfg_path.is_file():
+    if not flclash_runtime.exists(root):
         raise SetupError("正在等待 FlClash 加载当前订阅。")
-    raw = (classic_multisub._read(classic_multisub._path(root, "config.yaml")).decode("utf-8-sig")
-           if on_connected else cfg_path.read_text(encoding="utf-8-sig"))
-    api, secret = parse_yaml_controller(raw)
+    try:
+        revision = flclash_runtime.revision(root)
+        raw = flclash_runtime.read(root, revision).decode("utf-8-sig")
+    except (OSError, ValueError):
+        raise SetupError("正在等待 FlClash 确认当前订阅的运行配置。") from None
+    api, secret = runtime_controller(root, raw, revision=revision)
     if not local_controller_port(api):
         raise SetupError("正在等待 FlClash 的本地控制器启动。")
     try:
@@ -1175,6 +1384,10 @@ def verify_live(root, bindings=None, *, settings=None, on_connected=None):
             if codex_rules != expected:
                 raise SetupError("Codex 专用端口的国产直连或国际分流顺序与设置不符。")
     controller = Controller(Settings(api=api, secret=secret))
+    if isinstance(revision, flclash_runtime.Accepted):
+        mixed = controller.configs().get("mixed-port")
+        if type(mixed) is not int or mixed != separate_host_port(raw, config, revision):
+            raise SetupError("当前混合端口与 FlClash 的运行记录不符，请等待重新加载。")
     data = controller.proxies()
     # First establish that the restarted core is online. A selector may have
     # no members at all until its rewritten File providers have been loaded.
@@ -1192,6 +1405,8 @@ def verify_live(root, bindings=None, *, settings=None, on_connected=None):
         if not port_listening(port):
             raise SetupError(f"FlClash 已加载覆写，但 {port} 尚未监听。"
                              "若 FlClash 处于停止状态，请打开 FlClash 并点击「启动」。")
+    if isinstance(revision, flclash_runtime.Accepted) and revision != flclash_runtime.revision(root):
+        raise SetupError("核验期间运行配置发生变化，请重新检查。")
     return api, secret, data
 
 

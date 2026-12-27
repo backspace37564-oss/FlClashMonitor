@@ -18,6 +18,8 @@ from .backend import Backend, detached
 from .policy_scope import plan_restore, tag_changes
 from .engine import local_controller_scope, LocalController, PORTS
 from . import windows_tun, takeover
+from .capture_errors import CaptureProblem, TunChangeError, failure_state
+from quality_feedback import CAPTURE_STATES
 from .flcache import FileSnapshot, LocalFile, preview as preview_copy, repair_choices, select_file, update_choice
 from .sources import Problem, valid_link
 
@@ -63,15 +65,143 @@ def _inspect_connection(backend):
 
 
 @dataclass(frozen=True)
+class _SourceReceipt:
+    title: str
+
+
+@dataclass(frozen=True)
 class _AppliedCatalog:
     """A verified commit and the following UI readback are different results."""
     snapshot: dict | None
     detail: str = ''
+    title: str = ''
 
     def message(self, kind):
-        action = {'refresh':'订阅已更新', 'mix':'已应用勾选', 'switch':'已切换订阅'}[kind]
+        action = self.title or {'refresh':'订阅已更新', 'mix':'已应用勾选', 'switch':'已切换订阅'}[kind]
         return ' · '.join(filter(None, (action, self.detail,
                                          '' if self.snapshot else '正在重新读取节点，无需重复应用'))) + '。'
+
+
+_CAPTURE_DEFAULTS = {
+    'take':'proxy_unknown', 'release':'restore_pending', 'port':'restore_pending',
+    'handoff':'handoff_unknown', 'keep':'restore_pending', 'archive':'archive_unknown',
+    'elevate':'uac_unknown', 'capture_check':'capture_unknown',
+}
+
+
+@dataclass(frozen=True)
+class _CaptureFailure:
+    state: str
+    note: str
+    recovery: str = ''
+
+
+def _capture_failure(kind, exc):
+    """Only fixed codes and operator-safe hints cross the worker boundary."""
+    state = failure_state(exc, _CAPTURE_DEFAULTS[kind])
+    if isinstance(exc, (CaptureProblem, TunChangeError)):
+        note = str(exc)
+    else:
+        note = CAPTURE_STATES[state] + '。'
+    if kind == 'elevate' and state in ('uac_declined', 'uac_unknown'):
+        note += '需要时可再点 TUN 开关申请授权。'
+    elif kind != 'elevate' and '接管中心' not in note and '仅本机端口' not in note:
+        note += '请在「连接与订阅 → 接管中心」点「重新核对」后再试。'
+    recovery = exc.recovery if isinstance(exc, CaptureProblem) else ''
+    return _CaptureFailure(state, note, recovery)
+
+
+def _start_events(core):
+    """A port-only start and the optional proxy request have separate outcomes."""
+    external = getattr(core, 'external_tun', False)
+    yield 'start', ('started_external' if external is True else
+                    'ok' if external is False else 'started_unverified')
+    if getattr(core, 'proxy_requested', False):
+        failure = getattr(core, 'proxy_failure', None)
+        yield 'take', failure.state if failure else 'ok'
+        if failure and failure.recovery:
+            yield 'rollback', failure.recovery
+
+
+def _source_options(store, reviewed):
+    """Visual grouping is never permission to apply a choice to sibling files."""
+    if not reviewed:
+        return ()
+    return (reviewed, *store.display_groups.children(store.items, reviewed['id']))
+
+
+def _source_stamp(store, rows):
+    # A remembered node may change independently. Only invalidate the visible
+    # choice if its sources, membership or filtering changed.
+    from .resident import plan_key
+    return tuple(p['id'] for p in rows), plan_key(store)
+
+
+def _resident_changes_selection(store, item):
+    from .resident import change
+    key = item['id']
+    _, ids, _ = change(store, key, key not in store.resident_ids)
+    return tuple(ids) != tuple(store.selected)
+
+
+def _can_use_source(store, item, keep_residents):
+    from .resident import can_use
+    return can_use(store, item, keep_residents)
+
+
+def _source_number(item):
+    return f"#{item['number']}"
+
+
+def _unchanged_source(store, item):
+    if item == store.active:
+        return '仍为主订阅'
+    return '仍保留在当前组合' if item['id'] in store.selected else '当前未启用'
+
+
+def _source_summary(store):
+    """Display physical selections, not the folded card count or internal IDs."""
+    from .resident import scope_for
+    rows = {p['id']:p for p in store.items}
+    selected = tuple(store.selected)
+    residents = tuple(store.resident_ids)
+    excluded = store.mix.get('excluded', {})
+
+    def caption(key):
+        row = rows.get(key)
+        if row is None:
+            return '来源待核对'
+        text = _source_number(row)
+        if key in selected and (scope_for(store, key) or store.data.get('previous_mix')):
+            text += '（临时单用全部节点）' if len(selected) == 1 else '（暂用全部节点）'
+        elif key in selected and excluded.get(str(key)):
+            skipped = set(excluded[str(key)])
+            names = row.get('names')
+            text += (f'（已选 {sum(n not in skipped for n in names)}/{len(names)}）'
+                     if names else '（部分勾选）')
+        return text
+
+    parts = []
+    if selected:
+        parts.append('当前主订阅 ' + caption(selected[0]))
+        if len(selected) > 1:
+            parts.append('同时选用 ' + '、'.join(map(caption, selected[1:])))
+    if residents:
+        parts.append('常驻 ' + '、'.join((_source_number(rows[k]) if k in rows else '来源待核对')
+                                   + ('' if k in selected else '（未启用）') for k in residents))
+    if store.data.get('previous_mix'):
+        previous = store.data['previous_mix']['ids']
+        parts.append('之前组合 ' + ' + '.join(_source_number(rows[k]) for k in previous))
+    return ' · '.join(parts)
+
+
+def _source_option_label(store, row, parent):
+    key = row['id']
+    kind = '本地来源' if key != parent or row.get('provider_key') else '订阅' if row['web'] else '本地文件'
+    flags = ['当前主订阅'] if row == store.active else ['已选'] if key in store.selected else []
+    if key in store.resident_ids:
+        flags.append('常驻')
+    return ' · '.join([_source_number(row) + ' ' + kind, *flags, f"{row['count']} 个节点"])
 
 
 def _operation_error(kind, exc):
@@ -86,7 +216,7 @@ def _operation_error(kind, exc):
         'start': '连接', 'stop': '断开', 'switch': '切换订阅', 'select': '选择订阅',
         'mix': '应用勾选', 'refresh': '更新订阅', 'preselect': '保存预选',
         'add': '导入订阅', 'cached': '导入本机副本', 'rules': '应用分流',
-        'review_update': '核对更新', 'take': '启用系统代理', 'release': '关闭系统代理',
+        'review_update': '核对更新', 'resident': '保存常驻设置', 'take': '启用系统代理', 'release': '关闭系统代理',
     }.get(kind, '本次操作')
     if isinstance(exc, ControllerHTTPError):
         status = exc.status_code
@@ -139,6 +269,9 @@ class Desktop(main.App):
         self._after_start_page = None
         self.show_import = False
         self.review_id = self.editing_id = None
+        self._source_target_id = None
+        self._source_ids = ()
+        self._source_shown = None
         self.changing_live = False
         self.route_error = ''
         self.connection_loss = ''
@@ -293,8 +426,16 @@ class Desktop(main.App):
         self.strip.pack(fill='x',pady=(0,4))
         self._themed_widgets.append(self.strip)
         self.usage_label=self._label(source.body,'',FONT_SM,muted=True)
-        (self.use_btn,self.pool_button,self.add_btn,self.refresh_btn,self.more_btn)=self._row(source.body,
-            ('使用此订阅',self._use_selected,'primary'), ('组合节点',lambda:self.select_page(self.inventory.index),'tonal'),
+        self.source_picker = ttk.Combobox(source.body, state='readonly', font=FONT_SM)
+        area.protect_combobox(self.source_picker)
+        self.source_picker.bind('<<ComboboxSelected>>', self._choose_source)
+        self.use_btn,self.resident_btn,self.solo_btn = self._row(source.body,
+            ('使用此订阅',self._use_selected,'primary'), ('设为常驻',self._toggle_resident,'tonal'),
+            ('临时单独使用',lambda:self._use_selected(keep_residents=False),'tonal'))
+        self.previous_btn, = self._row(source.body, ('恢复之前组合',self._restore_previous,'tonal'))
+        self.previous_btn.master.pack_forget()
+        self.pool_button,self.add_btn,self.refresh_btn,self.more_btn = self._row(source.body,
+            ('组合节点',lambda:self.select_page(self.inventory.index),'tonal'),
             ('添加订阅',self._toggle_import,'tonal'), ('更新订阅',self._update,'tonal'), ('更多',self._more,'tonal'))
         self.more_area=tk.Frame(source.body,bd=0)
         self._card_frames.append(self.more_area)
@@ -411,11 +552,11 @@ class Desktop(main.App):
     def _review_source(self, token):
         if self.local_task:
             return
-        token = self.backend.sources.display_groups.owner(token)
+        owner = self.backend.sources.display_groups.owner(token)
         for i, item in enumerate(self.backend.sources.display_items):
-            if item['id'] == token:
+            if item['id'] == owner:
                 self.profiles.current(i)
-                self._use()
+                self._use(target_id=token if token != owner else None)
                 break
 
     def _review(self):
@@ -587,9 +728,15 @@ class Desktop(main.App):
         if message is not None:
             self.local_feedback.configure(text=message)
         visible = source.display_items
-        active_sources = {source.display_groups.owner(k) for k in source.selected}
-        self.profiles['values']=[f"#{p['number']}    {p['name']}"+(('  ·  使用中' if core else '  ·  已选') if p['id'] in active_sources else '')
-                                 for p in visible]
+        groups = source.display_groups
+        active_sources = {groups.owner(k) for k in source.selected}
+        resident_groups = {groups.owner(k) for k in source.resident_ids}
+        self.profiles['values'] = [
+            f"#{p['number']}    {p['name']}"
+            + (('  ·  使用中' if core else '  ·  已选') if p['id'] in active_sources else '')
+            + ('  ·  常驻' if p['id'] in source.resident_ids else
+               '  ·  含常驻来源' if p['id'] in resident_groups else '')
+            for p in visible]
         if item:
             self.profiles.current(visible.index(item))
             line = '点卡片查看订阅。' if len(visible)>1 else '订阅只保存在本机。'
@@ -613,7 +760,6 @@ class Desktop(main.App):
             from .source_groups import source_count
             combined = source_count([p for p in visible if p['id'] in active_sources])
             self.source_title.configure(text=f'已组合 {combined}' if len(active_sources)>1 else '已自选节点')
-            line = '单独使用会改为只选该来源的全部节点。已保存的方案仍保留。'
         elif item and not source.active:
             line = '尚未启用订阅。请核对来源，再点「使用此订阅」。'
         elif preview and inactive:
@@ -621,10 +767,15 @@ class Desktop(main.App):
         elif core and not interrupted:
             line = ('正在使用「'+source.active['name']+'」。确认切换后才会改变线路。' if preview
                      else '切换后只影响新连接。已有连接保留。')
-        if self.changing_live:
+        editable = not recovery and not interrupted and not self.local_task
+        target = self._render_source_actions(item, editable)
+        if target:
+            if source.resident_ids or source.mix or source.data.get('previous_mix') or len(self._source_ids) > 1:
+                line = _source_summary(source) or line
+            line += '\n' + self._source_hint(target)
+        if self.changing_live or self.local_kind in ('resident','mix','select'):
             line += '\n'+self.local_task+'…'
         self.usage_label.configure(text=self.strip.with_hint(line))
-        editable = not recovery and not interrupted and not self.local_task
         self.profiles.configure(state='readonly' if item and editable else 'disabled')
         self.connect_btn.configure(text='连接并启用系统代理' if inactive else '重试断开' if interrupted else '断开')
         self.proxy_btn.configure(text='仅开本机端口' if inactive else '解除本软件代理' if pending and handoff_pending else
@@ -652,8 +803,6 @@ class Desktop(main.App):
         self.replace_file_btn.set_text('管理本地副本' if copies else '从文件更新')
         self.refresh_btn.set_text('更新中…' if self.local_kind in ('refresh','local_preview','review_update') else
                                   '更新本地副本' if bound else '更新订阅')
-        self.use_btn.set_text('切换中…' if self.local_kind=='switch' else
-                              '单独使用此订阅' if source.mix else '使用此订阅' if preview else '使用中' if core else '已选择')
         self.add_btn.set_text('收起添加' if self.show_import else '添加订阅')
         if self.active_page == 5:
             self._refresh_home()
@@ -672,7 +821,7 @@ class Desktop(main.App):
                            (self.advanced_btn,not self.runtime_busy),(self.port_btn,item and not interrupted),
                            (self.retry_lease_btn,not self.runtime_busy),
                            (self.more_btn,editable and item),(self.rename_btn,editable and item),
-                           (self.routes_btn,usable_source and editable),(self.use_btn,editable and preview),
+                           (self.routes_btn,usable_source and editable),
                            (self.refresh_btn,editable and item and (item['web'] or bound)),
                            (self.rollback_btn,editable and item and item.get('rollback')),
                            (self.replace_file_btn,editable and item and (copies or not item['web'] and not bound)),
@@ -733,7 +882,7 @@ class Desktop(main.App):
             note = '正在识别地区。请等待完成，或先到「全部节点」停止识别。'
             self.display(note,'#deab22')
             return
-        if self.config_read_failed and kind in ('select','switch','delete','refresh','mix','start','rules','take','preselect','handoff'):
+        if self.config_read_failed and kind in ('select','switch','delete','refresh','mix','start','rules','take','preselect','handoff','resident'):
             note = '设置未读入。请先到「设置」重新读取配置，避免覆盖锁定和选点。'
             self._local_view(note)
             self.display(note,'#deab22')
@@ -775,7 +924,7 @@ class Desktop(main.App):
             self.display(title+'…','gray')
         if changing or kind == 'start':
             self.backend.selection_cancel = self.cancel
-        if changing or kind in ('start','mix','preselect','select','delete','refresh','add','cached','fill_sources'):
+        if changing or kind in ('start','mix','preselect','select','delete','refresh','add','cached','fill_sources','resident'):
             original_revision = getattr(self, '_config_revision', None)
             self.backend.selection_valid = lambda: (
                 self._selection_authorized() and original_revision == getattr(self, '_config_revision', None))
@@ -810,14 +959,20 @@ class Desktop(main.App):
                                 snapshot = core.api.proxies()
                             except Exception:
                                 snapshot = None
-                            result = _AppliedCatalog(snapshot, getattr(core, 'selection_note', '') if switched else '')
+                            title = result.title if isinstance(result, _SourceReceipt) else ''
+                            result = _AppliedCatalog(snapshot, getattr(core, 'selection_note', '') if switched else '', title)
                 else:
                     result=action()
             except Exception as exc:
-                info = _operation_error(kind, exc)
                 from .startup_review import NoConnection
-                actionable = isinstance(exc, Problem) and exc.code in ('cancelled', 'standby')
-                self.events.put(('independent',kind,exc if isinstance(exc, NoConnection) or actionable else None,info))
+                if kind in _CAPTURE_DEFAULTS:
+                    result = _capture_failure(kind, exc)
+                    info = result.note
+                else:
+                    info = _operation_error(kind, exc)
+                    actionable = isinstance(exc, Problem) and exc.code in ('cancelled', 'standby')
+                    result = exc if isinstance(exc, NoConnection) or actionable else None
+                self.events.put(('independent',kind,result,info))
             else:
                 self.events.put(('independent',kind,result,''))
         if not main.start_worker(run, name='independent-'+kind):
@@ -1002,22 +1157,192 @@ class Desktop(main.App):
                 return
             self._work('delete','正在删除',lambda:self.backend.delete(p, settings=settings))
 
-    def _use(self,event=None):
+    def _use(self,event=None,*,target_id=None):
         idx = self.profiles.current()
         source = self.backend.sources
         if not self.local_task and 0 <= idx < len(source.display_items):
             item = source.display_items[idx]
             self.review_id = item['id']
+            self._source_target_id = target_id
             self._local_view('')
 
-    def _use_selected(self):
-        item = self._review()
-        if not self.backend.core and item and (item != self.backend.sources.active or self.backend.sources.mix):
-            settings = self.s
-            self._work('select','正在选择订阅',lambda:self.backend.use(item,settings))
-        elif self._live() and item and (item != self.backend.sources.active or self.backend.sources.mix):
-            settings = self.s
-            self._work('switch','正在验证新订阅和各组节点',lambda:self.backend.use(item,settings))
+    def _render_source_actions(self, reviewed, editable):
+        from .resident import scope_for
+        store = self.backend.sources
+        rows = _source_options(store, reviewed)
+        self._source_ids = tuple(row['id'] for row in rows)
+        self._source_shown = _source_stamp(store, rows)
+        # A folded child remains its own source. Only the three buttons below
+        # the picker use it. Rename, update and delete retain their old scope.
+        target = next((p for p in rows if p['id'] == self._source_target_id), None)
+        if target is None:
+            target = store.active if store.active and store.active in rows else reviewed
+        self._source_target_id = target['id'] if target else None
+        if len(rows) > 1:
+            self.source_picker['values'] = [_source_option_label(store, p, reviewed['id']) for p in rows]
+            self.source_picker.current(rows.index(target))
+            self.source_picker.configure(state='readonly' if editable else 'disabled')
+            if not self.source_picker.winfo_manager():
+                self.source_picker.pack(fill='x', pady=(5,0), before=self.use_btn.master)
+        else:
+            self.source_picker.pack_forget()
+        resident = self._source_target_id in store.resident_ids
+        can_use = _can_use_source(store, target, True)
+        can_solo = bool(store.resident_ids and _can_use_source(store, target, False))
+        if self.local_kind in ('switch','select'):
+            title = '切换中…'
+        elif not can_use:
+            title = '使用中' if self.backend.core else '已选择'
+        elif store.resident_ids:
+            title = '应用常驻组合' if target == store.active else '用作主订阅'
+        elif scope_for(store, target['id']):
+            title = '按上次勾选使用'
+        else:
+            title = '单独使用此订阅' if store.mix else '使用此订阅'
+        self.use_btn.set_text(title)
+        self.resident_btn.set_text('取消常驻' if resident else '设为常驻')
+        for btn, enabled in ((self.use_btn, can_use), (self.resident_btn, target), (self.solo_btn, can_solo)):
+            btn.configure(state='normal' if editable and enabled else 'disabled')
+        previous = store.data.get('previous_mix')
+        self.previous_btn.configure(state='normal' if editable and previous else 'disabled')
+        if previous:
+            if not self.previous_btn.master.winfo_manager():
+                self.previous_btn.master.pack(fill='x', pady=(10,0), after=self.use_btn.master)
+        else:
+            self.previous_btn.master.pack_forget()
+        return target
+
+    def _source_hint(self, item):
+        from .resident import scope_for
+        store = self.backend.sources
+        number = _source_number(item)
+        changing = _resident_changes_selection(store, item)
+        if item['id'] in store.resident_ids:
+            hint = ('取消常驻后立即从当前组合移除' if changing
+                    else '取消常驻只去掉标记，' + _unchanged_source(store, item))
+        else:
+            hint = ('设为常驻后立即加入当前组合' if changing else '设为常驻后立即生效，当前选择不变')
+            hint += '，换主订阅时保留'
+        if changing and not self.backend.core:
+            hint += '。新选择在连接后生效'
+        line = f'{number} {hint}。'
+        if store.data.get('previous_mix'):
+            line += '换主订阅或更改常驻会清除恢复记录。如需恢复原勾选，请先点「恢复之前组合」。'
+        elif store.resident_ids and _can_use_source(store, item, True):
+            action = '应用常驻组合' if item == store.active else '用作主订阅'
+            line += f'「{action}」只选主订阅和常驻来源。'
+        if store.resident_ids and _can_use_source(store, item, False):
+            line += '临时单用会启用该来源全部节点。'
+            if store.mix:
+                line += '单用后点「恢复之前组合」可恢复原勾选。'
+        elif store.mix and not store.resident_ids and not scope_for(store, item['id']):
+            line += '单独使用会选用该来源全部节点。'
+        return line
+
+    def _choose_source(self, event=None):
+        index = self.source_picker.current()
+        if self.local_task or not 0 <= index < len(self._source_ids):
+            return
+        self._source_target_id = self._source_ids[index]
+        self._local_view('')
+
+    def _source_target(self):
+        if self.local_task:
+            return
+        store = self.backend.sources
+        reviewed = self._review()
+        rows = _source_options(store, reviewed)
+        if not rows:
+            return
+        if _source_stamp(store, rows) != self._source_shown:
+            self._local_view('订阅或常驻设置已变化，请核对后再试。')
+            return
+        return next((p for p in rows if p['id'] == self._source_target_id), None)
+
+    def _toggle_resident(self):
+        item = self._source_target()
+        if not item:
+            return
+        store, settings = self.backend.sources, self.s
+        enabled = item['id'] not in store.resident_ids
+        revision = store.revision
+        changing = _resident_changes_selection(store, item)
+        previous = bool(store.data.get('previous_mix'))
+        if changing and self._has_inventory_draft():
+            note = '「全部节点」有未保存的勾选，请先应用或撤销。'
+            self._local_view(note)
+            self.display(note, '#deab22')
+            return
+        if changing and self.backend.core and not self._live():
+            self._local_view('请先核对本机连接，再调整当前组合。')
+            return
+
+        def apply():
+            if self.backend.sources is not store:
+                raise Problem('订阅目录已变化，请核对后再试。')
+            self.backend.set_resident(item, enabled, settings, expected=revision)
+            action = '已设为常驻' if enabled else '已取消常驻'
+            if changing:
+                effect = '已加入当前组合' if enabled else '已从当前组合移除'
+            else:
+                effect = _unchanged_source(store, item)
+            if previous:
+                effect += '，已清除之前组合的恢复记录'
+            return _SourceReceipt(f'{_source_number(item)} {action}，{effect}')
+
+        # Membership edits reuse the staged switch and readback.
+        # Metadata alone must not reset the active connection or manual draft.
+        self._work('mix' if changing else 'resident', '正在保存常驻设置', apply)
+
+    def _restore_previous(self):
+        store, settings = self.backend.sources, self.s
+        if not store.data.get('previous_mix') or not self._source_target():
+            return
+        if self.backend.core and not self._live():
+            self._local_view('请先核对本机连接，再恢复组合。')
+            return
+        _, expected = self._source_shown
+
+        def restore():
+            if self.backend.sources is not store:
+                raise Problem('订阅目录已变化，请核对后再试。')
+            self.backend.restore_previous(settings, expected=expected)
+            return _SourceReceipt('已恢复之前的组合和勾选')
+
+        self._work('switch' if self.backend.core else 'select', '正在恢复之前的组合', restore)
+
+    def _use_selected(self, *, keep_residents=True):
+        item = self._source_target()
+        store, settings = self.backend.sources, self.s
+        if not _can_use_source(store, item, keep_residents):
+            return
+        if self.backend.core and not self._live():
+            self._local_view('请先核对本机连接，再切换主订阅。')
+            return
+
+        shown = self._source_shown
+        reviewed = self._review()
+
+        def use():
+            latest = {p['id']:p for p in store.items}
+            parent = latest.get(reviewed['id'])
+            if (self.backend.sources is not store or not parent
+                    or _source_stamp(store, _source_options(store, parent)) != shown):
+                raise Problem('订阅或常驻设置已变化，请核对后再试。')
+            self.backend.use(latest[item['id']], settings, keep_residents=keep_residents)
+            title = ('已切换订阅至 ' if keep_residents else '已临时单独使用 ') + _source_number(item)
+            if not keep_residents:
+                title += '，常驻标记保留'
+                if store.data.get('previous_mix'):
+                    title += '。可点「恢复之前组合」找回原勾选'
+                elif _can_use_source(store, store.active, True):
+                    title += '。可点「应用常驻组合」重新加入常驻来源'
+            return _SourceReceipt(title)
+
+        if self.backend.core:
+            self._work('switch','正在验证新订阅和各组节点',use)
+        else:
+            self._work('select','正在选择订阅',use)
 
     def _advanced(self):
         if self.local_task or self._restore_blocked():
@@ -1176,11 +1501,15 @@ class Desktop(main.App):
         def change():
             try:
                 note = operation(self.backend, state, confirmed=True, **options)
-            except Problem as exc:
-                note = str(exc)
+            except Exception as exc:
+                note = _capture_failure(kind, exc)
+            try:
+                return _inspect_connection(self.backend), note
             except Exception:
-                note = '操作未确认，请重新核对接管状态和恢复记录。'
-            return _inspect_connection(self.backend), note
+                # An unavailable follow-up snapshot must not erase the first failure.
+                if isinstance(note, _CaptureFailure):
+                    return None, note
+                raise
         self._work(kind, '正在核对并执行「'+title+'」', change)
 
     def _capture_blocked(self):
@@ -1261,7 +1590,7 @@ class Desktop(main.App):
         elif (getattr(self, '_external_tun', False) is not False or getattr(self, '_home_proxy', False) is True
               or self.capture_status()['proxy'] in ('other', 'flclash')):
             self._offer_capture_center('请在接管中心核对 FlClash 的 TUN 和系统代理。'
-                                       '核实归属后点「交给本软件」，即可切换系统代理并保留恢复记录。')
+                                       '若「交给本软件」可用，可切换系统代理并保留恢复记录。也可继续使用本机端口。')
             return
         else:
             before = self._current_tun()
@@ -1310,12 +1639,15 @@ class Desktop(main.App):
                     settings,data=self.backend.connect(options)
                 core=self.backend.core
                 note=(f'本次用 {alternate} 检查启动连通性。原测速设置未修改，请复查服务。' if alternate else '')
+                core.proxy_requested = system
+                core.proxy_failure = None
                 if system:
                     try:
                         core.capture.proxy(expected_tun=False)
                     except Exception as error:
-                        note=str(error) if isinstance(error,Problem) else '系统代理未启用，请核对 Windows 设置。'
-                core.proxy_note = note if system else ''
+                        core.proxy_failure = _capture_failure('take', error)
+                        note = ' '.join(filter(None, (note, core.proxy_failure.note)))
+                core.proxy_note = core.proxy_failure.note if core.proxy_failure else ''
                 core.capture_snapshot = _inspect_connection(self.backend)
                 core.external_tun = core.capture_snapshot.external.tun
                 return settings,data,note
@@ -1344,7 +1676,7 @@ class Desktop(main.App):
         changed = getattr(self, 'changing_live', False)
         if changed or kind == 'start':
             self.backend.selection_cancel = None
-        if changed or kind in ('start','mix','preselect','select','delete','refresh','add','cached','fill_sources','metadata'):
+        if changed or kind in ('start','mix','preselect','select','delete','refresh','add','cached','fill_sources','metadata','resident'):
             self.backend.selection_valid = None
         if kind == 'start':
             gate = getattr(self.backend, 'start_gate', None)
@@ -1366,14 +1698,17 @@ class Desktop(main.App):
             self.root.after_cancel(self.import_job)
             self.import_job=None
         err_text=str(error) if error else ''
-        if err_text:
-            state = ('conflict' if getattr(result, 'conflict', False) else
-                     'offline' if getattr(result, 'code', '') == 'no_connection' else 'error')
-            self._health_event(kind, state)
+        if isinstance(result, _CaptureFailure):
+            self._health_event(kind, result.state)
+            if result.recovery:
+                self._health_event('rollback', result.recovery)
+            result = None
+        elif err_text:
+            self._health_event(kind, getattr(result, 'health_state', 'error'))
         elif kind == 'stop':
-            self._health_event(kind, 'lost' if self.connection_loss else 'ok')
+            self._health_event(kind, 'lost' if self.connection_loss else 'unknown' if result else 'ok')
         elif kind in ('take','release','port','select','mix','rules','add','refresh','cached'):
-            self._health_event(kind, 'ok')
+            self._health_event(kind, 'lease_changed' if kind == 'release' and result else 'ok')
         if kind == 'elevate':
             return self._elevation_ready(result, err_text)
         if kind in ('local_preview','review_update'):
@@ -1394,7 +1729,26 @@ class Desktop(main.App):
             snapshot, note = (result, '') if kind == 'capture_check' else (result or (None, ''))
             core = self.backend.core
             if snapshot and snapshot.session != (id(core) if core else 0):
-                snapshot, note = None, '连接已变化，请重新核对。'
+                snapshot = None
+                if not isinstance(note, _CaptureFailure):
+                    note = _CaptureFailure('capture_changed', '连接已变化，请重新核对。')
+            if isinstance(note, _CaptureFailure):
+                self._health_event(kind, note.state)
+                if note.recovery:
+                    self._health_event('rollback', note.recovery)
+                err_text, note = note.note, ''
+            elif kind == 'capture_check' and snapshot:
+                # Record a failed explicit check, never every background redraw.
+                if snapshot.external.tun is None:
+                    self._health_event(kind, snapshot.external.check_state or 'external_unknown')
+                elif snapshot.proxy == 'unknown':
+                    self._health_event(kind, 'proxy_unknown')
+                elif core and (not snapshot.owned or snapshot.tun is None):
+                    self._health_event(kind, 'tun_unknown' if snapshot.owned else 'local_owner')
+                elif snapshot.external.ports != snapshot.external.verified:
+                    self._health_event(kind, 'external_owner')
+            elif kind != 'capture_check' and not err_text:
+                self._health_event(kind, 'ok')
             self._capture_state = snapshot
             if snapshot:
                 self._handoff_pending = bool(snapshot.record)
@@ -1430,6 +1784,8 @@ class Desktop(main.App):
             result='连接已断开，清理未完成。'+err_text
             err_text=''
         if err_text:
+            if kind in ('resident','mix','select','switch') and self.active_page == 6:
+                self.status.set(err_text)
             if kind in ('index','mix','preselect') and hasattr(self, 'inventory'):
                 self.inventory.refresh(message=err_text)
             if kind == 'start' and self.backend.core is None:
@@ -1464,7 +1820,8 @@ class Desktop(main.App):
                     self.route_error = err_text
                     self.update_domain_status()
                 self.display(err_text, '#db4444')
-                self.record('在线更新',err_text)
+                if kind not in _CAPTURE_DEFAULTS:
+                    self.record('在线更新',err_text)
             if kind in ('add','cached','cache_list'):
                 self._import_message('导入失败 · '+err_text,'danger')
                 self._local_view()
@@ -1477,7 +1834,10 @@ class Desktop(main.App):
                 if kind=='refresh':
                     self.usage_label.configure(text=self.usage_label.cget('text')+'\n更新失败，已保留现有订阅。'+err_text)
             return
-        if kind in ('select','delete','start','stop','switch','mix'):
+        resident_edit = kind == 'mix' and isinstance(result, (_SourceReceipt, _AppliedCatalog)) and bool(result.title)
+        if kind in ('select','delete','start','stop','switch','mix') and not resident_edit:
+            if kind in ('select','delete','switch'):
+                self._source_target_id = None
             self.review_id = None
             self.show_import = False
             self._close_more()
@@ -1503,6 +1863,7 @@ class Desktop(main.App):
             text+=' 交接记录已保留。需要恢复原网络时，请到「接管中心」点「还给 FlClash」。'
         if kind in ('add','cached'):
             self.review_id = result['id']
+            self._source_target_id = self.review_id
             self.show_import = False
             if result['id'] != self.backend.sources.active['id']:
                 text = '已添加订阅，原选择未变。到「全部节点」可一起勾选使用。'
@@ -1528,8 +1889,9 @@ class Desktop(main.App):
                 self.monitor_retry_at = max(previous_retry,self.monitor_retry_at)
                 self.next_node_sync = self.runtime_next_due = 0
                 text = receipt.message(kind)
-            self.display(text,'#219b67')
-            self.record('在线更新',text,normal=True)
+            self.display(text, '#deab22' if kind == 'release' and result else '#219b67')
+            if kind not in _CAPTURE_DEFAULTS:
+                self.record('在线更新',text,normal=True)
             self.refresh_runtime()
         if kind=='start':
             self._close_cache()
@@ -1558,9 +1920,8 @@ class Desktop(main.App):
                 return
             destination = self.active_page if destination is None else destination
             self.accept(('bind_result',self.generation,data))
-            state = ('conflict' if self._external_tun is not False else
-                     'unknown' if getattr(self.backend.core, 'proxy_note', '') else 'ok')
-            self._health_event('start', state)
+            for action, state in _start_events(self.backend.core):
+                self._health_event(action, state)
             self._startup_regions=StartupRegions(self.s,time.monotonic(),require_profile=True)
             self.probe_btn.configure(state='normal')
             self._set_rail_state('本机已连接', 'success')
@@ -1583,7 +1944,9 @@ class Desktop(main.App):
             selection_note=getattr(self.backend.core,'selection_note','')
             text=(selection_note+'。'+base) if selection_note else base
             if self._external_tun is not False:
-                text=(windows_tun.CONFLICT if self._external_tun else windows_tun.UNKNOWN)+' '+text
+                hint = windows_tun.CONFLICT if self._external_tun else windows_tun.UNKNOWN
+                if hint not in text:
+                    text = hint + ' ' + text
             if offer_tun:
                 core=self.backend.core
                 self.root.after(500,lambda:self._offer_tun(core,require_proxy=resume_proxy))
@@ -1616,11 +1979,15 @@ class Desktop(main.App):
             text = f"已为「{result['group']}」预选「{result['label']}」，连接时优先使用。"
         if kind == 'mix' and not changed:
             text = '已保存勾选，连接后生效。'
+        if isinstance(result, _SourceReceipt):
+            text = result.title + ('。新选择在连接后生效。' if kind in ('select','mix') else '。')
         if hasattr(self, 'inventory') and (kind in ('index','mix') or self.active_page==self.inventory.index):
             self.inventory.refresh(reset=kind in ('index','mix','select','switch'),message=text)
         if self.backend.sources.backup_warning:
             text = '\n'.join(filter(None,(text,self.backend.sources.backup_warning)))
         self._local_view(text)
+        if self.active_page == 6 and (resident_edit or kind == 'resident'):
+            self.status.set(text)
         if kind in ('start','stop','take','release') and self.active_page == 5:
             self.home.canvas.yview_moveto(0)
         if (text and self.active_page != 6 and
@@ -2057,7 +2424,7 @@ class Desktop(main.App):
                     or state.admin != admin or not (admin or state.external.service_owned)
                     or not self.capture_status()['can_handoff']):
                 reason = ('FlClash 正在接管 TUN。' if external else windows_tun.UNKNOWN)
-                self._offer_capture_center(reason + '核对后可点「交给本软件」使用系统代理。'
+                self._offer_capture_center(reason + '若「交给本软件」可用，可点它切换到系统代理。'
                                            '如需独立 TUN，也可先在 FlClash 关闭 TUN 和系统代理，'
                                            '重新核对后再点「TUN 接管」。')
                 return
@@ -2113,8 +2480,9 @@ class Desktop(main.App):
                 approval = windows_tun.request_restart(system)
             except Problem:
                 raise
-            except (OSError, ValueError, TypeError, KeyError):
-                raise Problem('授权或连接核对未完成，未主动断开原连接。') from None
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                raise CaptureProblem(failure_state(exc, 'uac_unknown'),
+                                     '授权或连接核对未完成，未主动断开原连接。') from None
             return core, approval
         self._work('elevate','正在核对 TUN 权限，请留意 Windows 授权提示',authorize)
 
@@ -2123,6 +2491,8 @@ class Desktop(main.App):
         accepted = False
         try:
             if error or self.backend.core is not core or not self._live() or self._restore_blocked() or self.closing:
+                if not error:
+                    self._health_event('elevate', 'capture_changed')
                 note = error or '连接已变化，未进行权限交接。请重新检测。'
             else:
                 self._local_view('授权已确认，正在核对是否可安全退出。')
@@ -2130,6 +2500,7 @@ class Desktop(main.App):
                 accepted = self.closing is True
                 if accepted:
                     return
+                self._health_event('elevate', 'uac_unknown')
                 note = '未能退出当前实例，已取消权限交接。请先完成当前操作并核对代理后再试。'
             if not self.closing:
                 self._local_view(note)

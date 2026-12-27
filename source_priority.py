@@ -8,6 +8,8 @@ import re
 import tkinter as tk
 from tkinter import ttk
 
+from resident_priority import ClassicScope, read_scope, scope_lock
+
 
 FIELD = "source_priority"
 FOLDS = "source_priority_folds"
@@ -104,9 +106,13 @@ def save_verified_folds(app):
     return policies != app.s.group_policies and app.save(group_policies=policies)
 
 
-@lru_cache(maxsize=512)
 def provider_key(profile, provider):
     """A classic provider name is unique only under its active profile."""
+    return _provider_key(profile.profile if isinstance(profile, ClassicScope) else profile, provider)
+
+
+@lru_cache(maxsize=512)
+def _provider_key(profile, provider):
     if profile is None:
         return None
     raw = json.dumps([profile, provider or "default"], ensure_ascii=True, separators=(",", ":"))
@@ -114,7 +120,7 @@ def provider_key(profile, provider):
 
 
 def classic_scope(settings):
-    """Read local identity only for a configured classic order on a worker."""
+    """Worker only. Publish with the matching app.data as app._priority_scope."""
     from monitor import local_controller_port
     port = local_controller_port(settings.api)
     if not port:
@@ -122,9 +128,33 @@ def classic_scope(settings):
     from flclash_setup import find_client_root
     from subscription_summary import _profile_id
     try:
-        return _profile_id(settings, find_client_root(), port)
+        # Capture the active profile after waiting for any cold parse. Never
+        # reuse the previous group's profile check for a later write.
+        with scope_lock:
+            root = find_client_root()
+            profile = _profile_id(settings, root, port)
+            if profile is None:
+                return None
+            evidence = read_scope(root, settings, profile)
+            # The selected profile can change during the first large YAML parse.
+            if evidence.revision and _profile_id(settings, root, port) != profile:
+                return None
+            return evidence
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return None
+
+
+def _classic_keys(scope, name, row):
+    provider = row.get("provider-name", "")
+    if provider == "" and isinstance(scope, ClassicScope) and scope.is_inline(name, row):
+        return provider_key(scope.profile, "default"), None
+    if not isinstance(provider, str) or not provider.strip():
+        return None, None
+    if isinstance(scope, ClassicScope):
+        pid = scope.resident(provider, name, row)
+        stable = provider_key(pid, "default") if pid is not None else None
+        return provider_key(scope.profile, provider), stable
+    return provider_key(scope, provider), None
 
 
 def snapshot_sources(data, nodes, order, scope=None, *, independent=False):
@@ -141,8 +171,22 @@ def snapshot_sources(data, nodes, order, scope=None, *, independent=False):
         return result
     if scope is None:
         return {}
-    return {name: provider_key(scope, provider) for name in nodes
-            if isinstance(provider := data.get(name, {}).get("provider-name"), str) and provider.strip()}
+    # A bare /proxies response has no attribute. An explicit None records a
+    # failed profile check for this read, even if a later check succeeds.
+    if isinstance(scope, ClassicScope) or type(scope) is int:
+        attached = getattr(data, "priority_scope", scope)
+        if attached is not scope and attached != scope:
+            return {}
+        if isinstance(scope, ClassicScope) and not scope.matches_origin(getattr(data, "origin", None)):
+            return {}
+    result = {}
+    for name in nodes:
+        local, stable = _classic_keys(scope, name, data.get(name, {}))
+        if local:
+            # Previously saved per-profile plans still apply where they were
+            # created. Never translate them to another profile by caption.
+            result[name] = stable if stable and stable in order else local
+    return result
 
 
 def ranked(nodes, order, sources, *, saved=None, best_only=False):
@@ -163,9 +207,9 @@ def ranked(nodes, order, sources, *, saved=None, best_only=False):
     return tuple(result)
 
 
-def source_options(app, group):
+def source_options(app, group, *, replacements=None):
     """Return active ids and safe, display-only captions for this selector."""
-    from monitor import members, local_controller_port
+    from monitor import members, local_controller_port, nested_leaf_owners, nested_node
     if app.independent:
         from standalone.poolset import source_captions, source_label
         from standalone.source_groups import presentation
@@ -178,31 +222,74 @@ def source_options(app, group):
         labels = {p["id"]: captions[source_label(p)] for p in visible}
         active = dict.fromkeys(groups.owner(key) for key in store.selected)
         return {key: labels[key] for key in active if key in labels}
-    if getattr(app, "connection_stale", False):
+    if getattr(app, "connection_stale", False) or getattr(app, "_profile_confirming", False):
         return {}
     origin = getattr(app.data, "origin", None)
-    scope = origin[1] if origin else getattr(app, "_subscription_identity", None)
     if not local_controller_port(app.s.api):
         scope = ("controller", app.s.api)
-    if scope is None:
-        return {}
+    else:
+        # A subscription notification can precede the next /proxies snapshot.
+        # Never offer even profile-local keys across that mismatch.
+        evidence = getattr(app, "_priority_scope", None)
+        known = getattr(app, "_subscription_identity", None)
+        current = getattr(getattr(app, "_home_subscription", None), "current", None)
+        attached = getattr(app.data, "priority_scope", None)
+        if attached is None and hasattr(app.data, "priority_scope"):
+            return {}
+        if origin and (not isinstance(origin, tuple) or len(origin) < 2
+                       or getattr(origin, "api", app.s.api) != app.s.api
+                       or (hasattr(origin, "secret_digest") and
+                           origin.secret_digest != hashlib.sha256(app.s.secret.encode("utf-8")).digest())):
+            return {}
+        if isinstance(attached, ClassicScope):
+            if isinstance(evidence, ClassicScope) and attached != evidence:
+                return {}
+            evidence = attached
+        scope = origin[1] if origin else known
+        if scope is None and isinstance(attached, ClassicScope):
+            scope = attached.profile
+        if (type(scope) is not int or not 0 <= scope < 2**63
+                or any(type(pid) is int and 0 <= pid < 2**63 and pid != scope
+                       for pid in (known, getattr(current, "identity", None)))):
+            return {}
+        if isinstance(evidence, ClassicScope):
+            if not evidence.matches(app.s, scope, origin):
+                return {}
+            scope = evidence
+    order = app.s.group_policies.get(group, {}).get(FIELD, ())
     labels = {}
-    for name in members(app.data, group):
-        provider = app.data[name].get("provider-name")
-        if not isinstance(provider, str) or not provider.strip():
+    nodes = (nested_leaf_owners(app.data, group, app.s) if nested_node(app.data, group, app.s)
+             else members(app.data, group))
+    for name in nodes:
+        row = app.data[name]
+        local, stable = _classic_keys(scope, name, row)
+        if not local:
             continue
-        key = provider_key(scope, provider)
+        key = stable or local
         if key not in labels:
-            caption = "配置节点" if provider == "default" else provider
+            provider = row.get("provider-name", "")
+            caption = "配置节点" if provider in ("", "default") else provider
             if len(caption) > 80 or any(s in caption for s in ("://", "?", "\\", "@")):
                 caption = f"附加来源 {len(labels) + 1}"
-            labels[key] = caption
+            labels[key] = f"常驻 · {caption}" if stable else caption
+            if stable and local in order and stable not in order:
+                labels[local] = f"仅本配置 · {caption}"
+                if replacements is not None:
+                    replacements[stable] = local
     return labels
 
 
-def edit_order(order, action, key, available):
+def edit_order(order, action, key, available, *, replacements=None):
     """Operate on ids captured by the rendered control, never a caption."""
     result = list(order)
+    if replacements and action in ("first", "append") and key in available and key not in result:
+        # Upgrade only on an explicit click. Keep the position if the user
+        # is retaining a backup rather than promoting it to primary.
+        old = replacements.get(key)
+        if old in result:
+            result[result.index(old)] = key
+            if action == "append":
+                return list(validate_order(result))
     if action == "reset":
         return []
     if action == "remove":
@@ -254,6 +341,10 @@ class SourcePriorityPanel(tk.Frame):
         self.note.pack(fill="x", pady=(1, 0))
         app._muted_labels.append(self.note)
         app._wrap_text(self.note)
+        self.feedback = None
+        self.preferred = PillButton(self, text="查看首选节点", command=self._show_preferred,
+                                    variant="tonal", padx=8, pady=3)
+        app._themed_widgets.append(self.preferred)
         self.pair_view = None
         if app.independent:
             from standalone import pair_tools
@@ -279,6 +370,17 @@ class SourcePriorityPanel(tk.Frame):
         if save_verified_folds(self.app) and self.on_saved:
             self.on_saved()
 
+    def _show_preferred(self):
+        from priority_feedback import status
+        group = self.group()
+        current = status(self.app, group)
+        if (group != self.app.s.group or self._state() != self.stamp or not current
+                or current != self.feedback or not current.preferred_candidates):
+            self.refresh()
+            self.app.display("本组来源或候选已变化，请重新核对。", "#deab22")
+            return
+        self.app.inventory.show_preferred()
+
     def refresh(self):
         if self.app.independent and not self._migration_pending:
             owners = local_owners(self.app)
@@ -286,12 +388,16 @@ class SourcePriorityPanel(tk.Frame):
                 self._migration_pending = True
                 self.after_idle(self._migrate)
         stamp = self._state()
+        from priority_feedback import status
+        feedback = (status(self.app, stamp[0]) if stamp[3] and stamp[1].order
+                    and not stamp[1].blocked and getattr(self.app, "data", None) else None)
         pair = None
         if self.app.independent:
             from standalone.pair_tools import view
             pair = view(self.app, stamp[0])
-        if stamp == self.stamp and pair == self.pair_view:
+        if stamp == self.stamp and pair == self.pair_view and feedback == self.feedback:
             return
+        self.feedback = feedback
         self.pair_view = pair
         if pair:
             self.pair_button.set_text(pair.label)
@@ -329,7 +435,17 @@ class SourcePriorityPanel(tk.Frame):
             text += " · 其余已选来源最后尝试，健康备用不自动切回。"
         else:
             text = "未指定顺序，沿用本组策略。设置顺序不会立即换点。"
-        self.note.configure(text=pair.note if pair else text)
+        if feedback:
+            text = feedback.title + " · " + feedback.detail + "\n" + text
+        if feedback and not feedback.using_preferred and feedback.preferred_candidates and not (pair and pair.active):
+            self.preferred.set_text(f"查看首选节点 · {len(feedback.preferred_candidates)}")
+            if not self.preferred.winfo_manager():
+                self.preferred.pack(anchor="w", pady=(3, 1))
+        elif self.preferred.winfo_manager():
+            self.preferred.pack_forget()
+        if not self.app.independent and not feedback and any(label.startswith("常驻 · ") for label in labels.values()):
+            text += " 要在更换主配置后沿用首选，请选带「常驻」的来源并设为首选。"
+        self.note.configure(text=pair.note if pair and (pair.active or not feedback) else text)
         self._buttons()
 
     def _buttons(self, _event=None):
@@ -367,10 +483,13 @@ class SourcePriorityPanel(tk.Frame):
             return
         idx = self.combo.current()
         key = self._keys[idx] if 0 <= idx < len(self._keys) else None
+        replacements = {}
+        if not app.independent and action in ("first", "append") and key not in order:
+            source_options(app, group, replacements=replacements)
         if action == "append" and key in order:
             action = "up"
         try:
-            updated = edit_order(order, action, key, dict(pairs))
+            updated = edit_order(order, action, key, dict(pairs), replacements=replacements)
         except ValueError as exc:
             app.display(str(exc), "#deab22")
             return

@@ -146,40 +146,63 @@ def validate_transition(sources, items, ids, excluded, settings, *, refresh=Fals
     return before, new
 
 
+def remapped_picks(picks, before, after):
+    """Carry only choices with the same physical source and original node."""
+    labels = {token:name for name,token in after.items()}
+    return {g:labels[before[n]] for g,n in picks.items() if before.get(n) in labels}
+
+
 def returning_picks(sources, target, before, after, settings=None):
-    """A mixed selection supersedes dormant history for the same physical node."""
+    """An offline switch cannot turn a paused pick into first-run selection."""
     picks = dict(target.get('picks', {}))
-    if sources.mix:
-        labels = {token:name for name,token in after.items()}
-        remapped = {g: labels[before[n]] for g, n in sources.picks.items() if before.get(n) in labels}
+    if sources.picks:
+        remapped = remapped_picks(sources.picks, before, after)
         if settings is not None:
             from .policy_scope import staged_groups
             from .preflight import verify_mix_resume
-            # Dormant single-source history is not proof that a paused mixed
+            # Dormant single-source history is not proof that a paused
             # pick survived, even when the two public labels are identical.
             verify_mix_resume(settings, sources.picks, remapped, groups=staged_groups(sources))
         picks.update(remapped)
     return picks
 
 
-def propose(sources, ids, excluded, settings):
-    # Keep the primary profile's per-application routing while it remains checked.
+def propose(sources, ids, excluded, settings, *, primary=None):
+    # Ordinary checkbox edits retain order. A primary switch must also switch the app rules root.
     current = sources.selected
-    ordered = [i for i in current if i in ids] + [i for i in ids if i not in current]
+    if primary is None:
+        ordered = [i for i in current if i in ids] + [i for i in ids if i not in current]
+    elif type(primary) is int and primary in ids:
+        ordered = list(ids)
+        ordered.insert(0, ordered.pop(ordered.index(primary)))
+    else:
+        raise Problem('主订阅不在所选范围内，请重新选择。')
     removed = {}
     for item in sources.items:
         if item['id'] not in ordered:
             continue
         key, names = str(item['id']), set(item.get('names', ()))
         # A temporarily absent node must not silently return on the next refresh.
-        dormant = set(sources.mix.get('excluded', {}).get(key, ())) - names
-        skip = dormant | (set(excluded.get(key, ())) & names)
+        previous = set(sources.mix.get('excluded', {}).get(key, ()))
+        visible = set(excluded.get(key, ())) & names
+        dormant = previous - names
+        # Checking all remaining nodes explicitly resets this subset. An edit
+        # to another row must not lose exclusions for temporarily missing nodes.
+        if primary is None and not visible and previous.intersection(names):
+            dormant = set()
+        skip = dormant | visible
         if skip:
             removed[key] = sorted(skip)
     before, origins = validate_transition(sources, sources.items, ordered, removed, settings)
-    inverse = {v:k for k,v in origins.items()}
-    picks = {g:inverse[before[n]] for g,n in sources.picks.items() if before.get(n) in inverse}
+    picks = remapped_picks(sources.picks, before, origins)
     result = dict(ids=ordered, excluded=removed, picks=picks)
+    if primary is None:
+        added = [i for i in sources.mix.get('resident_added', ()) if i in ordered[1:]]
+        if added:
+            result['resident_added'] = added
+        # Editing another row does not make a temporary all-node primary permanent.
+        if 'solo_scope' in sources.mix and ordered[0] == current[0] and str(ordered[0]) not in removed:
+            result['solo_scope'] = sources.mix['solo_scope']
     # Keep waiting members only for sources whose selections were not edited.
     previous = sources.mix.get('excluded', {})
     missing = {k: v for k, v in sources.mix.get('missing_selected', {}).items()

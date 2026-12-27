@@ -22,7 +22,9 @@ MODULES += ("network_rescue", "network_watch", "probe_recheck", "service_evidenc
             "standalone.capture_center", "standalone.source_groups", "standalone.subscription_update",
             "standalone.startup_review", "standalone.probe_copies",
             "standalone.session_pairs", "standalone.pair_policy", "standalone.pair_tools",
-            "standalone.startup_health")
+            "standalone.startup_health", "standalone.capture_errors", "standalone.resident",
+            "switching", "resident_sources", "resident_priority", "priority_feedback", "flclash_runtime",
+            "classic_region_sources")
 SCRIPT = "installer/FlClash双出站覆写脚本.js"
 
 
@@ -71,18 +73,52 @@ def sha256(path):
     return digest.hexdigest()
 
 
+def application_version():
+    source = (ROOT / "monitor.py").read_text(encoding="utf-8-sig")
+    versions = re.findall(r"""^APP_VERSION\s*=\s*["']([\d.]+)["']""", source, re.M)
+    if len(versions) != 1 or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", versions[0]):
+        raise ValueError("Expected one numeric monitor.APP_VERSION")
+    if any(int(part) > 65535 for part in versions[0].split(".")):
+        raise ValueError("monitor.APP_VERSION exceeds the Windows version field size")
+    return versions[0]
+
+
+def application_resource():
+    """Give the installed EXE and the portable copy the same Explorer details."""
+    from PyInstaller.utils.win32 import versioninfo as vi
+    version = application_version()
+    fixed = (*map(int, version.split(".")), 0)
+    fields = {
+        "FileDescription": "FlClash 节点监控",
+        "ProductName": "FlClash 节点监控",
+        "InternalName": "FlClashMonitor",
+        "OriginalFilename": "FlClashMonitor.exe",
+        "FileVersion": version,
+        "ProductVersion": version,
+    }
+    return vi.VSVersionInfo(
+        ffi=vi.FixedFileInfo(filevers=fixed, prodvers=fixed),
+        kids=[
+            vi.StringFileInfo([vi.StringTable("080404B0", [
+                vi.StringStruct(key, value) for key, value in fields.items()
+            ])]),
+            vi.VarFileInfo([vi.VarStruct("Translation", [0x0804, 1200])]),
+        ],
+    )
+
+
 def setup_version(path):
-    # Read the fixed version of the setup EXE itself, without launching it.
+    # Read the fixed version of either EXE without launching it.
     import pefile
     with pefile.PE(str(path), fast_load=True) as image:
         image.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY['IMAGE_DIRECTORY_ENTRY_RESOURCE']])
         info = getattr(image, 'VS_FIXEDFILEINFO', [])
         if len(info) != 1:
-            raise ValueError("Missing or ambiguous setup version")
+            raise ValueError(f"Missing or ambiguous EXE version in {Path(path).name}")
         fixed = info[0]
         ms, ls = fixed.ProductVersionMS, fixed.ProductVersionLS
         if (ms, ls) != (fixed.FileVersionMS, fixed.FileVersionLS):
-            raise ValueError("Inconsistent setup file and product versions")
+            raise ValueError(f"Inconsistent file and product versions in {Path(path).name}")
         return ms >> 16, ms & 65535, ls >> 16, ls & 65535
 
 
@@ -90,9 +126,7 @@ def check_versions(version, setup):
     if not re.fullmatch(r"\d+\.\d+\.\d+", version):
         raise ValueError("Invalid release version")
     # verify_binary already compared the packaged monitor module to this source.
-    source = (ROOT / "monitor.py").read_text(encoding="utf-8-sig")
-    versions = re.findall(r"""^APP_VERSION\s*=\s*["']([\d.]+)["']""", source, re.M)
-    if versions != [version]:
+    if application_version() != version:
         raise ValueError("Release version differs from monitor.APP_VERSION")
     if setup_version(setup) != (*map(int, version.split(".")), 0):
         raise ValueError("Setup EXE version differs from release")
@@ -104,6 +138,8 @@ def verify_release(binary, version):
     release = ROOT / "release"
     artifacts = [release / f"FlClashMonitor-{kind}-v{version}.exe" for kind in ("Setup", "Portable")]
     check_versions(version, artifacts[0])
+    if setup_version(artifacts[1]) != (*map(int, version.split(".")), 0):
+        raise ValueError("Portable EXE version differs from release")
     digests = [sha256(path) for path in artifacts]
     if digests[1] != sha256(binary) or digests[0] == digests[1]:
         raise ValueError("Incorrect release artifact pairing")
