@@ -152,6 +152,22 @@ class Switching(unittest.TestCase):
         self.assertIsNone(self.b.core)
         self.assertEqual(self.b.sources.index.read_bytes(),original)
 
+    def test_paused_manual_choice_keeps_the_existing_tcp_stream_and_only_moves_new_requests(self):
+        from .preflight import ManualSwitchRequired
+        core, old = self.core, self.stream()
+        settings = replace(self.s, paused=True, group_policies={GROUPS[0]: {'regions': ['美国']}})
+        self.assertEqual(old(), b'B')
+        with self.assertRaises(ManualSwitchRequired) as prompt:
+            self.b.use(self.bitem, settings)
+        self.assertEqual(old(), b'B')
+        self.assertEqual(self.stream()(), b'B')
+        self.b.use(self.bitem, settings, approval=prompt.exception.proposal)
+        self.assertIs(self.b.core, core)
+        self.assertTrue(core.selection_settings.paused)
+        self.assertEqual(core.picks()[GROUPS[0]], 'US-test')
+        self.assertEqual(old(), b'B')
+        self.assertEqual(self.stream()(), b'A')
+
     def test_change_and_reconnect(self):
         core = self.core
         old = self.stream()
@@ -622,7 +638,11 @@ class Switching(unittest.TestCase):
             self.assertEqual(tuple(self.b.sources.selected), (self.a['id'],))
             self.assertTrue(app.connection_stale)
             self.assertFalse(app.data)
+            app._local_view()
+            self.assertNotIn('使用中', ' '.join(app.profiles['values']))
+            self.assertNotIn('正在使用', app.usage_label.cget('text'))
             app.apply_node_snapshot(original())
+            self.assertEqual(app._rail_status, ('本机已连接', 'success'))
             self.assertNotIn('US-test 〔2〕', app.data)
             self.assertEqual(app.data[GROUPS[0]]['now'], self.core.picks()[GROUPS[0]])
             self.assertTrue(app.save(codex_domains=(*app.s.codex_domains,'lab.invalid')))

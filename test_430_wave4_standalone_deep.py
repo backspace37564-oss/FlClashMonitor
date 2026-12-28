@@ -1187,6 +1187,8 @@ class DesktopFaults(CatalogCase):
         self.assertEqual(app._review(), row)
         app._local_view()
         self.assertIn('尚未启用', app.usage_label.cget('text'))
+        self.assertIn(app.use_btn.label.cget('text'), app.usage_label.cget('text'))
+        self.assertEqual(app.local_title.cget('text'), '请选择主订阅')
         self.assertTrue(all(w._disabled for w in (app.connect_btn, app.proxy_btn, app.tun_btn, app.routes_btn)))
         self.assertFalse(any(w._disabled for w in (app.use_btn, app.rename_btn, app.delete_btn)))
         self.assertIsNone(self.store.active)

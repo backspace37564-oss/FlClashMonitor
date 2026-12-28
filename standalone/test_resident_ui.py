@@ -37,6 +37,9 @@ class ResidentActions(TestCase):
                     '_reset_subscriptions','_reset_connection','_close_more','_import_message','_health_event',
                     'record','local_area','proxy_bar','refresh_runtime','apply_node_snapshot'):
             setattr(app,key,Mock())
+        for name in ('source_panel', 'switch_prompt', 'switch_detail', 'switch_subject',
+                     'switch_once', 'switch_cancel', 'source_actions', 'strip'):
+            setattr(app, name, Mock())
         app.source_picker = MagicMock()
         app.source_picker.winfo_manager.return_value = ''
         app.previous_btn.master.winfo_manager.return_value = ''
@@ -68,6 +71,48 @@ class ResidentActions(TestCase):
         self.app._handle_event(event)
         self.assertFalse(self.app.local_task)
         return event
+
+    def test_escape_from_preview_follows_current_source_without_applying(self):
+        self.preview(2)
+        self.app.strip = Mock(disabled=False)
+        self.app.profiles.current.return_value = 0
+        self.assertEqual(self.app._return_to_primary(), 'break')
+        self.assertEqual(self.app.review_id, self.store.active['id'])
+        self.assertEqual(self.target, self.store.active)
+        self.assertEqual(self.store.selected, (1,))
+        self.assertFalse(self.jobs)
+        self.preview(2)
+        self.app.strip.disabled = True
+        self.app._return_to_primary()
+        self.assertEqual(self.app.review_id, 2)
+
+    def test_paused_offline_preview_only_applies_after_confirmation_and_cancels_on_new_preview(self):
+        self.app.s = Settings(paused=True, group_policies={GROUP:{'regions':['日本']}})
+        self.store.remember({GROUP:'Tokyo-B'})
+        self.preview(2)
+        self.app._use_selected()
+        self.finish()
+        self.assertIn('预选', self.app.switch_detail.configure.call_args.kwargs['text'])
+        self.assertEqual(self.store.selected, (1,))
+        self.app._cancel_switch()
+        self.app._accept_switch()
+        self.assertFalse(self.jobs)
+        self.app._use_selected()
+        self.finish()
+        self.preview(3)
+        self.app._accept_switch()
+        self.assertFalse(self.jobs)
+        self.assertEqual(self.store.selected, (1,))
+        self.preview(2)
+        self.app._use_selected()
+        self.finish()
+        self.app._accept_switch()
+        self.finish()
+        self.assertTrue(self.app.s.paused)
+        self.assertEqual(self.store.selected, (2,))
+        self.assertTrue(self.store.picks[GROUP].startswith('Tokyo-'))
+        self.app._accept_switch()
+        self.assertFalse(self.jobs)
 
     def test_default_and_mark_current_are_metadata_only_even_with_an_unsaved_draft(self):
         self.assertFalse(self.store.resident_ids)

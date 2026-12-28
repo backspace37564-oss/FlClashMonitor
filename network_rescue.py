@@ -340,7 +340,10 @@ class RescuePanel:
                                 str(error), '核对本组主备', 'standby'))
             return
         if error.conflict:
-            self.present(Advice('接管需要核对', str(error), '检查接管', 'capture'))
+            from standalone import windows_tun
+            detail = {'offline_external': windows_tun.CONFLICT, 'offline_unverified': windows_tun.UNKNOWN}
+            self.present(Advice('接管需要核对', detail.get(getattr(error, 'health_state', ''), str(error)),
+                                '检查接管', 'capture'))
         elif getattr(error, 'unreported', False):
             self.present(Advice('整组测速没有返回结果',
                                 '暂时无法判断节点是否可用。可用原目标逐个复测已选节点，成功后仅开本机端口。',
@@ -350,7 +353,16 @@ class RescuePanel:
                                 '本次不修改系统代理、测速设置和分流，服务仍需复查。',
                                 '换目标重试', 'alternate/' + error.alternate))
         else:
-            self.present(Advice('未能启动代理', str(error)[:235], '检查基础网络', 'baseline'))
+            count = getattr(error, 'tested', 0)
+            title = ('锁定节点暂不可用' if getattr(error, 'locked', False) else
+                     f'{count} 个节点均未通过启动检查' if count else '未能启动代理')
+            detail = {
+                'denied': '控制器拒绝访问。请先核对连接设置。',
+                'throttled': '控制器请求过多，请稍后重试。',
+                'recovered': '抽样复测已有响应，可能是暂时波动。请重新连接。',
+                'inconclusive': '抽样复测没有明确结果。请检查网络或稍后重试。',
+            }.get(getattr(error, 'review', ''), '先检查电脑能否联网。网络正常时，再核对订阅和测速网址。')
+            self.present(Advice(title, detail, '检查基础网络', 'baseline'))
 
     def offline(self):
         a = self.app

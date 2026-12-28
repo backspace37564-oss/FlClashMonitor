@@ -47,10 +47,13 @@ def startup_review(core, url, check):
 
 class NoConnection(Problem):
     def __init__(self, detail, report=None, *, conflict=False, locked=False, unreported=False,
-                 health_state=None):
+                 health_state=None, tested=0):
         self.health_state = health_state or ('conflict' if conflict else 'offline')
         self.conflict = conflict
         self.unreported = unreported
+        self.locked = locked
+        self.tested = tested
+        self.review = report.status if report else ''
         self.alternate = ''
         if report:
             detail += report.text()

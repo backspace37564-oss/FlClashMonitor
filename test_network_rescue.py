@@ -575,6 +575,20 @@ class PanelTests(TestCase):
         self.assertEqual(a.active_page, 6)
         a.recover.assert_called_once_with('connect')
 
+    def test_all_failed_panel_summarizes_without_claiming_every_node_timed_out(self):
+        from standalone.startup_review import NoConnection
+        self.independent()
+        failure = NoConnection('超时 0，未连通 63，跳过 0', tested=63)
+        self.p.start_failed(failure)
+        self.assertIn('63 个节点', self.p.advice.title)
+        self.assertNotIn('超时', self.p.advice.title)
+        self.assertNotIn('跳过', self.p.advice.detail)
+        self.assertEqual(self.p.advice.action, 'baseline')
+        self.assertIn('未连通 63', str(failure))
+        self.p.start_failed(NoConnection('', locked=True, tested=1))
+        self.assertIn('锁定节点', self.p.advice.title)
+        self.a._toggle.assert_not_called()
+
     def test_group_no_reply_has_a_scoped_manual_retry(self):
         from standalone.startup_review import NoConnection
         self.independent()

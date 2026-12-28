@@ -66,10 +66,10 @@ def describe(tun, owned, pending=False):
 def status_for(app, tun, owned, pending):
     """Same wording on the connection card and home, even after ownership changes."""
     title = describe(tun, owned, pending)
-    if pending or owned:
-        return title
     if getattr(app, '_home_pac', False):
         return title + ' · 外部 PAC'
+    if pending or owned:
+        return title
     proxy = getattr(app, '_home_proxy', None)
     if proxy is True:
         return title + ' · 外部系统代理'
@@ -95,6 +95,9 @@ def _require_external_off():
 
 class Capture:
     def __init__(self, backend, core):
+        # Deliberately session-local. A previous system takeover failing or
+        # disappearing must never look like an intentional port-only session.
+        self.port_only_selected = False
         self.backend = backend
         self.core = core
         self.advanced = prefer_advanced(backend.root)
@@ -233,6 +236,7 @@ class Capture:
     @contextmanager
     def enabling_tun(self):
         """Shared by settings, connection page and protection changes."""
+        self.port_only_selected = False
         if consume_tun_commit(self.backend, self.core):
             yield
             return
@@ -279,6 +283,7 @@ class Capture:
 
     def proxy(self, *, exclusive=None, expected_tun=None):
         """Switch to WinINet. Roll back only a TUN we actually disabled."""
+        self.port_only_selected = False
         require_no_handoff(self.backend)
         if exclusive is None:
             exclusive = not self.advanced
@@ -331,6 +336,7 @@ class Capture:
                                  '未确认 TUN 已关闭，请重新检测接管状态。') from exc
 
     def port_only(self):
+        self.port_only_selected = False
         self._lease()
         if self._tun():
             self._finish_off()
@@ -340,4 +346,5 @@ class Capture:
             except OSError as exc:
                 raise CaptureProblem(failure_state(exc, 'restore_pending'),
                                      '未确认系统代理已还原。请在「连接与订阅」重试断开。') from exc
+        self.port_only_selected = True
         return '已解除本软件的接管。本机端口仍可用，其他应用可能直连。'

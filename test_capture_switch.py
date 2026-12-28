@@ -49,7 +49,9 @@ class TransitionTests(TestCase):
         self.assertEqual(self.exclusive, [])
 
     def test_transfer_both_ways_and_release(self):
+        self.capture.port_only_selected = True
         self.capture.proxy()
+        self.assertFalse(self.capture.port_only_selected)
         with self.capture.enabling_tun():
             self.write(True)
         self.assertFalse(self.backend.lease.path.exists())
@@ -57,9 +59,16 @@ class TransitionTests(TestCase):
         self.assertEqual(self.exclusive, [(True,False),(False,False)])
         self.assertTrue(self.backend.lease.owns(self.core.port))
         self.capture.port_only()
+        self.assertTrue(self.capture.port_only_selected)
         self.assertFalse(self.tun)
         reg = self.backend.lease.registry
         self.assertEqual(reg.original,reg.values)
+
+    def test_unconfirmed_tun_attempt_cannot_be_mistaken_for_a_chosen_local_port(self):
+        self.capture.port_only_selected = True
+        with self.assertRaises(Problem), self.capture.enabling_tun():
+            raise Problem('取消本次切换')
+        self.assertFalse(self.capture.port_only_selected)
 
     def test_advanced_explicit_and_no_automatic_change(self):
         self.capture.proxy()

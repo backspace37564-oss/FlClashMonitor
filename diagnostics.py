@@ -784,11 +784,17 @@ def _inspect_runtime(api, settings, data, runtime, findings, windows_proxy, port
     detail = (f"{mode_label}模式 · TUN {state.get(tun, '未知')} · 系统代理 {state.get(system_proxy, '未知')}"
               + (f" · 混合端口 {mixed_port}" if type(mixed_port) is int and mixed_port else ""))
     capture_disabled = tun is False and system_proxy is False
+    port_only = False
+    if independent and mode == "rule" and capture_disabled:
+        from standalone.capture_center import confirmed_port_only
+        port_only = confirmed_port_only(owner, mixed_port, proxy_state, port_open)
     if mode != "rule":
         detail += "。六路规则需要规则模式。" if mode else "。尚未读到核心运行模式。"
+    elif port_only:
+        detail += "。已按选择仅开本机端口。只有指定此代理的应用才会使用这条线路。"
     elif capture_disabled:
         detail += "。应用需要使用专用代理端口，或启用 TUN 或系统代理。"
-    runtime_ok = mode == "rule" and not capture_disabled
+    runtime_ok = mode == "rule" and (not capture_disabled or port_only)
     # A verified rule mode can be repaired even if WinINet belongs to another
     # client. Do not let its capture result authorize or block a rule write.
     if independent and mode == "rule":
@@ -801,12 +807,12 @@ def _inspect_runtime(api, settings, data, runtime, findings, windows_proxy, port
                 managed = bool(capture and capture.backend.lease.owns(owner.port))
             except OSError:
                 managed = False
-            if not managed:
+            if not managed or proxy_state.get("pac"):
                 findings.append(Finding("接管状态", "warning", "系统代理或 PAC 未确认归属本软件，已保留现有设置。",
                                         "settings", "independent.capture_external"))
             elif tun:
                 detail += "。当前为双开，请核对应用分流。"
-    runtime_code = ("runtime.ok" if runtime_ok else
+    runtime_code = ("runtime.port_only" if port_only else "runtime.ok" if runtime_ok else
                     "runtime.capture_disabled" if mode == "rule" else
                     f"runtime.mode_{mode}" if mode in ("global", "direct") else "runtime.unknown")
     findings.append(Finding("运行模式", "ok" if runtime_ok else "warning", detail,

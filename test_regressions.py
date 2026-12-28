@@ -4463,6 +4463,50 @@ class PanelIntegrationTest(unittest.TestCase):
             app.start_diagnostics()
             self.assertGreater(run.call_args.kwargs["domestic_retry_after"], 0)
 
+    def test_newly_opened_provider_grid_uses_the_visible_width_before_its_first_map(self):
+        app = self.app
+        saved = app.s
+        try:
+            app.s = replace(saved, probe_panel_expanded=False)
+            app._set_probe_panel_visibility()
+            collapsed_width = app.probe_selector_btn.content_width()
+            self.assertIn("已选", app.probe_selector_btn.label.cget("text"))
+            cell = max(c.winfo_reqwidth() for c in app.domestic_probe_chips.values()) + 6
+            with patch.object(app._probe_grid, 'winfo_width', return_value=1), \
+                    patch.object(app.route_grid, 'winfo_width', return_value=cell*5):
+                app.s = replace(saved, probe_panel_expanded=True)
+                app._set_probe_panel_visibility()
+                self.assertEqual(app._probe_columns, 5)
+                self.assertEqual(app.probe_selector_btn.content_width(), collapsed_width)
+                self.assertIn("收起国产测速", app.probe_selector_btn.label.cget("text"))
+        finally:
+            app.s = saved
+            app._set_probe_panel_visibility()
+
+    def test_domestic_panel_distinguishes_empty_first_run_repeat_and_failure(self):
+        app = self.app
+        app.domestic_health = {}
+        app.s = replace(app.s, domestic_probe_domains=())
+        app._refresh_domestic_probe_vars()
+        bar = app.repair_direct_btn.master
+        self.assertFalse(bar.winfo_manager())
+        self.assertIn('勾选', app.direct_note.get())
+        app.s = replace(app.s, domestic_probe_domains=('deepseek.com',))
+        app._refresh_domestic_probe_vars()
+        self.assertEqual(bar.winfo_manager(), 'grid')
+        self.assertEqual(app.repair_direct_btn.label.cget('text'), '测试已选模型')
+        for ok, label in ((True, '重新测速'), (False, '修复并复测')):
+            app.domestic_health = {'deepseek.com': {'ok': ok}}
+            app._direct_feedback()
+            self.assertEqual(app.repair_direct_btn.label.cget('text'), label)
+        for width, row in ((250, 1), (900, 0)):
+            app._fit_direct_actions(SimpleNamespace(width=width*app.scale))
+            self.assertEqual(bar.grid_info()['row'], row)
+        app.s = replace(app.s, domestic_probe_domains=())
+        app._refresh_domestic_probe_vars()
+        self.assertFalse(bar.winfo_manager())
+        self.assertFalse(app.repair_minimax_btn.winfo_manager())
+
     def test_recovery_direct_retest_only_selected_never_opens_override(self):
         app = self.app
         report, api = self._fixture_minimax()
@@ -5724,12 +5768,42 @@ class PanelIntegrationTest(unittest.TestCase):
         self.assertFalse(app.busy)
         self.assertGreater(app.quality_next_due, time.monotonic() + 290)
 
+    def test_strategy_toggles_stay_before_the_scrollable_panel_when_reopened(self):
+        app = self.app
+        app.select_page(0)
+        self.root.update_idletasks()
+        if app._policy_card.winfo_manager():
+            app._toggle_policy_controls()
+        regions = app.s.regions
+        with patch.object(app.pages[0], "winfo_height", return_value=478):
+            for opening in (True, False):
+                app._toggle_policy_controls()
+                app._fit_controls()
+                self.root.update_idletasks()
+                self.assertEqual(bool(app._policy_card.winfo_manager()), opening)
+                self.assertIs(app.pages[0].pack_slaves()[0], app.route_head)
+                for button in (app.policy_toggle, app.app_routes.toggle, app.probe_selector_btn):
+                    self.assertIs(button.master, app.route_head)
+                self.assertEqual(app.s.regions, regions)
+
+    def test_pending_default_route_has_separate_readable_current_and_target_lines(self):
+        card = self.app.route_cards["other"]
+        card.set_compact(False, dense=True)
+        current, target = "当前：REJECT", "待改为：节点选择"
+        card.set_state(status="待应用", status_color="#deab22", node=current+"\n"+target,
+                       badges=("当前出口", "待重新应用"))
+        card.paint(round(205*card.scale), round(68*card.scale))
+        labels = {card.itemcget(key, "text"): card.coords(key)[1]
+                  for key in card.find_all() if card.type(key) == "text"}
+        self.assertGreater(labels[target], labels[current])
+        self.assertNotIn("—", labels)
+
     def test_resize_and_panels_leave_room_for_nodes(self):
         app = self.app
         app.open_probe_selector(True)
         app.toggle_quality_panel()
         self.root.update_idletasks()
-        for width, cols in ((690, 2), (830, 3), (1190, 4)):
+        for width, cols in ((611, 2), (638, 3), (690, 3), (830, 3), (1190, 4)):
             with patch.object(app.route_grid, "winfo_width", return_value=width * app.scale), \
                     patch.object(app.pages[0], "winfo_height", return_value=420):
                 app._apply_route_grid_layout()
@@ -5777,7 +5851,7 @@ class PanelIntegrationTest(unittest.TestCase):
             self.assertTrue(app.view_toggle.winfo_manager())
             self.assertFalse(app.node_actions.winfo_manager())
             app._toggle_toolbar()
-            self.assertIs(app.pages[0].pack_slaves()[0], app.node_toolbar)
+            self.assertEqual(app.pages[0].pack_slaves()[:2], [app.route_head, app.node_toolbar])
             self.assertEqual(app.node_actions.grid_info()["row"], 1)
             self.assertTrue(app._toolbar_open)
             app._toggle_policy_controls()
@@ -5786,7 +5860,7 @@ class PanelIntegrationTest(unittest.TestCase):
             app._layout_node_toolbar()
             self.assertTrue(app.node_actions.winfo_manager())
             self.assertFalse(app.view_toggle.winfo_manager())
-            self.assertIs(app.pages[0].pack_slaves()[0], app.monitor_controls)
+            self.assertEqual(app.pages[0].pack_slaves()[:2], [app.route_head, app.monitor_controls])
 
     def test_toolbar_reflows_and_the_keyboard_sorts_the_card_view(self):
         app = self.app

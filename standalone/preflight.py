@@ -1,5 +1,5 @@
 """Read an existing offline backend. No core, decryption, repair or proxy access."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import file_digest
 import os
 import stat
@@ -43,15 +43,36 @@ def _digest(path, seen, *, verify=True):
         return file_digest(stream, 'sha256').digest() if verify else stream.read(1)
 
 
-def verify_mix_resume(settings, previous, proposed, *, groups=None, changing_primary=False):
+@dataclass(frozen=True)
+class ManualSwitch:
+    """One UI decision for one staged main subscription. Never a stored preference."""
+    primary: int
+    temporary: bool
+    restoring: bool
+    affected: tuple
+    online: bool
+    # No subscription or controller credentials in the prompt or repr.
+    snapshot: tuple = field(repr=False)
+    preselected: tuple = field(default=(), repr=False)
+
+
+class ManualSwitchRequired(Problem):
+    def __init__(self, proposal):
+        self.proposal = proposal
+        super().__init__('自动换点已暂停。原选点不在新范围内，请确认是否只为本次切换选点。',
+                         code='manual_switch')
+
+
+def verify_mix_resume(settings, previous, proposed, *, groups=None, changing_primary=False,
+                      manual_groups=()):
     """Before offline commit, require paused picks to survive propose's origin remap."""
     for group in GROUPS:
         # propose already checked pins. A surviving pick may have lost its source suffix.
-        if (previous.get(group) and not proposed.get(group)
+        if (group not in manual_groups and previous.get(group) and not proposed.get(group)
                 and selection_paused(settings, group, groups, changing_primary=changing_primary)
                 and not settings.group_policies.get(group, {}).get('pinned_node')):
-            raise Problem(f'「{group}」已暂停自动换点，新的勾选会移除上次选点。'
-                          '请保留原节点，或先在原组合中预选要保留的节点。')
+            raise Problem(f'「{group}」已暂停换点。新的勾选会移除上次选点。'
+                          '请保留原节点，或在「连接与订阅」手动选择主订阅。')
 
 
 def needs_preselection(settings, group, saved, origins, area_map, *, groups=None):

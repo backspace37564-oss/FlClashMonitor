@@ -19,7 +19,7 @@ from monitor import (
     startup_region,
 )
 from observations import backup_hint, binding, matching_trail, route_path
-from subscription_summary import Subscription, Subscriptions, format_bytes
+from subscription_summary import Subscription, Subscriptions, format_bytes, catalog_others
 
 NAMES = {"google": "Google", "codex": "Codex", "claude": "Claude", "muse": "Muse",
          "domestic": "国产模型", "other": "其他流量"}
@@ -228,7 +228,7 @@ class Signals:
         if isinstance(subscription, Subscriptions):
             if subscription.current:
                 profiles = tuple(ProfileLine.describe(item, self.now)
-                                 for item in (subscription.current, *subscription.others))
+                                 for item in (subscription.current, *catalog_others(subscription)))
                 truncated = subscription.truncated
             subscription = subscription.active
         labels = {True: "开", False: "关", None: "未知"}

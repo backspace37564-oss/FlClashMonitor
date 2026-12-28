@@ -144,6 +144,9 @@ def icon(style, size, ink):
     elif style in ("up", "down"):
         y, v = (15, 9) if style == "up" else (9, 15)
         path(5.5, y, 12, v, 18.5, y)
+    elif style in ("left", "right"):
+        x, v = (15, 9) if style == "left" else (9, 15)
+        path(x, 5.5, v, 12, x, 18.5)
     elif style == "claude":
         for i in range(12):
             theta = pi * (i+.35) / 6

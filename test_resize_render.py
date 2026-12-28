@@ -14,6 +14,47 @@ from ui_kit import CardFrame, NodeCardGrid, PaintSurface, ScrollArea, THEMES
 
 
 class ResizeTests(unittest.TestCase):
+    def test_wheel_preserves_direction_reverses_and_yields_to_an_explicit_jump(self):
+        area = self.surface(ScrollArea)
+        area._wheel_job, area._scroll_motion = None, True
+        area.canvas = Mock()
+        area.canvas.winfo_height.return_value = 240
+        area.canvas.bbox.return_value = (0,0,500,1200)
+        area.canvas.yview.return_value = (.4,.6)
+        area.scroll_delta(-120)
+        self.assertAlmostEqual(area._wheel_target,.42)
+        area.scroll_delta(-120)
+        self.assertAlmostEqual(area._wheel_target,.44)
+        area.scroll_delta(120)
+        self.assertAlmostEqual(area._wheel_target,.38)
+        area.canvas.yview.return_value = (0.,.2)
+        area._wheel_frame()
+        area.canvas.yview_moveto.assert_not_called()
+        self.assertIsNone(area._wheel_job)
+        area.scroll_delta(-120)
+        area.set_animation_enabled(False)
+        self.assertIsNone(area._wheel_job)
+        area.scroll_delta(-120)
+        area.canvas.yview_scroll.assert_called_once_with(1,"units")
+
+    def test_scroll_focus_reveals_only_out_of_view_controls(self):
+        area = self.surface(ScrollArea)
+        area._wheel_job = None
+        area.canvas, area.tk = Mock(), Mock()
+        area.canvas.winfo_height.return_value = 240
+        area.canvas.winfo_rooty.return_value = 50
+        area.canvas.bbox.return_value = (0,0,500,1200)
+        area.canvas.yview.return_value = (0.,.2)
+        control = Mock()
+        area.tk.call.return_value = str(control)
+        control.winfo_height.return_value = 32
+        control.winfo_rooty.return_value = 130
+        area._reveal_focus(control)
+        area.canvas.yview_moveto.assert_not_called()
+        control.winfo_rooty.return_value = 450
+        area._reveal_focus(control)
+        area.canvas.yview_moveto.assert_called_once_with((400+32-240+10)/1200)
+
     def surface(self, cls):
         view = cls.__new__(cls)
         view._scheduled = None
@@ -108,12 +149,32 @@ class ResizeTests(unittest.TestCase):
         app = App.__new__(App)
         app.root = Mock()
         app.scale, app._route_layout_columns, app._route_layout_job = 1.5, 3, None
-        for width in (1050, 1200, 1574):
+        for width in (927, 1030, 1050, 1200, 1574):
             app._schedule_route_grid_layout(NS(width=width))
         app.root.after_idle.assert_not_called()
-        for width in (1575, 1580, 1030):
+        for width in (1575, 1580, 926):
             app._schedule_route_grid_layout(NS(width=width))
         app.root.after_idle.assert_called_once_with(app._apply_route_grid_layout)
+
+    def test_short_summary_keeps_pause_visible_and_cannot_replace_a_newer_message(self):
+        app = App.__new__(App)
+        app.scale, app._hero_ink_pending, app._hero_compact = 1, False, False
+        app.hero_card, app.hero_right = Mock(), Mock()
+        app.hero_card.body.winfo_width.return_value = 650
+        app.hero_right.winfo_reqwidth.return_value = 300
+        app.hero_node_lbl, app.hero_sub_lbl = Mock(), Mock()
+        app.hero_node_lbl.winfo_width.return_value = 250
+        app.hero_node_var, app.summary = Mock(), Mock()
+        app.hero_node_var.get.return_value = '日本 01'
+        app._measure_hero = lambda font, text: 10 * len(text)
+        full = '反重力 · 超限切换 · 已同步 · 自动切换已暂停 · 候选：日本'
+        short = '反重力 · 自动切换暂停 · 候选：日本'
+        app._route_summary_widths = (full, short, '反重力 · 自动切换暂停')
+        for size, text, wanted in ((230, full, short), (460, full, full), (230, '当前出口待确认', '当前出口待确认')):
+            app.hero_sub_lbl.winfo_width.return_value = size
+            app.summary.get.return_value = text
+            app._fit_hero()
+            app.hero_sub_lbl.configure.assert_called_with(text=wanted)
 
     def test_latency_update_is_not_lost_behind_a_pending_resize(self):
         app = App.__new__(App)

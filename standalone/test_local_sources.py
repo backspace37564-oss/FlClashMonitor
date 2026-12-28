@@ -327,6 +327,44 @@ class LocalSources(unittest.TestCase):
         self.assertEqual(fresh['id'], old['id'])
         self.assertEqual(fresh['names'], ['US'])
 
+    def test_update_confirmation_cannot_cross_session_or_source_changes(self):
+        old = self.backend.add('本地', file=self.files[0])
+        choice = flcache.select_file(self.files[0])
+        original = self.backend.sources
+        screen = SimpleNamespace(backend=self.backend, local_task='', root=None, s=Settings(),
+                                 _review=lambda:old, _work=Mock(), _local_view=Mock(), _config_revision=0)
+        for change in ('connection','config','catalog','selection'):
+            with self.subTest(change=change):
+                def while_open(*args, **kwargs):
+                    if change == 'connection':
+                        self.backend.core = object()
+                    elif change == 'config':
+                        screen._config_revision += 1
+                    elif change == 'catalog':
+                        self.backend.sources = object()
+                    else:
+                        original._stamp = b'changed'
+                    return True
+                with patch('standalone.desktop.messagebox.askyesno',side_effect=while_open):
+                    Desktop._confirm_local_update(screen, old, choice)
+                screen._work.assert_not_called()
+                self.assertIn('变化',screen._local_view.call_args.args[0])
+                screen._local_view.reset_mock()
+                self.backend.sources, self.backend.core = original, None
+
+    def test_update_rechecks_changes_while_waiting_for_worker(self):
+        old = self.backend.add('本地', file=self.files[0])
+        choice = flcache.select_file(self.files[0])
+        screen = SimpleNamespace(backend=self.backend, local_task='', root=None, s=Settings(),
+                                 _review=lambda:old, _work=Mock(), _local_view=Mock())
+        with patch('standalone.desktop.messagebox.askyesno', return_value=True):
+            Desktop._confirm_local_update(screen, old, choice)
+        self.backend.sources._stamp = b'changed'
+        with patch.object(self.backend,'add') as add:
+            with self.assertRaisesRegex(Problem, '未更新'):
+                screen._work.call_args.args[2]()
+            add.assert_not_called()
+
     def test_export_cannot_replace_missing_proof_with_same_named_new_origin(self):
         rows = self.fill()
         s = Settings()

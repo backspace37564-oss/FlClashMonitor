@@ -20,6 +20,7 @@ from ui_kit import CardFrame, FONT_TITLE, FONT_SM, FONT_BOLD, PillButton, NavRai
 
 
 from exit_regions import Scan, local_reader
+from subscription_summary import catalog_others
 star_key = lru_cache(maxsize=8192)(_star_key)
 
 
@@ -135,7 +136,7 @@ def profile_lines(summary, mounts=None, status=None):
     if active and status and status.sources and status.profile_id == active.identity:
         attached = tuple(s.profile_id for s in status.sources if s.profile_id is not None)
     lines.extend(('已挂载 · ' if p.identity in attached else '其他配置 · ') + p.name
-                 for p in getattr(summary, 'others', ()))
+                 for p in catalog_others(summary))
     if getattr(summary, 'truncated', False):
         lines.append('仅显示部分配置')
     return tuple(lines)
@@ -251,6 +252,11 @@ class AllNodes:
             self.load_bar.pack_forget()
         search = self.search = row()
         self.target = combo(search,(),15,self.choose_group)
+        if self.local:
+            self.priority_open = False
+            self.priority_btn = PillButton(search,text='主备来源 ▸',command=self.toggle_priority,
+                                           variant='tonal',padx=8,pady=4)
+            app._themed_widgets.append(self.priority_btn)
         self.query = tk.StringVar(master=page)
         self.entry = ttk.Entry(search,textvariable=self.query,width=8)
         self.entry.bind('<Escape>', lambda e:self.clear_filters())
@@ -405,6 +411,7 @@ class AllNodes:
         if 0 <= index < len(identities):
             self.app.source_hub.choose(identities[index])
             self.app.select_page(6)
+            self.app.source_hub.reveal_selection(identities[index])
 
     def tell(self,text):
         self._notice = text
@@ -423,8 +430,37 @@ class AllNodes:
         self._update_stats()
         if self._tight and self.plan_open:
             self.search.pack_forget()
+            self.source_priority.pack_forget()
         elif not self.search.winfo_manager():
             self.search.pack(fill='x',pady=(0,8),before=self.actions)
+
+    def toggle_priority(self):
+        self.priority_open = not self.priority_open
+        self.render()
+
+    def _show_priority(self, planning, route):
+        panel, button = self.source_priority, self.priority_btn
+        if not planning or (self._tight and self.plan_open):
+            if panel.winfo_manager():
+                panel.pack_forget()
+            if button.winfo_manager():
+                button.pack_forget()
+            return
+        if not button.winfo_manager():
+            button.pack(side='left',after=self.target,padx=(0,5))
+        policy = self.app.s.group_policies.get(route, {})
+        configured = bool(policy.get('source_priority') or policy.get('ssh_pair'))
+        if self.priority_open:
+            title = '收起' if self._small else '收起主备'
+            panel.refresh()
+            if not panel.winfo_manager():
+                panel.pack(fill='x', pady=(0,5), before=self.actions)
+        else:
+            title = '主备' if self._small else '同机主备' if policy.get('ssh_pair') else '主备来源'
+            if panel.winfo_manager():
+                panel.pack_forget()
+        button.set_text(title + (' ▾' if self.priority_open else ' ▸'))
+        button.set_variant('active_tonal' if self.priority_open or configured else 'tonal')
 
     def focus_search(self):
         if self.local and self._tight and self.plan_open:
@@ -904,7 +940,7 @@ class AllNodes:
                 mounts = getattr(getattr(app, 'source_hub', None), 'multisub_state', None)
                 lines = profile_lines(info, mounts, status)
                 self._profile_options = tuple(getattr(p,'identity',None) for p in
-                                              (info.current, *info.others)) if getattr(info,'current',None) else ()
+                                              (info.current, *catalog_others(info))) if getattr(info,'current',None) else ()
                 summary = lines[0]
                 for label in ('已挂载 · ', '其他配置 · '):
                     names = [s.removeprefix(label) for s in lines[1:] if s.startswith(label)]
@@ -930,14 +966,8 @@ class AllNodes:
             feedback = status(app, route)
             preferred_names = set(feedback.preferred_candidates) if feedback else set()
         planning = self._offline() and bool(app.backend.sources.active)
-        panel = getattr(self, 'source_priority', None)
-        if panel is not None:
-            if planning:
-                panel.refresh()
-                if not panel.winfo_manager():
-                    panel.pack(fill='x', pady=(0, 5), before=self.actions)
-            elif panel.winfo_manager():
-                panel.pack_forget()
+        if hasattr(self,'source_priority'):
+            self._show_priority(planning, route)
         self._preselect_stamp = app.backend.preselection_stamp(app.s, route) if planning else None
         self._preferred_token = None
         self._plan_groups = ()

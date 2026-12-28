@@ -160,33 +160,42 @@ def offline(surface, w, pad, d):
     small = w < 450
     art = globe_size(w, live=False)
     end = w-pad-art
-    bottom = 222 if not small else 255
+    ready = bool(d.sources and d.selected and not d.recovery)
+    bottom = 222 if not small or not ready else 267
     box(1, 1, w-1, bottom, 21, p['card'], p['border'])
     if art:
         draw_globe(surface, w-art-16, (bottom-art)/2, art)
     surface._icon('power', pad, 24, 19, p['chart'])
     text(pad+27, 34, '独立代理', 90, 10, 'on_primary_container', True)
-    surface._button('rescue', w-pad-102, 34, 102, '网络急救', dark=True)
+    # Keep the quiet secondary action off the illustration and out of the connect row.
+    surface._button('rescue', pad+112, 34, 92, '网络急救')
     title = '导入第一份订阅' if not d.sources else '代理未连接'
     note = '可使用订阅链接、本地文件或 FlClash 已下载的副本。'
     if d.recovery:
         title, note = '订阅目录需要恢复', '已暂停连接，原文件仍保留。请先核对本机副本。'
-    if d.sources:
+    elif d.sources and not d.selected:
+        title, note = '先选择节点', '已添加订阅。请在「全部节点」勾选要使用的节点并应用。'
+    elif d.sources:
         note = f'{d.name}   ·   已选 {d.selected} 个节点'
-    if d.draft:
+    if d.draft and ready:
         note = '有未应用的节点勾选，连接时仍使用上次生效的范围。'
     text(pad, 79, d.task or title, end-pad, 20 if small else 23, 'text', True)
     text(pad, 118, note, end-pad, 10, 'muted')
     if d.task:
         text(pad, 166, '正在核对，请稍候…', end-pad, 10, 'on_primary_container', True)
-    elif d.sources:
+    elif ready:
         surface._button('desk-connect', pad, 165, 167, '连接并启用系统代理', dark=True)
         surface._button('desk-port', pad if small else pad+178, 208 if small else 165, 122, '仅开本机端口')
         text(pad, bottom-19, '仅开端口时，只有指定了该端口的应用使用代理。', w-pad*2-art, 9, 'muted')
+    elif d.sources and not d.recovery:
+        surface._button('desk-nodes', pad, 168, 124, '选择节点', dark=True)
     else:
         surface._button('desk-sources', pad, 168, 124, '恢复订阅目录' if d.recovery else '添加订阅', dark=True)
     y = bottom + 14
-    if not d.sources:
+    if not ready:
+        if d.sources and not d.recovery:
+            surface._button('desk-sources', pad, y+22, 110, '管理订阅')
+            return y+54
         surface._button('desk-design', pad, y+22, 110, '外观与布局')
         return y+54
     count = f'{d.selected} / {d.total}'

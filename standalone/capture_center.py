@@ -193,6 +193,24 @@ def inspect_capture(backend=None):
                         _writable(), id(core) if core else 0, sig, tag, record)
 
 
+def confirmed_port_only(core, mixed_port, proxy, port_open):
+    """Check explicit intent against current ownership, outside Tk's UI thread."""
+    capture = getattr(core, 'capture', None)
+    if (getattr(capture, 'port_only_selected', False) is not True
+            or proxy.get('enabled') is not False or proxy.get('pac') is not False
+            or proxy.get('auto') or type(mixed_port) is not int or mixed_port != core.port):
+        return False
+    try:
+        state = inspect_capture(capture.backend)
+        return (state.session == id(core) and state.owned and state.port == mixed_port
+                and state.tun is False and state.external.tun is False
+                and state.proxy == 'off' and state.pac is False and not state.record and not state.lease
+                and port_open(mixed_port) and capture.backend.core is core
+                and capture.port_only_selected is True)
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
 def _validate(backend, expected, confirmed):
     if confirmed is not True or not isinstance(expected, CaptureState):
         raise CaptureProblem('capture_changed', '请先核对接管中心并明确确认。')

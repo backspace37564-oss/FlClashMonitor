@@ -3226,6 +3226,9 @@ class DocumentationConsistencyTest(unittest.TestCase):
                           "一键修复", "修复并复测", "修复直连", "修复分流", "核对直连规则…",
                           "api.minimax.cn", "api.minimax.io", "重评节点", "重试更新", "刷新显示",
                           "修复连接", "恢复设置…", "重启 FlClash",
+                          "待加入", "撤销勾选", "应用多订阅到 FlClash", "临时单独使用", "恢复之前组合",
+                          "仅本次切换", "复制这条", "跟随最新",
+                          "测试已选模型", "重新测速", "国产测速",
                           "仅启动时选点", "只勾选美国", "日常换点", "最多发起一次", "地区按节点名称识别"):
                 self.assertIn(label, text, (name, label))
             for obsolete in ("「补齐 MiniMax", "「连接与设置」", "「线路与托管」", "「自动执行」", "「测试并刷新」",

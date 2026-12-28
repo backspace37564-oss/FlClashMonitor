@@ -81,7 +81,7 @@ from ui_kit import (
     CardFrame, FONT, FONT_BOLD, FONT_FAMILY, FONT_HERO, FONT_METRIC, FONT_SM, FONT_TITLE,
     FilterChip, NavRailItem, NodeCardGrid, PillButton, RouteStatusCard, ScrollArea, SegmentedControl,
     THEMES, ToggleSwitch, apply_win_titlebar, configure_ttk_style, render_app_icon,
-    fit_text, system_animations_enabled, NodeTableLayout,
+    fit_text, system_animations_enabled, LogTableLayout, NodeTableLayout,
 )
 from update_guard import (download_dest, installed_build, normalize_digest, read_upgrade_status,
                           release_kind, releases_page, sha256_file, upgrade_event_name,
@@ -97,6 +97,7 @@ CONFIG_DIR = Path(
     or (os.environ.get("APPDATA") or str(ROOT))
 ) / "FlClashMonitor"
 LOG_HEADERS = ("时间", "事件或策略组", "节点或服务", "延迟或可达数", "详情")
+WAITING_FOR_SYNC = ("等待同步", "muted")
 DEFAULT_CONFIG = CONFIG_DIR / "config.json"
 CONFIG = DEFAULT_CONFIG
 
@@ -861,6 +862,7 @@ class App:
         self._pending_status_width = 0
         self._last_status_width = -1
         self.status_label.bind("<Configure>", self._schedule_status_wrap)
+        self._watch_value(self.status, self._plain_status_changed)
 
     def _first_page(self):
         key = self.views.values['start']
@@ -938,7 +940,9 @@ class App:
         self._show_page_header()
 
     def _show_page_header(self):
-        if self.active_page >= 3 or (self.active_page in (1,2) and getattr(self, '_rail_layout', (False,))[-1]):
+        # The per-group controls belong to the policy page. Keep the vertical
+        # space available for log details and connection controls elsewhere.
+        if self.active_page != 0:
             self.hero_card.pack_forget()
         elif not self.hero_card.winfo_manager():
             self.hero_card.pack(fill='x', pady=(0, 12), before=self.status_bar)
@@ -1129,8 +1133,13 @@ class App:
             return
         for widget, var, font in ((self.hero_node_lbl, self.hero_node_var, FONT_HERO),
                                   (self.hero_sub_lbl, self.summary, FONT_SM)):
-            value = fit_text(partial(self._measure_hero, font),
-                             var.get(), widget.winfo_width()-8, tail=True)
+            measure = partial(self._measure_hero, font)
+            width = widget.winfo_width()-8
+            source = var.get()
+            choices = getattr(self, '_route_summary_widths', ())
+            if var is self.summary and choices and choices[0] == source:
+                source = next((line for line in choices if measure(line) <= width), choices[-1])
+            value = fit_text(measure, source, width, tail=True)
             if widget.cget("text") != value:
                 widget.configure(text=value)
 
@@ -1165,34 +1174,48 @@ class App:
         route_card = CardFrame(self.monitor_controls.inner, padx=10, pady=4)
         route_card.pack(fill="x", pady=(0, 3))
         self._themed_widgets.append(route_card)
-        route_head = tk.Frame(route_card.body, bd=0)
-        route_head.pack(fill="x", pady=(0, 2))
-        self._card_frames.append(route_head)
+        # Opening a panel must not move its toggle onto a region checkbox.
+        # Keep all three disclosure buttons outside the scrolling content.
+        route_head = self.route_head = tk.Frame(page, bd=0)
+        self._route_head_gap = 4
+        route_head.pack(fill="x", pady=(0, self._route_head_gap), before=self.monitor_controls)
+        route_head.bind("<Configure>", self._queue_controls_size, add="+")
+        self._bg_frames.append(route_head)
         route_title = tk.Label(route_head, text="流量去向", font=FONT_BOLD, anchor="w")
-        route_title.pack(side="left")
-        self._text_labels.append(route_title)
+        route_title.pack(side="left", padx=(6, 0))
+        self._bg_text_labels.append(route_title)
         self.probe_selector_btn = PillButton(
             route_head, text="国产测速 ▸", command=self.open_probe_selector,
             variant="tonal", padx=10, pady=4,
         )
+        # Tk label widths use the font's zero glyph as one unit. Reserve the
+        # larger caption so neither the active button nor its neighbours move.
+        measure = partial(self._measure_hero, FONT_SM)
+        digits = max(3, len(str(len(self.s.domestic_domains))))
+        longest = max(measure(f"国产测速 · 已选 {'8' * digits} ▸"), measure("收起国产测速 ▾"))
+        self.probe_selector_btn.label.configure(width=math.ceil(longest / max(1, measure("0"))))
         self.probe_selector_btn.pack(side="right")
         self._themed_widgets.append(self.probe_selector_btn)
         self.app_routes = AppRoutesPane(self, route_card.body, route_head)
+        self.policy_toggle = PillButton(
+            route_head, text="策略与地区 ▸", command=self._toggle_policy_controls,
+            variant="tonal", padx=10, pady=4)
+        self.policy_toggle.pack(side="right", padx=(0, 2))
+        self._themed_widgets.append(self.policy_toggle)
         route_hint = tk.Label(
-            route_head, text="单击查看节点   ·   右键看趋势", font=(FONT_FAMILY, 8), anchor="e"
+            route_head, text="单击查看节点   ·   右键看趋势", font=(FONT_FAMILY, 8), anchor="w"
         )
-        route_hint.pack(side="right", padx=(0, 10))
-        self._wrap_text(route_hint)
-        self._muted_labels.append(route_hint)
+        self._bg_muted_labels.append(route_hint)
 
         def fit_route_hint(event):
             needed = (route_title.winfo_reqwidth() + self.probe_selector_btn.winfo_reqwidth()
-                      + self.app_routes.toggle.winfo_reqwidth() + round(192 * self.scale))
+                      + self.policy_toggle.winfo_reqwidth() + self.app_routes.toggle.winfo_reqwidth()
+                      + route_hint.winfo_reqwidth() + round(48 * self.scale))
             if event.width < needed:
                 if route_hint.winfo_manager():
                     route_hint.pack_forget()
             elif not route_hint.winfo_manager():
-                route_hint.pack(side="right", padx=(0, 10))
+                route_hint.pack(side="left", padx=(12, 0))
         route_head.bind("<Configure>", fit_route_hint, add="+")
         self.route_grid = route_grid = tk.Frame(route_card.body, bd=0)
         route_grid.pack(fill="x")
@@ -1257,7 +1280,7 @@ class App:
         probe_scope.pack(fill="x", pady=(3, 0))
         self._wrap_text(probe_scope)
         self._muted_labels.append(probe_scope)
-        probe_grid = tk.Frame(self.probe_panel, bd=0)
+        probe_grid = self._probe_grid = tk.Frame(self.probe_panel, bd=0)
         probe_grid.pack(fill="x", pady=(4, 2))
         self._card_frames.append(probe_grid)
         short_labels = {
@@ -1316,12 +1339,15 @@ class App:
         self._muted_labels.append(probe_count)
 
         self.direct_note = tk.StringVar()
-        direct_note = tk.Label(self.probe_panel, textvariable=self.direct_note, font=FONT_SM, anchor="w")
-        direct_note.pack(fill="x", pady=(5, 3))
+        footer = tk.Frame(self.probe_panel, bd=0)
+        self._card_frames.append(footer)
+        footer.pack(fill="x", pady=(4, 3))
+        footer.columnconfigure(0, weight=1)
+        direct_note = tk.Label(footer, textvariable=self.direct_note, font=FONT_SM, anchor="w")
+        direct_note.grid(row=0, column=0, sticky="ew")
         self._wrap_text(direct_note)
         self._muted_labels.append(direct_note)
-        repair_bar = tk.Frame(self.probe_panel, bd=0)
-        repair_bar.pack(fill="x", pady=(1, 4))
+        repair_bar = tk.Frame(footer, bd=0)
         self._card_frames.append(repair_bar)
         self.repair_direct_btn = PillButton(repair_bar, text="修复并复测", variant="tonal", padx=9, pady=4,
                                             command=lambda: self.recover("domestic"))
@@ -1329,7 +1355,9 @@ class App:
                                              pady=4, command=lambda: self.recover("minimax"))
         self._themed_widgets.extend((self.repair_direct_btn, self.repair_minimax_btn))
         self.repair_direct_btn.grid(row=0, column=0, sticky="w")
-        repair_bar.bind("<Configure>", self._fit_direct_actions, add="+")
+        # Selecting the first provider must not push the action below the viewport.
+        footer.rowconfigure(0, minsize=self.repair_direct_btn.winfo_reqheight())
+        footer.bind("<Configure>", self._fit_direct_actions, add="+")
         self._refresh_domestic_probe_vars()
         self._set_probe_panel_visibility()
 
@@ -1457,11 +1485,6 @@ class App:
         self._bg_frames.extend((self.search_box, actions))
         self._toolbar_compact = None
         self.search = tk.StringVar()
-        self.policy_toggle = PillButton(
-            self.search_box, text="策略与地区 ▸", command=self._toggle_policy_controls,
-            variant="tonal", padx=6, pady=4)
-        self.policy_toggle.pack(side="left", padx=(0, 6))
-        self._themed_widgets.append(self.policy_toggle)
         search_label = tk.Label(self.search_box, text="搜索", font=FONT_SM)
         search_label.pack(side="left", padx=(0, 6))
         self._bg_muted_labels.append(search_label)
@@ -1594,7 +1617,7 @@ class App:
 
         self.log_filter_seg = SegmentedControl(
             bar,
-            [("all", "全部"), ("switch", "仅切换"), ("error", "仅异常")],
+            [("all", "全部"), ("switch", "节点切换"), ("error", "仅异常")],
             value="all",
             command=self._set_log_filter,
             bg_key="bg",
@@ -1618,12 +1641,36 @@ class App:
         log_card.pack(fill="both", expand=True)
         self._themed_widgets.append(log_card)
 
+        self._log_rows = {}
+        self._log_text = ""
+        detail = tk.Frame(log_card.body, bd=0)
+        detail.pack(side="bottom", fill="x", padx=12, pady=(6, 10))
+        self._card_frames.append(detail)
+        tools = tk.Frame(detail, bd=0)
+        tools.pack(side="right", anchor="n", padx=(10, 0))
+        self._card_frames.append(tools)
+        self.copy_log_btn = PillButton(tools, text="复制这条", command=self._copy_log_entry,
+                                       variant="tonal", padx=10, pady=4)
+        self.copy_log_btn.pack(fill="x")
+        self.latest_log_btn = PillButton(tools, text="跟随最新", command=self._follow_log,
+                                         variant="tonal", padx=10, pady=4)
+        self._themed_widgets.extend((self.copy_log_btn, self.latest_log_btn))
+        self.log_detail = tk.Text(detail, height=5, width=1, wrap="char", relief="flat", bd=0,
+                                  padx=6, pady=4, font=FONT_SM, state="disabled", takefocus=True)
+        scroll_detail = ttk.Scrollbar(detail, command=self.log_detail.yview, style="Card.Vertical.TScrollbar")
+        scroll_detail.pack(side="right", fill="y")
+        self.log_detail.configure(yscrollcommand=scroll_detail.set)
+        self.log_detail.pack(fill="both", expand=True)
         self.log_table = ttk.Treeview(
-            log_card.body, columns=("time", "group", "nodes", "latency", "reason"), show="headings"
+            log_card.body, columns=("time", "group", "nodes", "latency", "reason"), show="headings",
+            selectmode="browse", height=5,
         )
+        self.log_table.bind("<<TreeviewSelect>>", self._show_log_entry, add="+")
+        for widget in (self.log_table, self.log_detail, self.latest_log_btn, self.copy_log_btn):
+            widget.bind("<Escape>", self._follow_log, add="+")
         for col, title, width in zip(
             self.log_table["columns"], LOG_HEADERS,
-            (136, 105, 180, 105, 210), strict=True,
+            (140, 115, 139, 122, 220), strict=True,
         ):
             self.log_table.heading(col, text=title)
             self.log_table.column(col, width=width, minwidth=70)
@@ -1631,7 +1678,7 @@ class App:
             log_card.body, command=self.log_table.yview, style="Card.Vertical.TScrollbar"
         )
         scroll.pack(side="right", fill="y")
-        self.log_table.configure(yscrollcommand=scroll.set)
+        self._log_layout = LogTableLayout(self.log_table, self._log_rows, scroll, self.log_detail)
         self.log_table.pack(fill="both", expand=True)
 
     def _clear_node_search(self, _event=None):
@@ -1747,9 +1794,10 @@ class App:
         self._search_job = None
         self.render()
 
-    def _layout_probe_chips(self, grid):
+    def _layout_probe_chips(self, grid, *, width=None):
         chips = tuple(self.domestic_probe_chips.values())
-        width = grid.winfo_width()
+        if width is None:
+            width = grid.winfo_width()
         size = max(chip.winfo_reqwidth() for chip in chips) + 6
         columns = min(6, max(1, width // size)) if width > 8 else 6
         if self._probe_columns == columns:
@@ -1885,14 +1933,15 @@ class App:
             self._policy_card.pack(fill="x", pady=(0, 3))
             self.policy_toggle.set_text("策略与地区 ▾")
 
-        room = max(2, height - self.node_toolbar.winfo_reqheight() - self._toolbar_gap)
+        room = max(2, height - self.route_head.winfo_reqheight() - self._route_head_gap
+                   - self.node_toolbar.winfo_reqheight() - self._toolbar_gap)
         dense = room < round(540 * self.scale)
         resized = dense != self._route_dense
         if resized:
             self._route_dense = dense
             self._size_route_cards()
 
-        expanded = (self.app_routes.expanded or self._policy_card.winfo_manager()
+        expanded = (opening or self.app_routes.expanded or self._policy_card.winfo_manager()
                     or self.quality_panel.winfo_manager() or self.probe_panel.winfo_manager())
         margin, gap, row = NodeCardGrid.row_metrics(self.scale)
         first_row = row + 2 * margin
@@ -1903,11 +1952,19 @@ class App:
             # Do not leave two partly visible first rows on a short, scaled screen.
             available = min(room-first_row, max(available, round(99*self.scale)))
         needed = area.inner.winfo_reqheight()
+        # A wrapped search bar can leave only the top edge of the quality
+        # strip visible. Prefer the full overview if two node rows still fit.
+        if (not expanded and self._route_layout_columns == 3
+                and 0 < needed - available <= round(40 * self.scale)
+                and room - needed >= first_row + row + gap):
+            available = needed
         target = min(needed, available)
-        if int(area.canvas.cget("height")) != target:
+        height_changed = int(area.canvas.cget("height")) != target
+        if height_changed:
             area.canvas.configure(height=target)
-        if opening or resized:
-            # Let Tk settle the new geometry before consuming the pending scroll target.
+        if opening or resized or (height_changed and panel is not None and panel is not self.route_grid):
+            # Wrapped chip rows and the scroll region settle after the new viewport.
+            # Do not consume the scroll target with the old row count.
             self._queue_controls_size()
             return
         self._controls_focus = None
@@ -1930,7 +1987,8 @@ class App:
 
     def _route_columns(self, width):
         width /= max(1, self.scale)
-        return 4 if width >= 1050 else (3 if width >= 700 else 2)
+        # 200 logical pixels per route plus the two 3px grid margins.
+        return 4 if width >= 1050 else (3 if width >= 618 else 2)
 
     def _schedule_route_grid_layout(self, event=None):
         if event is not None and self._route_columns(event.width) == self._route_layout_columns:
@@ -2004,23 +2062,24 @@ class App:
         self._themed_widgets.append(mode_card)
         self._add_card_header(
             mode_card.body, "独立代理 · 无需 FlClash" if self.independent else "当前使用 FlClash",
-            "订阅、本机内核和系统代理都由监控器管理，可直接使用。" if self.independent else
-            "沿用 FlClash 的订阅与策略组；也可改用独立代理，在监控器内直接导入订阅，无需启动 FlClash。",
+            "在「连接与订阅」管理来源、选择连接方式或核对接管状态。" if self.independent else
+            "沿用 FlClash 的订阅与策略组。也可以切到独立模式，直接在这里导入订阅。",
         )
+        mode_actions = tk.Frame(mode_card.body, bd=0)
+        mode_actions.pack(fill="x", pady=(8, 0))
+        self._card_frames.append(mode_actions)
         self.mode_button = PillButton(
-            mode_card.body, text="切回 FlClash 模式" if self.independent else "使用独立代理（无需 FlClash）",
+            mode_actions, text="切回 FlClash 模式" if self.independent else "使用独立代理（无需 FlClash）",
             command=self.switch_client_mode, variant="tonal", padx=12, pady=6,
         )
-        self.mode_button.pack(anchor="w", pady=(6, 0))
+        self.mode_button.pack(side="right" if self.independent else "left")
         self._themed_widgets.append(self.mode_button)
 
         # 卡片 1：控制器与巡检参数
-        c1 = CardFrame(host, padx=16, pady=14)
-        c1.pack(fill="x", pady=(0, 12), padx=(0, 6))
-        self._themed_widgets.append(c1)
-        if self.independent:
-            self._add_card_header(c1.body, "本机代理", "订阅、内核和系统代理均在「连接与订阅」管理。")
-        else:
+        c1 = mode_card
+        if not self.independent:
+            c1 = CardFrame(host, padx=16, pady=14)
+            self._themed_widgets.append(c1)
             self._add_card_header(c1.body, "连接 FlClash", "自动查找本机 FlClash。连接失败时，可手动填写控制器地址和密钥。")
 
         form = self._connection_form = tk.Frame(c1.body, bd=0)
@@ -2052,9 +2111,11 @@ class App:
                 self._themed_widgets.append(self.reveal_btn)
             self._watch_value(var, self.schedule_save)
 
-        actions = tk.Frame(c1.body, bd=0)
-        actions.pack(fill="x", pady=(8, 0))
-        self._card_frames.append(actions)
+        actions = mode_actions
+        if not self.independent:
+            actions = tk.Frame(c1.body, bd=0)
+            actions.pack(fill="x", pady=(8, 0))
+            self._card_frames.append(actions)
         bind_btn = PillButton(actions, text="一键连接", command=self.bind_flclash, variant="primary", padx=12, pady=6)
         bind_btn.pack(side="left", padx=(0, 8))
         self._themed_widgets.append(bind_btn)
@@ -2068,18 +2129,33 @@ class App:
         if self.independent:
             self._connection_toggle.pack_forget()
             bind_btn.configure(text="连接与订阅", command=lambda: self.select_page(6))
+            self.local_check_btn = ref_btn
 
         # 卡片 2：FlClash 核心运行控制
         runtime_card = CardFrame(host, padx=16, pady=14)
         runtime_card.pack(fill="x", pady=(0, 12), padx=(0, 6))
         self._themed_widgets.append(runtime_card)
-        self._add_card_header(
+        self.runtime_caption = self._add_card_header(
             runtime_card.body,
             "代理模式与 TUN",
             "全局代理和全部直连会暂停分流。「只查分流」检查连接、TUN 和规则，不测速。",
         )
+        self._runtime_caption_text = self.runtime_caption.cget("text")
+        runtime_body = self.runtime_controls = tk.Frame(runtime_card.body, bd=0)
+        self._card_frames.append(runtime_body)
+        runtime_body.pack(fill="x")
+        if self.independent:
+            self.idle_runtime = tk.Frame(runtime_card.body, bd=0)
+            self._card_frames.append(self.idle_runtime)
+            self.idle_tun_note = tk.Label(self.idle_runtime, anchor="w", font=FONT_SM, justify="left")
+            self.idle_tun_note.pack(fill="x", pady=(8, 0))
+            self._wrap_text(self.idle_tun_note)
+            self._muted_labels.append(self.idle_tun_note)
+            self.idle_tun_btn = PillButton(self.idle_runtime, text="TUN 接管…", command=self._tun_button,
+                                           variant="tonal", padx=10, pady=5)
+            self._themed_widgets.append(self.idle_tun_btn)
 
-        runtime_bar = tk.Frame(runtime_card.body, bd=0)
+        runtime_bar = tk.Frame(runtime_body, bd=0)
         runtime_bar.pack(fill="x", pady=(8, 6))
         self._card_frames.append(runtime_bar)
         self.runtime_mode_seg = SegmentedControl(
@@ -2102,7 +2178,7 @@ class App:
 
         self.runtime_status_var = tk.StringVar(value="尚未读取运行状态")
         runtime_status = tk.Label(
-            runtime_card.body, textvariable=self.runtime_status_var,
+            runtime_body, textvariable=self.runtime_status_var,
             font=FONT_SM, anchor="w", justify="left",
         )
         runtime_status.pack(fill="x", pady=(4, 4))
@@ -2111,10 +2187,10 @@ class App:
 
         self.tun = tk.BooleanVar(value=False)
         self.runtime_tun_sw = self._add_switch_row(
-            runtime_card.body, "TUN 虚拟网卡（接管整机网络）", self.tun, self.set_tun
+            runtime_body, "TUN 虚拟网卡（接管整机网络）", self.tun, self.set_tun
         )
         self.runtime_tun_sw.set_enabled(False)
-        self.protection = ProtectionPanel(self, runtime_card.body)
+        self.protection = ProtectionPanel(self, runtime_body)
         self._show_strict_route(strict_route_state({}))
 
         # 卡片 3：策略组独立托管与域名分流
@@ -2457,7 +2533,8 @@ class App:
         self._themed_widgets.extend((self.backup_btn, restore_btn, self.auto_restore_btn))
         self._sync_backup_action()
         self._settings_cards = {
-            "connect": (mode_card, c1, runtime_card), "routes": (manage_card, c2),
+            "connect": (mode_card, runtime_card) if self.independent else (mode_card, c1, runtime_card),
+            "routes": (manage_card, c2),
             "appearance": (c3,), "update": (c4, mode_card), "backup": (backups,),
         }
         self._settings_key = ""
@@ -2523,19 +2600,18 @@ class App:
         aid.pack(side="right", padx=(6, 0))
         self.full_check_btn.pack(side="right")
         self.routes_check_btn.pack(side="right", padx=(4, 6))
-        heading = tk.Label(top, text="自查与修复", font=FONT_BOLD, anchor="w")
+        heading = tk.Label(top, text="自查与修复", font=FONT_TITLE, anchor="w")
         heading.pack(side="left", fill="x", expand=True)
         self._text_labels.append(heading)
         self._wrap_text(heading)
         self._set_quick(text=self.quick_button.label.cget("text"), state="normal")
         note = tk.Label(card.body, font=FONT_SM, anchor="w",
-                        text="只查分流会跳过测速。完整自查还会测试服务连通性。修改前会请你确认。")
+                        text="只查分流会跳过测速。完整自查还会测试服务连通性。修复前会请你确认。")
         note.pack(fill="x", pady=(4, 0))
         self._wrap_text(note)
         self._muted_labels.append(note)
-        headline = tk.Frame(card.body, bd=0)
-        headline.pack(fill="x", pady=(6, 0))
-        self.diagnostic_title = tk.StringVar(value="尚未检查，请选择检查范围")
+        headline = self._diagnostic_headline = tk.Frame(card.body, bd=0)
+        self.diagnostic_title = tk.StringVar()
         self._diagnostic_expanded = False
         self._repair_comparison = None
         self.diagnostic_details_btn = PillButton(
@@ -2556,20 +2632,18 @@ class App:
         self._card_frames.extend((headline, actions, self._diagnostic_primary, row))
         self.diagnostic_copy_btn = PillButton(row, text="复制摘要", command=self.copy_diagnostics,
                                               padx=9, pady=5)
-        self.diagnostic_copy_btn.pack(side="right")
         self.diagnostic_copy_btn.configure(state="disabled")
         self.diagnostic_export_btn = PillButton(row, text="导出报告", command=self.export_diagnostics,
                                                 padx=9, pady=5)
-        self.diagnostic_export_btn.pack(side="right", padx=(0, 6))
         self.diagnostic_export_btn.configure(state="disabled")
         self.egress_btn = PillButton(row, text="核对出口 IP", command=self.run_egress_check,
                                      padx=9, pady=5)
         self.egress_btn.pack(side="right", padx=(0, 6))
         self._themed_widgets.append(self.egress_btn)
-        self.egress_note = tk.StringVar(value="通过 Claude 和 Muse 代理分别查询公网 IPv4，需先确认联网。")
+        self.egress_note = tk.StringVar(value="通过 Claude 和 Muse 分别查询公网 IPv4，联网前会请你确认。")
         note = self._diagnostic_note = tk.Label(card.body, textvariable=self.egress_note, anchor="w", justify="left",
                         font=FONT_SM, wraplength=int(510 * self.scale))
-        note.pack(fill="x", pady=(0, 5))
+        self._wrap_text(note)
         self._muted_labels.append(note)
         row = self._diagnostic_primary
         self.diagnostic_next_btn = PillButton(row, text="", command=self.diagnostic_next,
@@ -2587,28 +2661,22 @@ class App:
         selection = tk.Frame(card.body, bd=0)
         selection.pack(fill="x", pady=(2, 8))
         self._card_frames.append(selection)
-        selection_hint = tk.Label(
-            selection, text="国产接口 · 勾选仅影响测速和自查",
-            font=FONT_SM, anchor="w",
-        )
-        selection_hint.pack(fill="x")
-        self._wrap_text(selection_hint)
-        self._text_labels.append(selection_hint)
-        selection_actions = tk.Frame(selection, bd=0)
-        selection_actions.pack(fill="x", pady=(3, 0))
-        self._card_frames.append(selection_actions)
         self.diagnostic_edit_probe_btn = PillButton(
-            selection_actions, text="修改勾选",
+            selection, text="选择测速项",
             command=lambda: self.open_probe_selector(expand=True), variant="tonal", padx=9, pady=4,
         )
-        self.diagnostic_edit_probe_btn.pack(side="left")
+        self.diagnostic_edit_probe_btn.pack(side="right", padx=(8, 6))
         self._themed_widgets.append(self.diagnostic_edit_probe_btn)
         count_label = tk.Label(
-            selection_actions, textvariable=self.domestic_probe_count,
-            font=(FONT_FAMILY, 8), anchor="e",
+            selection, textvariable=self.domestic_probe_count, font=FONT_SM, anchor="e",
         )
         count_label.pack(side="right")
         self._muted_labels.append(count_label)
+        selection_hint = tk.Label(selection, text="国产模型 · 勾选只影响测速，不改变直连规则。",
+                                  font=FONT_SM, anchor="w")
+        selection_hint.pack(fill="x", expand=True)
+        self._wrap_text(selection_hint)
+        self._muted_labels.append(selection_hint)
         body = tk.Frame(card.body, bd=0)
         body.pack(fill="both", expand=True)
         self._card_frames.append(body)
@@ -2626,18 +2694,58 @@ class App:
                 self.diagnostic_text.tag_bind(
                     prefix + slot, "<Button-1>",
                     lambda _, name=slot, home=prefix == "home/": self._diagnostic_route(name, home))
+        self._render_diagnostic_text()
+
+    def _diagnostic_layout(self, report):
+        # Keep the result actions out of the initial tab order. A previous
+        # snapshot remains readable but cannot be shared as a live diagnosis.
+        headline, actions = self._diagnostic_headline, self.diagnostic_actions
+        note = self._diagnostic_note
+        if report or self.diagnostic_title.get():
+            if not headline.winfo_manager():
+                headline.pack(fill="x", pady=(6, 0), before=actions)
+        else:
+            headline.pack_forget()
+        if report and not report.stale:
+            if not self.diagnostic_copy_btn.winfo_manager():
+                self.diagnostic_copy_btn.pack(side="right", before=self.egress_btn)
+                self.diagnostic_export_btn.pack(side="right", padx=(0, 6), before=self.egress_btn)
+        else:
+            self.diagnostic_copy_btn.pack_forget()
+            self.diagnostic_export_btn.pack_forget()
+        inline = not report and not self._diagnostic_primary.pack_slaves()
+        if getattr(self, "_diagnostic_inline", None) != inline:
+            self._diagnostic_inline = inline
+            note.pack_forget()
+            if inline:
+                note.pack(in_=actions, side="left", fill="x", expand=True, padx=(0, 8))
+            else:
+                note.pack(in_=actions.master, after=actions, fill="x", pady=(0, 5))
 
     def _fit_direct_actions(self, event=None):
         button = self.repair_minimax_btn
         if not button.winfo_exists() or not self.repair_direct_btn.winfo_exists():
             return
+        bar = button.master
+        if not domestic_probe_targets(self.s):
+            if button.winfo_manager():
+                button.grid_remove()
+            if bar.winfo_manager():
+                bar.grid_remove()
+            return
+        width = event.width if event else bar.master.winfo_width()
+        actions = self.repair_direct_btn.winfo_reqwidth()
+        if self._offer_minimax:
+            actions += button.winfo_reqwidth() + 8
+        below = width < actions + round(280 * self.scale)
+        if not bar.winfo_manager() or bar.grid_info()["row"] != int(below):
+            bar.grid(row=int(below), column=int(not below), sticky="w" if below else "e",
+                     padx=(0 if below else 8, 0), pady=(4 if below else 0, 0))
+        stack = width < actions
         if not self._offer_minimax:
             if button.winfo_manager():
                 button.grid_remove()
-            return
-        width = event.width if event else button.master.winfo_width()
-        stack = 1 < width < self.repair_direct_btn.winfo_reqwidth() + button.winfo_reqwidth() + 8
-        if button.winfo_manager() != "grid" or button.grid_info()["row"] != int(stack):
+        elif button.winfo_manager() != "grid" or button.grid_info()["row"] != int(stack):
             button.grid(row=int(stack), column=int(not stack), sticky="w",
                         padx=(0 if stack else 6, 0), pady=(4 if stack else 0, 0))
 
@@ -2648,7 +2756,13 @@ class App:
         health = self.domestic_health
         failed = [d for d in targets if d in health and not health[d].get("ok")]
         suggested = self._direct_timeout_suggestion()
-        caption = f"改为 {suggested // 1000} 秒并复测" if suggested else "修复并复测"
+        measured = bool(targets) and all(d in health for d in targets)
+        if suggested:
+            caption = f"改为 {suggested // 1000} 秒并复测"
+        elif failed:
+            caption = "修复并复测"
+        else:
+            caption = "重新测速" if measured else "测试已选模型"
         if self.repair_direct_btn.label.cget("text") != caption:
             self.repair_direct_btn.set_text(caption)
         text = []
@@ -2661,12 +2775,12 @@ class App:
             hint = ("修复时会给失败项更长时间，不改保存的超时。" if self.s.domestic_timeout_ms < 30000
                     else "已使用 30 秒超时，可点修复重试。")
             text.append(f"未测通 {names}{more}。" + hint)
-        elif targets and all(d in health for d in targets):
+        elif measured:
             text.append(f"已选 {len(targets)} 项直连测速通过。未验证账号和模型回复。")
         elif not targets:
-            text.append("请先勾选要测的模型。修复不会替你更改勾选。")
+            text.append("点上方模型名称勾选，或点「推荐项」快速选择。")
         else:
-            text.append("修复会重新测试已选 API，不切节点。")
+            text.append("只测试已选 API，不切换节点。")
         gap = (minimax_gap_finding(self.s, self.live_rules)
                if self.runtime.get("mode") == "rule" and self.live_rules and not self.connection_stale else None)
         self._offer_minimax = bool(gap and gap.code == "domestic.minimax_missing" and gap.level == "warning")
@@ -2810,13 +2924,15 @@ class App:
     def _set_probe_panel_visibility(self):
         expanded = self.s.probe_panel_expanded
         if expanded:
+            # Until scrolled into view a newly packed canvas child can still be
+            # 1px wide. Its sibling already knows the actual card body width.
+            if not self.probe_panel.winfo_manager():
+                self._layout_probe_chips(self._probe_grid, width=self.route_grid.winfo_width())
             self.probe_panel.pack(fill="x", pady=(2, 0))
         else:
             self.probe_panel.pack_forget()
-        self.probe_selector_btn.set_text(
-            "收起国产测速 ▾" if expanded
-            else f"国产测速 · 已选 {getattr(self, 'domestic_probe_selected_count', 0)} ▸"
-        )
+        count = getattr(self, 'domestic_probe_selected_count', 0)
+        self.probe_selector_btn.set_text("收起国产测速 ▾" if expanded else f"国产测速 · 已选 {count} ▸")
         self.update_route_cards()
 
     def _recovery_target(self):
@@ -2913,7 +3029,7 @@ class App:
         if scope in ("minimax", "routes", "diagnostics"):
             if scope == "minimax" and (not minimax_rule_missing(self.s) or not any(
                     domain in MINIMAX_HOSTS for domain in domestic_probe_targets(self.s))):
-                self.display("已选接口无需新增直连规则。可点「修复并复测」检查连通性。", "gray")
+                self.display("已选接口无需新增直连规则。可在「国产测速」中检查连通性。", "gray")
                 return
             self.start_diagnostics(repair_scope=scope)
             return
@@ -3472,7 +3588,6 @@ class App:
         if getattr(self, "_diagnostic_width", None) != available:
             self._diagnostic_width = available
             self._diagnostic_title_label.configure(wraplength=max(120, available-round(118*self.scale)))
-            self._diagnostic_note.configure(wraplength=max(120, available-8))
         primary, tools = self._diagnostic_primary, self._diagnostic_tools
         # The action may have just changed from a short navigation caption
         # to a longer repair. Frame widths still describe the previous row.
@@ -3513,6 +3628,8 @@ class App:
         view = self.diagnostic_text
         if getattr(self, "closing", False) or not view.winfo_exists():
             return
+        if hasattr(self, "_diagnostic_headline"):
+            self._diagnostic_layout(report)
         details = getattr(self, "diagnostic_details_btn", None)
         if details is not None and details.winfo_exists() and self._diagnostic_title_label.winfo_exists():
             details.pack_forget()
@@ -3550,6 +3667,17 @@ class App:
                 if expanded and item.history:
                     view.insert("end", "历史对照 · " + item.history + "。\n", "info")
                 view.insert("end", "\n")
+        elif getattr(self, "diagnostic_busy", False) or getattr(self, "diagnostic_waiting", False):
+            view.insert("end", "正在核对当前连接", "guide-title")
+            view.insert("end", "\n可以先去其他页面，完成后在这里查看结果。", "guide-body")
+        else:
+            for title, suggestion in (
+                ("某个服务打不开", "选「完整自查」，查看哪些服务能连上，以及下一步怎么处理。"),
+                ("切换节点后走错线路", "选「只查分流」，核对域名规则、策略组和实际选择的节点。"),
+                ("所有节点都超时", "打开「网络急救」，先排查基础网络和代理接管冲突。"),
+            ):
+                view.insert("end", title + "\n", "guide-title")
+                view.insert("end", suggestion + "\n", "guide-body")
         view.configure(state="disabled")
         view.yview_moveto(0)
 
@@ -3742,6 +3870,8 @@ class App:
     def _network_offer(self):
         """Only offer TUN after two matching, local, explicit snapshots."""
         report = self.diagnostic_report
+        if self.independent and getattr(getattr(self.backend.core, "capture", None), "port_only_selected", False) is True:
+            return None
         if (not self._shareable_diagnostics() or not report.evidence
                 or not any(item.code == "runtime.capture_disabled" and item.level == "warning"
                            for item in report.findings)
@@ -4380,12 +4510,19 @@ class App:
         self.log_table.tag_configure("switch", foreground=p["success"])
         self.log_table.tag_configure("error", foreground=p["danger"])
         self.log_table.tag_configure("normal", foreground=p["text"])
+        self.log_detail.configure(bg=p["card"], fg=p["text"], selectbackground=p["primary_container"],
+                                  selectforeground=p["on_primary_container"])
+        self.log_detail.tag_configure("heading", font=FONT_BOLD, foreground=p["muted"], spacing3=4)
         self.diagnostic_text.configure(bg=p["card_alt"], fg=p["text"], selectbackground=p["primary_container"],
                                        selectforeground=p["on_primary_container"])
         for tag, color in (("error", p["danger"]), ("warning", p["status_inks"]["#deab22"]),
                            ("ok", p["success"]), ("info", p["muted"])):
             self.diagnostic_text.tag_configure(tag, foreground=color, font=FONT_BOLD)
         self.diagnostic_text.tag_configure("route-link", foreground=p["on_primary_container"], font=FONT_SM, underline=True)
+        self.diagnostic_text.tag_configure("guide-title", foreground=p["text"], font=FONT_BOLD,
+                                            spacing1=round(14*self.scale), lmargin1=8, lmargin2=8)
+        self.diagnostic_text.tag_configure("guide-body", foreground=p["muted"], font=FONT_SM,
+                                            spacing1=round(4*self.scale), lmargin1=8, lmargin2=8)
 
         self.table_menu.configure(
             bg=p["card"], fg=p["text"],
@@ -4427,13 +4564,22 @@ class App:
         if hasattr(self, 'rail_lamp'):
             self.rail_lamp.configure(foreground=self.palette[tone])
 
-    def _apply_status_colors(self, color):
+    def _plain_status_changed(self, *_):
+        # A plain hint (e.g. a search result) must not inherit the last
+        # operation's warning or success. Keep the rail and tray independent.
+        if self.last_status_color != "gray" and self.status.get() != self._tinted_status:
+            self._status_ink("gray")
+
+    def _status_ink(self, color):
         self.last_status_color = color
+        self._tinted_status = self.status.get()
+        self.status_label.configure(fg=self.palette["status_inks"].get(color, self.palette["danger"]))
+
+    def _apply_status_colors(self, color):
+        self._status_ink(color)
         p = self.palette
-        ink = p["status_inks"].get(color, p["danger"])
         self.rail_lamp.configure(foreground=p[getattr(self, 'rail_tone', 'muted')])
         self._set_latency_ink()
-        self.status_label.configure(fg=ink)
 
     def _refresh_mode_desc(self, selection=None):
         desc = {
@@ -4724,7 +4870,7 @@ class App:
 
     def _show_connection_reset(self, cleared):
         if hasattr(self, 'rail_state_var'):
-            self._set_rail_state("等待同步")
+            self._set_rail_state(*WAITING_FOR_SYNC)
         if hasattr(self, "app_routes"):
             self.app_routes.watch.clear()
             self.app_routes.forget_connections()
@@ -6794,18 +6940,82 @@ class App:
         self._refresh_log_table()
 
     def _refresh_log_table(self):
+        selection = self.log_table.selection()
+        selected = self._log_rows.get(selection[0]) if selection else None
         self.log_table.delete(*self.log_table.get_children())
+        self._log_rows.clear()
         shown = 0
         for row, kind in reversed(self.logs):
             if self.log_filter == "switch" and kind != "switch":
                 continue
             if self.log_filter == "error" and kind != "error":
                 continue
-            self.log_table.insert("", "end", values=row, tags=(kind,))
+            when = row[0]
+            # Full timestamp remains in the detail pane, clipboard and export.
+            if len(when) == 19 and when[4] == "-" and when[10] == " ":
+                when = when[5:]
+            key = self.log_table.insert("", "end", values=(when, *row[1:]), tags=(kind,))
+            self._log_rows[key] = row
+            if row is selected:
+                self.log_table.selection_set(key)
+                self.log_table.focus(key)
             shown += 1
+        columns = ["time", "group"]
+        for index, field in ((2, "nodes"), (3, "latency")):
+            if any(row[index] and row[index] != "—" for row in self._log_rows.values()):
+                columns.append(field)
+        self.log_table.configure(displaycolumns=(*columns, "reason"))
+        self._log_layout.schedule()
+        if self.log_table.selection():
+            self.log_table.see(self.log_table.selection()[0])
+        self._show_log_entry()
         history = getattr(self, "_health_history", None)
         note = " · 摘要未保存" if history is not None and not history.saved else ""
         self.log_count_var.set(f"显示 {shown} / 共 {len(self.logs)} 条" + note)
+
+    def _show_log_entry(self, _event=None):
+        selected = self.log_table.selection()
+        if selected and not self.latest_log_btn.winfo_manager():
+            self.latest_log_btn.pack(fill="x", pady=(6, 0))
+        elif not selected:
+            self.latest_log_btn.pack_forget()
+        row = self._log_rows.get(selected[0]) if selected else next(iter(self._log_rows.values()), None)
+        if row:
+            when, group, nodes, latency, reason = row
+            header = "  ·  ".join(value for value in (when, group, nodes, latency) if value and value != "—")
+            text = header + "\n" + reason
+        else:
+            text = ""
+        self.copy_log_btn.configure(state="normal" if text else "disabled")
+        if text and text == self._log_text and bool(selected) == getattr(self, "_pinned_log", False):
+            return  # Preserve selection and scroll while new events arrive.
+        self._log_text = text
+        self._pinned_log = bool(selected)
+        view = self.log_detail
+        view.configure(state="normal")
+        view.delete("1.0", "end")
+        if text:
+            view.insert("end", ("已选" if selected else "最新") + "  ·  " + header + "\n", "heading")
+            view.insert("end", reason)
+        else:
+            view.insert("end", "当前筛选下没有记录。" if self.logs else "暂无记录。连接、测速或切换后可在这里查看详情。", "heading")
+        view.configure(state="disabled")
+        view.yview_moveto(0)
+
+    def _follow_log(self, _event=None):
+        self.log_table.selection_remove(*self.log_table.selection())
+        if self._log_rows:
+            first = next(iter(self._log_rows))
+            self.log_table.focus(first)
+            self.log_table.see(first)
+        self._show_log_entry()
+        self.log_table.focus_set()
+        return "break"
+
+    def _copy_log_entry(self):
+        if self._log_text and self._copy_text(self._log_text):
+            self.status.set("已复制这条记录。")
+            self._status_ink("#219b67")
 
     def _health_event(self, action, state, batch=None):
         history = getattr(self, "_health_history", None)
@@ -8460,6 +8670,8 @@ class App:
             self._observe_evidence()
         was_stale = self.connection_stale
         self.connection_stale = False
+        if (was_stale and data and not degraded and getattr(self, "_rail_status", None) == WAITING_FOR_SYNC):
+            self._set_rail_state("本机已连接" if self.independent else "策略组已同步", "success")
         if was_stale and hasattr(self, "protection"):
             self.protection.render()
         self.monitor_retry_at = 0
@@ -8979,7 +9191,14 @@ class App:
                 state = "已同步 · 自动切换已暂停"
             selection = self._focused_pool(group_policy(self.s, self.s.group))
             areas = "、".join(selection.regions) or "未选择"
-            self.summary.set(f"{self.s.group or '未选择策略组'} · {MODE_LABELS[active_mode(self.s)]} · {state} · 候选：{areas}")
+            group = self.s.group or '未选择策略组'
+            short_state = '自动切换暂停' if confirmed and self.s.paused else state
+            self._route_summary_widths = (
+                f"{group} · {MODE_LABELS[active_mode(self.s)]} · {state} · 候选：{areas}",
+                f"{group} · {short_state} · 候选：{areas}",
+                f"{group} · {short_state}",
+            )
+            self.summary.set(self._route_summary_widths[0])
             color = "#deab22" if not confirmed else latency_color(
                 self.values, self.current, group_policy(self.s, self.s.group)["threshold"])
             if switch:

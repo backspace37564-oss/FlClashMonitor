@@ -10,7 +10,7 @@ from landing import snapshot, usage_line
 from overview_state import ProfileLine
 from standalone.source_groups import SourceGroups
 from standalone.sources import Sources, usage
-from subscription_strip import SubscriptionStrip, profile_tiles, tiles, visible
+from subscription_strip import SubscriptionStrip, Tile, preview_window, profile_tiles, tiles, visible
 from subscription_summary import Profile, Subscription, Subscriptions, parse_subscription
 
 
@@ -31,6 +31,39 @@ def catalog(*items):
 
 
 class SubscriptionDates(unittest.TestCase):
+    def test_compact_catalog_keeps_dates_readable_and_all_sources_reachable(self):
+        rows = tuple(Tile(i, f'订阅 {i}', i == 0, '', '', None) for i in range(7))
+        self.assertEqual(preview_window((), None, 616, 158), ((), 0, None, None))
+        self.assertEqual(preview_window(rows[:3], 2, 616, 158), (rows[:3], 0, None, None))
+        self.assertEqual(preview_window(rows[:3], 2, 620, 175), (rows[:3], 0, None, None))
+        self.assertEqual(preview_window(rows[:3], 2, 616, 208), (rows[1:3], 32, 0, None))
+        for width, longest in ((616, 158), (760, 208), (1400, 120), (616, 700)):
+            for index, start in ((2, 6), (3, 0)):
+                seen, current = set(), start
+                for _ in rows:
+                    page = preview_window(rows, current, width, longest)
+                    self.assertIn(rows[current], page[0])
+                    seen.update(row.identity for row in page[0])
+                    current = page[index]
+                    if current is None:
+                        break
+                self.assertIsNone(current)
+                self.assertEqual(seen, set(range(len(rows))))
+
+    def test_side_preview_uses_only_its_visible_button_and_accepts_id_zero(self):
+        strip = SimpleNamespace(disabled=False, winfo_height=lambda: 113, hits={2: (34, 290)},
+                                _edges={0: (0, 35, 26, 79)}, reviewed=2, command=lambda k: calls.append(k))
+        calls = []
+        strip._hit = lambda event: SubscriptionStrip._hit(strip, event)
+        click = SimpleNamespace(x=13, y=60)
+        self.assertIsNone(strip._hit(SimpleNamespace(x=13, y=10)))
+        self.assertEqual(strip._hit(SimpleNamespace(x=56, y=10)), 2)
+        strip.pressed = strip._hit(click)
+        SubscriptionStrip._release(strip, click)
+        self.assertEqual(calls, [0])
+        strip.disabled = True
+        self.assertIsNone(strip._hit(click))
+
     def test_file_providers_share_one_home_summary_without_borrowing_any_date(self):
         web = source(1, '日常', {'expires': MONTH_START})
         files = [dict(source(k, f'Local{k}', {}), web=False, provider_key=str(k)) for k in range(2,14)]
@@ -149,7 +182,8 @@ class SubscriptionDates(unittest.TestCase):
         self.assertEqual((home.fraction, home.expires), (None, ''))
         self.assertNotIn('到期', home.usage)
         rows = tuple(tiles(store))
-        self.assertIn('主订阅', rows[0].note)
+        self.assertEqual(rows[0].badge, '主订阅')
+        self.assertNotIn('主订阅',rows[0].note)
         self.assertEqual(rows[1].note, '未提供日期')
         preview = SimpleNamespace(rows=rows, reviewed=1)
         self.assertIn('上报', SubscriptionStrip.with_hint(preview, '预览'))

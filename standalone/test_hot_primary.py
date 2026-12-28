@@ -12,6 +12,7 @@ from monitor import DEFAULT_ROUTE_BINDINGS, Settings, route_cooldown_remaining
 from . import backend
 from .policy_scope import GROUPS, selection_paused, target_sources
 from .poolset import prepare
+from .preflight import ManualSwitchRequired
 from .resident import plan_key
 from .session_pairs import discover
 from .sources import Problem
@@ -225,6 +226,78 @@ class HotPrimary(unittest.TestCase):
         with self.assertRaisesRegex(Problem, '暂停'):
             self.switch()
         self.assertEqual(self.probes, [])
+        self.assertEqual(self.store.data, self.before)
+
+    def test_paused_switch_is_explicit_scoped_and_reversible_without_resuming_background_changes(self):
+        self.settings = Settings(url=CHECK, paused=True)
+        self.attach(chosen=VPS)
+        with self.assertRaises(ManualSwitchRequired) as request:
+            self.switch()
+        proposal = request.exception.proposal
+        self.assertNotIn(CLAUDE, proposal.affected)
+        self.assertIn(CODEX, proposal.affected)
+        self.assertEqual((self.probes, self.writes, self.store.data), ([], [], self.before))
+        self.switch(approval=proposal)
+        self.assertTrue(self.app.core.selection_settings.paused)
+        self.assertEqual(self.selected[CLAUDE], VPS)
+        self.assertEqual(self.selected[CODEX], 'Tokyo-A')
+        self.assertEqual(self.store.selected, (2, 3))
+        self.assertTrue(selection_paused(self.app.core.selection_settings, CODEX))
+
+    def test_manual_solo_and_restore_both_require_separate_fresh_decisions(self):
+        self.settings = Settings(url=CHECK, paused=True)
+        self.attach()
+        core = self.app.core
+        with self.assertRaises(ManualSwitchRequired) as first:
+            self.switch(keep_residents=False)
+        self.switch(keep_residents=False, approval=first.exception.proposal)
+        self.assertEqual(self.store.selected, (2,))
+        stamp = plan_key(self.store)
+        with self.assertRaises(Problem):
+            self.app.restore_previous(self.settings, expected=stamp, approval=first.exception.proposal)
+        with self.assertRaises(ManualSwitchRequired) as second:
+            self.app.restore_previous(self.settings, expected=stamp)
+        self.assertTrue(second.exception.proposal.restoring)
+        self.app.restore_previous(self.settings, expected=stamp, approval=second.exception.proposal)
+        self.assertIs(core, self.app.core)
+        self.assertEqual(self.store.selected, (1, 3))
+        self.assertTrue(self.app.core.selection_settings.paused)
+
+    def test_manual_consent_does_not_transfer_to_another_target_or_a_different_selection(self):
+        self.settings = Settings(url=CHECK, paused=True)
+        self.attach()
+        with self.assertRaises(ManualSwitchRequired) as first:
+            self.switch()
+        approved = first.exception.proposal
+        with self.assertRaises(Problem):
+            self.switch(keep_residents=False, approval=approved)
+        self.selected[CLAUDE] = VPS
+        with self.assertRaises(Problem):
+            self.switch(approval=approved)
+        self.assertFalse(self.probes or self.writes)
+        self.assertEqual(self.store.selected, (1, 3))
+
+    def test_manual_consent_never_replaces_a_retained_unreachable_pick_or_uses_another_region(self):
+        self.settings = Settings(url=CHECK, paused=True, group_policies={CODEX: {'regions': ['美国']}})
+        self.attach(chosen=VPS)
+        with self.assertRaises(ManualSwitchRequired) as first:
+            self.switch()
+        self.delays = {'Tokyo-A': 1, VPS: 14}
+        with self.assertRaisesRegex(Problem, '指定范围'):
+            self.switch(approval=first.exception.proposal)
+        self.delays = {'Tokyo-A': 1, 'US': 3}
+        with self.assertRaisesRegex(Problem, '暂停'):
+            self.switch(approval=first.exception.proposal)
+        self.assertFalse(self.writes)
+        self.assertEqual(self.store.data, self.before)
+
+    def test_manual_prompt_is_not_offered_for_a_cooled_service(self):
+        self.settings = replace(self.settings, paused=True)
+        self.attach()
+        with self.assertRaisesRegex(Problem,'冷却') as failure:
+            self.switch()
+        self.assertNotIsInstance(failure.exception, ManualSwitchRequired)
+        self.assertFalse(self.probes or self.writes)
         self.assertEqual(self.store.data, self.before)
 
     def test_pin_cannot_cross_physical_sources(self):

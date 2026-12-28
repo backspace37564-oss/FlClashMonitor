@@ -12,7 +12,7 @@ import resident_sources
 from monitor import Settings
 from standalone import flcache
 from standalone.sources import Problem
-from subscription_strip import ClassicSources
+from subscription_strip import ClassicSources, SubscriptionStrip, profile_tiles
 from test_resident_cross import Flag
 
 
@@ -32,6 +32,8 @@ class ClassicActions(unittest.TestCase):
         view = ClassicSources.__new__(ClassicSources)
         view.app = SimpleNamespace(override_cancel=None, apply_classic_multisub=Mock(), configure_override=Mock())
         view.resident_open = False
+        view._pending_draft, view._drafts = None, {}
+        view.undo_draft = Mock()
         view.profile_vars, view.resident_vars = {}, {}
         view.keep_private = Flag()
         view.pin_button, view.multisub_summary = Mock(), Mock()
@@ -43,6 +45,138 @@ class ClassicActions(unittest.TestCase):
         self.enterContext(patch('tkinter.Checkbutton'))
         view._show_multisub(state)
         return view
+
+    def test_drafts_follow_only_their_own_main_and_undo_never_writes(self):
+        state = catalog()
+        view = self.editor(state)
+        view.profile_vars[2].set(True)
+        view._update_multisub()
+        view.undo_draft.configure.assert_called_with(state='normal')
+        view._remember_draft(2)
+        self.assertIsNone(view._pending_draft)
+        view._show_multisub(None)
+        view._remember_draft(None)
+        view._remember_draft(1)
+        view._show_multisub(state, draft=view._pending_draft)
+        self.assertTrue(view.profile_vars[2].get())
+        view._discard_draft()
+        self.assertFalse(view.profile_vars[2].get())
+        self.assertIsNone(view._draft_edits())
+        self.assertFalse(view._drafts)
+        view.undo_draft.configure.assert_called_with(state='disabled')
+        view.app.apply_classic_multisub.assert_not_called()
+        view.app.configure_override.assert_not_called()
+
+    def test_escape_returns_to_primary_zero_without_reverting_pending_edits(self):
+        view = self.editor(catalog())
+        view.strip, view.refresh = Mock(disabled=False), Mock()
+        view.rows, view.reviewed = (SimpleNamespace(identity=0), SimpleNamespace(identity=2)), 2
+        view.profile_vars[2].set(True)
+        self.assertEqual(view._return_to_primary(), 'break')
+        self.assertEqual(view.reviewed, 0)
+        self.assertTrue(view.profile_vars[2].get())
+        view.app.apply_classic_multisub.assert_not_called()
+        view._return_to_primary()
+        view.refresh.assert_called_once_with()
+
+    def test_source_preview_tracks_checks_without_claiming_load_or_losing_controller_evidence(self):
+        view = self.editor(catalog())
+        summary = SimpleNamespace(current=SimpleNamespace(identity=1,name='A'),
+                                  others=(SimpleNamespace(identity=2,name='B'),))
+        view.rows, view.reviewed = profile_tiles(summary), 2
+        view.strip, view.choice, view.note = Mock(), Mock(), Mock()
+        view.strip.live = True
+        view.strip.with_hint.side_effect = lambda text: text
+        view.profile_vars[2].set(True)
+        view._update_multisub()
+        def preview():
+            return view.strip.present_rows.call_args.args[0][1]
+        self.assertEqual(preview().pending,'待加入')
+        self.assertFalse(preview().checked)
+        self.assertEqual(view.choice.configure.call_args.kwargs['values'][1], 'B · 待加入')
+        self.assertIn('确认后生效',view.note.configure.call_args.kwargs['text'])
+        view.resident_vars[2].set(True)
+        view._update_multisub()
+        self.assertEqual(preview().pending,'待设常驻')
+        view._discard_draft()
+        self.assertEqual(preview().pending,'')
+        self.assertEqual(view.choice.configure.call_args.kwargs['values'][1], 'B · 未启用')
+        status = multi.HydrationStatus(1, b'', (multi.FileLoad('B',2,0,10),))
+        view.rows = profile_tiles(summary, (2,), status)
+        view._show_multisub(catalog(pinned=True, local=True))
+        view.resident_vars[2].set(False)
+        view._update_multisub()
+        self.assertEqual(preview().pending,'待取消常驻')
+        view.profile_vars[2].set(False)
+        view._update_multisub()
+        self.assertEqual(preview().pending,'待移除')
+        self.assertEqual(preview().badge,'为空')
+        self.assertIn('为空',view.note.configure.call_args.kwargs['text'])
+        self.assertFalse(view.rows[1].pending)
+        view.app.apply_classic_multisub.assert_not_called()
+        view.app.configure_override.assert_not_called()
+
+    def test_unavailable_sources_retain_session_edits_until_the_next_successful_read(self):
+        state = catalog()
+        for field, partial in [('resident_vars', replace(state, resident=None)),
+                               ('profile_vars', replace(state, profiles=state.profiles[:1]))]:
+            with self.subTest(field=field):
+                view = self.editor(state)
+                getattr(view, field)[2].set(True)
+                edits = view._draft_edits()
+                view._show_multisub(partial, draft=edits)
+                self.assertEqual(view._draft_edits(), edits)
+                self.assertIn('暂不可用', view.multisub_summary.configure.call_args.kwargs['text'])
+                view._show_multisub(state, draft=view._draft_edits())
+                self.assertTrue(getattr(view, field)[2].get())
+                self.assertIsNone(view._unavailable_edits)
+                view.app.apply_classic_multisub.assert_not_called()
+
+    def test_background_read_blocks_apply_and_restore_without_erasing_the_draft(self):
+        view = self.editor(catalog())
+        view.profile_vars[2].set(True)
+        view._scan_pending = True
+        view._apply_multisub()
+        view._restore_multisub()
+        view.app.apply_classic_multisub.assert_not_called()
+        view.app.configure_override.assert_not_called()
+        self.assertTrue(view.profile_vars[2].get())
+        view._scan_pending = False
+        self.assertIsNotNone(view._update_multisub())
+
+    def test_jump_waits_for_layout_and_never_scrolls_a_page_the_user_has_left(self):
+        view = ClassicSources.__new__(ClassicSources)
+        view.app = SimpleNamespace(active_page=6)
+        view.area, view.profiles_card = Mock(), Mock()
+        view._scan_pending, view._preview_job = False, None
+        view.rows, view.reviewed = (0, 2), 0
+        view.profiles_card.winfo_ismapped.side_effect = [False, True]
+        view.profiles_card.winfo_height.return_value = 218
+
+        def tick():
+            _, callback, *args = view.area.after.call_args.args
+            callback(*args)
+
+        view.reveal_selection(0)
+        tick()
+        view.area.reveal.assert_not_called()
+        tick()
+        view.area.reveal.assert_called_once_with(view.profiles_card)
+        self.assertIsNone(view._preview_target)
+        view.reveal_selection(0)
+        view.app.active_page = 7
+        tick()
+        self.assertIsNone(view._preview_target)
+        view.area.reveal.assert_called_once()
+
+    def test_tile_zero_can_receive_focus_and_open_without_treating_it_as_empty_space(self):
+        strip = SubscriptionStrip.__new__(SubscriptionStrip)
+        strip._hit = Mock(return_value=0)
+        strip.focus_set, strip.command, strip.reviewed = Mock(), Mock(), 1
+        strip._press(None)
+        strip._release(None)
+        strip.focus_set.assert_called_once()
+        strip.command.assert_called_once_with(0)
 
     def override_app(self, state):
         app = Mock(s=Settings(), data={}, fields={}, config_read_failed=False, override_cancel=None,
@@ -175,6 +309,18 @@ class ClassicActions(unittest.TestCase):
 
 
 class LoadActions(unittest.TestCase):
+    def test_tiles_never_claim_success_for_unknown_or_unexpected_loads(self):
+        summary = SimpleNamespace(current=SimpleNamespace(identity=1,name='A'),
+                                  others=(SimpleNamespace(identity=2,name='B'),))
+        for count,expected,badge in ((None,10,'待核对'), (0,10,'为空'), (1,None,'待核对'),
+                                    (7,10,'部分载入'),(10,10,'已载入'),(14,10,'数量不符')):
+            status=multi.HydrationStatus(1, b'', (multi.FileLoad('B',2,count,expected),))
+            tile=profile_tiles(summary,(2,),status)[1]
+            self.assertEqual(tile.badge,badge)
+            self.assertNotIn('None',tile.hint)
+            stale=profile_tiles(summary,(2,),replace(status, profile_id=3))[1]
+            self.assertEqual(stale.badge,'已挂载')
+
     def test_both_panels_show_recheck_for_partial_and_repair_only_for_empty(self):
         partial = multi.FileLoad('甲', 2, 1, 10)
         empty = multi.FileLoad('乙', 3, 0, 5)

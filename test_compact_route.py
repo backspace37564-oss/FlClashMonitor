@@ -11,6 +11,9 @@ class CompactRouteTests(unittest.TestCase):
         app.scale = 1
         app.pages = [Mock()]
         app.pages[0].winfo_height.return_value = 476
+        app.route_head = Mock()
+        app.route_head.winfo_reqheight.return_value = 0
+        app._route_head_gap = 0
         app.node_toolbar = Mock()
         app.node_toolbar.winfo_reqheight.return_value = 35
         app._toolbar_gap = 4
@@ -29,13 +32,14 @@ class CompactRouteTests(unittest.TestCase):
         app.monitor_controls = Mock()
         self.area = app.monitor_controls
         self.area.canvas.cget.return_value = '370'
+        self.area.canvas.configure.side_effect = lambda *, height: setattr(self.area.canvas.cget, 'return_value', str(height))
         self.area.inner.winfo_reqheight.return_value = 800
 
     def test_three_rows_and_column_breakpoints(self):
         app = self.app
         app._fit_controls()
         self.area.canvas.configure.assert_called_with(height=221)
-        for width, columns in ((690, 2), (717, 3), (1190, 4), (717, 3)):
+        for width, columns in ((617, 2), (618, 3), (690, 3), (717, 3), (1190, 4), (717, 3)):
             app.route_grid.winfo_width.return_value = width
             app._apply_route_grid_layout()
             self.assertEqual(app._route_layout_columns, columns)
@@ -47,6 +51,39 @@ class CompactRouteTests(unittest.TestCase):
         app.pages[0].winfo_height.return_value = 740
         app._fit_controls()
         app.route_cards[0].set_compact.assert_called_with(False, dense=False)
+
+    def test_wrapped_search_keeps_six_services_and_two_node_rows_in_view(self):
+        app = self.app
+        app._route_layout_columns = 3
+        app.route_head.winfo_reqheight.return_value = 26
+        app._route_head_gap = 4
+        app.pages[0].winfo_height.return_value = 506
+        app.node_toolbar.winfo_reqheight.return_value = 72
+        self.area.inner.winfo_reqheight.return_value = 214
+        app._fit_controls()
+        app._queue_controls_size.assert_called_once_with()
+        app._fit_controls()  # The second pass runs after Tk settles the dense card heights.
+        self.area.canvas.configure.assert_called_with(height=214)
+        self.area.canvas.yview_moveto.assert_called_with(0)
+        app.pages[0].winfo_height.return_value = 430
+        app._fit_controls()
+        self.assertLessEqual(self.area.canvas.configure.call_args.kwargs['height'], 430-30-72-4-74-71)
+
+    def test_first_open_measures_wrapped_providers_before_scrolling_to_actions(self):
+        app = self.app
+        app._route_dense = True
+        app._controls_focus = app.probe_panel
+        app.probe_panel.master = self.area.inner
+        app.probe_panel.winfo_manager.return_value = 'pack'
+        app.probe_panel.winfo_y.return_value = 216
+        self.area.inner.winfo_reqheight.return_value = 401
+        app._fit_controls()
+        self.area.canvas.yview_moveto.assert_not_called()
+        app._queue_controls_size.assert_called_once_with()
+        self.area.inner.winfo_reqheight.return_value = 439
+        app._fit_controls()
+        self.area.canvas.yview_moveto.assert_called_once_with((439 - 292) / 439)
+        self.assertIsNone(app._controls_focus)
 
     def test_wrapped_toolbar_and_dense_card_sizes(self):
         app = self.app

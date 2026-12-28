@@ -383,6 +383,60 @@ def configure_ttk_style(root, theme_name="dark"):
     return palette
 
 
+class LogTableLayout:
+    """Only shorten visible cells. Details, copying and exports use the original row."""
+    def __init__(self, table, rows, scroll, detail):
+        self.table, self.rows = table, rows
+        self._job = None
+        self.font = tkfont.Font(root=table, font=FONT)
+        self.step = max(8, self.font.metrics('linespace') // 2)
+        table.column('time', width=self.font.measure('12-31 23:59:59')+20, stretch=False)
+        line = max(1, tkfont.Font(root=detail, font=FONT_SM).metrics('linespace'))
+
+        def height(event):
+            # Leave most of the page for the table, including with large fonts.
+            target = max(3, min(7, (event.height-24)//(4*line)))
+            if target != int(detail.cget('height')):
+                detail.configure(height=target)
+
+        def moved(first, last):
+            scroll.set(first, last)
+            self.schedule()
+
+        table.master.bind('<Configure>', height, add='+')
+        table.configure(yscrollcommand=moved)
+        for key in ('<Configure>', '<Map>', '<ButtonRelease-1>'):
+            table.bind(key, self.schedule, add='+')
+        table.bind('<Destroy>', self._cancel, add='+')
+
+    def _cancel(self, _event=None):
+        if self._job is not None:
+            self.table.after_cancel(self._job)
+            self._job = None
+
+    def schedule(self, _event=None):
+        if self._job is None and self.table.winfo_ismapped():
+            self._job = self.table.after(48, self._fit)
+
+    def _fit(self):
+        self._job = None
+        tree = self.table
+        if not tree.winfo_viewable():
+            return
+        columns = tree['displaycolumns']
+        widths = [(i, key, tree.column(key, 'width')-12)
+                  for i, key in enumerate(tree['columns']) if i and key in columns]
+        visible = {tree.identify_row(y) for y in range(2, tree.winfo_height(), self.step)}
+        for item in visible:
+            row = self.rows.get(item)
+            if row is None:
+                continue
+            for i, key, width in widths:
+                short = fit_text(self.font.measure, row[i], width, tail=key == 'nodes')
+                if short != tree.set(item, key):
+                    tree.set(item, key, short)
+
+
 class NodeTableLayout:
     """Keep node identity and readings legible without changing Treeview hit indexes."""
     def __init__(self, tree, palette, *, inventory=False, local=False, scrollbar=None, caption=None):
@@ -1008,11 +1062,13 @@ class PillButton(Motion, RoundPanel):
     def _refresh(self, animate):
         p = self._palette
         if self._disabled:
-            bg, fg = p["card_alt"], p["subtle"]
+            bg, fg = mix_color(p["card"],p["card_alt"],.48), p["subtle"]
         elif self._variant == "primary":
             bg, fg = p["primary_hover" if self._hovered else "primary"], p["primary_fg"]
         elif self._variant == "active_tonal":
             bg, fg = p["primary_container"], p["on_primary_container"]
+            if self._hovered:
+                bg = mix_color(bg, fg, .07)
         elif self._variant == "danger":
             bg, fg = p["danger_bg"], p["danger"]
         elif self._variant == "ghost":
@@ -1788,9 +1844,17 @@ class RouteStatusCard(Motion, PaintSurface):
         self.label(right, cy, self._status, status_w, strong, status_ink, anchor="e")
         if show_dot:
             draw_dot(self, right-status_w-8*s, cy, 3*s, status_ink)
-        node = self._node.replace("\n", "   /   ")
-        self.label(left, (34 if self._dense else 47)*s, node, right-left-2, FONT_SM, p["text"], tail=True)
         y = height - (14 if self._dense else 21)*s
+        node_y = (34 if self._dense else 47)*s
+        if self.route_key == "other" and self._status == "待应用" and "\n" in self._node:
+            # The controller's route and the pending choice have separate lines.
+            # This state has neither a relevant delay nor a current history.
+            current, target = self._node.split("\n", 1)
+            self.label(left, node_y, current, right-left-2, FONT_SM, p["text"], tail=True)
+            self.label(left, y, target, right-left-2, FONT_SM, status_ink, tail=True)
+            return
+        node = self._node.replace("\n", "   /   ")
+        self.label(left, node_y, node, right-left-2, FONT_SM, p["text"], tail=True)
         delay_font = FONT_BOLD if self._dense else (FONT_FAMILY, 11, "bold")
         delay_w = self.label(left, y, self._delay, right-left, delay_font, status_ink)
         x = left + delay_w + 8*s
@@ -1843,10 +1907,15 @@ class ScrollArea(tk.Frame):
         self._applied_width = None
         self._width_job = None
         self.canvas.bind("<Configure>", self._schedule_width)
+        self._wheel_job = self._focus_job = None
+        self._scroll_motion = system_animations_enabled()
+        self.bind("<Unmap>", self._cancel_wheel, add="+")
         root = self.winfo_toplevel()
         if not getattr(root, "_scroll_wheel_bound", False):
             root._scroll_wheel_bound = True
             root.bind_all("<MouseWheel>", _dispatch_mousewheel)
+            root.bind("<FocusIn>", _follow_scroll_focus, add="+")
+            root.bind("<ButtonPress-1>", _interrupt_scroll, add="+")
 
     def protect_combobox(self, combo):
         # Intercept before the Tk class binding can change and save the selection.
@@ -1894,14 +1963,49 @@ class ScrollArea(tk.Frame):
         self._on_canvas_width(width)
 
     def destroy(self):
-        for handle in (self._width_job, self._scrollregion_job):
+        self._cancel_wheel()
+        for handle in (self._width_job, self._scrollregion_job, self._focus_job):
             if handle is not None:
                 self.after_cancel(handle)
-        self._width_job = self._scrollregion_job = None
+        self._width_job = self._scrollregion_job = self._focus_job = None
         super().destroy()
 
     def _on_canvas_width(self, width):
         pass
+
+    def set_animation_enabled(self, enabled):
+        self._scroll_motion = bool(enabled)
+        if not enabled:
+            self._cancel_wheel()
+
+    def _cancel_wheel(self, _=None):
+        if self._wheel_job is not None:
+            self.after_cancel(self._wheel_job)
+            self._wheel_job = None
+
+    def _reveal_focus(self, widget):
+        self._focus_job = None
+        if not widget.winfo_exists() or not widget.winfo_ismapped() or str(self.tk.call('focus')) != str(widget):
+            return
+        if widget.winfo_height() < self.canvas.winfo_height():
+            self.reveal(widget)
+
+    def reveal(self, widget):
+        """Move only as far as needed. Explicit navigation can target a whole card."""
+        height = self.canvas.winfo_height()
+        size = widget.winfo_height()
+        if size <= 1 or height <= 1:
+            return
+        y = widget.winfo_rooty() - self.canvas.winfo_rooty()
+        if 0 <= y and y+size <= height:
+            return
+        self._cancel_wheel()
+        bbox = self.canvas.bbox("all")
+        if not bbox or bbox[3] - bbox[1] <= height:
+            return
+        gap = min(10, max(0,(height-size)//2))
+        delta = y-gap if y < 0 or size >= height else y+size-height+gap
+        self.canvas.yview_moveto(self.canvas.yview()[0]+delta/(bbox[3]-bbox[1]))
 
     def scroll_delta(self, delta):
         if not self.winfo_ismapped():
@@ -1912,7 +2016,35 @@ class ScrollArea(tk.Frame):
         units = wheel_units(self, delta)
         if not units:
             return
-        self.canvas.yview_scroll(units, "units")
+        if not self._scroll_motion:
+            self.canvas.yview_scroll(units, "units")
+            return
+        # Accumulate quick notches, but reverse immediately. A direct jump by
+        # a scrollbar, keyboard shortcut or page change always takes priority.
+        first, last = self.canvas.yview()
+        start = first
+        if (self._wheel_job is not None and self._wheel_last == (first,last)
+                and (self._wheel_target-first)*units > 0):
+            start = self._wheel_target
+        self._cancel_wheel()
+        goal = max(0.,min(1.-(last-first),start+units*(last-first)/10))
+        if abs(goal-first) < 1/(bbox[3]-bbox[1]):
+            return
+        self._wheel_origin, self._wheel_target = first, goal
+        self._wheel_last = (first,last)
+        self._wheel_start = _clock()
+        self._wheel_job = self.after(8, self._wheel_frame)
+
+    def _wheel_frame(self):
+        self._wheel_job = None
+        if not self.winfo_ismapped() or self.canvas.yview() != self._wheel_last:
+            return
+        t = min(1., (_clock()-self._wheel_start)/.105)
+        offset = self._wheel_target - self._wheel_origin
+        self.canvas.yview_moveto(self._wheel_origin + offset * (1-(1-t)**3))
+        self._wheel_last = self.canvas.yview()
+        if t < 1.:
+            self._wheel_job = self.after(15, self._wheel_frame)
 
     def apply_theme(self, palette):
         self._palette = palette
@@ -1921,6 +2053,30 @@ class ScrollArea(tk.Frame):
         self.canvas.configure(bg=bg)
         self.inner.configure(bg=bg)
         self.scrollbar.configure(style="Card.Vertical.TScrollbar" if self._bg_key == "card" else "Vertical.TScrollbar")
+
+
+def _scroll_owner(widget):
+    item = widget
+    while item is not None:
+        if isinstance(item, ScrollArea):
+            return item
+        item = getattr(item, "master", None)
+
+
+def _interrupt_scroll(event):
+    area = _scroll_owner(event.widget)
+    if area is not None:
+        area._cancel_wheel()
+
+
+def _follow_scroll_focus(event):
+    widget = event.widget
+    area = _scroll_owner(widget)
+    if area is None or widget in (area, area.inner, area.canvas, area.scrollbar):
+        return
+    if area._focus_job is not None:
+        area.after_cancel(area._focus_job)
+    area._focus_job = area.after_idle(area._reveal_focus, widget)
 
 
 def wheel_units(area, delta):

@@ -2,8 +2,9 @@
 from dataclasses import replace
 from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock
 
-from landing import Launch, distribution_actions, globe_size, region_cells
+from landing import Launch, distribution_actions, globe_size, region_cells, offline
 from overview import Dashboard, _live_catalog, _subscription_action
 from overview_state import Overview, ProfileLine
 
@@ -21,6 +22,34 @@ PROFILE = ProfileLine("示例", "", "", "muted", "", "muted", False)
 
 
 class HomeContinuityTests(unittest.TestCase):
+    def test_home_prioritizes_recovery_and_empty_selection_without_duplicate_actions(self):
+        for w in (384, 612, 800):
+            for overrides, action, hint in ((dict(recovery=True, draft=True),'desk-sources','恢复'),
+                                            (dict(selected=0, draft=True),'desk-nodes','选择节点'),
+                                            (dict(sources=0, selected=0),'desk-sources','导入')):
+                surface=Mock(_palette=dict(chart='blue',border='gray',card='white'))
+                with self.subTest(width=w,case=action), unittest.mock.patch('landing.draw_globe'):
+                    offline(surface,w,12,replace(CATALOG,live=False,**overrides))
+                    actions=[c.args[0] for c in surface._button.call_args_list]
+                    self.assertIn(action,actions)
+                    self.assertIn('rescue',actions)
+                    self.assertNotIn('desk-connect',actions)
+                    self.assertNotIn('desk-port',actions)
+                    self.assertEqual(len(actions),len(set(actions)))
+                    self.assertTrue(any(hint in str(c.args[2]) for c in surface._text.call_args_list))
+                    surface._face.assert_not_called()
+
+    def test_arrow_keys_on_actions_move_focus_without_switching_tabs(self):
+        d = Dashboard.__new__(Dashboard)
+        d.model, d.slot, d.focus_key = HOME, 'codex', 'rescue'
+        d.hits = dict.fromkeys(('rescue','quick','pick/codex'))
+        d.activate, d._move_focus = Mock(), Mock()
+        d._key(SimpleNamespace(keysym='Right',state=0))
+        d._move_focus.assert_called_once_with('quick')
+        d.activate.assert_not_called()
+        d.hits = dict.fromkeys(('rescue','desk-connect','desk-sources'))
+        self.assertEqual(d._initial_focus(),'desk-connect')
+
     def test_catalog_survives_route_loading_but_stays_out_of_classic_and_offline(self):
         for connected in (False, True):
             model = replace(HOME, connected=connected)

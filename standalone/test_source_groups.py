@@ -258,7 +258,7 @@ class SourceGrouping(unittest.TestCase):
         review = self.b.preview_update(old,self.settings)
         self.assertEqual((review.removed,review.added,review.changed_wg),(1,1,1))
         self.assertNotIn('private',repr(review)+review.describe(old))
-        screen = SimpleNamespace(backend=self.b,root=None,_work=Mock())
+        screen = SimpleNamespace(backend=self.b,root=None,s=self.settings,_work=Mock())
         with patch('standalone.desktop.messagebox.askyesno',return_value=False) as ask:
             Desktop._confirm_local_update(screen,old,None,review=review)
         self.assertEqual(ask.call_args.kwargs['default'],'no')

@@ -57,6 +57,7 @@ class HomePage(ScrollArea):
         self.surface.apply_theme(palette)
 
     def set_animation_enabled(self, enabled):
+        super().set_animation_enabled(enabled)
         self.surface.set_animation_enabled(enabled)
 
 
@@ -276,10 +277,15 @@ class Dashboard(PaintSurface):
             self.activate(initial)
         self._pressed_view = None
 
+    def _initial_focus(self):
+        for key in ("pick/" + self.slot, "desk-connect", "desk-nodes", "desk-sources"):
+            if key in self.hits:
+                return key
+        return next(iter(self.hits), "")
+
     def _focus(self, _):
         if not self.pressed and not self.focus_key:
-            self._move_focus("pick/" + self.slot if "pick/" + self.slot in self.hits
-                             else next(iter(self.hits), ""))
+            self._move_focus(self._initial_focus())
 
     def _blur(self, _):
         previous = self.pressed
@@ -319,7 +325,8 @@ class Dashboard(PaintSurface):
         key = event.keysym
         if not self.model:
             return
-        if self.launch and (not self.launch.live or self.focus_key.startswith("desk-region/")):
+        if key in ("Left","Right") and ((self.focus_key and not self.focus_key.startswith("pick/"))
+                                      or "pick/"+self.slot not in self.hits):
             key = {"Left":"Up", "Right":"Down"}.get(key, key)
         if key in ("Left", "Right"):
             index = (ROUTE_ORDER.index(self.slot) + (1 if key == "Right" else -1)) % len(ROUTE_ORDER)
@@ -343,7 +350,7 @@ class Dashboard(PaintSurface):
                 self._move_focus("subscriptions")
             else:
                 self.expanded = self.tools = False
-                self._move_focus("pick/"+self.slot if "pick/"+self.slot in self.hits else next(iter(self.hits),""))
+                self._move_focus(self._initial_focus())
             self._schedule_paint()
         elif self.focus_key in self.hits:
             key = self.focus_key
@@ -648,7 +655,7 @@ class Dashboard(PaintSurface):
         self._dot(pad+15, 33, 3.5, link)
         connection = "已连接" if d.connected and pill < 106 else d.connection
         self._text(pad+26, 33, connection, pill-30, 9, link, True)
-        self._button("rescue", pad+pill+8, 33, min(102, end-pad-pill-8), "网络急救", dark=True)
+        self._button("rescue", pad+pill+8, 33, min(102, end-pad-pill-8), "网络急救")
         left = pad+pill+122
         if d.connected:
             if compact_alert:

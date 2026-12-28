@@ -261,6 +261,7 @@ class ObservationPage(ScrollArea):
         return self.slot != "domestic" and self.slot not in RELIABILITY_ROUTES
 
     def set_animation_enabled(self, enabled):
+        super().set_animation_enabled(enabled)
         for control in (self.back, self.tabs, self.source_tabs, self.share):
             control.set_animation_enabled(enabled)
 

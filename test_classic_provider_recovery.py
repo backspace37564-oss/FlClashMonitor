@@ -11,7 +11,7 @@ import yaml
 import classic_multisub as multi
 import test_classic_multisub as fixtures
 from all_nodes import profile_lines
-from subscription_summary import Profile, Subscription, Subscriptions, read_subscriptions
+from subscription_summary import Profile, Subscription, Subscriptions, read_subscriptions, catalog_others
 from subscription_strip import profile_tiles
 
 
@@ -158,6 +158,23 @@ class ProviderRecovery(fixtures.ClassicStoreFixture):
         self.assertEqual([p.identity for p in result.others], [EXTRA])
         self.assertEqual(result.current.identity, MAIN)
 
+    def test_saved_local_profile_is_visible_without_activation_or_quota(self):
+        settings = fixtures.setup.Settings(api="http://"+fixtures.setup.CONTROLLER,secret="")
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("UPDATE profiles SET subscription_info=? WHERE id=?",
+                       ('{"upload":99,"download":2,"total":200,"expire":2000000000}', AMAZON))
+        before = self.snapshot()
+        summary = read_subscriptions(settings, self.root)
+        self.assertEqual([p.identity for p in summary.others], [EXTRA])
+        self.assertEqual([p.identity for p in catalog_others(summary)], [EXTRA, AMAZON])
+        self.assertEqual(catalog_others(summary)[1].usage, Subscription())
+        self.assertEqual(catalog_others(read_subscriptions(settings,self.root,all_profiles=False)), ())
+        tile=profile_tiles(summary)[2]
+        self.assertEqual((tile.label, tile.checked, tile.badge), ('AMAZON', False, ''))
+        self.assertIn('无订阅日期', tile.note)
+        self.assertIn('其他配置 · AMAZON', profile_lines(summary))
+        self.assertEqual(self.snapshot(), before)
+
     def test_manual_refresh_respects_shared_retry_after(self):
         self.rewritten()
         self.api.request.side_effect = multi.ControllerHTTPError(429, 45)
@@ -238,7 +255,9 @@ class ProviderRecovery(fixtures.ClassicStoreFixture):
         summary = Subscriptions(Profile(MAIN, "主配置", Subscription()),
                                 tuple(Profile(i, "同名", Subscription()) for i in (AMAZON, EXTRA)))
         rows = profile_tiles(summary, (EXTRA, AMAZON), status)
-        self.assertEqual([t.badge for t in rows[1:]], ["为空", "已载入"])
+        self.assertEqual([t.badge for t in rows], ["主配置", "为空", "部分载入"])
+        self.assertIn('7 / 22', rows[2].hint)
+        self.assertIn('0 / 10', rows[1].hint)
         self.assertEqual(profile_lines(summary, status=status)[1:], ("已挂载 · 同名", "已挂载 · 同名"))
         app = SimpleNamespace(data=self.visible(), s=self.settings, _home_subscription=summary,
                               _hydration=self.guard, launch=Mock(), apply_classic_multisub=Mock())

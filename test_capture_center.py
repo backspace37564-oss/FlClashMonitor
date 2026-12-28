@@ -49,6 +49,36 @@ class Handoff(TestCase):
     def restore(self):
         return center.restore_handoff(self.b, self.inspect_state(), confirmed=True)
 
+    def test_port_only_requires_a_user_choice_fresh_owner_and_no_other_capture(self):
+        core = self.b.core
+        proxy = dict(enabled=False, pac=False, auto=False)
+        self.peer = replace(self.peer, tun=False)
+        self.reg.values.update(ProxyEnable=[0, 4])
+        def confirmed(observation=proxy, port=core.port, listening=True):
+            return center.confirmed_port_only(core, port, observation, lambda p: listening and p == port)
+        self.assertFalse(confirmed())
+        core.capture.port_only_selected = True
+        self.assertTrue(confirmed())
+        for state in (dict(enabled=False), dict(proxy, enabled=True), dict(proxy, pac=True),
+                      dict(proxy, auto=True), dict(proxy, enabled=None)):
+            self.assertFalse(confirmed(state))
+        self.assertFalse(confirmed(port=core.port+1))
+        self.assertFalse(confirmed(listening=False))
+        self.reg.values.update(AutoConfigURL=['pac',1])
+        self.assertFalse(confirmed())
+        self.reg.values['AutoConfigURL'] = None
+        self.assertTrue(confirmed())
+        state = self.inspect_state()
+        for change in (dict(owned=False), dict(tun=None), dict(tun=True), dict(lease='pending'),
+                       dict(record='handoff'), dict(port=0), dict(session=-1), dict(proxy='unknown'),
+                       dict(pac=True), dict(external=replace(self.peer, tun=None)),
+                       dict(external=replace(self.peer, tun=True))):
+            with self.subTest(change=change), patch.object(center, 'inspect_capture',
+                                                          return_value=replace(state, **change)):
+                self.assertFalse(confirmed())
+        self.switch.assert_not_called()
+        core.api.set_tun.assert_not_called()
+
     def test_dual_handoff_and_confirmed_return(self):
         initial = self.inspect_state()
         self.assertEqual(initial.proxy, 'flclash')

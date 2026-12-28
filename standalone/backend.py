@@ -274,8 +274,52 @@ class Backend:
                    and set(p['names']).issubset(excluded.get(str(p['id']), ()))}
         self._apply_mix(mix, settings, revision, cleared=cleared)
 
+    def _review_manual_switch(self, settings, mix, target, files, retained, revision,
+                              temporary, restoring, approval):
+        """Preview only dislodged picks. Don't unpause even briefly or trust a same-name origin."""
+        from .preflight import ManualSwitch, ManualSwitchRequired
+        from .resident import plan_key
+        store = self.sources
+        lost = tuple(g for g in GROUPS if store.picks.get(g) and not retained.get(g))
+        stale = '订阅、选点或暂停状态已变化，未切换。请重新核对。'
+        if not settings or not settings.paused or not lost:
+            if approval is not None:
+                raise Problem(stale)
+            return ()
+        groups = staged_groups(store)
+        physical = target_sources(store, target, files)
+        owners = source_owners(store, physical, groups)
+        areas = target_areas(store, target, files)
+        initial = []
+        for group in lost:
+            policy = group_policy(settings, group)
+            if policy.get('pinned_node') or policy.get(pair_policy.FIELD):
+                raise Problem(f'「{group}」已锁定节点或同机主备，不能移除原节点。请先核对主备来源。')
+            if selection_paused(settings, group, groups, manual_initial=True):
+                raise Problem(f'「{group}」已暂停换点，服务冷却中或来源待核对。已保留原选择。')
+            saved = target['picks'].get(group)
+            policy = connection_policy(settings, group, saved, physical, areas,
+                                       groups=groups, manual_initial=True)
+            pick = connection_choice(tuple(physical), _pool_areas(policy), areas, saved,
+                                     paused=False, source_order=policy.get(SOURCE_PRIORITY, ()), sources=owners)
+            if not pick:
+                raise Problem(f'「{group}」在新订阅中没有符合已选地区和来源的节点。已保留原选择。')
+            if not self.core:
+                initial.append((group, pick))
+        snapshot = (id(self.core), revision, plan_key(store), tuple(sorted(store.picks.items())),
+                    tuple(mix['ids']), tuple(sorted(target['picks'].items())), settings)
+        proposal = ManualSwitch(mix['ids'][0], temporary, restoring, lost, self.core is not None,
+                                snapshot, tuple(initial))
+        if approval is None:
+            raise ManualSwitchRequired(proposal)
+        if approval != proposal:
+            raise Problem(stale)
+        if initial:
+            target['picks'] = {**target['picks'], **dict(initial)}
+        return lost
+
     def _apply_mix(self, mix, settings, revision, *, residents=None, single=False, switching=False,
-                   temporary=False, cleared=(), restoring=False):
+                   temporary=False, cleared=(), restoring=False, approval=None):
         # Caller holds _connection_lock. Install and publish the flag and selection together.
         from .preflight import verify_mix_resume
         from .resident import saved_picks, scope_for
@@ -298,10 +342,14 @@ class Backend:
             from .resident import previous_picks
             # A newer in-scope pick wins. History cannot prove survival for pause or cooldown.
             target['picks'] = {**target['picks'], **previous_picks(store, mix), **retained}
+        manual = ()
+        if switching and (approval is not None or (settings and settings.paused)):
+            manual = self._review_manual_switch(settings, mix, target, files, retained, revision,
+                                                temporary, restoring, approval)
         if settings is not None and (not self.core or residents is not None or single):
             # A dormant pick never proves that the old paused origin survived.
             verify_mix_resume(settings, store.picks, retained, groups=staged_groups(store),
-                              changing_primary=changing)
+                              changing_primary=changing, manual_groups=manual)
 
         def commit(picks):
             rows = store.items
@@ -326,6 +374,8 @@ class Backend:
             # Only a user changing primary can require a new node during cooldown.
             # A retained resident must not rotate merely because its probe failed.
             options = {}
+            if manual:
+                options['manual_initial'] = manual
             if changing:
                 reselect = {g for slot, g in settings.known_bindings.items()
                             if g in GROUPS and g not in retained and route_cooldown_remaining(settings, slot)}
@@ -353,7 +403,7 @@ class Backend:
         self._resident_mix(ids, added, residents, settings, revision)
 
     @_connection_edit
-    def restore_previous(self, settings, *, expected):
+    def restore_previous(self, settings, *, expected, approval=None):
         from .resident import plan_key
         store = self.sources
         revision = store.revision
@@ -361,9 +411,10 @@ class Backend:
         if not previous or expected != plan_key(store):
             raise Problem('之前的组合已变化，请刷新后再试。')
         self._resident_mix(previous['ids'], previous.get('resident_added', ()), store.resident_ids,
-                           settings, revision, switching=True, previous=previous)
+                           settings, revision, switching=True, previous=previous, approval=approval)
 
-    def _resident_mix(self, ids, added, residents, settings, revision, *, switching=False, previous=None):
+    def _resident_mix(self, ids, added, residents, settings, revision, *, switching=False, previous=None,
+                      approval=None):
         from .resident import plan_key, selection
         store = self.sources
         self._check_selection()
@@ -386,7 +437,7 @@ class Backend:
                 mix.pop('resident_single', None)
         self._check_selection()
         self._apply_mix(mix, settings, revision, residents=residents, single=single,
-                        switching=switching, restoring=bool(previous))
+                        switching=switching, restoring=bool(previous), approval=approval)
 
     def import_snapshot(self, selection, name="", *, keep_selection=True, old=None, settings=None):
         return self.add(name, snapshot=selection, old=old, settings=settings, keep_selection=keep_selection)
@@ -448,34 +499,38 @@ class Backend:
             lock.release()
 
     @_connection_edit
-    def use(self, target, settings, *, keep_residents=True):
+    def use(self, target, settings, *, keep_residents=True, approval=None):
         from .resident import can_use, primary_ids, scope_for
         revision = self.sources.revision
         if (target not in self.sources.items or type(target['id']) is not int
                 or type(keep_residents) is not bool):
             raise Problem("订阅已改变，请重新选择。")
         if not can_use(self.sources, target, keep_residents):
+            if approval is not None:
+                raise Problem("当前订阅已变化，请重新核对后再切换。")
             return
         residents = self.sources.resident_ids
         if keep_residents and (residents or scope_for(self.sources, target['id'])):
             ids = primary_ids(self.sources, target['id'])
-            self._resident_mix(ids, ids[1:], residents, settings, revision, switching=True)
+            self._resident_mix(ids, ids[1:], residents, settings, revision, switching=True, approval=approval)
             return
-        if not self.core:
+        if not self.core and approval is None and not (settings and settings.paused and self.sources.picks):
             self.sources.select(target, inspect=lambda raw: inspect(raw, self.root), settings=settings,
                                 check=self._check_selection, temporary=not keep_residents)
             return
         if any(not row.get('names') for row in self.sources.items
                if row['id'] in (*self.sources.selected, target['id'])):
             self.index_names(set(self.sources.selected) | {target['id']})
-        self._remember_current()
+        if self.core:
+            self._remember_current()
         revision = self.sources.revision
         target = self._row(target)
         settings = settings or self.core.settings
         ids = [target['id']]
         before, after = validate_transition(self.sources, self.sources.items, ids, {}, settings)
         mix = dict(ids=ids, excluded={}, picks=remapped_picks(self.sources.picks, before, after))
-        self._apply_mix(mix, settings, revision, single=True, switching=True, temporary=not keep_residents)
+        self._apply_mix(mix, settings, revision, single=True, switching=True,
+                        temporary=not keep_residents, approval=approval)
 
     def _stage(self, status):
         self.start_status = status
@@ -491,7 +546,7 @@ class Backend:
         if authorized is not None and not authorized():
             raise Problem('磁盘设置已变化，已停止操作。请重新读取配置后再试。')
 
-    def _install(self, target, raw, commit, settings, *, replacement=None, reselect=()):
+    def _install(self, target, raw, commit, settings, *, replacement=None, reselect=(), manual_initial=()):
         core = self.core
         revision = getattr(self.sources, 'revision', None)
         live, pools = core.live, core.pools
@@ -509,6 +564,8 @@ class Backend:
             old_app = app_rules.load_registry(self.engine_root, 1)
             app_routes.inspect_live(self.engine_root, core.api, core.state())
             start = pools.raw_picks()
+            if manual_initial and core.picks() != self.sources.picks:
+                raise Problem('确认后选点已改变，未切换订阅。请重新核对。')
             areas_map = target_areas(self.sources,target,raw)
             physical = target_sources(self.sources, target, raw)
             groups = staged_groups(self.sources, replacement)
@@ -556,7 +613,8 @@ class Backend:
                         recovered_pairs.append(group)
                     continue
                 policy = connection_policy(settings, group, target['picks'].get(group), delays, areas_map,
-                                           groups=groups, changing_primary=group in reselect)
+                                           groups=groups, changing_primary=group in reselect,
+                                           manual_initial=group in manual_initial)
                 pin = policy.get('pinned_node')
                 areas = _pool_areas(policy)
                 if pin:
@@ -565,7 +623,8 @@ class Backend:
                     picks[group] = pin
                 else:
                     saved = target['picks'].get(group)
-                    paused = selection_paused(settings, group, groups, changing_primary=group in reselect)
+                    paused = selection_paused(settings, group, groups, changing_primary=group in reselect,
+                                              manual_initial=group in manual_initial)
                     if paused and not saved:
                         raise Problem(group+' 已暂停自动换点，新范围没有可恢复的选点，已保留原订阅。')
                     chosen = connection_choice(names, areas, areas_map, saved,
@@ -759,7 +818,7 @@ class Backend:
                 self._check_selection()
                 raise NoConnection((failures + '。' if failures else '') +
                                    ('' if review else '请检查订阅、测速网址和网络。'), review,
-                                   locked=bool(locked))
+                                   locked=bool(locked), tested=len(locked or core.nodes))
             if delays is not None:
                 core.health_delays = dict(delays)
             self._stage('正在确认各组选点')

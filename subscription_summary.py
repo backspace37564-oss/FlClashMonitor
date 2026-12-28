@@ -163,10 +163,18 @@ class Subscriptions:
     # Process-local invalidation hint only. A refreshed YAML may keep its
     # caption, usage counter and node names. Commit checks the full digest.
     catalog_stamp: int = field(default=0, repr=False)
+    # Display-only, in FlClash order. A saved local profile does not imply
+    # a verified mount or that any of its nodes are running.
+    listed: tuple[Profile, ...] = field(default=(), repr=False)
 
     @property
     def active(self):
         return self.current.usage if self.current else Subscription()
+
+
+def catalog_others(summary):
+    """Profiles available for preview, never evidence of which nodes are active."""
+    return getattr(summary, 'listed', ()) or getattr(summary, 'others', ())
 
 
 def _display_name(label, number, local):
@@ -225,21 +233,22 @@ def _read_profiles(db, active, *, all_profiles, root=None):
         if type(identity) is not int:
             continue
         local = isinstance(kind_name, str) and kind_name.lower() in ("file", "local")
-        if local and identity != active and identity not in mounted:
-            continue
         name = _display_name(raw, number, local)
         profiles.append((number, Profile(identity, name, Subscription() if local else parse_subscription(info), local)))
     # Use the order in FlClash for differentiation. Never use labels as keys or
     # renumber two identically named subscriptions when the active one changes.
     counts = Counter(profile.name.casefold() for _, profile in profiles)
-    current, others = None, []
+    current, others, listed = None, [], []
     for number, profile in profiles:
         if counts[profile.name.casefold()] > 1:
             profile = replace(profile, name=f"{number or '当前'} · {profile.name}")
         if profile.identity == active:
             current = profile
         else:
-            others.append(profile)
+            listed.append(profile)
+            # Keep the stricter scope for consumers of the verified summary.
+            if not profile.local or profile.identity in mounted:
+                others.append(profile)
     revision = 0
     if current and all_profiles and root is not None:
         stamps = []
@@ -252,7 +261,9 @@ def _read_profiles(db, active, *, all_profiles, root=None):
             except OSError:
                 stamps.append((pid, kind_name, None))
         revision = hash(tuple(stamps))
-    return Subscriptions(current, tuple(others), truncated, revision) if current else Subscriptions()
+    return (Subscriptions(current, tuple(others), truncated, revision,
+                          tuple(listed) if listed != others else ())
+            if current else Subscriptions())
 
 
 def _profile_id(settings, root, port):
