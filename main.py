@@ -18,7 +18,7 @@ import sys
 import time
 import threading
 import uuid
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
@@ -28,7 +28,7 @@ from PIL import ImageTk
 from app_rules import AppRuleError
 from app_routes import inspect_live, read_state
 from app_routes_ui import AppRoutesPane
-from classic_multisub import ClassicMultiSubState, HydrationGuard, hydration_status, retry_hydration
+from classic_multisub import ClassicMultiSubState, HydrationGuard, hydration_status, mount_warning, retry_hydration
 from config_store import (
     ConfigConflictError, config_revision, read_config_snapshot,
     decode_config, export_settings, install_backup, restore_candidate, write_config_json, write_user_export,
@@ -42,9 +42,10 @@ from diagnostics import (
 from file_ops import replace_staged, retry_if_busy
 from github_cli import AccountState
 from flclash_setup import (
-    SCRIPT_NAME, SetupError, capture_selections, change_override, check_current_profile, current_selection_choices,
+    SCRIPT_NAME, ClientExited, SetupError, capture_selections, change_override, check_current_profile, current_selection_choices,
     find_executable, find_root, offline_lock, pending_legacy_upgrade, remember_current_selections, selection_origin,
-    require_other_group, selection_feedback, start_flclash, stop_flclash, wait_verify,
+    current_profile_id, require_other_group, selection_feedback, start_flclash, stop_flclash,
+    wait_reconnect, wait_verify,
 )
 from monitor import (
     APP_VERSION, AUTO_GROUP_TYPES, CORE_MODE_LABELS, CORE_MODES, MODES, MODE_LABELS, ROUTE_ORDER, ROUTE_SPECS,
@@ -366,6 +367,41 @@ def _classic_profile(data):
     return getattr(getattr(data, "priority_scope", None), "profile", None)
 
 
+def _mounts_changed(before, after):
+    """A primary profile can survive several different sets of additional Files.
+
+    A plain /proxies read has no file evidence. It cannot negate the last
+    verified revision. The runtime YAML mtime alone can change on a refresh.
+    """
+    if not hasattr(before, "priority_scope") or not hasattr(after, "priority_scope"):
+        return False
+    from source_priority import mounts_changed
+    return mounts_changed(before.priority_scope, after.priority_scope)
+
+
+@dataclass
+class _ProbeRefresh:
+    groups: tuple
+    focus: str
+    scheduled: bool
+    profile: object
+    deadline: float
+    confirmed: bool = False
+
+
+@dataclass(frozen=True)
+class _ProbeTicket:
+    session: tuple
+
+
+@dataclass(frozen=True)
+class _OverrideState:
+    refresh: bool = False
+    restored: bool = False
+    subscriptions: bool = False
+    warning: str = ""
+
+
 def _probe_profile(app):
     # The first quota poll is often later than the controller snapshot. The
     # first confirmation of the *same* ID must not interrupt a user's task.
@@ -379,11 +415,15 @@ def _probe_profile(app):
     return getattr(startup, "identity", None)
 
 
-def _same_selection_read(settings, origin, data):
+def _same_selection_read(settings, origin, data, *, display_only=False):
     """Check both ends of a Classic read, including the time spent on File hydration."""
     if not origin:
         return True
     scope = getattr(data, "priority_scope", None)
+    # A missing File proof must not hide the entire subscription. A plain
+    # list can be displayed if the two independent profile reads still match.
+    if hasattr(data, "priority_scope") and scope is None and not display_only:
+        return False
     if getattr(scope, "profile", origin[1]) != origin[1]:
         return False
     latest = selection_origin(settings)
@@ -415,6 +455,32 @@ def start_worker(target, **options):
     except (RuntimeError, OSError):
         return False
     return True
+
+
+def _recover_client(exe, root, profile, progress, client=None):
+    """Keep cancellation of a config write separate from restoring an interrupted network."""
+    try:
+        if client is None:
+            client = start_flclash(exe)
+        if client:
+            client.recover(root, profile, progress)
+        return ""
+    except Exception:
+        return "未确认 FlClash 代理已恢复，请在设置中点「重启并重连」。"
+
+
+def _begin_client_change(app):
+    """Retire the UI slot now. An old socket timeout must not hold up the new connection."""
+    cancel = app.override_cancel = threading.Event()
+    app.invalidate()
+    app.pending = app._startup_regions = None
+    app.active_worker_generation = None
+    app.busy = False
+    app._home_measuring = ""
+    app._runtime_job = None
+    app.runtime_loading = False
+    app.runtime_next_due = app.next_node_sync = 0
+    return cancel
 
 
 class App:
@@ -462,6 +528,8 @@ class App:
         self.switching = SwitchingState()
         self.route_next_due = {}
         self.group_retry_until = {}
+        self._probe_refresh = None
+        self._reload_until = 0.
         self.domestic_retry_until = 0
         self.domestic_health = {}
         self._repair_request = None
@@ -504,6 +572,7 @@ class App:
         self._loading_domains = False
         self.bind_source = ""
         self.override_cancel = None
+        self._client_progress = ""
         self.pending_applied_domestic_domains = None
         self.pending_domestic_rules_verified = False
         self.updating = False
@@ -2080,7 +2149,7 @@ class App:
         if not self.independent:
             c1 = CardFrame(host, padx=16, pady=14)
             self._themed_widgets.append(c1)
-            self._add_card_header(c1.body, "连接 FlClash", "自动查找本机 FlClash。连接失败时，可手动填写控制器地址和密钥。")
+            self._add_card_header(c1.body, "连接 FlClash", "先点「一键连接」。代理未启动或重载后仍无法连接，可用「重启并重连」保留当前分流。")
 
         form = self._connection_form = tk.Frame(c1.body, bd=0)
         form.columnconfigure(1, weight=1)
@@ -2130,6 +2199,11 @@ class App:
             self._connection_toggle.pack_forget()
             bind_btn.configure(text="连接与订阅", command=lambda: self.select_page(6))
             self.local_check_btn = ref_btn
+        else:
+            self.restart_client_btn = PillButton(actions, text="重启并重连", command=self.restart_client,
+                                                 variant="tonal", padx=10, pady=6)
+            self.restart_client_btn.pack(side="left", padx=(8, 0))
+            self._themed_widgets.append(self.restart_client_btn)
 
         # 卡片 2：FlClash 核心运行控制
         runtime_card = CardFrame(host, padx=16, pady=14)
@@ -2367,7 +2441,7 @@ class App:
             c2.body,
             "应用分流规则",
             "保存后自动应用到新连接，旧连接保留。若上次应用失败，可在这里重试。" if self.independent else
-            "将规则写入当前代理订阅。应用和还原都会重启 FlClash，网络会短暂中断。",
+            "应用或还原后自动重启 FlClash、启动代理并恢复监控。网络会短暂中断。",
         )
         s_btns = tk.Frame(c2.body, bd=0)
         s_btns.pack(fill="x", pady=(8, 0))
@@ -4009,6 +4083,11 @@ class App:
         # Profile IDs and runtime proxy IDs are deliberately absent from the
         # on-disk quality signature. They still scope in-flight measurements.
         self._probe_epoch = getattr(self, '_probe_epoch', 0) + 1
+        self._probe_refresh = None
+        if getattr(self, "pending", None) and self.pending[0] in ("manual", "measure"):
+            # A node name or queued probe belongs to the File set shown at
+            # click time. Only connection and refresh requests may carry over.
+            self.pending = None
         self._priority_scope = None
         if getattr(self, "_runtime_job", None) is not None:
             # A refresh for the old profile must not block a new profile, nor
@@ -4831,6 +4910,7 @@ class App:
 
     def _clear_connection_state(self, *, same_controller=False):
         self._startup_regions = None
+        self._reload_until = 0.
         self._waiting_first_bind = False
         if hasattr(self, "watch"):
             self.watch.reset()
@@ -4979,7 +5059,8 @@ class App:
                 or not isinstance(data, _SelectionSnapshot) or not data or not self.s.api):
             return False
         origin = data.origin
-        if not origin or self.connection_stale or data is not self.data:
+        if (not origin or self.connection_stale or data is not self.data
+                or getattr(data, "priority_scope", True) is None):
             return False
         startup = getattr(self, '_startup_regions', None)
         if startup and startup.profile_wait:
@@ -5048,7 +5129,7 @@ class App:
             return
         if self.override_cancel is not None:
             self.override_cancel.set()
-            self.display("正在结束六路分流设置，请稍候再退出。", "gray")
+            self.display("正在结束操作。已退出的 FlClash 会尝试重新启动，请稍候再退出监控器。", "gray")
             return
         if self.config_read_failed:
             unsaved = self.dirty or self._timing_edited()
@@ -6312,8 +6393,15 @@ class App:
             else:
                 badges.append("仅手动测速")
             if result and result.error:
-                status, color = "巡检异常", "#db4444"
-                badges.append("查看日志")
+                issue = getattr(result, "issue", "")
+                status, color = {
+                    "loading": ("节点未载入", "#deab22"),
+                    "changed": ("节点已变化", "#deab22"),
+                    "incomplete": ("测速未完成", "#deab22"),
+                    "limited": ("控制器限流", "#deab22"),
+                    "auth": ("连接未授权", "#db4444"),
+                }.get(issue, ("巡检异常", "#db4444"))
+                badges.append("等待重试" if issue in ("limited", "incomplete") else "查看日志")
             elif getattr(self, "route_evidence", {}).get(slot) and self.route_evidence[slot].level != "ok":
                 status, color = "规则待核验", "#deab22"
                 badges = ["仅测速" if monitored else "仅手动测速", "请自查"]
@@ -6358,7 +6446,8 @@ class App:
                 usable = (not self.connection_stale and not getattr(self, "_watch_degraded", False)
                           and mode not in ("direct", "global")
                           and key not in self.route_conflicts and tile._status not in (
-                              "待应用", "未加载", "探测暂停", "等待测速", "未选择", "巡检异常", "规则待核验"))
+                              "待应用", "未加载", "探测暂停", "等待测速", "未选择", "巡检异常", "规则待核验",
+                              "节点未载入", "节点已变化", "测速未完成", "控制器限流", "连接未授权"))
                 tile.set_series(recent_series(recent.get(key), now) if usable else None)
             self._refresh_observation()
             self._refresh_home()
@@ -6639,6 +6728,124 @@ class App:
     def apply_classic_multisub(self, plan):
         self.configure_override(multisub=plan)
 
+    def _end_client_change(self):
+        self.override_cancel = None
+        self._client_progress = ""
+        self.setup_button.configure(text="应用六路分流")
+        self.restore_button.configure(state="normal")
+        if hasattr(self, "restart_client_btn"):
+            self.restart_client_btn.configure(text="重启并重连", state="normal")
+
+    def restart_client(self):
+        """Manual recovery shares the lifecycle but never installs the six-route override."""
+        if self.independent:
+            return
+        if self.override_cancel is not None:
+            self.override_cancel.set()
+            self.display("正在结束等待。已经退出的 FlClash 会重新打开。", "gray")
+            return
+
+        def blocked():
+            return (self.closing or self.config_read_failed or self.dirty or self.runtime_busy
+                    or self.diagnostic_busy or self.diagnostic_repairing or self.egress_busy
+                    or self.updating or self._binding_in_progress()
+                    or (self.busy and self.last_launch_kind == "manual")
+                    or getattr(getattr(self, "app_routes", None), "writing", False))
+
+        if blocked():
+            self.display("请先保存连接设置或等待当前操作完成，再重启 FlClash。", "#deab22")
+            return
+        old, known = self.s, _probe_profile(self)
+        if not messagebox.askyesno(
+            "重启并重连 FlClash",
+            "将正常退出并重新打开本机 FlClash，启动代理后重新读取订阅、策略组和节点。"
+            "网络会短暂中断。保留当前分流和监控设置，继续吗？", parent=self.root, default="no"
+        ):
+            return
+        if (blocked() or self.override_cancel is not None or self.s != old or _probe_profile(self) != known):
+            self.display("确认期间订阅或设置已变化，未重启。", "#deab22")
+            return
+        cancel = _begin_client_change(self)
+        self.setup_button.configure(text="取消等待")
+        self.restore_button.configure(state="disabled")
+        self.restart_client_btn.configure(text="取消等待")
+        self._client_progress = "正在检查本机 FlClash…"
+        self.display(self._client_progress, "gray")
+
+        def progress(message):
+            self.events.put(("override_progress", message))
+
+        def worker():
+            stopped = started = False
+            client = None
+            try:
+                root, exe = find_root(), find_executable()
+                if not exe:
+                    raise SetupError("未找到 FlClash 安装位置，未关闭客户端。请检查本机安装或注册路径。")
+                profile = current_profile_id(root)
+                if known is not None and profile != known:
+                    raise SetupError("主订阅已变化，未重启。请等待节点同步后再试。")
+                with self.switch_lock:
+                    if cancel.is_set():
+                        raise InterruptedError
+                stopped = stop_flclash(exe, cancel, progress)
+                if cancel.is_set():
+                    raise InterruptedError
+                progress("正在启动 FlClash 并重新连接…")
+                client = start_flclash(exe)
+                started = True
+                result = wait_reconnect(root, profile, client, cancel, progress)
+                outcome = ("client_ready", result, "FlClash 已重连，正在刷新节点和巡检。", False)
+            except InterruptedError:
+                outcome = ("client_cancelled", "已停止等待，正在重新读取 FlClash 状态。", stopped or started)
+            except ClientExited as exc:
+                stopped = True
+                outcome = ("client_failed", str(exc), True)
+            except SetupError as exc:
+                outcome = ("client_failed", str(exc), stopped or started)
+            except Exception:
+                outcome = ("client_failed", "未确认 FlClash 连接。请检查本机安装位置和权限。", stopped or started)
+            if stopped and (not started or outcome[0] == "client_cancelled"):
+                note = _recover_client(exe, root, profile, progress, client)
+                if note:
+                    outcome = ("client_failed", outcome[1] + note, True)
+            self.events.put(outcome)
+
+        if not start_worker(worker):
+            self._end_client_change()
+            self.display(WORKER_UNAVAILABLE, "#deab22")
+
+    def _client_ready(self, result, note, restored):
+        """Refresh only runtime state. Restoring an original profile must not infer new bindings."""
+        api, secret, data = result
+        changes = {"api": api, "secret": secret}
+        if restored:
+            changes.update(domestic_rules_verified=False, applied_domestic_domains=())
+        if not self.save(**changes):
+            self._reset_connection()
+            self.display("FlClash 已启动，但连接信息未保存。请检查设置后重新连接。", "#deab22")
+            return
+        self._loading_form = True
+        try:
+            self.fields["api"].set(api)
+            self.fields["secret"].set(secret)
+            self._conceal_secret()
+        finally:
+            self._loading_form = False
+        self._reset_connection()
+        self._hydration = HydrationGuard()
+        self._selection_memory_ready = False
+        self._reload_until = time.monotonic() + 30
+        self.apply_node_snapshot(data)
+        self._selection_memory_ready = CONFIG.exists()
+        self.runtime_next_due = self.next_node_sync = 0
+        self._profile_confirming = self._selection_memory_ready
+        self._set_rail_state("正在同步策略组", "muted")
+        self.summary.set("已连接 FlClash · 正在读取最新分流")
+        self.refresh_runtime()
+        self.display(note, "#219b67")
+        self.record("FlClash", note, normal=True)
+
     def configure_override(self, restore=False, confirmed=False, *, repair_evidence=None, apps=None, multisub=None,
                            restore_preview=None):
         if restore_preview is not None and (not restore or not restore_preview.managed):
@@ -6648,6 +6855,9 @@ class App:
         if apps is not None and (restore or confirmed or repair_evidence is not None or self.override_cancel is not None):
             return
         if self.override_cancel is not None:
+            if restore or multisub is not None or repair_evidence is not None:
+                self.display("FlClash 正在重连，请等待本次操作完成。", "gray")
+                return
             self.override_cancel.set()
             return
         if self.config_read_failed:
@@ -6687,8 +6897,18 @@ class App:
             self.display(f"未应用分流，FlClash 保持运行。{exc}", "#db4444")
             return
         original = self.s
-        # Settings and the subscription page can both initiate a restore. Neither
-        # should act on a different profile selected during the confirmation.
+        # A user can switch profiles in the other client while the confirmation
+        # dialog is open. Do not close that client for an outdated preview.
+        observed = _probe_profile(self)
+        expected_id = observed if type(observed) is int else None
+        revision = getattr(multisub, "revision", ())
+        if isinstance(revision, tuple) and revision:
+            requested_id = getattr(revision[0], "identity", None)
+            if type(requested_id) is int:
+                if expected_id is not None and expected_id != requested_id:
+                    self.display("当前主订阅与勾选页面不一致，请刷新后重新确认。", "#deab22")
+                    return
+                expected_id = requested_id
         restore_identity = None
         if restore and restore_preview is None:
             known = _probe_profile(self)
@@ -6726,13 +6946,16 @@ class App:
             note = (f"将应用六路分流{mode}。本订阅将启用 {len(apps.after.rules)} 条应用规则。"
                     "今后在这里换通道不需要重启。\n\n" + note)
         if not confirmed and not messagebox.askyesno(
-            action, f"{note}\n\n此操作会保存设置并重启 FlClash，网络可能暂时中断。确认继续？",
+            action, f"{note}\n\n将正常退出 FlClash，保存后自动重启、启动代理并恢复监控。网络会短暂中断。确认继续？",
             parent=self.root, default="no"
         ):
             return
         # Tk continues to dispatch timers and controller replies inside a native dialog.
         if restore_identity is not None and restore_identity != _probe_profile(self):
             self.display("确认期间已切换主订阅，未还原。请刷新后再次核对。", "#deab22")
+            return
+        if expected_id is not None and _probe_profile(self) not in (observed, expected_id):
+            self.display("确认期间主订阅已变化，未退出 FlClash。请刷新后重新核对。", "#deab22")
             return
         if restore_preview is not None:
             latest = self.source_hub.multisub_state
@@ -6760,22 +6983,22 @@ class App:
         self._pending_minimax = self.s.domestic_domains if add_minimax else None
         self.pending_applied_domestic_domains = () if restore else settings.domestic_domains
         self.pending_domestic_rules_verified = not restore
-        cancel = self.override_cancel = threading.Event()
         seed_groups = set(settings.known_bindings.values()).difference(getattr(self.data, "unverified", ()))
         if self._startup_regions:
             seed_groups.difference_update(self._startup_regions.memory_blocked)
-        self._startup_regions = None  # an override invalidates the previous controller session
-        self.invalidate()
-        self.pending = None
+        cancel = _begin_client_change(self)
         self.setup_button.configure(text="取消等待")
         self.restore_button.configure(state="disabled")
-        self.display("正在检查当前 FlClash 订阅；必要时会自动重启 FlClash…", "gray")
+        if hasattr(self, "restart_client_btn"):
+            self.restart_client_btn.configure(state="disabled")
+        self._client_progress = "正在核对主订阅和配置，随后会自动重启 FlClash…"
+        self.display(self._client_progress, "gray")
 
         def progress(message):
             self.events.put(("override_progress", message))
 
         def worker():
-            exe = None
+            exe = client = None
             stopped = started = written = False
             outcome = ("override_error", "分流设置未完成，请重新自查。")
             try:
@@ -6784,6 +7007,8 @@ class App:
                 profile = check_current_profile(root, restore=restore, managed_only=bool(expected), **preview)
                 if restore_identity is not None and profile[0] != restore_identity:
                     raise SetupError("FlClash 已切换主订阅，未执行还原。请刷新后再次核对。")
+                if expected_id is not None and profile[0] != expected_id:
+                    raise SetupError("FlClash 已切换主订阅，未退出客户端或更改配置。请刷新后重新确认。")
                 if getattr(multisub, "resident", None):
                     from resident_sources import preflight
                     preflight(root, multisub, profile[0])
@@ -6797,12 +7022,12 @@ class App:
                 if cancel.is_set():
                     raise InterruptedError
                 selections, selection_note = None, ""
-                if not restore:
-                    # An older worker may be completing an already-authorized
-                    # write. Capture only after it releases the selection lock.
-                    with self.switch_lock:
-                        if cancel.is_set():
-                            raise InterruptedError
+                # Drain a previously authorized write for both apply and
+                # restore. Never hold this lock while waiting for the client.
+                with self.switch_lock:
+                    if cancel.is_set():
+                        raise InterruptedError
+                    if not restore:
                         selections, selection_note = capture_selections(
                             root, settings, profile, controller=Controller, seed_groups=seed_groups)
                 if cancel.is_set():
@@ -6814,9 +7039,10 @@ class App:
                     stopped = stop_flclash(exe, cancel, progress)
                 else:
                     progress("未找到 FlClash 程序路径，正在检查配置锁…")
-                with offline_lock(root):
+                with offline_lock(root, cancel=cancel, wait=4 if stopped else 0):
                     if cancel.is_set():
                         raise InterruptedError
+                    progress("正在恢复原有分流规则…" if restore else "正在保存订阅和分流规则…")
                     history_verified = change_override(
                         root, script, restore=restore, expected_profile=profile,
                         managed_only=bool(expected), selections=selections, expected_legacy=migration,
@@ -6825,49 +7051,61 @@ class App:
                         **({"multisub": multisub} if multisub is not None else {}),
                     )
                     written = True
-                if restore:
-                    if exe:
-                        start_flclash(exe)
-                        started = True
-                    message = "已恢复原有分流规则，并重新启动 FlClash。" if exe else "已恢复原有分流规则，请手动启动 FlClash。"
-                    if history_verified is False:
-                        message += "启动选点备份无法核验，已保留当前订阅选点。"
-                    outcome = ("override_done", None, message, True)
-                    return
                 if exe:
-                    progress("覆写已写入，正在重新启动 FlClash…")
-                    start_flclash(exe)
+                    progress("配置已保存，正在重新启动 FlClash…")
+                    client = start_flclash(exe)
                     started = True
+                if restore:
+                    suffix = "启动选点备份无法核验，已保留当前订阅选点。" if history_verified is False else ""
+                    if exe:
+                        verified = wait_reconnect(root, profile[0], client, cancel, progress)
+                        outcome = ("client_ready", verified, "已恢复原规则，FlClash 已重连。" + suffix, True)
+                    else:
+                        outcome = ("override_done", None, "已恢复原有分流规则，请手动启动 FlClash。" + suffix, True)
+                    return
                 progress("正在核验六路分流…" if exe else "覆写已写入，请手动打开 FlClash 以完成核验。")
                 hydration = None
                 hydration_tries = 0
+                requested = getattr(multisub, "extra_profile_ids", ())
 
                 def on_connected(address, secret):
                     nonlocal hydration, hydration_tries
                     if cancel.is_set():
                         raise InterruptedError
+                    bound = replace(settings, api=address, secret=secret)
+                    if client:
+                        client.confirm(root, Controller(bound), profile[0], cancel, progress)
+                    if not self._hydration:
+                        return False
                     with self.switch_lock:
                         result = self._hydration.check(
-                            replace(settings, api=address, secret=secret), controller=Controller,
-                            root=root, profile_id=profile[0], force=True,
+                            bound, controller=Controller, root=root, profile_id=profile[0],
+                            force=(hydration_tries == 0 or (hydration_tries == 5 and requested
+                                   and not self._hydration.managed)),
                             valid=lambda: not cancel.is_set())
                     hydration_tries += 1
                     if result is not None:
                         hydration = result
                         if result.summary():
                             progress(result.summary())
-                        if result.skipped and not result.failed and hydration_tries < 3:
-                            raise SetupError(result.summary() or "正在等待 FlClash 发布多订阅节点来源…")
+                    # During a provider cooldown check() may intentionally return
+                    # None. An already working primary is not proof of attachment.
+                    if (requested and hydration_tries < 7 and not getattr(hydration, "blocked", ())
+                            and mount_warning(requested, hydration)):
+                        raise SetupError("主订阅已连接，正在等待附加订阅载入…")
                     return bool(result and result.hydrated)
 
                 verified = wait_verify(
                     root, cancel, progress, bindings=settings.route_bindings, settings=settings,
-                    on_connected=on_connected if multisub is not None and self._hydration else None,
+                    on_connected=on_connected if client or (multisub is not None and self._hydration) else None,
+                    **({"wake": lambda: client.wake(root, profile[0], cancel, progress)} if client else {}),
                 )
                 if cancel.is_set():
                     raise InterruptedError
                 progress("正在确认 FlClash 规则模式…")
                 controller = Controller(replace(settings, api=verified[0], secret=verified[1]))
+                if client:
+                    client.confirm(root, controller, profile[0], cancel, progress)
                 verify_applied_routes(controller, settings)
                 if apps is not None:
                     current_apps = read_state(root)
@@ -6877,34 +7115,50 @@ class App:
                 if cancel.is_set():
                     raise InterruptedError
                 latest = controller.proxies()
+                if client:
+                    client.confirm(root, controller, profile[0], cancel, progress)
                 require_other_group(settings, latest)
+                warning = mount_warning(requested, hydration, latest)
                 summary = selection_feedback(settings, selections, latest)
                 note = "\n".join(part for part in (
                     selection_note, summary, hydration.summary() if hydration else "") if part)
                 if apps is not None:
                     note += "\n应用分流已核对，后续通道变更只影响新连接，无需重启。"
-                outcome = ("override_done", (*verified[:2], latest), note, history_verified)
+                outcome = ("override_done", (*verified[:2], latest), note, history_verified,
+                           _OverrideState(subscriptions=multisub is not None, warning=warning))
             except InterruptedError:
-                message = ("已停止等待，覆写已写入。请重新核验或还原。" if written
-                           else "已取消应用，本次未写入覆写。")
+                message = ("已停止等待，原规则已恢复。请核对连接。" if written and restore else
+                           "已停止等待，覆写已写入。请重新核验或还原。" if written else
+                           "已取消，本次未写入覆写。")
                 outcome = ("override_done", None, message, False)
+            except ClientExited as exc:
+                stopped = True
+                outcome = ("override_error", str(exc))
             except (SetupError, AppRuleError) as exc:
                 outcome = ("override_error", str(exc))
+            except BlockingIOError:
+                outcome = ("override_error", "FlClash 仍占用配置，本次未修改。请核对是否有另一个 FlClash 实例。")
             except (OSError, ValueError, TypeError, KeyError):
                 outcome = ("override_error", "无法读取或更新 FlClash 数据，请核对当前订阅和数据目录权限。")
             except Exception:
                 outcome = ("override_error", "六路分流设置未完成，请检查版本、订阅和数据权限。")
             finally:
-                if stopped and not started and exe:
-                    try:
-                        start_flclash(exe)
-                    except Exception:
-                        outcome = ("override_error", "未能重新启动 FlClash，请手动启动后执行一键自查。")
+                if stopped and exe and (not started or cancel.is_set()):
+                    note = _recover_client(exe, root, profile[0], progress, client)
+                    if note:
+                        cause = outcome[1] if outcome[0] == "override_error" else ""
+                        outcome = ("override_error", cause + note)
                 if written and expected:
                     self.events.put(("override_written", expected))
+                if outcome[0] == "override_error" and (stopped or written):
+                    prefix = ("原规则已恢复，但" if restore else "配置已写入，但") if written else ""
+                    outcome = ("override_error", prefix + outcome[1], _OverrideState(True, written and restore))
+                elif outcome[0] == "override_done" and outcome[1] is None:
+                    outcome += (_OverrideState(stopped or written, written and restore),)
                 self.events.put(outcome)
 
-        threading.Thread(target=worker, daemon=True).start()
+        if not start_worker(worker):
+            self._handle_event(("override_error", WORKER_UNAVAILABLE))
 
     def copy_override_script(self):
         try:
@@ -7130,6 +7384,7 @@ class App:
         return False
 
     def invalidate(self):
+        self._probe_refresh = None
         if self.busy and self.last_launch_kind == "quality":
             self.quality_pending = True
             self.quality_next_due = time.monotonic() + 10
@@ -7359,14 +7614,26 @@ class App:
         if self.diagnostic_report and (old.paused != s.paused or any(
                 group_policy(old, g) != group_policy(s, g) for g in s.known_bindings.values())):
             self._expire_diagnostics("选点或监控设置已变化，请重新自查。")
-        checked_groups = set(self.route_results)
+        checked_groups = set(self.route_results) | set(getattr(self, "route_next_due", ()))
+        if old.route_bindings != s.route_bindings:
+            checked_groups.update((*old.known_bindings.values(), *s.known_bindings.values()))
         if s.group:
             checked_groups.add(s.group)
         retire = False
         for group in checked_groups:
             previous, current = group_policy(old, group), group_policy(s, group)
+            rebound = any((old.route_bindings.get(slot) == group) != (s.route_bindings.get(slot) == group)
+                          for slot in ROUTE_ORDER)
+            policy_changed = any(previous.get(k) != current.get(k) for k in (
+                "regions", "auto_switch_enabled", "monitor_enabled", "pinned_node", "mode",
+                "source_priority", "ssh_pair", "awaiting_initial_regions"))
+            prior = self.route_results.get(group)
+            if rebound or policy_changed:
+                self.route_next_due[group] = 0
             if (previous["probe_url"] != current["probe_url"]
                     or previous["threshold"] != current["threshold"]
+                    or rebound or (policy_changed and prior and prior.error and not prior.pending and not prior.retry_after
+                                   and getattr(prior, "issue", "") not in ("limited", "auth"))
                     or (previous["monitor_enabled"] and not current["monitor_enabled"])):
                 self.route_results.pop(group, None)
                 self.route_next_due[group] = 0
@@ -8113,8 +8380,51 @@ class App:
             data = api.proxies()
         return _with_source_scope(data, settings, valid)
 
+    def _resume_probe(self, now):
+        """Replay one read-only probe after a fresh sync, never a switch or an old recovery offer."""
+        task = getattr(self, "_probe_refresh", None)
+        if not task:
+            return False
+        if (now >= task.deadline or task.profile not in (None, _probe_profile(self))
+                or (task.focus and self.s.route_bindings.get(task.focus) not in task.groups)):
+            self._probe_refresh = None
+            return False
+        if (not task.confirmed or self.connection_stale or getattr(self, "_profile_confirming", False)
+                or self.closing or self.dirty or self.updating or self.diagnostic_waiting
+                or self.busy or self.pending or self.override_cancel is not None
+                or self.runtime_busy or self.diagnostic_busy or self.diagnostic_repairing or self.egress_busy):
+            return False
+        eligible = self.managed_group_names(self.data, include_unmonitored=not task.scheduled)
+        groups = tuple(g for g in task.groups if g in eligible and now >= self.group_retry_until.get(g, 0))
+        self._probe_refresh = None
+        if not groups:
+            return False
+        self.launch_multi(probe_all=not task.scheduled, groups=groups, allow_switch=False,
+                          only_slot=task.focus or None, repeat=True)
+        return True
+
+    def _probe_emitter(self, generation, session):
+        # Keep the whole worker on one epoch, not just the final latency rows.
+        # A late error must not mark the new controller offline.
+        ticket = _ProbeTicket(session)
+
+        def emit(kind, *args):
+            nonlocal ticket
+            if kind != "multi_result" and (kind != "done" or args):
+                args = (*args, ticket)
+            self.events.put((kind, generation, *args))
+            if kind == "startup_profile" and len(session) == 4 and session[3] is None:
+                # The first receipt for this exact GET installs the verified
+                # profile. Pair the following snapshot with that ID, never
+                # treat an unknown ID as a wildcard for another session.
+                identity = getattr(args[1], "identity", None)
+                if identity is not None:
+                    ticket = _ProbeTicket((*session[:3], identity))
+
+        return emit
+
     def launch_multi(self, probe_all=True, groups=None, *, allow_switch=True, only_slot=None, recovery=False,
-                     startup=False):
+                     startup=False, repeat=False):
         if startup and (not groups or only_slot or recovery or not allow_switch or not self._startup_regions):
             return
         if only_slot is not None:
@@ -8144,7 +8454,7 @@ class App:
         now = time.monotonic()
         blocked = {group for group, deadline in self.group_retry_until.items() if deadline > now}
         domestic_wait = max(0, math.ceil(self.domestic_retry_until - now)) if self.s.domestic_probe_domains else 0
-        domestic_due = (not startup and only_slot in (None, "domestic") and not domestic_wait
+        domestic_due = (not startup and not repeat and only_slot in (None, "domestic") and not domestic_wait
                         and (not allow_switch or now >= self.domestic_next_due))
         startup_window = self._startup_regions if startup else None
         startup_check = None
@@ -8168,6 +8478,8 @@ class App:
                        if recovery and can_offer(self.s, self.data, only_slot)
                        else f"正在复测 {HOME_NAMES[only_slot]}，不切换节点。")
             self.display(message, "gray")
+        if not allow_switch and not repeat:
+            self._probe_refresh = None
         self.busy = True
         self.active_worker_generation = self.generation
         self.last_launch_kind = "multi" if allow_switch else "measure"
@@ -8210,8 +8522,7 @@ class App:
         def worker():
             offer = None
 
-            def emit(kind, *args):
-                self.events.put((kind, generation, *args))
+            emit = self._probe_emitter(generation, session)
             try:
                 api = Controller(s)
                 # A domestic-only tick has no group result. Do not replace the
@@ -8268,19 +8579,30 @@ class App:
                 data, snapshot_error = reconcile_group_snapshot(measured, results, api.proxies)
                 if data is not measured and not snapshot_error and hasattr(measured, "priority_scope"):
                     data = _with_source_scope(_SelectionSnapshot(data, pick_origin), s, valid)
-                    if not _same_selection_read(s, pick_origin, data):
+                    # A startup write is fenced by StartupCheck (profile,
+                    # native selection and members). Its acknowledgement
+                    # still has to reach the UI if optional File attribution
+                    # was unavailable on both sides of that operation.
+                    if not _same_selection_read(s, pick_origin, data, display_only=startup):
                         emit("selection_stale")
                         return
                 if active_group and not snapshot_error and path_identity(data, active_group) != expected:
                     emit("retest_moved", only_slot, data)
                     return
                 results = checked_group_results(measured, data, results, snapshot_error=snapshot_error)
+                if _mounts_changed(measured, data):
+                    # Some providers reuse names and IDs. The local script or
+                    # attached File changed while the requests were running.
+                    results = {g: r if getattr(r, "issue", "") in ("limited", "auth") else
+                               r._replace(values={}, switch=None, pending=None, issue="changed",
+                                          error="测速期间附加订阅已变化，旧结果已丢弃。")
+                               for g, r in results.items()}
                 if not valid():
                     return
                 if switching and not snapshot_error:
                     switching.commit(results)
                 for group, result in results.items():
-                    if result.error:
+                    if result.error and (repeat or getattr(result, "issue", "") not in ("loading", "changed")):
                         emit("audit", group, result.error, None)
                     elif result.switch:
                         emit("audit", group, result.switch.reason, result.switch)
@@ -8293,7 +8615,7 @@ class App:
                         unverified={g for g, r in results.items() if r.pending or r.error},
                     )
                 emit("multi_result", data, results, snapshot_error, allow_switch, skipped,
-                     domestic_wait if not only_slot else 0, only_slot or "", inspect_pool, startup, session)
+                     domestic_wait if not only_slot else 0, only_slot or "", inspect_pool, startup, session, repeat)
                 if valid() and domestic_due:
                     probe_domestic(api)
             except Exception as exc:
@@ -8379,18 +8701,29 @@ class App:
         token = self.cancel
         classic = not self.independent
         shown = getattr(self.data, "origin", None) if classic else None
+        shown_files = getattr(self.data, "priority_scope", None) if classic and mode == "manual" else None
         known_id = getattr(self, "_subscription_identity", None) if classic else None
         if classic and known_id is None and startup:
             known_id = getattr(startup.profile, "identity", None)
         if known_id is None and shown:
             known_id = shown[1]
 
-        def valid():
-            return not token.is_set()
+        session = self._quality_session()
 
-        def same_manual_profile(origin):
+        def valid():
+            return not token.is_set() and self._valid_probe_session(session)
+
+        def same_manual_profile(origin, *, latest_rows=None):
             if not classic:
                 return True
+            if getattr(shown_files, "revision", ()):
+                # A File attachment can be replaced without changing the
+                # main profile, selected_map, node names or even proxy IDs.
+                from source_priority import classic_scope, mounts_changed
+                files = (getattr(latest_rows, "priority_scope", None)
+                         if latest_rows is not None else classic_scope(s))
+                if mounts_changed(shown_files, files):
+                    return False
             if shown and (not origin or shown[:5] != origin[:5]):
                 return False
             if origin:
@@ -8414,8 +8747,7 @@ class App:
         def worker():
             confirmed_repair = False
 
-            def emit(kind, *args):
-                self.events.put((kind, generation, *args))
+            emit = self._probe_emitter(generation, session)
             try:
                 if mode == "auto_bind":
                     try:
@@ -8432,7 +8764,7 @@ class App:
                 data = (self._connected_proxies(api, s, valid, emit, force=mode == "refresh")
                         if mode in ("refresh", "sync") else api.proxies())
                 if (not startup and mode in ("sync", "refresh") and valid()
-                        and not _same_selection_read(s, pick_origin, data)):
+                        and not _same_selection_read(s, pick_origin, data, display_only=True)):
                     emit("selection_stale")
                     return
                 if startup and mode in ("sync", "refresh") and valid():
@@ -8516,7 +8848,7 @@ class App:
                         if not valid():
                             return
                         scope = getattr(data, "priority_scope", None)
-                        if (not same_manual_profile(pick_origin)
+                        if (not same_manual_profile(pick_origin, latest_rows=data)
                                 or (pick_origin and getattr(scope, "profile", pick_origin[1]) != pick_origin[1])):
                             emit("selection_stale")
                             return
@@ -8594,6 +8926,10 @@ class App:
     def apply_node_snapshot(self, data, results=None, *, quiet=False, manual=False, degraded=False,
                             current_only=False):
         old = self.data
+        # A sync specifically requested by the retry can be the first read
+        # with the replacement File's actual IDs. Carry only the read request
+        # across this snapshot, never the previous results or a write.
+        refresh = getattr(self, "_probe_refresh", None) if quiet and not degraded else None
         profile_changed = False
         if not self.independent and not degraded:
             observed = _classic_profile(data)
@@ -8604,6 +8940,14 @@ class App:
                 self._subscription_identity = observed
                 self._discard_profile_state()
                 profile_changed = True
+                # This receipt was issued for the previous primary profile.
+                # The latest list is useful, its measurements are not.
+                results = None
+        if not degraded:
+            for group, previous in self.route_results.items():
+                if (previous.error and not previous.pending and not previous.retry_after
+                        and previous.current != data.get(group, {}).get("now", "")):
+                    self.route_next_due[group] = 0
         preserve_siblings = current_only and manual and not (degraded or self.connection_stale)
         # This request was made while waiting for THIS subscription, after
         # invalidating the old one. A changed runtime id or node list below
@@ -8635,12 +8979,26 @@ class App:
         else:
             signature = layout_signature(layout)
             self._quality_layout = layout
-        if (signature == self.quality_signature and old and
-                any(runtime_source_key(item) != runtime_source_key(old.get(n, {}))
-                    for n, item in data.items() if 'all' not in item)):
+        changed_mounts = not self.independent and not degraded and _mounts_changed(old, data)
+        if changed_mounts:
+            self._reload_until = time.monotonic() + 30
+        if (signature == self.quality_signature and old and not profile_changed and
+                (changed_mounts or any(runtime_source_key(item) != runtime_source_key(old.get(n, {}))
+                                       for n, item in data.items() if 'all' not in item))):
             # Some file providers replace a node without changing its public metadata.
             self._new_probe_session()
             self.route_results.clear()
+            self.route_next_due = {}
+            self.runtime_next_due = 0
+            self._reference_nodes = set()
+            self.quality_last_full_scan = None
+            self.quality_skip_count = 0
+            self.quality_progress = {"completed": 0, "total": 0, "current": ""}
+            self.quality_pending = True
+            self.quality_next_due = max(getattr(self, "_quality_blocked_until", 0), time.monotonic() + 10)
+            if changed_mounts:
+                self._reset_subscriptions(new_session=False)
+                self._invalidate_evidence("附加订阅已更新，正在核对新的节点和规则。")
             self.values = {}
             if hasattr(self, 'watch'):
                 self.watch.reset()
@@ -8690,6 +9048,10 @@ class App:
                 self.runtime_next_due = min(self.runtime_next_due, startup.next_read)
         if not degraded:
             self._remember_node_choices(data)
+            if (refresh and not profile_changed and refresh.profile == _probe_profile(self)
+                    and (not getattr(data, "origin", None) or getattr(data, "priority_scope", True) is not None)):
+                refresh.confirmed = True
+                self._probe_refresh = refresh
         if not self.independent:
             previous_scope = getattr(self, "_priority_scope", None)
             scope = getattr(data, "priority_scope", previous_scope)
@@ -8749,6 +9111,12 @@ class App:
 
     def accept(self, event):
         kind, generation, *args = event
+        if args and isinstance(args[-1], _ProbeTicket):
+            ticket = args.pop()
+            if not self._valid_probe_session(ticket.session):
+                if kind != "done":
+                    return
+                args.clear()  # Release the worker, without replaying an old offer.
         if kind == "done":
             if getattr(self, "active_worker_generation", None) != generation:
                 return
@@ -8906,12 +9274,50 @@ class App:
             skipped = args[4] if len(args) > 4 else 0
             focus = args[6] if len(args) > 6 else getattr(self, "_home_measuring", "")
             startup = bool(len(args) > 8 and args[8])
+            repeat = bool(len(args) > 10 and args[10])
+            settling = (not self.independent and not repeat
+                        and time.monotonic() < getattr(self, "_reload_until", 0))
+            transient = ("loading", "changed", "incomplete") if settling else ("loading", "changed")
+            waiting = tuple(g for g, item in results.items()
+                            if getattr(item, "issue", "") in transient
+                            and not (startup or item.pending or snapshot_error))
+            retry_groups = () if repeat else waiting
+            if waiting:
+                results = {g: item for g, item in results.items() if g not in waiting}
+                for g in waiting:
+                    self.route_results.pop(g, None)
             self.apply_node_snapshot(data, results, manual=not scheduled, degraded=bool(snapshot_error),
                                      current_only=bool(focus) and not (len(args) > 7 and args[7]))
+            if self.generation != generation:
+                self.next_node_sync = 0
+                return
             now = time.monotonic()
+            if waiting and repeat:
+                # Still changing: no repeat loop or fabricated outage. A normal
+                # scheduled poll may resume soon, even on an hourly interval.
+                for g in waiting:
+                    self.route_next_due[g] = now + 15
+                self.next_node_sync = now + 3
+                if not results:
+                    self.summary.set("节点列表仍在更新")
+                    message = "节点仍未就绪。监控组将在 15 秒后复查，手动组可稍后复测。请在「订阅」核对载入数量。"
+                    self.display(message, "#deab22")
+                    self.record("节点同步", message)
+                    return
+            if retry_groups:
+                self._probe_refresh = _ProbeRefresh(retry_groups, focus, scheduled, _probe_profile(self), now + 45)
+                self.next_node_sync = 0
+                for g in retry_groups:
+                    # A real controller limit still wins. First get a new
+                    # snapshot before a second attempt with no write access.
+                    self.route_next_due[g] = self._probe_refresh.deadline
+                if not results:
+                    self.summary.set("节点列表正在更新")
+                    self.display("订阅节点尚未就绪，刷新后将自动复测，不切换节点。", "#deab22")
+                    return
             self.group_retry_until = {g: t for g, t in self.group_retry_until.items() if t > now}
             for group, result in results.items():
-                if result.retry_after:
+                if result.retry_after and getattr(result, "issue", "") != "incomplete":
                     self.group_retry_until[group] = max(self.group_retry_until.get(group, 0), now + result.retry_after)
                 # A failed startup restore tested only the saved exit. Keep the
                 # current exit's original due time, including any existing backoff.
@@ -8920,9 +9326,12 @@ class App:
                         and all(value is None for value in result.values.values())
                         and current_sample(data, self.s, result) is None):
                     continue
-                if scheduled or result.retry_after:
+                if scheduled or result.retry_after or repeat:
                     policy = group_policy(self.s, group)
                     delay = policy["interval"] if not result.error else max(15, policy["interval"])
+                    if getattr(result, "issue", "") in ("incomplete", "loading", "changed"):
+                        delay = min(delay, 15)
+                        self.next_node_sync = min(self.next_node_sync, now + 2)
                     self.route_next_due[group] = now + max(delay, result.retry_after)
             if snapshot_error:
                 self.next_node_sync = now + 1
@@ -8937,6 +9346,8 @@ class App:
             if startup:
                 pending_start = len(self._startup_regions.remaining) if self._startup_regions else 0
                 state = "逐组核对启动地区" if pending_start else "启动地区已核对"
+            elif repeat:
+                state = "自动复测完成"
             elif not scheduled:
                 state = "手动测速完成"
             self._set_rail_state("同步降级" if snapshot_error else "部分异常" if problems else
@@ -8950,6 +9361,8 @@ class App:
             color = "#db4444" if problems else ("#deab22" if snapshot_error or unknown or skipped else "#219b67")
             summary = (f"巡检完成 · {len(results)} 组 · {len(switches)} 次切换"
                        if scheduled else f"手动测速完成 · {len(results)} 组")
+            if repeat:
+                summary = f"节点已刷新 · 自动复测 {len(results)} 组，未切换节点"
             exit_warning = ""
             if unreachable and not focus:
                 names = [HOME_NAMES[k] for k, g in self.s.route_bindings.items()
@@ -8997,11 +9410,13 @@ class App:
                 summary += " · Claude/Muse 仅测当前节点"
             self.display(
                 summary
+                + (f" · {len(retry_groups)} 组刷新后自动复测" if retry_groups else "")
                 + (f" · {len(failures)} 组异常，请查看日志" if failures else "")
                 + (f" · {snapshot_error}" if snapshot_error else ""),
                 color,
             )
-            if not snapshot_error and not startup and not focus and not self.s.paused and hasattr(self, 'rescue'):
+            if (not snapshot_error and not startup and not focus and not repeat
+                    and not self.s.paused and hasattr(self, 'rescue')):
                 from network_rescue import failed_slot
                 failure = failed_slot(self.s, results)
                 if failure:
@@ -9050,11 +9465,11 @@ class App:
             # original choices before first-bind inference can add any areas.
             startup = (StartupRegions(self.s, time.monotonic(), require_profile=True)
                        if setup_dual and not targeted else None)
-            if setup_dual and self.data:
+            if setup_dual:
                 # Even if the address and subscription names are unchanged,
                 # cached measurements and route evidence predate this reload.
                 self._reset_connection()
-            if setup_dual:
+                self._reload_until = time.monotonic() + 30
                 # Observe startup reconciliation before remembering any provisional exit.
                 self._selection_memory_ready = False
             self.apply_node_snapshot(data)
@@ -9141,7 +9556,9 @@ class App:
             timing = self._timing_status(policy)
             self.summary.set(f"{chosen} · 已连接 · {timing}")
             if setup_dual or all(group in selectors for group in dual_groups):
-                if not self.independent and getattr(self, "active_page", None) != 5:
+                # The subscription editor shows the new provider counts and
+                # any missing-source remedy. Don't take that page away on bind.
+                if not self.independent and getattr(self, "active_page", None) not in (5, 6):
                     self.select_page(0)
                 self.display(
                     (f"已核验六路分流 · 「{chosen}」" if setup_dual else
@@ -9248,6 +9665,9 @@ class App:
             return
         until = time.monotonic() + retry
         self._quality_blocked_until = max(getattr(self, '_quality_blocked_until', 0), until)
+        # Retry-After belongs to the same controller even when the collection
+        # changed. Retain only that deadline for the shard it throttled; the
+        # session guard below still discards stale samples and retry plans.
         if 0 <= completed < len(plan):
             for _, group in plan[completed][1]:
                 self.group_retry_until[group] = max(self.group_retry_until.get(group,0),until)
@@ -9474,15 +9894,36 @@ class App:
         elif event[0] == "override_written":
             self._last_override_evidence = event[1]
         elif event[0] == "override_progress":
+            self._client_progress = event[1]
             self.display(event[1], "gray")
+        elif event[0] in ("client_ready", "client_cancelled", "client_failed"):
+            self._end_client_change()
+            self._pending_minimax = self.pending_applied_domestic_domains = None
+            self.pending_domestic_rules_verified = False
+            if event[0] == "client_ready":
+                self._client_ready(*event[1:])
+                if hasattr(self, "app_routes"):
+                    self.app_routes.reload(reset=True)
+            else:
+                if event[2]:
+                    self._reset_connection()
+                self.next_node_sync = self.runtime_next_due = 0
+                self.display(event[1], "#deab22" if event[0] == "client_cancelled" else "#db4444")
+                self.record("FlClash", event[1], normal=event[0] == "client_cancelled")
         elif event[0] == "egress_result":
             self._finish_egress(*event[1:])
         elif event[0] in ("override_done", "override_error"):
             mini_base = getattr(self, "_pending_minimax", None)
             self._pending_minimax = None
-            self.override_cancel = None
-            self.setup_button.configure(text="应用六路分流")
-            self.restore_button.configure(state="normal")
+            self._end_client_change()
+            # An unsuccessful check or cancellation can follow a successful
+            # config write and a real client restart. Discard the old evidence.
+            receipt = event[-1] if isinstance(event[-1], _OverrideState) else _OverrideState()
+            if receipt.refresh:
+                self._reset_connection()
+                self._hydration = HydrationGuard()
+                if receipt.restored:
+                    self.save(domestic_rules_verified=False, applied_domestic_domains=())
             if event[0] == "override_error":
                 self._repair_comparison = None
                 self.pending_applied_domestic_domains = None
@@ -9500,7 +9941,7 @@ class App:
                 self.diagnostic_repairing = False
                 self.diagnostic_waiting = False
                 self._set_diagnostic_selection_enabled(True)
-                if (len(event) > 3 and event[3] and self.pending_applied_domestic_domains == ()
+                if (len(event) == 4 and event[3] and self.pending_applied_domestic_domains == ()
                         and not self.pending_domestic_rules_verified):
                     self.save(domestic_rules_verified=False, applied_domestic_domains=())
                 self.pending_applied_domestic_domains = None
@@ -9555,6 +9996,13 @@ class App:
                 self.accept(("bind_result", self.generation, data, True, mini_base is not None))
                 if self.diagnostic_waiting and not self.busy:
                     self.start_diagnostics(after_repair=self.diagnostic_repairing)
+                if receipt.subscriptions:
+                    text = receipt.warning or "附加订阅已更新，FlClash 已重连。正在刷新节点并恢复巡检。"
+                    self.record("附加订阅", text, normal=not receipt.warning)
+                    self.display(text, "#deab22" if receipt.warning else "#219b67")
+                    if hasattr(self, "app_routes"):
+                        self.app_routes.reload()
+                    return
                 bindings = self.s.route_bindings
                 messagebox.showinfo(
                     "六路分流配置完成",
@@ -9797,6 +10245,12 @@ class App:
         if startup and not startup.active(now) and not self.busy:
             self._startup_regions = startup = None
         can_probe = connected and not controller_backoff(self.s, 'snapshot')
+        # An unrelated startup region can wait indefinitely for an empty
+        # provider. A verified, read-only retry has its own validity checks
+        # and must still run or expire while that other group is pending.
+        if (getattr(self, "_probe_refresh", None) and can_probe
+                and now >= self.monitor_retry_at):
+            self._resume_probe(now)
         if (startup and startup.pending and can_probe and not self.closing and not self.pending
                 and not self.busy and not self.runtime_busy and not self.runtime_loading
                 and not self.diagnostic_busy and not self.diagnostic_waiting and not self.updating
@@ -9807,7 +10261,7 @@ class App:
             self.next_node_sync = min(self.next_node_sync, startup.next_read)
             if groups:
                 self.launch_multi(probe_all=False, groups=groups, startup=True)
-        if (can_probe and self.override_cancel is None and not self.busy
+        if (can_probe and self.override_cancel is None and not self.busy and not getattr(self, "_probe_refresh", None)
                 and not self.runtime_busy and not self.diagnostic_busy
                 and now >= max(self.quality_next_due, self.monitor_retry_at, self._quality_blocked_until)):
             self.launch_quality_evaluation(automatic=True)
@@ -9828,7 +10282,7 @@ class App:
                 # controller snapshot first, observing retries and backoff.
                 if now >= self.next_node_sync:
                     self.launch("sync")
-            elif startup and now >= self.next_node_sync:
+            elif (startup or getattr(self, "_probe_refresh", None)) and now >= self.next_node_sync:
                 self.launch("sync")
             elif startup and (startup.waiting_first_sync(now) or (startup.pending and self.runtime_loading)):
                 # Let FlClash restore its saved selection before a slow poll of all routes.
@@ -9859,7 +10313,7 @@ class App:
         if self.config_read_failed:
             label = "配置待读取"
         elif self.override_cancel is not None:
-            label = "六路分流设置中"
+            label = "正在重连 FlClash" if not self.override_cancel.is_set() else "正在结束操作"
         elif self.runtime_busy:
             label = "应用运行配置"
         elif self.diagnostic_busy or self.diagnostic_repairing:

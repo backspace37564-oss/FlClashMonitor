@@ -15,6 +15,7 @@ import secrets
 import socket
 import sqlite3
 import subprocess
+import threading
 import time
 
 import requests
@@ -22,6 +23,8 @@ import yaml
 
 import classic_multisub
 import flclash_runtime
+import flclash_tray
+from windows_listeners import client_owners as _listener_owners
 from app_rules import FileBatch
 from file_ops import atomic_write, retry_if_busy
 from monitor import (
@@ -66,17 +69,32 @@ class SetupError(ValueError):
     pass
 
 
+class ClientChanged(SetupError):
+    """A different profile or process must not receive a pending Start command."""
+
+
+class ClientExited(SetupError):
+    """The original GUI is gone. The owner must restore it even if setup cannot continue."""
+
+
 @contextmanager
-def offline_lock(root):
+def offline_lock(root, *, cancel=None, wait=0):
     import msvcrt
 
     # FlClash uses an exclusive LockFileEx range starting at byte zero.
     with (root / "FlClash.lock").open("a+b") as lock:
         lock.seek(0)
-        try:
-            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-        except OSError as exc:
-            raise BlockingIOError("FlClash 正在运行") from exc
+        deadline = time.monotonic() + wait
+        while True:
+            if cancel is not None and cancel.is_set():
+                raise InterruptedError
+            try:
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                break
+            except OSError as exc:
+                if time.monotonic() >= deadline:
+                    raise BlockingIOError("FlClash 仍占用配置锁，本次未改写。") from exc
+                time.sleep(.12)
         try:
             yield
         finally:
@@ -109,14 +127,23 @@ def find_executable():
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Classes\flclash\shell\open\command") as key:
             command = winreg.QueryValueEx(key, "")[0]
-        match = re.match(r'^"([^"]+)"', command)
+        match = re.match(r'^\s*"([^"]+)"', os.path.expandvars(command))
         if match:
             paths.append(Path(match[1]))
     except OSError:
         pass
     paths.extend(Path(os.environ[key]) / "FlClash" / "FlClash.exe"
                  for key in ("ProgramFiles", "ProgramFiles(x86)") if os.environ.get(key))
-    return next((path for path in paths if path.name.lower() == "flclash.exe" and path.is_file()), None)
+    if os.environ.get("LOCALAPPDATA"):
+        paths.append(Path(os.environ["LOCALAPPDATA"]) / "Programs" / "FlClash" / "FlClash.exe")
+    valid = [p.resolve() for p in paths if p.is_absolute() and p.name.lower() == "flclash.exe"
+             and not str(p).startswith("\\\\") and p.is_file() and p.resolve().name.lower() == "flclash.exe"]
+    if len(set(valid)) > 1:
+        # A stale URL protocol registration may point to an older installation.
+        running = {_process_path(pid) for pid in _tasklist_pids().get("flclash.exe", ())}
+        if len(running) == 1 and running.issubset(valid):
+            return running.pop()
+    return next(iter(valid), None)
 
 
 def read_preferences(root):
@@ -929,12 +956,14 @@ def inject_legacy_managed_rules(script, source):
     return (updated, True) if count == 1 else (script, False)
 
 
-def port_listening(port):
-    try:
-        with socket.create_connection(("127.0.0.1", port), timeout=0.35):
-            return True
-    except OSError:
-        return False
+def port_listening(port, *, allow_ipv6=False):
+    for address in (("127.0.0.1", "::1") if allow_ipv6 else ("127.0.0.1",)):
+        try:
+            with socket.create_connection((address, port), timeout=0.35):
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def _process_path(pid):
@@ -984,7 +1013,13 @@ def _tasklist_pids():
     return result
 
 
-def _process_alive(pid):
+@contextmanager
+def _observe_process(pid):
+    """Acquire the right to observe exit *before* asking the app to quit.
+
+    Keep the original kernel object, even if the PID later becomes reusable.
+    Never request PROCESS_TERMINATE.
+    """
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
     kernel32.OpenProcess.restype = wintypes.HANDLE
@@ -993,9 +1028,19 @@ def _process_alive(pid):
     kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
     handle = kernel32.OpenProcess(0x100000, False, pid)
     if not handle:
-        return False
+        if ctypes.get_last_error() == 87:  # ERROR_INVALID_PARAMETER: PID no longer exists
+            yield lambda: False
+            return
+        raise SetupError("Windows 未允许核对 FlClash 是否退出。请确认两款程序使用相同权限。")
+
+    def alive():
+        status = kernel32.WaitForSingleObject(handle, 0)
+        if status not in (0, 0x102):
+            raise SetupError("无法确认 FlClash 是否退出，未继续修改。")
+        return status == 0x102
+
     try:
-        return kernel32.WaitForSingleObject(handle, 0) == 0x102
+        yield alive
     finally:
         kernel32.CloseHandle(handle)
 
@@ -1014,34 +1059,267 @@ def matching_flclash_pids(executable, pids_by_name=None, path_reader=_process_pa
     return tuple(matches)
 
 
+def _only_client(executable):
+    rows = _tasklist_pids()
+    pids = matching_flclash_pids(executable, rows, _process_path)
+    if len(rows.get("flclash.exe", ())) != len(pids):
+        raise SetupError("运行中的 FlClash 与安装路径不符或无法核对权限。未关闭任何其他程序。")
+    return next(iter(pids), None)
+
+
+def _client_listeners():
+    """The core may run as SYSTEM. Observe its old ports; never terminate a service."""
+    try:
+        patch = read_preferences(find_client_root())[2]
+        control = local_controller_port("http://" + (patch.get("external-controller") or CONTROLLER))
+        ports = {p for p in (control, patch.get("mixed-port"), patch.get("port"), patch.get("socks-port"))
+                 if type(p) is int and 0 < p <= 65535}
+        owners = _listener_owners(ports, distinguish_failure=True)
+        if owners is None:
+            raise SetupError("无法核对 FlClash 的本机端口，未请求退出。请稍后重试。")
+        pid = owners.get(control)
+        if pid:
+            rows = _tasklist_pids()
+            if any(pid in rows.get(k, ()) for k in ("flclashcore.exe", "flclash-core.exe")):
+                return {p: owner for p, owner in owners.items() if owner == pid}
+    except SetupError:
+        raise
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return {}
+
+
+def _wait_ports_released(owned, progress):
+    if not owned:
+        return
+    end = time.monotonic() + 8
+    notified = False
+    while True:
+        owners = _listener_owners(set(owned), distinguish_failure=True)
+        if owners is not None and not owners:
+            return
+        if progress and not notified:
+            progress("FlClash 已退出，正在等待旧核心释放本机端口…")
+            notified = True
+        if time.monotonic() >= end:
+            raise ClientExited("旧的代理端口仍被占用或无法核实，本次未写入配置。")
+        time.sleep(.2)
+
+
 def stop_flclash(executable, cancel=None, progress=None):
-    """Only request a graceful close of the verified instance after confirmation."""
-    pids = matching_flclash_pids(executable)
-    if not pids:
+    """Ask one verified client to quit, then observe process exit even on late cancellation."""
+    pid = _only_client(executable)
+    if pid is None:
         return False
+    owned = _client_listeners()
     if cancel is not None and cancel.is_set():
         raise InterruptedError
-    pid = pids[0]
-    if progress:
-        progress("正在等待 FlClash 正常退出…")
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    subprocess.run(["taskkill", "/PID", str(pid)], capture_output=True,
-                   text=True, encoding="mbcs", errors="replace", creationflags=flags)
-    # Once close has been requested, finish observing it even if the user
-    # cancels. The caller must know whether it needs to bring FlClash back.
-    deadline = time.monotonic() + 8
-    while _process_alive(pid):
-        if time.monotonic() >= deadline:
-            raise SetupError("FlClash 尚未正常退出，已停止应用，未强制结束进程。请退出托盘中的 FlClash 后重试。")
-        time.sleep(0.2)
+    with _observe_process(pid) as alive:
+        if alive():
+            _request_exit(pid, executable, cancel, progress, alive)
+    _wait_ports_released(owned, progress)
     return True
 
 
+def _request_exit(pid, executable, cancel, progress, alive):
+    if progress:
+        progress("正在请求 FlClash 正常退出，保留托盘和启动设置…")
+
+    def valid():
+        return (cancel is None or not cancel.is_set()) and alive()
+
+    try:
+        state = flclash_tray.request(pid, executable, "exit", _process_path, valid=valid)
+        if state == "unavailable" and valid():
+            # Older builds may handle WM_CLOSE directly. Never force termination.
+            fallback = flclash_tray.request(pid, executable, "close", _process_path, valid=valid)
+            state = "close_sent" if fallback == "sent" else fallback
+    except OSError:
+        state = "unavailable"
+    since = time.monotonic()
+    prompted = False
+    while alive():
+        elapsed = time.monotonic() - since
+        if (cancel is not None and cancel.is_set() and state not in ("sent", "uncertain")
+                and (state != "close_sent" or elapsed >= .5)):
+            raise InterruptedError
+        if not prompted and (state != "sent" or elapsed >= 5):
+            if progress:
+                detail = "两款程序的权限可能不同。" if state == "denied" else ""
+                progress(detail + "仍在等待 FlClash 退出。可点其托盘菜单的「退出」，本次操作会自动继续。")
+            prompted = True
+        if elapsed >= 30:
+            raise SetupError("FlClash 尚未退出，本次未改写配置。请核对两款程序权限，或在 FlClash 托盘退出后重试。")
+        time.sleep(0.2)
+
+
 def start_flclash(executable):
-    executable = Path(executable)
-    if not executable.is_file():
+    executable = Path(executable).resolve()
+    if executable.name.casefold() != "flclash.exe" or not executable.is_file():
         raise SetupError("找不到 FlClash 可执行文件，请手动启动 FlClash。")
-    subprocess.Popen([str(executable)], cwd=executable.parent, close_fds=True)
+    pid = _only_client(executable)
+    if pid is None:
+        try:
+            pid = subprocess.Popen([str(executable)], cwd=executable.parent, close_fds=True).pid
+        except OSError:
+            raise SetupError("Windows 未能启动 FlClash。请检查安装位置和权限，再点「重启并重连」。") from None
+    return ClientStart(executable, pid, time.monotonic())
+
+
+@dataclass
+class ClientStart:
+    executable: Path
+    pid: int
+    opened: float
+    requested: bool = False
+    attempts: int = 0
+    next_check: float = 0.
+    listening: bool = False
+    running: bool = False
+    status_checked: bool = False
+
+    def recover(self, root, profile, progress):
+        if not self.listening:
+            try:
+                wait_reconnect(root, profile, self, threading.Event(), progress, timeout=22)
+            except ClientChanged:
+                raise
+            except SetupError:
+                if not self.listening:
+                    raise
+
+    def _check_instance(self, cancel):
+        if cancel.is_set():
+            raise InterruptedError
+        if _process_path(self.pid) != self.executable:
+            raise ClientChanged("FlClash 进程已变化，未向其他实例发送启动请求。")
+
+    def _request_start(self, cancel, progress):
+        now = time.monotonic()
+        if self.requested or self.listening or self.attempts >= 3 or now < max(self.opened + 2, self.next_check):
+            return
+        self._check_instance(cancel)
+        self.attempts += 1
+        self.next_check = now + min(6, 1 + self.attempts)
+        progress("FlClash 已打开，正在检查是否需要启动代理…")
+        try:
+            state = flclash_tray.request(self.pid, self.executable, "start", _process_path,
+                                        valid=lambda: not cancel.is_set())
+        except OSError:
+            state = "unavailable"
+        if state == "denied" and not cancel.is_set():
+            raise ClientChanged("无法向本机 FlClash 请求启动，请确认两款程序使用相同权限。")
+        self.requested = state in ("sent", "running", "uncertain")
+        self.running = state == "running"
+
+    def wake(self, root, profile, cancel, progress):
+        """Cold clients may only publish the external controller *after* Start."""
+        if self.listening or self.requested or time.monotonic() < max(self.opened + 2, self.next_check):
+            return
+        try:
+            selected = current_profile_id(root)
+        except (OSError, ValueError, TypeError, KeyError):
+            return  # preferences are still being installed
+        if selected != profile:
+            raise ClientChanged("FlClash 已切换主订阅，未启动其他配置。")
+        self._request_start(cancel, progress)
+
+    def confirm(self, root, controller, profile, cancel, progress):
+        # A new client can restore another subscription or a different API.
+        # Confirm both before trying to resume it or loading any provider.
+        if current_profile_id(root) != profile:
+            raise ClientChanged("FlClash 启动后选中的主订阅已变化，已停止操作。")
+        api, secret, _ = discovery_endpoints(root, legacy=True)
+        if not local_controller_port(api) or (api, secret) != (controller.s.api, controller.s.secret):
+            raise ClientChanged("FlClash 的本机控制器已变化，请重新连接后核对。")
+        self.ensure_running(controller, cancel, progress)
+
+    def ensure_running(self, controller, cancel, progress):
+        """A controller GET can succeed while FlClash's Start button is still off."""
+        self._check_instance(cancel)
+        config = controller.configs()
+        ports = [config.get(k) for k in ("mixed-port", "port", "socks-port")]
+        ports = [p for p in ports if type(p) is int and 0 < p < 65536]
+        open_ports = {p for p in ports if port_listening(p, allow_ipv6=True)}
+        if open_ports:
+            control = local_controller_port(controller.s.api)
+            owners = _listener_owners({control, *open_ports}, distinguish_failure=True)
+            if not owners or not owners.get(control):
+                raise SetupError("正在核对 FlClash 控制器和代理端口的所属进程。")
+            if not any(owners.get(p) == owners[control] for p in open_ports):
+                raise SetupError("代理端口与 FlClash 控制器不属于同一进程，请检查端口占用。")
+            self.listening = True
+            return
+        if time.monotonic() - self.opened < 2:
+            raise SetupError("FlClash 已打开，正在等待代理端口…")
+        self._request_start(cancel, progress)
+        if not ports and isinstance(config.get("tun"), dict) and config["tun"].get("enable") is True:
+            # TUN-only setups have no TCP listener to observe. The native
+            # menu is a toggle: after sending Start, only ever *read* it.
+            if self.requested and not self.running and not self.status_checked and time.monotonic() >= self.next_check:
+                self.status_checked = True
+                self.running = flclash_tray.request(
+                    self.pid, self.executable, "status", _process_path,
+                    valid=lambda: not cancel.is_set()) == "running"
+            if self.running:
+                self.listening = True
+                return
+            if self.status_checked:
+                raise SetupError("未确认 TUN 已运行，请在 FlClash 核对启动状态。")
+            if self.requested:
+                raise SetupError("正在确认 FlClash 的 TUN 运行状态…")
+        if self.requested:
+            raise SetupError("正在等待 FlClash 启动代理端口…")
+        raise SetupError("尚未确认 FlClash 代理已启动。可在 FlClash 点「启动」，监控器会自动重连。")
+
+
+def current_profile_id(root):
+    profile = read_preferences(root)[1].get("currentProfileId")
+    if not classic_multisub._valid_id(profile):
+        raise SetupError("未确认当前主订阅。请先在 FlClash 选择一份订阅。")
+    return profile
+
+
+def wait_reconnect(root, profile, client, cancel, progress, *, timeout=40, on_connected=None):
+    """Verify a normal launch, including a restore where our custom listeners are gone."""
+    deadline = time.monotonic() + timeout
+    prior = None
+    while not cancel.is_set():
+        try:
+            api, secret, ports = discovery_endpoints(root, legacy=True)
+            settings = Settings(api=api, secret=secret)
+            controller = Controller(settings)
+            if client:
+                client.confirm(root, controller, profile, cancel, progress)
+            if current_profile_id(root) != profile:
+                raise ClientChanged("重连期间已切换主订阅，请核对当前配置。")
+            if on_connected:
+                on_connected(api, secret)
+            data = controller.proxies()
+            if not data or not any(row.get("all") for row in data.values()):
+                raise SetupError("正在等待 FlClash 载入策略组和节点。")
+            if (discovery_endpoints(root, legacy=True) != (api, secret, ports)
+                    or current_profile_id(root) != profile):
+                raise SetupError("启动配置仍在更新，正在重新读取。")
+            if cancel.is_set():
+                raise InterruptedError
+            return api, secret, data
+        except (InterruptedError, ClientChanged):
+            raise
+        except SetupError as exc:
+            reason = str(exc)
+        except (OSError, ValueError, TypeError, KeyError, requests.RequestException):
+            reason = "正在等待 FlClash 的本地控制器。"
+        if client:
+            client.wake(root, profile, cancel, progress)
+        if reason != prior:
+            progress(reason)
+            prior = reason
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise SetupError("未能确认 FlClash 重连。" + reason + " 可在设置里点「重启并重连」。")
+        cancel.wait(min(remaining, 1))
+    raise InterruptedError
 
 
 def _file_matches(path, expected):
@@ -1410,16 +1688,20 @@ def verify_live(root, bindings=None, *, settings=None, on_connected=None):
     return api, secret, data
 
 
-def wait_verify(root, cancel, progress, bindings=None, *, settings=None, on_connected=None):
+def wait_verify(root, cancel, progress, bindings=None, *, settings=None, on_connected=None, wake=None):
     deadline = time.monotonic() + 40
     last_reason = ""
     while not cancel.is_set():
         try:
             return verify_live(root, bindings, settings=settings, on_connected=on_connected)
+        except (InterruptedError, ClientChanged):
+            raise
         except SetupError as exc:
             reason = str(exc)
         except (OSError, requests.RequestException, ValueError, KeyError, TypeError):
             reason = "暂时无法连接 FlClash 的本地控制器。"
+        if wake and not cancel.is_set():
+            wake()
         if reason != last_reason:
             progress(reason)
             last_reason = reason

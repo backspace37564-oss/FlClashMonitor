@@ -358,6 +358,10 @@ class ClassicSources:
         self.pin_choices.pack(fill='x')
         app._themed_widgets.append(self)
         self.multisub_summary = label(multi,'正在核对当前主配置。',FONT_SM,False)
+        self._waiting_for = None
+        self.cancel_wait = PillButton(multi, text='取消等待', command=self._cancel_wait,
+                                      variant='tonal', padx=12, pady=6)
+        app._themed_widgets.append(self.cancel_wait)
         self.multisub_apply, self.undo_draft, self.multisub_restore = actions(
             multi, ('应用多订阅到 FlClash', self._apply_multisub), ('撤销勾选',self._discard_draft),
             ('还原之前的覆写', self._restore_multisub))
@@ -678,19 +682,40 @@ class ClassicSources:
             self.app.configure_override(restore=True, restore_preview=self.multisub_state)
             self._watch_override()
 
+    def _cancel_wait(self):
+        token = self._waiting_for
+        if token is not None and token is self.app.override_cancel:
+            token.set()
+            self.cancel_wait.configure(state='disabled')
+            self.multisub_summary.configure(text='正在结束等待。已保存的更改会保留，已退出的 FlClash 会尝试重新启动。')
+
     def _watch_override(self):
         # The confirmation dialog may have been cancelled. Keep the draft then.
         if getattr(self.app, 'override_cancel', None) is not None:
+            token = self._waiting_for = self.app.override_cancel
             self._scan_key = None
             # Reapply only explicit edits to the same main, including after a
             # failed restore. A successful apply already matches them.
             self._pending_draft = self._draft_edits()
             self._show_multisub(None)
-            self.multisub_summary.configure(text='正在更新 FlClash 覆写…')
+            last = self.app._client_progress or '正在核对附加订阅…'
+            self.multisub_summary.configure(text=last)
+            self.cancel_wait.configure(state='normal')
+            self.cancel_wait.pack(anchor='w', pady=(8, 0))
+
             def wait():
-                if getattr(self.app, 'override_cancel', None) is None:
+                nonlocal last
+                if self._waiting_for is not token:
+                    return
+                if self.app.override_cancel is not token:
+                    self._waiting_for = None
+                    self.cancel_wait.pack_forget()
                     self.refresh()
                 else:
+                    message = self.app._client_progress
+                    if message and message != last and not token.is_set():
+                        last = message
+                        self.multisub_summary.configure(text=last)
                     self.multisub_panel.after(300, wait)
             self.multisub_panel.after(300, wait)
 

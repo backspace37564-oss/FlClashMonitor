@@ -17,7 +17,7 @@ class BundleContract(unittest.TestCase):
                     'standalone.pair_tools', 'standalone.startup_health', 'quality_feedback',
                     'standalone.capture_errors', 'standalone.resident', 'switching',
                     'resident_sources', 'resident_priority', 'priority_feedback', 'flclash_runtime',
-                    'classic_region_sources'}
+                    'classic_region_sources', 'flclash_tray', 'windows_listeners'}
         self.assertFalse(required.difference(MODULES))
 
     def test_version_must_match_both_product_and_setup_before_writing_hashes(self):

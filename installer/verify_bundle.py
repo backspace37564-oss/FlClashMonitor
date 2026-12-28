@@ -24,6 +24,7 @@ MODULES += ("network_rescue", "network_watch", "probe_recheck", "service_evidenc
             "standalone.session_pairs", "standalone.pair_policy", "standalone.pair_tools",
             "standalone.startup_health", "standalone.capture_errors", "standalone.resident",
             "switching", "resident_sources", "resident_priority", "priority_feedback", "flclash_runtime",
+            "flclash_tray", "windows_listeners",
             "classic_region_sources")
 SCRIPT = "installer/FlClash双出站覆写脚本.js"
 

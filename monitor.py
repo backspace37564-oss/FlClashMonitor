@@ -29,7 +29,7 @@ from update_guard import (MAX_UPDATE_BYTES, normalize_digest, release_kind, rele
                           validate_download_url, validate_release_asset, verify_file_digest)
 
 
-APP_VERSION = "4.6.1"
+APP_VERSION = "4.6.2"
 DEFAULT_UPDATE_REPO = "backspace37564-oss/FlClashMonitor"
 CORE_MODES = ("rule", "global", "direct")
 CORE_MODE_LABELS = {"rule": "规则", "global": "全局", "direct": "直连"}
@@ -898,6 +898,9 @@ class GroupCheckResult(NamedTuple):
     error: str
     retry_after: int = 0
     pending: PendingSelection | None = None
+    # Do not infer a retry from localized messages. A changed snapshot is
+    # neither a negative node sample nor an authorization to switch.
+    issue: str = ""
 
 
 class UpdateInfo(NamedTuple):
@@ -1419,14 +1422,19 @@ def retry_after_seconds(headers):
 
 class ProbeUnavailable(ValueError):
     """An inconclusive controller request must never trigger node failover."""
-    def __init__(self, message, retry_after=0):
+    issue = ""
+
+    def __init__(self, message, retry_after=0, *, issue=None):
         super().__init__(message)
         self.retry_after = retry_after
+        if issue is not None:
+            self.issue = issue
         self.partial_results = {}
 
 
 class ProbeScopeChanged(ProbeUnavailable):
     """The original source went away. No rate limit has been observed."""
+    issue = "changed"
 
 
 def runtime_node_identity(item):
@@ -1781,7 +1789,7 @@ class Controller:
     def delay(self, name, *, url=None, timeout_ms=None, expected=None):
         result = self.delay_result(name, url=url, timeout_ms=timeout_ms, expected=expected)
         if result.status == "skipped":
-            raise ProbeUnavailable("控制器测速未完成，本轮不切换节点", 15)
+            raise ProbeUnavailable("控制器测速未完成，本轮不切换节点", 15, issue="incomplete")
         return result.delay if result.status == "success" else None
 
     def delay_result(self, name, *, url=None, timeout_ms=None, expected=None):
@@ -1795,9 +1803,12 @@ class Controller:
             if response.status_code in (503, 504):
                 return ProbeResult("timeout" if response.status_code == 504 else "failed",
                                    None, "node", params["url"])
+            if response.status_code == 404 and isinstance(self._probe_snapshot.get(name), _ProviderNode):
+                raise ProbeScopeChanged("附加节点尚未在控制器就绪，已停止本轮测速。")
             if response.status_code in (401, 403, 429):
                 retry = (retry_after_seconds(response.headers) or 60) if response.status_code == 429 else 60
-                raise ProbeUnavailable(f"控制器测速返回 HTTP {response.status_code}，暂停测速，不切换节点", retry)
+                raise ProbeUnavailable(f"控制器测速返回 HTTP {response.status_code}，暂停测速，不切换节点", retry,
+                                       issue="limited" if response.status_code == 429 else "auth")
             if response.status_code != 200:
                 return ProbeResult("skipped", None, "node", params["url"])
             value = response.json()["delay"]
@@ -2359,7 +2370,7 @@ class _RoutineProbe:
                 return None
             if result.status == "success" and type(result.delay) is int and result.delay > 0:
                 return result.delay
-        raise ProbeUnavailable("控制器测速未完成，本轮不切换节点", 15)
+        raise ProbeUnavailable("控制器测速未完成，本轮不切换节点", 15, issue="incomplete")
 
 
 def check(api, proxies, valid, progress, probe_all: bool = True, delay=None, *, allow_switch=True,
@@ -2379,7 +2390,7 @@ def check(api, proxies, valid, progress, probe_all: bool = True, delay=None, *, 
     if not valid():
         return CheckResult(current, {}, None)
     if not current or current not in proxies:
-        raise ProbeUnavailable("当前节点尚未加载，请刷新策略组")
+        raise ProbeUnavailable("当前节点尚未加载，正在重新读取策略组。", issue="loading")
     nested = nested_node(proxies, s.group, s)
     if nested:
         # Old saved regions alone do not authorize probes of standby paths.
@@ -2686,14 +2697,14 @@ def check(api, proxies, valid, progress, probe_all: bool = True, delay=None, *, 
             if (actual != active or live_owners.get(target) != child
                     or any(nested_stamp(proxies, s.group, name, s) != nested_stamp(live, s.group, name, api.s)
                            for name in {active, child})):
-                raise ProbeUnavailable("子组或选点已变化，未使用本轮旧结果。")
+                raise ProbeScopeChanged("子组或选点已变化，未使用本轮旧结果。")
             actual = live_pool.current
         else:
             live_pool = candidate_pool(live, s.group, live_policy)
             if indirect and (_indirect_exit(live, s.group) != indirect
                              or _display_route(live, current) != _display_route(proxies, current)
                              or (region(indirect, live) in live_pool.regions) != inside):
-                raise ProbeUnavailable("自动组出口已变化，未使用本轮旧结果。")
+                raise ProbeScopeChanged("自动组出口已变化，未使用本轮旧结果。")
         if fixed_pair and pair_policy.scoped(
                 getattr(getattr(api, "owner", None), "session_pairs", None),
                 actual, api.s, s.group, live_policy, live_pool.nodes) != pair:
@@ -2703,11 +2714,11 @@ def check(api, proxies, valid, progress, probe_all: bool = True, delay=None, *, 
                 if bound == s.group):
             return CheckResult(actual, values, None)
         if order and candidate_sources(live, live_pool.nodes) != sources:
-            raise ProbeUnavailable("候选来源已变化，未使用本轮旧结果。")
+            raise ProbeScopeChanged("候选来源已变化，未使用本轮旧结果。")
         if order and independent:
             latest_groups = getattr(getattr(api, "owner", None), "source_groups", None)
             if source_priority.resolve(live_policy, True, getattr(latest_groups, "owners", None)) != priority:
-                raise ProbeUnavailable("来源归属已变化，未使用本轮旧结果。")
+                raise ProbeScopeChanged("来源归属已变化，未使用本轮旧结果。")
         if startup:
             startup.verify(live, s.group, pool)
             if (startup_region(api.s, s.group) != goal
@@ -2720,20 +2731,26 @@ def check(api, proxies, valid, progress, probe_all: bool = True, delay=None, *, 
             return CheckResult(actual, values, None)
         if any(runtime_node_identity(live.get(n, {})) != runtime_node_identity(proxies.get(n, {}))
                for n in (current, target)):
-            raise ProbeUnavailable("订阅节点发生变化，本轮结果已丢弃，未切换节点。")
+            raise ProbeScopeChanged("订阅节点发生变化，本轮结果已丢弃，未切换节点。")
         progress("正在切换")
         if not valid():
             return CheckResult(current, values, None)
 
         def verify_source():
-            if classic_order and source_priority.classic_scope(api.s) != scope:
-                raise ProbeUnavailable("核对期间来源已变化，保留当前节点。")
+            observed = getattr(proxies, "priority_scope", None)
+            if classic_order or (not independent and getattr(observed, "revision", ())):
+                # Protect the actual write even when no source preference
+                # was set. The post-probe reconciliation alone is too late.
+                latest = source_priority.classic_scope(api.s)
+                if ((classic_order and latest != scope)
+                        or (getattr(observed, "revision", ()) and source_priority.mounts_changed(observed, latest))):
+                    raise ProbeScopeChanged("核对期间来源已变化，保留当前节点。")
             if not independent and hasattr(origin, "selected"):
                 from flclash_setup import selection_origin
                 fresh = selection_origin(api.s)
                 if (not fresh or fresh[:5] != origin[:5]
                         or fresh.selected.get(s.group) != origin.selected.get(s.group)):
-                    raise ProbeUnavailable("订阅或选点已变化，未使用本轮旧结果。")
+                    raise ProbeScopeChanged("订阅或选点已变化，未使用本轮旧结果。")
 
         verify_source()
         if startup:
@@ -2889,7 +2906,7 @@ def check_groups(settings, groups, proxies, valid, progress, probe_all=True,
             return GroupCheckResult(group, exc.current, exc.values, None, str(exc), pending=exc.pending)
         except ProbeUnavailable as exc:
             return GroupCheckResult(group, proxies[group].get("now", ""), {}, None,
-                                    str(exc), exc.retry_after)
+                                    str(exc), exc.retry_after, issue=exc.issue)
         except Exception as exc:
             if startup and startup.can_retry_read(exc):
                 # A transport error after commit cannot re-open the group. Before
@@ -2972,6 +2989,9 @@ def checked_group_results(before, after, results, *, snapshot_error=False):
         initial, latest = before.get(group, {}), after.get(group, {})
         changed = (initial.get("type") != latest.get("type")
                    or initial.get("all") != latest.get("all")
+                   or (not result.switch and not result.pending
+                       and str(initial.get("type", "")).lower() == "selector"
+                       and initial.get("now") != latest.get("now"))
                    or any(runtime_node_identity(before.get(node, {})) != runtime_node_identity(after.get(node, {}))
                           for node in result.values))
         # A live standby can rotate while the *parent* name remains unchanged.
@@ -2997,7 +3017,8 @@ def checked_group_results(before, after, results, *, snapshot_error=False):
         superseded = result.switch and not nested_switch and latest.get("now") != result.switch.new
         if changed or superseded:
             result = result._replace(current=latest.get("now", ""), values={}, switch=None, pending=None,
-                                     error=result.error or "测速期间分组或节点发生变化，旧结果已丢弃，请稍后重测。")
+                                     issue=result.issue if result.issue in ("limited", "auth") else "changed",
+                                     error=result.error or "测速期间分组或节点发生变化，已丢弃本轮旧结果。")
         elif result.pending and result.pending.confirmed(after, group):
             # The final snapshot of the same operation can be the first positive acknowledgement.
             result = result._replace(current=latest["now"], switch=result.pending.switch, pending=None, error="")
@@ -3225,6 +3246,10 @@ def reconcile_group_measurements(proxies, previous, updates, *, current_only=Fal
             # A later sync proves the actual exit. Clear just this stale warning;
             # don't replay an old switch notification or overwrite another error.
             result = result._replace(error="", pending=None)
+        elif (group not in updates and not result.pending and not result.retry_after and result.error
+              and result.current != current and result.issue not in ("limited", "auth")):
+            # A selector can be changed in FlClash, without touching our settings.
+            result = result._replace(error="", issue="", retry_after=0, switch=None, values={})
         # A hint is valid for the same service target and measurement policy only.
         # Protected services never donate or consume references.
         scope = None

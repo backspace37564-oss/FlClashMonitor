@@ -52,6 +52,9 @@ class RecoveryIdentityTest(unittest.TestCase):
         self.api = ControllerFixture(self.s, self.live)
         for name, value in (
             ("flclash_setup.find_root", lambda: self.root),
+            # Provider attribution must use this same disposable store, not
+            # discover a different installed client's subscription metadata.
+            ("flclash_setup.find_client_root", lambda: self.root),
             ("subscription_summary.find_root", lambda: self.root),
             ("main.Controller", self.api.connect), ("monitor.Controller", self.api.connect),
             ("main.threading", SimpleNamespace(Thread=immediate_thread, Event=threading.Event)),

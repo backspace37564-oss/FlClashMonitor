@@ -685,6 +685,27 @@ class HydrationResult:
         return "".join(parts)
 
 
+def mount_warning(requested, result, snapshot=None):
+    """Confirm by stable profile ID, then check visibility in the returned controller data."""
+    wanted = set(requested)
+    if not wanted:
+        return ""
+    sources = {s.profile_id: s for s in getattr(result, "sources", ()) if s.profile_id in wanted}
+    ready = {pid for pid, s in sources.items() if s.count and s.count > 0
+             and s.name not in result.failed and s.name not in result.skipped}
+    if ready != wanted:
+        return f"已确认 {len(ready)}/{len(wanted)} 份附加订阅。请到「订阅」查看未载入的来源。"
+    if snapshot is not None:
+        visible = {row.get("provider-name") for row in snapshot.values() if "all" not in row}
+        missing = sum(s.name not in visible for s in sources.values())
+        if missing:
+            return f"{missing} 份附加订阅已载入，但还没有可见节点。请检查策略组和过滤条件。"
+    mismatch = sum(s.count_differs for s in sources.values())
+    if mismatch:
+        return f"{mismatch} 份附加订阅的实际节点数与本地缓存不同，请在「订阅」核对。"
+    return ""
+
+
 class _HydrationError(ValueError):
     """Only fixed, non-sensitive messages may be surfaced to the user."""
 

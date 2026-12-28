@@ -119,6 +119,16 @@ def _provider_key(profile, provider):
     return "classic:" + hashlib.sha256(raw.encode("ascii")).hexdigest()
 
 
+def mounts_changed(old, new):
+    """Compare two File observations, ignoring a timestamp-only rewrite of the runtime YAML."""
+    left = getattr(old, "revision", ())
+    right = getattr(new, "revision", ())
+    if bool(left) != bool(right):
+        return True  # One of the two explicit reads lost the previous proof.
+    return bool(left and right and (old.profile != new.profile or old.endpoint != new.endpoint
+                or (left[:3], left[4:]) != (right[:3], right[4:])))
+
+
 def classic_scope(settings):
     """Worker only. Publish with the matching app.data as app._priority_scope."""
     from monitor import local_controller_port

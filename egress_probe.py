@@ -5,16 +5,12 @@ are returned for in-memory comparison. Requests go through the monitor-owned
 loopback listeners; there is no direct fallback.
 """
 
-import ctypes
 import hashlib
 import hmac
 import ipaddress
 import json
-import os
 import re
 import secrets
-import socket
-import struct
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
@@ -24,6 +20,7 @@ import yaml
 from diagnostics import route_rule_findings
 from flclash_setup import find_root, listener_matches
 from leakguard import fingerprint_config, resolve_terminal
+from windows_listeners import loopback_owners as _loopback_owners
 from monitor import (APP_VERSION, Controller, core_mode, local_controller_port, members, parse_yaml_controller,
                      retry_after_seconds, route_cooldown_remaining)
 
@@ -33,40 +30,6 @@ PROBE_ENDPOINT = "https://api.ipify.org?format=json"
 EGRESS_PORTS = {"claude": 17892, "muse": 17893}
 MAX_RESPONSE_BYTES = 4096
 _PROCESS_SALT = secrets.token_bytes(16)
-
-
-def _loopback_owners(ports, *, distinguish_failure=False):
-    """Ask Windows for local LISTEN rows only. No traffic or client connections."""
-    unavailable = None if distinguish_failure else {}
-    if os.name != "nt":
-        return unavailable
-    query = ctypes.WinDLL("iphlpapi").GetExtendedTcpTable
-    query.argtypes = (ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32), ctypes.c_int,
-                      ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32)
-    query.restype = ctypes.c_uint32
-    size, buf = ctypes.c_uint32(0), None
-    for _ in range(3):
-        # TCP_TABLE_OWNER_PID_LISTENER = 3. ERROR_INSUFFICIENT_BUFFER = 122.
-        rc = query(buf, ctypes.byref(size), False, socket.AF_INET, 3, 0)
-        if rc == 0 and buf is not None:
-            break
-        if rc != 122 or not 4 <= size.value <= 16 * 1024 * 1024:
-            return unavailable
-        buf = ctypes.create_string_buffer(size.value)
-    else:
-        return unavailable
-    rows = struct.Struct("<I4sIIII")
-    count, = struct.unpack_from("<I", buf)
-    if 4 + rows.size * count > len(buf):
-        return unavailable
-    found = {}
-    for index in range(count):
-        _, addr, port, _, _, pid = rows.unpack_from(buf, 4 + index * rows.size)
-        port = socket.ntohs(port & 0xffff)
-        if port in ports:
-            # Ambiguous, wildcard or external bindings are not a verified local listener.
-            found[port] = pid if addr == socket.inet_aton("127.0.0.1") and port not in found else None
-    return found
 
 
 def _listener_rows(text):

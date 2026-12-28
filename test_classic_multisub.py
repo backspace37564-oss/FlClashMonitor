@@ -212,7 +212,9 @@ class ClassicStoreFixture(unittest.TestCase):
         return {p.relative_to(self.root): p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
 
     def rewritten(self, ids=(EXTRA,), *, keep=False):
-        payload = self.apply(ids, keep=keep)
+        self.start_runtime(self.apply(ids, keep=keep))
+
+    def start_runtime(self, payload):
         directory = self.root / "profiles" / "providers" / str(MAIN) / "proxies"
         directory.mkdir(parents=True, exist_ok=True)
         self.sources, self.caches, self.live = {}, {}, {}
@@ -230,6 +232,19 @@ class ClassicStoreFixture(unittest.TestCase):
         self.api = Mock()
         self.api.provider_rows.return_value = self.live
         self.api.request.side_effect = self.reload
+
+    def publish_listeners(self, settings):
+        listeners = []
+        for name, group, port in setup.ROUTES:
+            listener = dict(name=name, type="http", port=port, listen="127.0.0.1")
+            listener.update({"rule": "codex-routing"} if name == "codex" else {"proxy": group})
+            listeners.append(listener)
+        self.running["listeners"] = listeners
+        self.running["sub-rules"] = {"codex-routing": [
+            *(f"DOMAIN-SUFFIX,{d},DIRECT" for d in settings.domestic_domains),
+            *(f"DOMAIN-SUFFIX,{d},Codex 出站" for d in settings.codex_domains),
+            "GEOSITE,google,Antigravity 出站", "MATCH,Codex 出站"]}
+        self.runtime.write_text(yaml.safe_dump(self.running), encoding="utf-8")
 
     def reload(self, method, path, *, timeout):
         name = unquote(path.removeprefix("/providers/proxies/"))
@@ -515,17 +530,7 @@ class ClassicStore(ClassicStoreFixture):
     def test_hydration_after_override_precedes_live_selector_checks(self):
         import main
         self.rewritten()
-        listeners = []
-        for name, group, port in setup.ROUTES:
-            listener = dict(name=name, type="http", port=port, listen="127.0.0.1")
-            listener.update({"rule": "codex-routing"} if name == "codex" else {"proxy": group})
-            listeners.append(listener)
-        self.running["listeners"] = listeners
-        self.running["sub-rules"] = {"codex-routing": [
-            *(f"DOMAIN-SUFFIX,{d},DIRECT" for d in self.settings.domestic_domains),
-            *(f"DOMAIN-SUFFIX,{d},Codex 出站" for d in self.settings.codex_domains),
-            "GEOSITE,google,Antigravity 出站", "MATCH,Codex 出站"]}
-        self.runtime.write_text(yaml.safe_dump(self.running), encoding="utf-8")
+        self.publish_listeners(self.settings)
         data = {group: {"type": "Selector", "all": ["Test"], "now": "Test"} for _, group, _ in setup.ROUTES}
         data["Test"] = {"type": "Socks5"}
         data[OTHER] = {"type": "Selector", "all": ["Test"], "now": "Test"}

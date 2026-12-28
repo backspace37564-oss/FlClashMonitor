@@ -1,5 +1,16 @@
 # 参考项目与来源记录
 
+## 2026-12-28 · Windows v4.6.2 监控模式切换附加订阅
+
+本轮以 FlClash v0.9.3 为对照。核对退出、启动和状态读取的实际行为，未引入第三方二进制调试工具。
+
+- [窗口关闭与资源清理](https://github.com/concord-net/FlClash/blob/v0.9.3/lib/providers/actions/system.dart#L32-L121) 和 [初始化及自动运行](https://github.com/concord-net/FlClash/blob/v0.9.3/lib/providers/actions/setup.dart#L146-L159)。关闭窗口可以只隐藏客户端，重新打开也可能只载入配置。分别核实进程退出、本机端口释放、代理启动和策略组就绪。
+- [托盘菜单结构与操作](https://github.com/concord-net/FlClash/blob/v0.9.3/lib/common/tray.dart#L136-L216) 和 [Windows 托盘插件](https://github.com/concord-net/FlClash/blob/v0.9.3/plugins/tray/windows/tray_plugin.cpp#L300-L340)。先核对窗口、进程、菜单所有者和本地化文本。启动和暂停共用一个操作，收到不确定的回执后只查询状态。客户端显示原生菜单时可能短暂出现在鼠标旁。
+- Windows 的 [GetMenuBarInfo](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getmenubarinfo)、[菜单项辅助功能](https://learn.microsoft.com/en-us/windows/win32/winauto/menu-item)、[AccessibleObjectFromWindow](https://learn.microsoft.com/en-us/windows/win32/api/oleacc/nf-oleacc-accessibleobjectfromwindow) 和 [accDoDefaultAction](https://learn.microsoft.com/en-us/windows/win32/api/oleacc/nf-oleacc-iaccessible-accdodefaultaction)。只调用核对过的菜单项，保留失败时的手动退出提示。无按坐标点击、全局按键或强制结束进程。
+- [GetExtendedTcpTable](https://learn.microsoft.com/en-us/windows/win32/api/iphlpapi/nf-iphlpapi-getextendedtcptable) 及 [IPv6 监听表的 PID 字段](https://learn.microsoft.com/en-us/windows/win32/api/tcpmib/ns-tcpmib-mib_tcp6row_owner_pid)。重连观察可识别双栈和通配绑定。独立模式与出口检查继续使用原有的严格回环地址核验。
+
+复现时先比对主配置、附加来源的实际文件和控制器节点标识，同名节点不代表上次的测速仍然有效。回归入口见 test_subscription_recovery.py 与 test_flclash_restart.py。真实托盘菜单、服务模式和提权边界仍须在隔离 Windows 客户端核验。
+
 ## 2026-12-27 · Windows v4.6.1 常驻订阅
 
 - 使用上游 [FlClash 0.9.6](https://github.com/concord-net/FlClash/releases/tag/v0.9.6) 和 [FlClash 0.9.7](https://github.com/concord-net/FlClash/releases/tag/v0.9.7) 的 Windows 客户端做隔离验证。分别覆盖运行 YAML 中控制器字段同时为空、切换到只保存新式运行记录的情形。客户端与订阅均不进入安装包。

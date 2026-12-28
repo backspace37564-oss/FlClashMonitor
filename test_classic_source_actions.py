@@ -30,7 +30,9 @@ def catalog(pinned=False, local=False):
 class ClassicActions(unittest.TestCase):
     def editor(self, state):
         view = ClassicSources.__new__(ClassicSources)
-        view.app = SimpleNamespace(override_cancel=None, apply_classic_multisub=Mock(), configure_override=Mock())
+        view.app = SimpleNamespace(override_cancel=None, apply_classic_multisub=Mock(), configure_override=Mock(),
+                                   _client_progress="正在更新订阅")
+        view.cancel_wait = Mock()
         view.resident_open = False
         view._pending_draft, view._drafts = None, {}
         view.undo_draft = Mock()
@@ -181,7 +183,7 @@ class ClassicActions(unittest.TestCase):
     def override_app(self, state):
         app = Mock(s=Settings(), data={}, fields={}, config_read_failed=False, override_cancel=None,
                    updating=False, runtime_busy=False, egress_busy=False, diagnostic_busy=False,
-                   closing=False, busy=False, form_timer=None, _startup_regions=None)
+                   closing=False, busy=False, form_timer=None, _startup_regions=None, switch_lock=nullcontext())
         app.source_hub.multisub_state = state
         app._binding_in_progress.return_value = False
         app._route_domain_updates.return_value = {}
@@ -227,6 +229,8 @@ class ClassicActions(unittest.TestCase):
         view.app.configure_override.side_effect = lambda **kw: setattr(view.app, 'override_cancel', object())
         view._restore_multisub()
         self.assertIsNone(view.multisub_state)
+        view.cancel_wait.pack.assert_called_once()
+        view.multisub_summary.configure.assert_called_with(text="正在更新订阅")
         view.app.override_cancel = None
         view._show_multisub(state, draft=view._pending_draft)
         self.assertEqual(view._draft_edits(), original)
