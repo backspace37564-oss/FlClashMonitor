@@ -157,8 +157,8 @@ ACCENTS = {
               ("#8cb6ff", "#a3c5ff", "#75a6f8", "#a6c8ff")),
     "jade":  (("#006b59", "#005e4e", "#005143", "#006451"),
               ("#57d7b2", "#76e4c4", "#46c6a0", "#70e5c1")),
-    "iris":  (("#6840ad", "#57349b", "#492a85", "#6036a5"),
-              ("#b6a2fc", "#c6b5ff", "#a790f6", "#cfbbff")),
+    "iris":  (("#6042c0", "#5235ad", "#40258b", "#593ab3"),
+              ("#bba9ff", "#cdbfff", "#a18afa", "#c1afff")),
     "amber": (("#8d4900", "#793c00", "#673100", "#854200"),
               ("#f4b65b", "#ffc976", "#e9a545", "#ffca7b")),
 }
@@ -194,21 +194,21 @@ def palette_for(base, accent="blue"):
 
 THEMES = {
     "light": palette_for(dict(
-        name="light", bg="#f2f1ee", rail="#f8f7f4", card="#fffefc", card_alt="#f5f4f1",
-        card_hover="#eeeef1", input_bg="#faf9f7", card_elevated="#ffffff",
-        border="#deddd9", border_subtle="#ecebe8", border_strong="#485972",
-        shade="#e8e6e2", glass="#f8f9fc", rim="#ffffff", primary_fg="#ffffff",
-        text="#1c202b", muted="#3e4e65", subtle="#4b5870",
+        name="light", bg="#f4f6fb", rail="#edf1f8", card="#ffffff", card_alt="#f1f4fa",
+        card_hover="#e9edf6", input_bg="#fbfcff", card_elevated="#ffffff",
+        border="#d9dfec", border_subtle="#e4e9f3", border_strong="#50617a",
+        shade="#e7ebf5", glass="#f8f9fc", rim="#ffffff", primary_fg="#ffffff",
+        text="#142038", muted="#45536d", subtle="#51617b",
         success="#00634d", success_bg="#e1f5ef", warn="#834400", warn_bg="#fff1da",
         danger="#a42540", danger_bg="#fde9ee", info="#184faf", info_bg="#e5effd",
         region_inks=("#184faf", "#00634d", "#834400", "#64379d", "#065e74", "#3e5069"))),
     "dark": palette_for(dict(
-        name="dark", bg="#111113", rail="#18181b", card="#201f22", card_alt="#26262b",
-        card_hover="#302f35", input_bg="#1a191d", card_elevated="#29292f",
-        border="#403e46", border_subtle="#302f35", border_strong="#aebdd3",
-        shade="#0d0c0f", glass="#292b32", rim="#484953", primary_fg="#0b1522",
-        text="#f6f4f2", muted="#c9cfdd", subtle="#b4bfd0",
-        success="#6de2b6", success_bg="#16332e", warn="#ffca7b", warn_bg="#392c20",
+        name="dark", bg="#0d0e14", rail="#13141b", card="#181921", card_alt="#20222d",
+        card_hover="#262836", input_bg="#14151e", card_elevated="#1c1e29",
+        border="#313341", border_subtle="#262834", border_strong="#adb6cd",
+        shade="#090a10", glass="#222431", rim="#424556", primary_fg="#120f22",
+        text="#f6f6ff", muted="#c3c7da", subtle="#a9aec7",
+        success="#52dfba", success_bg="#12302b", warn="#ffca7b", warn_bg="#392c20",
         danger="#ff9fae", danger_bg="#3b232e", info="#95c3ff", info_bg="#1d304a",
         region_inks=("#98c2ff", "#72debc", "#ffcd83", "#d0b5ff", "#76d9e8", "#c0cadb"))),
 }
@@ -248,6 +248,47 @@ def _make_dot_check(size, palette, *, checked=False, hover=False, disabled=False
     return img.resize((max(14, size), max(14, size)), Image.Resampling.LANCZOS)
 
 
+def _configure_fields(style, owner, p, scale):
+    """Nine-slice skins keep the original Tk entry, IME, caret and combobox bindings."""
+    radius = max(6, round(9 * scale))
+    size = radius*2 + 5
+    arrow = max(11, round(13 * scale))
+    suffix = f"{p['name']}_{p['primary'][1:]}_{radius}_{arrow}"
+    field, down = f"Desk_{suffix}.field", f"Desk_{suffix}.downarrow"
+    if not hasattr(owner, "_field_sets"):
+        owner._field_sets = {}
+    if field not in owner._field_sets:
+        def photo(image):
+            return ImageTk.PhotoImage(image, master=owner)
+
+        def box(edge, fill="input_bg"):
+            return photo(art.round_rect(size, size, radius, p[fill], edge))
+
+        def glyph(tone):
+            # Right gutter is part of the hit area, not a separate button.
+            image = Image.new("RGBA", (arrow+5, arrow))
+            image.alpha_composite(art.icon("down", arrow, p[tone]))
+            return photo(image)
+        neutral = mix_color(p["border"], p["border_strong"], .24)
+        owner._field_sets[field] = (
+            box(neutral), box(p["focus_ring"]), box(p["border_strong"]),
+            box(p["border"], "card_alt"), glyph("muted"), glyph("subtle"), glyph("text"))
+    normal, focus, hover, disabled, mark, dim, hot = owner._field_sets[field]
+    existing = style.element_names()
+    if field not in existing:
+        style.element_create(field, "image", normal, ("disabled", disabled),
+                             ("focus", focus), ("hover", hover), ("active", hover),
+                             border=radius+1, padding=2, sticky="nswe")
+    if down not in existing:
+        style.element_create(down, "image", mark, ("disabled", dim), ("active", hot))
+    for name in ("Entry", "Combobox"):
+        children = [(name+".padding", {"sticky": "nswe", "children": [
+            (name+".textarea", {"sticky": "nswe"})]})]
+        if name == "Combobox":
+            children.insert(0, (down, {"side": "right", "sticky": ""}))
+        style.layout("T"+name, [(field, {"sticky": "nswe", "children": children})])
+
+
 def configure_ttk_style(root, theme_name="dark"):
     palette = palette_for(THEMES.get(theme_name, THEMES["dark"]), getattr(root, '_desktop_accent', 'blue'))
     root.configure(bg=palette["bg"])
@@ -285,7 +326,8 @@ def configure_ttk_style(root, theme_name="dark"):
         padding=(8, 5),
     )
     for control in ("TEntry", "TCombobox"):
-        style.configure(control, insertcolor=palette["text"], bordercolor=palette["border_strong"],
+        neutral = mix_color(palette["border"], palette["border_strong"], .24)
+        style.configure(control, insertcolor=palette["text"], bordercolor=neutral,
                         selectbackground=palette["tree_sel"], selectforeground=palette["on_primary_container"])
         style.map(control,
                   fieldbackground=[("disabled", palette["card_alt"]), ("readonly", palette["input_bg"]),
@@ -293,7 +335,8 @@ def configure_ttk_style(root, theme_name="dark"):
                   foreground=[("disabled", palette["subtle"]), ("!disabled", palette["text"])],
                   selectbackground=[("disabled", palette["card_alt"]), ("!disabled", palette["tree_sel"])],
                   selectforeground=[("disabled", palette["subtle"]), ("!disabled", palette["on_primary_container"])],
-                  bordercolor=[("focus", palette["focus_ring"]), ("hover", palette["muted"])],
+                  bordercolor=[("focus", palette["focus_ring"]), ("hover", palette["muted"]),
+                               ("!focus", neutral)],
                   lightcolor=[("focus", palette["focus_ring"])])
     style.map("TCombobox", arrowcolor=[("disabled", palette["subtle"]), ("!disabled", palette["text"])],
               background=[("active", palette["card_hover"]), ("!active", palette["card_alt"])])
@@ -306,6 +349,7 @@ def configure_ttk_style(root, theme_name="dark"):
     ind_size = max(14, round(15 * dpi_scale))
     owner = root._root()
     owner._art_dpi, owner._art_theme = round(96*dpi_scale, 3), palette
+    _configure_fields(style, owner, palette, dpi_scale)
     if not hasattr(owner, "_check_sets"):
         owner._check_sets = {}
     elem = f"DotCheck_{theme_name}_{palette['primary'][1:]}_{ind_size}.indicator"
@@ -812,7 +856,12 @@ class SoftCanvas(tk.Canvas):
         if live and hasattr(self, "tk"):
             return self.live_stamp(slot, item, x, y, args,
                                    lambda: art.round_rect(*args, cache=False), tags=tags)
-        return self.stamp(x, y, art.round_rect, *args, item=item, tags=tags)
+        item = self.stamp(x, y, art.round_rect, *args, item=item, tags=tags)
+        if slot is not None and slot in getattr(self, "_live_slots", ()):
+            # A replacement can be at rest while the previous item still owns
+            # the last animated frame. Transfer the reservation before delete().
+            self._live_items[slot] = item
+        return item
 
     def stamp(self, x, y, painter, *args, tags=(), item=None, static=None):
         handle = self._art.get(self, painter, args, static=static)
@@ -1882,7 +1931,7 @@ class PillButton(Motion, RoundPanel):
 
     def _expire(self, op_id, serial):
         if serial == self._sequence and self._op_id == op_id:
-            self._deadline = None
+            # _transition also cancels a still-pending timer on early completion.
             self.clear_feedback(op_id)
 
     def clear_feedback(self, op_id):
@@ -2542,6 +2591,8 @@ class NavRail:
         self.track = SoftCanvas(rail, width=5, bd=0, highlightthickness=0, takefocus=False)
         self._bar = None
         self._destination = None
+        self._drawn_page = None
+        self._instant = False
         self._bindings = []
         self._notices = {}
         for widget in (rail, *self.items.values()):
@@ -2581,7 +2632,9 @@ class NavRail:
     def relayout(self, *, immediate=False):
         if self._closed or not self.rail.winfo_viewable():
             return
-        self._instant = immediate
+        # A Configure event in the same idle batch must not undo a request
+        # for an immediate restore, e.g. after showing the window again.
+        self._instant = immediate or (self._layout is not None and self._instant)
         if self._layout is None:
             self._layout = self.rail.after_idle(self._commit)
 
@@ -2606,10 +2659,16 @@ class NavRail:
         if self._position is not None:
             self._draw(self._position)
         y = item.winfo_rooty()-self.rail.winfo_rooty()+item.winfo_height()/2
-        if self._position is None or not self._enabled or self._instant:
+        changed = self._selected != self._drawn_page
+        self._drawn_page = self._selected
+        moving = self.clock._lookup((self.rail, "rail")) is not None
+        # Only a real page change moves independently of its label. Responsive
+        # layout, DPI and theme changes move the label and marker together.
+        if self._position is None or not self._enabled or self._instant or (
+                not changed and (self._destination != y or not moving)):
             self.clock.cancel(self.rail, "rail")
             self._draw(y)
-        elif self._destination != y or self.clock._lookup((self.rail, "rail")) is None:
+        elif self._destination != y or not moving:
             self.clock.tween(self.rail, "rail", self._position, y, duration=.26,
                              easing=ease_out_back_soft, frame=self._draw)
         self._destination = y
@@ -3267,6 +3326,9 @@ class PaintSurface(SoftCanvas):
         self._measures = {}
         self.bind("<Configure>", self._resized)
         self.bind("<Map>", self._schedule_paint)
+        # Switching pages can hide an ancestor while this canvas remains
+        # mapped. On return Tk exposes it without firing Map or Configure.
+        self.bind("<Expose>", self._exposed, add="+")
         self.bind("<Unmap>", self._stop_pending)
 
     def apply_theme(self, palette):
@@ -3285,6 +3347,13 @@ class PaintSurface(SoftCanvas):
     def _resized(self, event):
         if self._size_key(event.width, event.height) != self._painted_size:
             self._queue_paint(self._resize_delay)
+
+    def _exposed(self, _event=None):
+        if self._scheduled is not None:
+            return
+        size = self._size_key(self.winfo_width(), self.winfo_height())
+        if self._paint_dirty or self._painted_size != size:
+            self._queue_paint(0)
 
     def _schedule_paint(self, _event=None):
         self._paint_dirty = True
@@ -3543,7 +3612,7 @@ class RouteStatusCard(Motion, PaintSurface):
         return p[base], p[edge]
 
     def _line_width(self):
-        return max(1, round(self.scale*(2 if self._selected or self._focused else 1)))
+        return max(1, round(self.scale*(2 if self._focused else 1)))
 
     def _frame(self, tones):
         if self._surface:
@@ -3551,7 +3620,7 @@ class RouteStatusCard(Motion, PaintSurface):
             live = tones != self._goal
             self.surface(self._surface, self._face_bounds, 15*self.scale, fill, outline,
                          self._line_width(), slot="route", live=live)
-            selected = self._selected or self._focused
+            selected = self._focused
             if selected:
                 self.surface(self._selection, self._selection_bounds, 14*self.scale, "",
                              mix_color(fill, outline, .54), 2, slot="selection", live=live)
@@ -3612,8 +3681,6 @@ class RouteStatusCard(Motion, PaintSurface):
             return
         # Raster material is independent of hover or transition progress.
         self._card_bounds = (1, 1, width-1, height-1)
-        draw_rounded_rect(self, 1, 1, width-1, height-1, 16*s, fill=p["input_bg"],
-                          outline=p["border"], stretch=True, top_highlight=p["rim"])
         self._face_bounds = 3, 3, width-3, height-3
         self._selection_bounds = 5, 5, width-5, height-5
         self.prepare_live("route", width-6, height-6)
@@ -4144,6 +4211,7 @@ class NodeCardGrid(tk.Frame):
         self.canvas.bind("<Configure>", self._schedule_resize)
         self.canvas.bind("<Unmap>", self._pause_grid, add="+")
         self.canvas.bind("<Map>", self._schedule_resize, add="+")
+        self.canvas.bind("<Expose>", self._exposed, add="+")
         self.canvas.bind("<Motion>", self._on_motion)
         self.canvas.bind("<Leave>", self._on_leave)
         self.canvas.bind("<Button-1>", self._on_press)
@@ -4234,6 +4302,12 @@ class NodeCardGrid(tk.Frame):
         # cannot postpone all drawing until the mouse button is released.
         if self._resize_job is None:
             self._resize_job = self.after(32, self._apply_resize)
+
+    def _exposed(self, _):
+        # Expose describes the damaged rectangle, not the canvas dimensions.
+        self._schedule_resize()
+        if self._items and self._drawn_items is not self._items:
+            self._schedule_redraw()
 
     @staticmethod
     def _columns(width):
@@ -4509,8 +4583,6 @@ class NodeCardGrid(tk.Frame):
                                  outlines=borders, state=int(index == self._hover))
 
                 if is_active:
-                    self.canvas.surface(None, (x1+2, y1+2, x2-2, y2-2), 13*scale, "",
-                                        mix_color(p["active_card"], p["active_border"], .56), 2, tags=tag)
                     self.canvas.surface(None, (x1+5*scale, y1+17*scale, x1+8*scale, y2-17*scale),
                                         2*scale, p["chart"], tags=tag)
                 pad = 12 * scale

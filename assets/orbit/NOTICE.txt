@@ -1,0 +1,10 @@
+星轨地球 · Asia and Pacific textures
+
+The two WebP images were created in the author’s FlClash-Showcase project
+(tools/earth.py). Land outlines are projected from Natural Earth 1:50m land.
+Natural Earth map data is in the public domain.
+https://www.naturalearthdata.com/about/terms-of-use/
+https://github.com/nvkelso/natural-earth-vector/blob/master/geojson/ne_50m_land.geojson
+
+The lighting and stars are illustrative. These assets contain no location,
+controller, subscription, or traffic data. No online map tiles are requested.

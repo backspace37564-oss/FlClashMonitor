@@ -25,7 +25,7 @@ MODULES += ("network_rescue", "network_watch", "probe_recheck", "service_evidenc
             "standalone.startup_health", "standalone.capture_errors", "standalone.resident",
             "switching", "resident_sources", "resident_priority", "priority_feedback", "flclash_runtime",
             "flclash_tray", "windows_listeners",
-            "classic_region_sources")
+            "classic_region_sources", "orbit_home", "orbit_art", "orbit_chart", "orbit_picker", "orbit_panels")
 SCRIPT = "installer/FlClash双出站覆写脚本.js"
 
 
@@ -46,6 +46,10 @@ def verify_binary(binary):
         asset = "assets/brands/" + filename
         if asset not in members or archive.extract(members[asset]) != (ROOT / asset).read_bytes():
             raise ValueError(f"Missing or stale service artwork: {filename}")
+    for filename in ("pacific.webp", "asia.webp", "NOTICE.txt"):
+        asset = "assets/orbit/" + filename
+        if asset not in members or archive.extract(members[asset]) != (ROOT / asset).read_bytes():
+            raise ValueError(f"Missing or stale Orbit artwork: {filename}")
     for filename in ("routes.json", "Mihomo-LICENSE.txt", "NOTICE.txt"):
         asset = "standalone/assets/" + filename
         if archive.extract(members[asset]) != (ROOT / asset).read_bytes():

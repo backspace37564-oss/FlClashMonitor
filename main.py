@@ -81,7 +81,7 @@ from quality import (
     layout_signature, quality_score, runtime_source_key, subscription_layout,
 )
 from ui_kit import (
-    CardFrame, FONT, FONT_BOLD, FONT_FAMILY, FONT_HERO, FONT_METRIC, FONT_SM, FONT_TITLE,
+    CardFrame, RoundPanel, FONT, FONT_BOLD, FONT_FAMILY, FONT_HERO, FONT_METRIC, FONT_SM, FONT_TITLE,
     MotionClock, NavRail, PageGlint, ToastManager, SwitchTarget, InternalSwitchReceipt, SwitchFeedbackStore,
     FilterChip, NavRailItem, NodeCardGrid, PillButton, RouteStatusCard, ScrollArea, SegmentedControl,
     THEMES, ToggleSwitch, apply_win_titlebar, configure_ttk_style, render_app_icon,
@@ -978,6 +978,9 @@ class App:
 
         from desk_preferences import Preferences
         self.views = Preferences(CONFIG.parent)
+        if self.views.values.get("dashboard") == "orbit":
+            from orbit_art import warm_plates
+            warm_plates()
         self.view_controls = {}
         root._desktop_accent = self.views.values["accent"]
         self.scale = root.winfo_fpixels("1i") / 96
@@ -1451,12 +1454,12 @@ class App:
         hero_right.pack(side="right", padx=(12, 0), before=hero_left)
         self._card_frames.append(hero_right)
 
-        self.delay_badge = tk.Frame(hero_right, bd=0, highlightthickness=1, padx=12, pady=4)
+        self.delay_badge = RoundPanel(hero_right, radius=13)
         self.delay_badge.pack(side="left", padx=(0, 10))
         self.hero_delay_var = tk.StringVar(value="—")
         self._watch_value(self.hero_delay_var, self._queue_hero)
         self.hero_delay_lbl = tk.Label(self.delay_badge, textvariable=self.hero_delay_var, font=FONT_METRIC)
-        self.hero_delay_lbl.pack()
+        self.hero_delay_lbl.pack(padx=12, pady=4)
 
         self.quick_button = PillButton(
             hero_right, text="重新读取配置" if self.config_read_failed else ("一键自查" if CONFIG.exists() else "一键连接"),
@@ -1502,6 +1505,7 @@ class App:
         self.traffic = Meter()
         self.home.surface.slot = self.views.home_service
         self.home.surface.remember = self._remember_service
+        self.home.surface.set_dashboard(self.views.values.get('dashboard', 'orbit'))
         self.home.surface.traffic_mode = self.views.values['traffic']
         self.home.surface.route_first = self.views.values['layout'] == 'routes'
         self.home.pack(fill="both", expand=True)
@@ -1564,12 +1568,14 @@ class App:
         w, h = event.width/self.scale, event.height/self.scale
         narrow, tiny = w < 716, w < 565
         short, low = h < 190+46*len(self.nav_items), h < 389
-        state = narrow, tiny, short, low
+        roomy = w >= 1220 and h >= 700
+        state = narrow, tiny, short, low, roomy
         if state == getattr(self, '_rail_layout', None):
             return
         self._rail_layout = state
-        self.rail.configure(width=round((82 if tiny else 127 if narrow else 182)*self.scale))
-        self.brand.configure(padx=7 if narrow else 14, pady=6 if low else 13 if short else 16)
+        self.rail.configure(width=round((82 if tiny else 127 if narrow else 210 if roomy else 182)*self.scale))
+        self.brand.configure(padx=7 if narrow else 23 if roomy else 14,
+                             pady=6 if low else 13 if short else 28 if roomy else 16)
         if tiny:
             self.brand_text.pack_forget()
             self.brand_icon_lbl.pack_configure(expand=True)
@@ -1585,8 +1591,10 @@ class App:
                         self.inventory.index:'节点'}
         short_titles[6] = '订阅'
         for i,item in enumerate(self.nav_items):
-            item.pill.pack_configure(padx=5 if narrow else 10,pady=1 if low else 2)
-            item.icon_lbl.pack_configure(padx=(14 if tiny else 11 if narrow else 14,0),pady=5 if short else 10)
+            item.pill.pack_configure(padx=5 if narrow else 14 if roomy else 10,
+                                     pady=1 if low else 4 if roomy else 2)
+            item.icon_lbl.pack_configure(padx=(14 if tiny else 11 if narrow else 16,0),
+                                         pady=5 if short else 13 if roomy else 10)
             item.text_lbl.configure(text=short_titles[i] if tiny else item.full_title)
             item.text_lbl.pack_configure(padx=(6 if narrow else 10,6),pady=3 if low else 5 if short else 8)
         self.rail_foot.configure(padx=6 if narrow else 12,pady=5 if low else 12)
@@ -1595,7 +1603,7 @@ class App:
         elif not self.rail_status_card.winfo_manager():
             self.rail_status_card.pack(fill='x', pady=(0,10), before=self.theme_toggle_btn)
         self.theme_toggle_btn.set_text('主题' if tiny else getattr(self, '_theme_text', '跟随系统'))
-        self.main_area.configure(padx=9 if narrow else 16,pady=7 if low else 14)
+        self.main_area.configure(padx=9 if narrow else 28 if roomy else 16,pady=7 if low else 14)
         self._short_monitor = low or narrow and short
         self._queue_hero()
         self._layout_node_toolbar()
@@ -1625,26 +1633,27 @@ class App:
         except Problem as exc:
             self.display(str(exc), '#deab22')
 
-    def _view_settings(self, parent):
+    def _view_settings(self, parent, columns):
         start = [('home','首页'), ('groups','策略组'), ('library','全部节点')]
         start.append(('sources','订阅'))
         for key, label, choices in (
             ('accent', '强调色', [('blue','海蓝'),('jade','青松'),('iris','鸢尾'),('amber','琥珀')]),
             ('start', '启动时打开', start),
+            ('dashboard', '首页样式', [('orbit','星轨'),('classic','经典')]),
             ('layout', '首页顺序', [('usage','订阅在前'),('routes','线路在前')]),
             ('traffic', '首页流量', [('off','关闭'),('rates','速率'),('graph','速率与曲线')]),
             ('view', '全部节点视图', [('cards','卡片'),('list','列表')]),
             ('density', '全部节点间距', [('normal','舒展'),('compact','紧凑')]),
             ('gesture', '全部节点切换方式', [('double','双击切换'),('single','单击切换')]),
         ):
-            line = tk.Frame(parent, bd=0)
+            line = tk.Frame(columns.left if key in ('accent', 'start') else columns.right, bd=0)
             line.pack(fill='x', pady=5)
             self._card_frames.append(line)
             if key == 'layout':
-                pref = tk.Frame(parent, bd=0)
+                pref = tk.Frame(columns.right, bd=0)
                 pref.pack(fill='x', pady=5)
                 self._card_frames.append(pref)
-                service_label = tk.Label(pref, text='首页默认服务', font=FONT_SM, anchor='w')
+                service_label = tk.Label(pref, text='首页默认服务', font=FONT, anchor='w')
                 service_label.pack(side='left')
                 self._text_labels.append(service_label)
                 self.service_keys = ('last', *ROUTE_ORDER)
@@ -1660,7 +1669,7 @@ class App:
             control.pack(side='right')
             self._themed_widgets.append(control)
             self.view_controls[key] = control
-            text = tk.Label(line, text=label, font=FONT_SM, anchor='w')
+            text = tk.Label(line, text=label, font=FONT, anchor='w')
             text.pack(side='left')
             self._text_labels.append(text)
         actions = tk.Frame(parent, bd=0)
@@ -1683,7 +1692,7 @@ class App:
     def _sync_view_undo(self):
         if not hasattr(self, 'view_undo'):
             return
-        labels = {'accent':'强调色', 'start':'启动页', 'layout':'首页顺序', 'traffic':'流量显示',
+        labels = {'accent':'强调色', 'start':'启动页', 'layout':'首页顺序', 'traffic':'流量显示', 'dashboard':'首页样式',
                   'focus':'默认服务', 'last_service':'服务记忆', 'gesture':'切换方式',
                   'view':'节点视图', 'density':'节点间距', 'sort':'排序', 'reset':'重置'}
         key = self.views.undo_key
@@ -1691,15 +1700,16 @@ class App:
                                  state='normal' if key else 'disabled')
 
     def use_card_layout(self):
-        if not messagebox.askyesno('使用首页与卡片布局',
-                '启动页改为首页，策略组与全部节点使用卡片，强调色改为鸢尾。'
+        if not messagebox.askyesno('使用星轨与卡片布局',
+                '启动页改为星轨首页，策略组与全部节点使用卡片，强调色改为鸢尾。'
+                '在首页显示实时流量曲线，数据来自本机代理。\n\n'
                 '保留明暗主题、收藏、订阅和网络设置。继续吗？', parent=self.root,default='no'):
             return
         if self.set_view_option('cards_home'):
             self.switch_view_mode('cards')
             if self.s.view_mode == 'cards':
                 self.select_page(5)
-                self.display('已应用首页与卡片布局。','#219b67')
+                self.display('已应用星轨与卡片布局。','#219b67')
 
     def set_view_option(self, key, value=None):
         from standalone.sources import Problem
@@ -1744,6 +1754,7 @@ class App:
                 self.home.surface.slot = self.views.home_service
         if recovered and hasattr(self,'view_warning'):
             self.view_warning.pack_forget()
+        self.home.surface.set_dashboard(options.get('dashboard', 'orbit'))
         self.home.surface.route_first = options['layout'] == 'routes'
         self.home.surface.traffic_mode = options['traffic']
         self.traffic.poll(self)
@@ -2288,6 +2299,16 @@ class App:
         )
         self.log_filter_seg.pack(side="left")
         self._themed_widgets.append(self.log_filter_seg)
+        log_title = tk.Label(bar, text="运行日志", font=FONT_TITLE, anchor="w")
+        self._bg_text_labels.append(log_title)
+
+        def fit_title(event):
+            if event.width >= 760 * self.scale:
+                if not log_title.winfo_manager():
+                    log_title.pack(side="left", before=self.log_filter_seg, padx=(2, 18))
+            elif log_title.winfo_manager():
+                log_title.pack_forget()
+        bar.bind("<Configure>", fit_title, add="+")
 
         self.log_count_var = tk.StringVar(value="共 0 条记录")
         lc = tk.Label(bar, textvariable=self.log_count_var, font=FONT_SM)
@@ -2592,10 +2613,16 @@ class App:
                 return
             self._controls_sizes[event.widget] = size
         if self._controls_size_job is None and not getattr(self, "_visual_hidden", False):
-            self._controls_size_job = self.root.after(38, self._fit_controls)
+            self._controls_size_job = self.root.after(38, self._run_fit_controls)
+
+    def _run_fit_controls(self):
+        self._controls_size_job = None
+        self._fit_controls()
 
     def _fit_controls(self):
-        self._controls_size_job = None
+        if getattr(self, "_controls_size_job", None) is not None:
+            self.root.after_cancel(self._controls_size_job)
+            self._controls_size_job = None
         area = self.monitor_controls
         height = self.pages[0].winfo_height()
         if height < 50:
@@ -3091,14 +3118,16 @@ class App:
             label.bind('<Configure>',lambda e,w=label:w.configure(wraplength=max(100,e.width-6)))
             self._text_labels.append(label)
 
-        preview = PillButton(pref_rows, text='使用首页与卡片布局', command=self.use_card_layout,
-                             variant='tonal',padx=12,pady=6)
-        preview.pack(anchor='w',pady=(0,5))
+        from orbit_panels import LayoutPreview, PreferenceColumns
+        preview = LayoutPreview(pref_rows, self.use_card_layout)
+        preview.pack(fill="x", pady=(0, 8))
         self._themed_widgets.append(preview)
-        r_theme = tk.Frame(pref_rows, bd=0)
+        columns = PreferenceColumns(pref_rows, self)
+        columns.pack(fill="x", pady=(4, 10))
+        r_theme = tk.Frame(columns.left, bd=0)
         r_theme.pack(fill="x", pady=5)
         self._card_frames.append(r_theme)
-        lt = tk.Label(r_theme, text="界面主题", font=FONT_SM, anchor="w")
+        lt = tk.Label(r_theme, text="界面主题", font=FONT, anchor="w")
         lt.pack(side="left")
         self._text_labels.append(lt)
         self.theme_seg = SegmentedControl(
@@ -3108,10 +3137,10 @@ class App:
         self.theme_seg.pack(side="right")
         self._themed_widgets.append(self.theme_seg)
 
-        r_view = tk.Frame(pref_rows, bd=0)
+        r_view = tk.Frame(columns.right, bd=0)
         r_view.pack(fill="x", pady=5)
         self._card_frames.append(r_view)
-        lv = tk.Label(r_view, text="策略组节点视图", font=FONT_SM, anchor="w")
+        lv = tk.Label(r_view, text="策略组节点视图", font=FONT, anchor="w")
         lv.pack(side="left")
         self._text_labels.append(lv)
         self.settings_view_seg = SegmentedControl(
@@ -3121,13 +3150,13 @@ class App:
         self.settings_view_seg.pack(side="right")
         self._themed_widgets.append(self.settings_view_seg)
 
-        self._view_settings(pref_rows)
+        self._view_settings(pref_rows, columns)
         self.notify = tk.BooleanVar(value=self.s.notify)
-        self._add_switch_row(pref_rows, "自动切换节点时发送系统通知", self.notify,
+        self._add_switch_row(columns.left, "自动切换节点时发送系统通知", self.notify,
                              lambda: self._save_toggle("notify", self.notify))
         self.reduce_motion = tk.BooleanVar(value=self.s.reduce_motion)
         self._add_switch_row(
-            pref_rows, "减少动态效果（同时遵循 Windows 动画设置）",
+            columns.left, "减少动态效果（同时遵循 Windows 动画设置）",
             self.reduce_motion, self.set_reduce_motion,
         )
         try:
@@ -3135,7 +3164,7 @@ class App:
         except OSError:
             enabled = False
         self.startup = tk.BooleanVar(value=enabled)
-        self._add_switch_row(pref_rows, "Windows 登录时自动启动", self.startup, self.toggle_startup)
+        self._add_switch_row(columns.left, "Windows 登录时自动启动", self.startup, self.toggle_startup)
 
         # 卡片 5：软件更新（GitHub）
         c4 = CardFrame(host, padx=16, pady=14)
@@ -3362,7 +3391,8 @@ class App:
         body.pack(fill="both", expand=True)
         self._card_frames.append(body)
         self.diagnostic_text = tk.Text(body, height=1, width=1, wrap="word", relief="flat", bd=0, padx=10,
-                                       pady=8, font=FONT, state="disabled", takefocus=True)
+                                       pady=8, font=FONT, state="disabled", takefocus=True,
+                                       highlightthickness=0, spacing2=2)
         scrollbar = ttk.Scrollbar(body, orient="vertical", command=self.diagnostic_text.yview,
                                   style="Inset.Vertical.TScrollbar")
         scrollbar.pack(side="right", fill="y")
@@ -3376,6 +3406,8 @@ class App:
                 self.diagnostic_text.tag_bind(
                     prefix + slot, "<Button-1>",
                     lambda _, name=slot, home=prefix == "home/": self._diagnostic_route(name, home))
+        from orbit_panels import CheckGuide
+        self.diagnostic_guide = CheckGuide(body, self, aid)
         self._render_diagnostic_text()
 
     def _diagnostic_layout(self, report):
@@ -3979,6 +4011,8 @@ class App:
         self.routes_check_btn.configure(
             text=text if checking else "只查分流",
             state="disabled" if disabled or text in ("一键连接", "重新读取配置") else "normal")
+        if hasattr(self, "diagnostic_guide"):
+            self.diagnostic_guide.sync()
 
     def quick_action(self):
         if self.config_read_failed:
@@ -4317,6 +4351,9 @@ class App:
             return
         if hasattr(self, "_diagnostic_headline"):
             self._diagnostic_layout(report)
+        if hasattr(self, "diagnostic_guide"):
+            self.diagnostic_guide.present(not report and not self.diagnostic_busy
+                                          and not self.diagnostic_waiting)
         details = getattr(self, "diagnostic_details_btn", None)
         if details is not None and details.winfo_exists() and self._diagnostic_title_label.winfo_exists():
             details.pack_forget()
@@ -4711,10 +4748,10 @@ class App:
             widget.bind("<Configure>", resize, add="+")
 
     def _add_card_header(self, parent, title, subtitle):
-        lbl = tk.Label(parent, text=title, font=FONT_BOLD, anchor="w")
+        lbl = tk.Label(parent, text=title, font=(FONT_FAMILY, 12, "bold"), anchor="w")
         lbl.pack(fill="x")
         self._text_labels.append(lbl)
-        sub = tk.Label(parent, text=subtitle, font=(FONT_FAMILY, 8), anchor="w")
+        sub = tk.Label(parent, text=subtitle, font=FONT_SM, anchor="w")
         sub.pack(fill="x", pady=(2, 0))
         self._wrap_text(sub)
         self._muted_labels.append(sub)
@@ -4965,6 +5002,8 @@ class App:
         if hasattr(surface, "set_session_revision"):
             surface.set_session_revision(self._session_revision())
         surface.present(snapshot)
+        if getattr(surface, 'picker', None):
+            surface.picker.guard()
         if hasattr(self, "_switch_views"):
             self._switch_views.replay(self._switch_views._home)
 
@@ -4997,7 +5036,13 @@ class App:
         if isinstance(getattr(model, "independent", None), bool) and model.independent != self.independent:
             self._refresh_home()
             return
-        if key == 'desk-sources':
+        if key == 'policies':
+            self.focus_route(slot, open_apps=False)
+        elif key == 'pick-node':
+            if self.active_page == 5 and self.home.surface.slot == slot:
+                self._refresh_home()
+                self.home.choose_node(self, slot)
+        elif key == 'desk-sources':
             self.select_page(6)
         elif key in ('traffic-toggle','traffic-graph'):
             mode = self.views.values['traffic']
@@ -5287,7 +5332,7 @@ class App:
             self.inventory.paint_rows(p)
 
         self.lamp.configure(bg=p["card"])
-        self.delay_badge.configure(bg=p["card_alt"], highlightbackground=p["border"], highlightcolor=p["border"])
+        self.delay_badge.panel(p["card_alt"], p["border"], outside=p["card"])
         self.hero_delay_lbl.configure(bg=p["card_alt"])
         self.status_label.configure(bg=p["card"])
 
@@ -11836,6 +11881,15 @@ def offline_check():
         reading = summarize([item], state, "Example.exe", cfg.route_bindings, None, started=1, now=2)
         if reading.count("match") != 1 or "日本A" not in describe(reading, nodes, cfg.secret):
             return stage
+        stage = 26
+        # Validate WebP decoding in the actual PyInstaller runtime, without Tk
+        # windows, a controller or an external map service.
+        from orbit_art import _source as globe_texture, scene as globe_scene
+        for plate, view in (("asia", "japan"), ("pacific", "pacific")):
+            if globe_texture(plate) is None:
+                return stage
+            if globe_scene(360, 164, 14, True, "#141420", view, True).size != (360, 164):
+                return stage
     except Exception:
         # A windowed build has no stdout. Return the failed stage without a popup.
         return stage

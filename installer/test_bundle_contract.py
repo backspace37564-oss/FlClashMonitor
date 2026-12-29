@@ -10,10 +10,10 @@ from installer.verify_bundle import MODULES, application_version, check_versions
 class BundleContract(unittest.TestCase):
     def test_release_sources_match(self):
         root = Path(__file__).resolve().parents[1]
-        self.assertEqual(application_version(), '5.0.1')
+        self.assertEqual(application_version(), '5.1.0')
         setup = (root / 'installer' / 'FlClashMonitor.iss').read_text('utf-8-sig')
         self.assertEqual([line for line in setup.splitlines() if line.startswith('#define MyAppVersion ')],
-                         ['#define MyAppVersion "5.0.1"'])
+                         ['#define MyAppVersion "5.1.0"'])
 
     def test_desktop_modules_are_checked(self):
         required = {'standalone.group_plan', 'standalone.policy_scope', 'standalone.takeover',
@@ -24,7 +24,8 @@ class BundleContract(unittest.TestCase):
                     'standalone.pair_tools', 'standalone.startup_health', 'quality_feedback',
                     'standalone.capture_errors', 'standalone.resident', 'switching',
                     'resident_sources', 'resident_priority', 'priority_feedback', 'flclash_runtime',
-                    'classic_region_sources', 'flclash_tray', 'windows_listeners'}
+                    'classic_region_sources', 'flclash_tray', 'windows_listeners',
+                    'orbit_home', 'orbit_art', 'orbit_chart', 'orbit_picker', 'orbit_panels'}
         self.assertFalse(required.difference(MODULES))
 
     def test_version_must_match_both_product_and_setup_before_writing_hashes(self):

@@ -165,8 +165,14 @@ def offline(surface, w, pad, d):
     bottom = 222 if not small or not ready else 267
     offset = (22 if d.draft and d.sources else 0) - (20 if dense else 0)
     bottom += offset
-    box(1, 1, w-1, bottom, 21, p['card'], p['border'])
-    if art:
+    orbit = getattr(surface, "orbit", False) is True
+    if orbit:
+        edge = surface._planet(w, 1, bottom-1)
+        end = max(edge, min(w-pad, pad+304))
+        art = max(0, w-pad-end)
+    else:
+        box(1, 1, w-1, bottom, 21, p['card'], p['border'])
+    if art and not orbit:
         draw_globe(surface, w-art-16, (bottom-art)/2, art)
     surface._icon('power', pad, 24, 19, p['chart'])
     text(pad+27, 34, '独立代理', 90, 10, 'on_primary_container', True)
@@ -201,6 +207,8 @@ def offline(surface, w, pad, d):
         if d.sources and not d.recovery:
             surface._button('desk-sources', pad, y+22, 110, '管理订阅')
             return y+54
+        if orbit and not (d.recovery or d.task):
+            y = _import_choices(surface, w, pad, y)
         surface._button('desk-design', pad, y+22, 110, '外观与布局')
         return y+54
     count = f'已选 {d.selected} 个节点'
@@ -242,6 +250,35 @@ def region_cells(regions, room):
         rest = regions[split:]
         cells.append(('其余', sum(count for _, count in rest), tuple(name for name, _ in rest)))
     return tuple(cells)
+
+
+def _import_choices(surface, w, pad, top):
+    """Offer shortcuts into the same protected import flow as the subscriptions page."""
+    p = surface._palette
+    columns = 3 if w >= 658 else 1
+    gap = 14 if columns == 3 else 8
+    width = (w-2-gap*(columns-1))/columns
+    height = 128 if columns == 3 else 76
+    surface._text(1, top+22, '选择导入方式', w-6, 13, 'text', True)
+    y = top + 46
+    for i, (action, title, note, glyph, ink) in enumerate((
+            ('link', '使用订阅链接', '可粘贴多条 HTTPS 链接', 'sources', 'chart'),
+            ('file', '选择本地文件', '可一次选择多个配置文件', 'library', 'success'),
+            ('cache', '从 FlClash 导入', '选择本机已下载的副本', 'routes', 'chart'))):
+        left = 1 + i*(width+gap) if columns == 3 else 1
+        t = y if columns == 3 else y+i*(height+gap)
+        right = left + width
+        surface._face('desk-import/'+action, left, t, right, t+height, 16,
+                      p['card'], p['card_hover'], p['border'])
+        x = left+18
+        surface._icon(glyph, x, t+(18 if columns == 3 else 27), 22, p[ink])
+        text_left = x if columns == 3 else x+35
+        center = t+(66 if columns == 3 else 25)
+        room = right-text_left-(15 if columns == 3 else 39)
+        surface._text(text_left, center, title, room, 11, 'text', True)
+        surface._text(text_left, center+27, note, room, 9, 'muted')
+        surface._icon('next', right-34, t+(20 if columns == 3 else 30), 16, p['muted'])
+    return y+(height if columns == 3 else 3*height+2*gap)+10
 
 
 def distribution_actions(right, *, live):

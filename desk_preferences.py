@@ -16,6 +16,7 @@ SERVICES = ('claude', 'google', 'codex', 'muse', 'domestic', 'other')
 CHOICES = {
     'accent': ('blue', 'jade', 'iris', 'amber'),
     'start': ('home', 'library', 'groups', 'sources'),
+    'dashboard': ('orbit', 'classic'),
     'layout': ('usage', 'routes'),
     'focus': ('last', *SERVICES),
     'last_service': SERVICES,
@@ -199,7 +200,8 @@ class Preferences:
         self._undo = {}
 
     def cards_home(self):
-        values = dict(start='home',view='cards',accent='iris',layout='usage',density='normal')
+        values = dict(start='home', view='cards', accent='iris', layout='usage',
+                      dashboard='orbit', density='normal', traffic='graph')
         self._commit(values={**self._raw,**values})
         self._undo = {}
 

@@ -436,6 +436,9 @@ class Desktop(main.App):
                                            variant='tonal', padx=12, pady=5)
         self._themed_widgets.append(self.cancel_start_btn)
         self.local_title=self._label(capture_head,'尚未连接',FONT_HERO)
+        from orbit_panels import ImportSteps
+        self.import_steps = ImportSteps(top.body)
+        self._themed_widgets.append(self.import_steps)
         self.local_info=self._label(top.body,'',FONT,muted=True)
         self.capture_box = tk.Frame(top.body, bd=0)
         self._card_frames.append(self.capture_box)
@@ -854,6 +857,15 @@ class Desktop(main.App):
         if handoff_pending:
             detail += '\n' + (_RETURN_TUN if tun else takeover.HANDOFF_PENDING)
         self.local_info.configure(text=detail)
+        steps = getattr(self, 'import_steps', None)
+        if steps is not None:
+            initial = (not item and not recovery and not core and not handoff_pending
+                       and not self.local_task and not self._capture_open
+                       and self.views.values.get('dashboard') == 'orbit')
+            if initial and not steps.winfo_manager():
+                steps.pack(fill='x', before=self.local_info, pady=(6, 4))
+            elif not initial and steps.winfo_manager():
+                steps.pack_forget()
         self.render_capture_center()
         if message is not None:
             self.local_feedback.configure(text=message)
@@ -2637,7 +2649,9 @@ class Desktop(main.App):
             return
         if not key.startswith('desk-'):
             return super()._home_action(key, slot)
-        if key.startswith('desk-region/'):
+        if key in ('desk-import/link', 'desk-import/file', 'desk-import/cache'):
+            self._home_import(key.split('/', 1)[1])
+        elif key.startswith('desk-region/'):
             places = getattr(self.home.surface, 'region_links', {}).get(key)
             if places:
                 self.inventory.show_regions(places)
@@ -2659,6 +2673,30 @@ class Desktop(main.App):
             elif key == 'desk-stop' and self.backend.core:
                 self._toggle()
         self._refresh_home()
+
+    def _home_import(self, method):
+        # Route to the original page and preserve its draft, cache and file chooser.
+        # An obsolete action must never import from an intervening session.
+        def eligible():
+            return (not self.backend.sources.items and self._can_import()
+                    and not self.backend.core and not self.closing)
+        if (self.active_page != 5 or not eligible() or
+                self.home.surface._session_revision != self._session_revision()):
+            return
+        self.select_page(6)
+        if self.active_page != 6 or not eligible():
+            return
+        if method == 'cache':
+            if self.cache_options:
+                self.cache_choice.focus_set()
+            else:
+                self._toggle_cache()
+        else:
+            if self.cache_options:
+                self._toggle_cache()
+            self.link_entry.focus_set()
+            if method == 'file':
+                self._import_file()
 
     def _show_page_header(self):
         if self.backend.core is None and not self.config_read_failed:

@@ -385,6 +385,14 @@ class StandaloneActions:
         self.summary.configure(text='已选 ' + _count_text(*counts) + f' · {providers} 个本地提供器')
         number = f"#{by_id[key]['number']} · " if key in by_id else ''
         self.reason.configure(text=number + reason)
+        # First import already has all three source actions. The fixed summary
+        # should not present disabled subscription controls before a source exists.
+        if code == 'empty' and not store.items:
+            self._row.pack_forget()
+            self.summary.configure(text='订阅保存在本机')
+            self.reason.configure(text='从 FlClash 导入会创建独立副本，原有配置保持不变。')
+        elif not self._row.winfo_manager():
+            self._row.pack(fill='x', pady=(4, 0))
         # Preserve the complete explanation for the expanded view. Only
         # project the short line while the external viewport is constrained.
         usage = app.usage_label
@@ -552,7 +560,7 @@ class SubscriptionStrip(PaintSurface):
             hover = mix_color(bg,p['chart'],.06) if chosen else p['card_hover']
             self.face(k,(x,1,right,height-1),14*s,(bg,hover),
                       outlines=(border,p['active_border']),state=int(self.hover==k))
-            if chosen:
+            if chosen and self.focused:
                 self.surface(None, (x+2, 3, right-2, height-3), 12*s, "", border, 2)
             left,end = x+padding,right-padding
             status = row.relationship or row.badge or ('已选' if row.checked else '未选')

@@ -569,12 +569,14 @@ class AppViewTest(unittest.TestCase):
         before = app.s
         app.select_page(5)
         home = app.home.surface
-        for width in (342, 577, 590, 768, 960):
-            home.paint(round(width*home.scale), 780)
-            self.assertIn("applications", home.hits)
-            a,b,c,d = home.hits["applications"]
-            u,v,x,y = home.hits["pick-other"]
-            self.assertTrue(d <= v or c <= u or x <= a or y <= b)
+        for dashboard, shortcut in (("classic", "pick-other"), ("orbit", "pick/other")):
+            home.set_dashboard(dashboard)
+            for width in (342, 577, 590, 768, 960):
+                home.paint(round(width*home.scale), 780)
+                self.assertIn("applications", home.hits)
+                a,b,c,d = home.hits["applications"]
+                u,v,x,y = home.hits[shortcut]
+                self.assertTrue(d <= v or c <= u or x <= a or y <= b)
         with patch.object(app, "activate_group") as change:
             home.activate("applications")
             self.drain_events()

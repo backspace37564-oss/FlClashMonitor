@@ -193,8 +193,11 @@ class PrimaryScopes(unittest.TestCase):
 
     def test_legacy_active_names_indexed_during_temporary_selection(self):
         self.store.remember({GROUP: 'Tokyo-B'})
+        # The legacy index is incomplete, not the subscription file. Read the
+        # original payload for both validation passes, just like Sources.read.
+        payloads = {row['id']: self.store.read(row) for row in self.store.items}
         names = self.store.row(1).pop('names')
-        with patch.object(self.store, '_read_blob', return_value=('', b'fixture', '0'*64)):
+        with patch.object(self.store, 'read', side_effect=lambda row: payloads[row['id']]):
             self.store.select(self.store.row(2), inspect=lambda raw: names, settings=self.s, temporary=True)
         self.reload()
         self.restore()

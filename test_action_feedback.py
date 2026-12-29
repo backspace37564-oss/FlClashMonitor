@@ -46,7 +46,9 @@ class ButtonTests(HiddenTk):
         self.assertFalse(b.clear_feedback(1))
         self.assertEqual(b._feedback, "busy")
         self.assertTrue(b.flash_error(2, "写入失败"))
+        deadline = b._deadline
         b._expire(2, b._sequence)
+        self.assertNotIn(deadline, self.root.tk.call("after", "info"))
         self.assertEqual(b.label.cget("text"), "重新核对并保存")
         self.assertTrue(b._disabled)
         self.assertEqual(b._feedback, "")

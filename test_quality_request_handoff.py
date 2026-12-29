@@ -36,6 +36,7 @@ class QualityRequestHandoff(TestCase):
             self.assertEqual(app._recovery_target().scope, "quality")
         button = NS(_disabled=False, _refresh=Mock(), _command=app.recover if footer else app.launch_quality_evaluation,
                     winfo_rootx=lambda: 0, winfo_rooty=lambda: 0, winfo_width=lambda: 100, winfo_height=lambda: 30)
+        button._press_depth = lambda: PillButton._press_depth(button)
         event = NS(num=1, x_root=10, y_root=10)
         PillButton._on_press(button, event)
         PillButton._on_click(button, event)

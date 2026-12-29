@@ -7,6 +7,7 @@ import surface_art as art
 from monitor import ROUTE_ORDER
 from service_evidence import Check
 from overview_state import effective_launch, viewport_density
+from orbit_home import OrbitHome
 from ui_kit import (
     SwitchFeedbackView,
     SwitchTarget,
@@ -58,6 +59,7 @@ class HomePage(ScrollArea):
         if open_rescue is None:
             open_rescue = getattr(getattr(command, "__self__", None), "open_rescue", None)
         self.surface = Dashboard(self.inner, command, self.canvas, open_rescue=open_rescue)
+        self.picker = None
         self.surface.pack(fill="x")
         if hasattr(self.canvas, "bind"):
             self.canvas.bind("<Configure>", self.surface.viewport_changed, add="+")
@@ -65,13 +67,26 @@ class HomePage(ScrollArea):
     def apply_theme(self, palette):
         super().apply_theme(palette)
         self.surface.apply_theme(palette)
+        if self.picker:
+            self.picker.apply_theme(palette)
 
     def set_animation_enabled(self, enabled):
         super().set_animation_enabled(enabled)
         self.surface.set_animation_enabled(enabled)
+        if self.picker:
+            self.picker.set_animation_enabled(enabled)
+
+    def choose_node(self, app, slot):
+        if self.picker is None:
+            from orbit_picker import Picker
+            self.picker = Picker(self)
+            self.surface.picker = self.picker
+            self.picker.apply_theme(self.surface._palette)
+            self.picker.set_animation_enabled(self.surface._animate)
+        self.picker.open_for(app, slot)
 
 
-class Dashboard(PaintSurface):
+class Dashboard(OrbitHome, PaintSurface):
     """A single, responsive, keyboard-operable drawing surface in logical pixels."""
 
     # ScrollArea already throttles width changes. The content height is an
@@ -83,6 +98,7 @@ class Dashboard(PaintSurface):
     _switch_anchor = None
     _feedback_layer = None
     _hero_bounds = None
+    picker = None
 
     def _size_key(self, width, height):
         return width
@@ -137,6 +153,7 @@ class Dashboard(PaintSurface):
 
     def apply_theme(self, palette):
         self._reading_layout = None
+        self._stop_arc()
         self._stop_slide()
         self._stop_switch()
         super().apply_theme(palette)
@@ -147,6 +164,7 @@ class Dashboard(PaintSurface):
         if self._feedback_layer:
             self._feedback_layer.set_animation_enabled(enabled)
         if not enabled:
+            self._stop_arc()
             self._reading_layout = None
             self._stop_slide()
             self._stop_switch()
@@ -160,7 +178,7 @@ class Dashboard(PaintSurface):
         self._knob_stretch = 0.
         if self.model:
             self._track_mix = self._knob = float(not self.model.paused and self.model.switch_enabled)
-            if self._switch_position and hasattr(self, "tk"):
+            if hasattr(self, "tk") and self._switch_position:
                 self._switch_frame()
 
     def _move_knob(self, origin):
@@ -197,7 +215,9 @@ class Dashboard(PaintSurface):
         if event.height <= 1:
             return
         density = viewport_density(event.height, self.scale)
-        if density != self._density:
+        room = 2 if event.height/self.scale >= 796 else 1 if event.height/self.scale >= 720 else 0
+        if density != self._density or self._room != room:
+            self._room = room
             self._density = density
             self._schedule_paint()
 
@@ -215,6 +235,8 @@ class Dashboard(PaintSurface):
                 self._schedule_paint()
 
     def _invalidate_actions(self):
+        if self.picker:
+            self.picker.dismiss(immediate=True, focus=False)
         if hasattr(self, "_shown_actions"):
             self._shown_actions.clear()
         if hasattr(self, "region_links"):
@@ -301,6 +323,7 @@ class Dashboard(PaintSurface):
         self._reveal = ""
 
     def _unmap(self, _):
+        self._stop_arc()
         self._reading_layout = None
         self._stop_reveal()
         self._stop_slide()
@@ -310,6 +333,7 @@ class Dashboard(PaintSurface):
         self.configure(cursor="")
 
     def destroy(self):
+        self._stop_arc()
         self.bind_switch_target(None)
         self._stop_reveal()
         self._stop_slide()
@@ -337,7 +361,7 @@ class Dashboard(PaintSurface):
             self._switch_frame()
             self.itemconfigure("switch-label", text=self._switch_labels[bool(state)])
         elif key in ("attention", "details"):
-            rest = "warn" if key == "attention" else "muted"
+            rest = getattr(self, "_attention_tone", "warn") if key == "attention" else "muted"
             self.itemconfigure("hint-"+key, fill=self._palette["text" if state else rest])
 
     def _hover_over(self, key):
@@ -349,9 +373,13 @@ class Dashboard(PaintSurface):
 
     def _motion(self, event):
         self._hover_over(self._hit(event))
+        if self.orbit and self._graph_hit:
+            self._graph_motion(event)
 
     def _leave(self, _):
         self._hover_over("")
+        if self._graph_cursor:
+            self._graph_motion(None)
 
     def _action_identity(self, key):
         if not self.model:
@@ -360,6 +388,11 @@ class Dashboard(PaintSurface):
                 Dashboard._action_context(self, key))
 
     def _action_context(self, key):
+        if key.startswith("hero/"):
+            row = self.model.line(self.slot)
+            return key, row, self.model.connected, self.model.measuring, self.model.offer_import
+        if key.startswith("period/"):
+            return key, self.traffic_mode
         if key == "rescue":
             return key
         if key.startswith('traffic-'):
@@ -389,6 +422,10 @@ class Dashboard(PaintSurface):
         return (key, self.slot, row.group, row.node, row.controls)
 
     def _press(self, event):
+        if self.picker and self.picker.dismiss():
+            self.pressed = ""
+            self._pressed_view = None
+            return
         self.pressed = self._hit(event)
         self._pressed_view = self._shown_actions.get(self.pressed)
         if self.pressed:
@@ -498,6 +535,8 @@ class Dashboard(PaintSurface):
         return "break"
 
     def dismiss_details(self):
+        if self.picker and self.picker.dismiss():
+            return True
         if not (self._profiles_open or self.expanded or self.tools or self._reveal):
             return False
         self._stop_reveal()
@@ -513,6 +552,20 @@ class Dashboard(PaintSurface):
 
     def activate(self, key):
         if not self.model:
+            return
+        from_hero = key.startswith("hero/")
+        if from_hero:
+            if key not in self.hits:
+                return
+            key = key.partition("/")[2]
+            if key == "mode":
+                key = "controls"
+        if key.startswith("period/"):
+            from orbit_chart import PERIODS
+            selected = next((n for n in PERIODS if key == f"period/{n}"), None)
+            if selected and self.traffic_mode == "graph" and self._graph_seconds != selected:
+                self._graph_seconds = selected
+                self._schedule_paint()
             return
         if key.startswith("desk-") and (not self._effective_launch() or (self.hits and key not in self.hits)):
             return
@@ -553,7 +606,9 @@ class Dashboard(PaintSurface):
                 if self.command:
                     self.command("group-settings", self.slot)
             elif controls:
-                self.tools = key == "configure" or not self.tools
+                at_top = self.orbit and (from_hero or key == "configure")
+                self.tools = key == "configure" or not self.tools or self._tools_at_top != at_top
+                self._tools_at_top = at_top
                 self._reveal = "controls" if self.tools else ""
         elif key == "pick-other":
             self.slot = "other"
@@ -658,6 +713,14 @@ class Dashboard(PaintSurface):
                            x-8*s, (cy-8)*s, 16*s, ink, item=mark)
         self._switch_parts = (track, thumb, mark)
 
+    def _prepare_switch(self):
+        if hasattr(self, "tk"):
+            self.prepare_live("switch-track", 70*self.scale, 38*self.scale)
+            self.prepare_live("switch-thumb", round(32*self.scale)+round(4*self.scale), 32*self.scale)
+            for icon, tone in (("automatic", "success"), ("paused", "muted")):
+                self._art.get(self, art.icon, (icon, round(16*self.scale), self._palette[tone]))
+        self._switch_frame()
+
     def _power(self, w, compact):
         p, d = self._palette, self.model
         cx = w - (71 if compact else 97)
@@ -684,12 +747,7 @@ class Dashboard(PaintSurface):
             self._text(cx, 115-trim, action, 78, 9, "on_primary_container", True, "center")
             return
         self._switch_position = (cx, 83-trim*.65, hot)
-        if hasattr(self, "tk"):
-            self.prepare_live("switch-track", 70*self.scale, 38*self.scale)
-            self.prepare_live("switch-thumb", round(32*self.scale)+round(4*self.scale), 32*self.scale)
-            for icon, tone in (("automatic", "success"), ("paused", "muted")):
-                self._art.get(self, art.icon, (icon, round(16*self.scale), p[tone]))
-        self._switch_frame()
+        Dashboard._prepare_switch(self)
         state = ("本次已暂停" if d.temporary else "已暂停") if d.paused else (
             f"日常开 {d.automatic} 组" if d.automatic else "仅启动时选点")
         self._switch_labels = (state, "恢复各组" if d.paused else "暂停各组")
@@ -794,6 +852,7 @@ class Dashboard(PaintSurface):
 
     def _hero(self, w, pad, row):
         p, d, s = self._palette, self.model, self.scale
+        self._attention_tone = "warn"
         small, tiny = w < 555, w < 396
         cols = 3 if w < 636 else 6
         extra = 36 if tiny and d.connected else 0
@@ -1190,7 +1249,7 @@ class Dashboard(PaintSurface):
         stacked = service and w < 510
         top_offset = 43 * stacked
         height = 187 + (48 if narrow else 0) + top_offset
-        opened = self.tools and row.controls
+        opened = self.tools and row.controls and not (self.orbit and self._tools_at_top)
         controls_height = 145 if w < 550 else 108
         if opened:
             height += controls_height
@@ -1198,6 +1257,10 @@ class Dashboard(PaintSurface):
                       (w-2*pad)/len(records)-32 for _, val in records))
         if self.expanded:
             height += 52 + (73 if horizontal else 12+len(records)*36)
+        extra = 0
+        if self.orbit and self.traffic_mode == "graph" and d.connected:
+            extra = 134 if w-2*pad < 530 else 90
+            height += extra
         self._box(1, y+2, w-1, y+height+2, 21, p["shade"])
         self._box(1, y, w-1, y+height, 21, p["card_elevated"], p["border"])
         self._sections["route"] = (y, y+187+(48 if narrow else 0)+top_offset)
@@ -1272,6 +1335,15 @@ class Dashboard(PaintSurface):
                     line = y+52+i*36
                     self._text(pad, line, name, 93, 10, "muted")
                     self._text(right, line, value, w-2*pad-99, 10, "text", anchor="e")
+        if extra:
+            from traffic_panel import connection_lines
+            left, room = pad, w-2*pad
+            line_y = self._sections["route"][0]+height-extra+18
+            self._connection_rect = left, line_y, room
+            self._rule(left, line_y-20, w-pad, p["border_subtle"])
+            for i, line in enumerate(connection_lines(row, self.traffic, room < 530)):
+                self._text(left, line_y+22*i, line, room, 9, "muted" if i else "text",
+                           not i, tags="traffic-reading")
         return height
 
     def paint(self, width, height):
@@ -1281,13 +1353,19 @@ class Dashboard(PaintSurface):
         launch = self._effective_launch()
         gap = (13, 10, 8, 6)[self._density]
         pad = 24 if w >= 720 else (18 if w >= 490 else 12)
-        layout = (width, self.scale, self.model, launch, self._density, self.slot, self.traffic_mode, self.service_checks,
-                  self.route_first, self.tools, self.expanded, self._profiles_open, self._profile_page)
+        layout = (self.orbit, self._graph_seconds, self._room, width, self.scale, self.model, launch,
+                  self._density, self.slot, self.traffic_mode, self.service_checks,
+                  self.route_first, self.tools, self._tools_at_top, self.expanded,
+                  self._profiles_open, self._profile_page)
         if (self._reading_layout == layout and not self._reveal
                 and self._shown_reading != self.traffic):
-            from traffic_panel import draw_reading
             self.delete("traffic-reading")
-            draw_reading(self, w, pad, self._reading_top)
+            if self.orbit:
+                from orbit_chart import reading
+                reading(self)
+            else:
+                from traffic_panel import draw_reading
+                draw_reading(self, w, pad, self._reading_top)
             self._shown_reading = self.traffic
             return
         self._reading_layout = None
@@ -1302,11 +1380,19 @@ class Dashboard(PaintSurface):
         self.region_links = {}
         self._sections = {}
         self._content_width = w
+        self._connection_rect = self._graph_hit = self._graph_cursor = None
         row = self.model.line(self.slot)
         if launch and not launch.live:
             from landing import offline
+            self._stop_arc()
             self._switch_position = self._tab_item = None
             bottom = offline(self, w, pad, launch)
+        elif self.orbit:
+            catalog = _live_catalog(self.model, launch)
+            bottom = self._orbit_dashboard(w, pad, row, launch, catalog, _subscription_action(self.model, catalog))
+            if self._reading_top is not None:
+                self._reading_layout = layout
+                self._shown_reading = self.traffic
         else:
             top = self._hero(w, pad, row)
             self._hero_bounds = (self.scale, self.scale, width-self.scale, top*self.scale)

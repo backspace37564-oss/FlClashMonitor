@@ -243,6 +243,18 @@ class ClockTests(HiddenTk):
         self.assertTrue(18 < nav._position+rail.winfo_rooty() < 68)
         self.step(.17)
         self.assertEqual(nav._position, 68-rail.winfo_rooty())
+        # A layout change moves the selected label immediately, without
+        # showing the marker at another page for the duration of a tween.
+        children[1].winfo_rooty = lambda: 104
+        nav.relayout()
+        self.root.update_idletasks()
+        self.assertEqual(nav._position, 122-rail.winfo_rooty())
+        self.assertIsNone(self.clock._lookup((rail, "rail")))
+        nav.select(0, animate=False)
+        nav.relayout()
+        self.root.update_idletasks()
+        self.assertEqual(nav._position, 18-rail.winfo_rooty())
+        self.assertIsNone(self.clock._lookup((rail, "rail")))
         self.assertEqual(nav.track.type(nav._bar), "image")
         self.assertGreaterEqual(int(nav.track.place_info()["width"]), 4)
         self.assertLessEqual(int(nav.track.place_info()["x"])+nav._thickness, 10)

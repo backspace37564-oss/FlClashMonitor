@@ -11,6 +11,7 @@ from monitor import (
     ROUTE_ORDER,
     domestic_probe_targets,
     members,
+    measured_area,
     nested_node,
     region,
     group_policy,
@@ -74,6 +75,9 @@ class Line:
     exit_failed: bool = False
     alternate: str = ""
     shared: str = ""
+    # Presentation only. Never use a name-derived location for rule selection.
+    area: str = ""
+    measured: bool = False
 
     @property
     def name(self):
@@ -138,6 +142,7 @@ class Overview:
     independent: bool = False
     offer_import: bool = False
     local_inventory: tuple[int, int] = (0, 0)
+    remaining_bytes: int | None = None
 
     @property
     def switch_enabled(self):
@@ -267,12 +272,15 @@ class Signals:
                 inventory = len(names),len({region(n,self.data) for n in names}-{'其他','未识别'})
             else:
                 inventory = _local_inventory(names)
+        remaining = (max(0, subscription.total - subscription.used)
+                     if subscription.total and subscription.used is not None else None)
         return Overview(tuple(lines), connected, self.settings.paused, up, len(count), connection,
                         system if connected else "等待读取", subscription.remaining(self.now),
                         subscription.usage(), subscription.fraction, quick, self.measuring,
                         self.temporary, self.mode if connected else "", self.exit_note if connected else "",
                         no_default, profiles, truncated, len(startup_groups),
-                        independent=self.independent, offer_import=offer_import, local_inventory=inventory)
+                        independent=self.independent, offer_import=offer_import,
+                        local_inventory=inventory, remaining_bytes=remaining)
 
     def describe(self, slot):
         if self.unavailable:
@@ -307,8 +315,10 @@ class Signals:
         metric, sample, checkable = "", "尚无本次测速", False
 
         def line(tone, status, reason, action="manage"):
+            place = measured_area(terminal, self.data) if kind == "node" and node else None
+            area = place or (region(terminal, self.data) if kind == "node" and node else "")
             return Line(slot, tone, status, reason, selected, node, metric,
-                        rule, checkable, sample, action)
+                        rule, checkable, sample, action, area=area, measured=bool(place))
 
         if selected != group:
             return line("warn", "待应用", "实际分流和设置不同，下方显示当前线路。", "group-settings")

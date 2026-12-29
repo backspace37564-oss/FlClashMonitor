@@ -3185,11 +3185,12 @@ class PanelIntegrationTest(unittest.TestCase):
     def test_web_fallback_offers_in_app_install_on_manual_consent(self):
         app = self.app
         repo = app.s.update_repo
-        name = "FlClashMonitor-Setup-v5.1.0.exe"
-        href = f"/{repo}/releases/download/v5.1.0/{name}"
+        future = f"v{int(monitor.APP_VERSION.split('.')[0])+1}.0.0"
+        name = f"FlClashMonitor-Setup-{future}.exe"
+        href = f"/{repo}/releases/download/{future}/{name}"
         sha = "sha256:" + "0" * 64
         responses = [SimpleNamespace(status_code=403, headers={"X-RateLimit-Remaining": "0"}),
-                     SimpleNamespace(status_code=302, headers={"Location": f"https://github.com/{repo}/releases/tag/v5.1.0"}),
+                     SimpleNamespace(status_code=302, headers={"Location": f"https://github.com/{repo}/releases/tag/{future}"}),
                      SimpleNamespace(status_code=200, text=f'<li><a href="{href}">{name}</a><span>{sha}</span></li>')]
         with patch.object(app.root, "deiconify"), patch.object(app.root, "lift"), \
                 patch.object(app, "open_releases") as browser, patch.object(app, "start_upgrade") as start, \

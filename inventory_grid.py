@@ -509,7 +509,7 @@ class CardBrowser(PaintSurface):
         hover = p['primary_container'] if e.current else p['card_hover']
         self.face(tag, (x*s,y*s,r*s,b*s), round(s*14), (bg, hover),
                   outlines=(border, p['active_border']), state=int(self.hover == e.token))
-        if (e.current or focus) and hasattr(self, "surface"):
+        if focus and hasattr(self, "surface"):
             self.surface(None, (x*s+2, y*s+2, r*s-2, b*s-2), 12*s, "", border, 2, tags=content)
         def icon(kind, left, center, ink, size=18):
             stroke_icon(self,kind,(left)*s,(center-size/2)*s,size*s,ink,tags=content)
