@@ -178,7 +178,7 @@ def palette_for(base, accent="blue"):
              active_badge_bg=tint, active_badge_fg=ink, active_border=ink,
              chart=ink, tree_sel=tint, focus_ring=ink, idle=p["muted"],
              tree_head=p["card_alt"], scroll_thumb=p["border_strong"],
-             switch_off=p["border_strong"], switch_on=p["success"],
+             switch_off="#6e798d" if dark else p["border_strong"], switch_on=p["success"],
              switch_thumb=p["primary_fg"])
     # These keys also identify tray states. Never replace them with accent IDs.
     p["status_inks"] = {"gray": p["muted"], "#219b67": p["success"],
@@ -1407,6 +1407,10 @@ def _rounded_path(bounds, radius):
 
 def _vector_panel(canvas, item, bounds, radius, fill, edge="", width=1, *, tags=()):
     """A retained overlay. No sampled animation color is a raster cache key."""
+    if not hasattr(canvas, "tk") and hasattr(canvas, "stamp"):
+        x, y, r, b = map(round, bounds)
+        return canvas.stamp(x, y, art.round_rect, max(1, r-x), max(1, b-y), max(0, round(radius)),
+                            fill, edge, max(1, round(width)) if edge else 0, tags=tags, item=item)
     path = _rounded_path(bounds, radius)
     if item is None:
         return canvas.create_polygon(*path, smooth=True, splinesteps=12, fill=fill, outline=edge,
@@ -1500,9 +1504,10 @@ class PillButton(Motion, RoundPanel):
             self.itemconfigure(self._lamp, state="disabled")
 
     def _on_press(self, _=None):
-        if not self._disabled and self._feedback != "busy":
+        if not self._disabled and getattr(self, "_feedback", "") != "busy":
             self._pressed = True
-            self._layout_caption()
+            if hasattr(self, "_layout_caption"):
+                self._layout_caption()
             self._refresh(False)
 
     def _on_enter(self, _=None):
@@ -1514,16 +1519,18 @@ class PillButton(Motion, RoundPanel):
         if event is not None and _inside_parent(self, event):
             return
         self._hovered = self._pressed = False
-        self._layout_caption()
+        if hasattr(self, "_layout_caption"):
+            self._layout_caption()
         self._refresh(True)
 
     def _on_click(self, _=None):
         if getattr(_, "num", None) == 1 and not self._pressed:
             return
         self._pressed = False
-        self._layout_caption()
+        if hasattr(self, "_layout_caption"):
+            self._layout_caption()
         self._refresh(True)
-        if not self._disabled and self._feedback != "busy" and self._command and _release_inside(self, _):
+        if not self._disabled and getattr(self, "_feedback", "") != "busy" and self._command and _release_inside(self, _):
             self._command()
 
     def set_text(self, text):

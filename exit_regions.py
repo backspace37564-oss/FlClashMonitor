@@ -209,7 +209,9 @@ def scan_raw(folder, raw, names, stop, report):
             # This disposable process has no active provider bank. Keep the raw
             # selector write here, never as a fallback for a detached live client.
             if (stop.is_set() or node not in self.nodes or self.live is not None
-                    or self.pools is not None or self.api.owner is not None
+                    or self.pools is not None
+                    or getattr(self.api, '_inspection', None) is not self
+                    or self.api.owner is not self
                     or not any(item['proxy'] == group for item in self.listeners)
                     or not self.owned()):
                 raise Problem('地区检测通道未就绪。')

@@ -1,3 +1,21 @@
+# Windows v5.0.0 深度架构加固、Motion 2.0 动效与操作流重构 · 2026-12-29
+
+- **隔离开发与红线**：基于 v4.6.2（`f0c477cc4`）在独立工作树 `work/v5-overhaul`（分支 `feat/v5-overhaul`）完成全量设计与分阶段落地。未触碰根目录运行态 `dist/`、本机运行中进程、真实 `%APPDATA%\FlClashMonitor` / `%LOCALAPPDATA%\RouteWatch`、Windows 系统代理/TUN 或 GitHub 远端。受保护资产 `FlClashMonitor.spec`、`installer/ChineseSimplified.isl`、`requirements.txt` 保持零改动。
+- **逻辑架构与并发状态机加固（Phases 1 / 2A / 2B + 5A）**：
+  - 经典模式与核心：统一配置锁与短冲突退避，闭合大订阅快照异常回滚、缺失来源证据/跨 File 版本样本误触发换点、首次摘要确认同配置误触发 `_session_revision` 刷新、跨线程误触 Tk 反馈存储等问题。
+  - 独立模式与诊断：加固 WinINet 租约与接管状态机、修正失去内核归属时 TUN `PATCH` 结构化错误顺序、`FileDispositionInfo` 1 字节规范安全清理、`PrivateCore` 检验绑定下的出口地区识别通路、订阅目录删除回退经 `self.read()` 统一校验、`SelectionOperation` 增量保留与首次初始化分界、网络急救 180s 龄期撤权与环境版本隔离、更新护栏单调批次 CAS 与退役批次防重放。
+  - 明确暂缓项：高风险的 TUN 提权双进程 Commit 协议重写（B10）与热切换清空预留槽位重载重写（B18）保持既有稳定协议，留待具备隔离 Windows 管理员客机实测条件时再评估。
+- **Motion 2.0 动效引擎、双主题审美与操作逻辑（Phases 3 / 4A / 4B + 5A）**：
+  - 引入统一 60fps `MotionClock` 与三层零缓存膨胀渲染，覆盖侧栏弹簧滑块、按钮回执、五态控制器回读确认光环（`SwitchFeedbackStore`）、非阻断堆叠 Toast、状态微脉冲；100% 尊重减少动态效果，`<Unmap>` 隐藏窗口时实现视觉定时器零空转。
+  - 完成浅色/深色双主题 × 4 强调色全 96 组配色对比度离屏审计（最低对比度 6.09:1，高于 4.67:1 门槛），并结合离屏高分预览板复审优化深色模式开关关闭态对比度。
+  - 统一 `ActionState` 资格校验，落地订阅与全部节点底栏固定确认条、差异草稿预览、紧凑持久化编号（`#后缀` 冲突展开）、双模式 `Esc` 分层收起栈与 `1024×720@125%` 短窗口布局适配。
+- **逐阶段独立检验与全量自动化证据**：
+  - 全部 4 路审计/蓝图、6 轮代码落地阶段（Phase 1/2A/2B/3/4A/4B）与 Phase 5A 回归补强均经过跨家族独立对抗式审查（DeepSeek / Doubao）并闭合全部确认 P0/P1。
+  - 全仓 122 个测试模块逐模块隔离实跑 100% 通过（根目录 89 模块 1,990 项 + `standalone/` 32 模块 500 项 + `installer.test_bundle_contract` 6 项 = 共 2,496 项，含 8 套新增 v5.0 专项回归）；独立隔离 `verify.py` 840/840 通过；隔离环境下 `--offline-check` 与 `--independent-check` 均返回退出码 `0`。
+- **尚未覆盖与实机复核清单**：
+  - 本机未安装 Inno Setup 6（`ISCC.exe`），因此 `installer/test_upgrade_wait.py` 及 Setup/Portable 成品安装包编译尚未执行；需在具备 PyInstaller + Node.js + Inno Setup 6 的构建机执行 `installer/build_installer.ps1` 与 `installer/verify_bundle.py`。
+  - 真实桌面 60fps 视觉主观观感、FlClash 托盘退出/重启闭环及真实 UAC 管理员 TUN 交接仍需在隔离 Windows 虚拟机中实测复核，具体核验步骤见 `WINDOWS_RELIABILITY.md`。
+
 # Windows v4.6.2 本地候选版 · 2026-12-28 UTC
 
 - 从 v4.6.1 正式版本 9d27116 派生 codex/hot-switch-462。用户确认复现位置是监控模式的附加订阅，要求应用或还原分流、更新附加来源后自动退出 FlClash、重新启动代理和恢复监控。保留原主工程、主机正在使用的客户端和个人数据，未发布此候选版。

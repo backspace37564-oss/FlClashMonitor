@@ -581,11 +581,10 @@ class Desktop(main.App):
     def _import_progress(self, started):
         self._import_started = started
         self.import_job = None
-        if getattr(self, '_visual_hidden', False):
-            return
         elapsed=int(time.monotonic()-started)
         self._import_message(f'{self.local_task}…  {elapsed} 秒' if elapsed else self.local_task+'…','text')
-        self.import_job=self.root.after(1000,self._import_progress,started)
+        if not getattr(self, '_visual_hidden', False):
+            self.import_job=self.root.after(1000,self._import_progress,started)
 
     def _toggle_import(self):
         if self.local_task:
@@ -2626,7 +2625,7 @@ class Desktop(main.App):
             self.home.surface.set_launch(snapshot(self), revision=revision)
 
     def _home_action(self, key, slot):
-        if (not self.independent or getattr(self, 'active_page', 5) != 5 or getattr(self, 'closing', False)):
+        if not self.independent or getattr(self, 'closing', False):
             return
         model = getattr(getattr(self, 'home', None), 'surface', None)
         model = getattr(model, 'model', None)

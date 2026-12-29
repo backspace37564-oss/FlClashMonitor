@@ -46,22 +46,27 @@ class Handoff(unittest.TestCase):
         self.assertFalse(a._change_blocked())
 
     def test_no_ack_for_wrong_launch(self):
-        for token, target, tag in (('', self.target, self.tag), ('b' * 32, self.target, self.tag),
-                                   (self.gen, self.folder / 'other.exe', self.tag),
-                                   (self.gen, self.target, 'v0.0.0')):
-            guard.write_upgrade_status(self.status, 'unconfirmed', self.gen, target, tag=tag)
+        for idx, (token, target, tag) in enumerate((
+                ('', self.target, self.tag), ('b' * 32, self.target, self.tag),
+                (self.gen, self.folder / 'other.exe', self.tag),
+                (self.gen, self.target, 'v0.0.0'))):
+            status = self.folder / f'status-wrong-{idx}.json'
+            self.app._upgrade_status_path = status
+            guard.write_upgrade_status(status, 'unconfirmed', self.gen, target, tag=tag)
             self.assertTrue(self.consume(token))
             self.assertIsNone(getattr(self.app, '_portable_start', None))
-        guard.write_upgrade_status(self.status, 'waiting', self.gen, self.target, tag=self.tag)
+        status = self.folder / 'status-waiting.json'
+        self.app._upgrade_status_path = status
+        guard.write_upgrade_status(status, 'waiting', self.gen, self.target, tag=self.tag)
         self.assertEqual(self.consume(''), '')
-        self.assertFalse(self.status.exists())
+        self.assertFalse(status.exists())
 
     def test_confirm_only_after_initialization_and_same_batch(self):
-        def pending():
-            guard.write_upgrade_status(self.status, 'unconfirmed', self.gen, self.target, tag=self.tag)
-            self.assertEqual(self.consume(self.gen), '')
+        def pending(gen):
+            guard.write_upgrade_status(self.status, 'unconfirmed', gen, self.target, tag=self.tag)
+            self.assertEqual(self.consume(gen), '')
             self.assertEqual(guard.read_upgrade_status(self.status)['state'], 'unconfirmed')
-        pending()
+        pending(self.gen)
         self.app.closing = True
         self.app._confirm_portable_start()
         self.assertEqual(guard.read_upgrade_status(self.status)['state'], 'unconfirmed')
@@ -69,7 +74,8 @@ class Handoff(unittest.TestCase):
         guard.write_upgrade_status(self.status, 'waiting', 'b' * 32, self.target, tag=self.tag)
         self.app._confirm_portable_start()
         self.assertEqual(guard.read_upgrade_status(self.status)['generation'], 'b' * 32)
-        pending()
+        guard.write_upgrade_status(self.status, 'waiting', 'c' * 32, self.target, tag=self.tag)
+        pending('c' * 32)
         with patch.object(sys, 'executable', str(self.target)):
             self.app._confirm_portable_start()
         self.assertEqual(guard.read_upgrade_status(self.status)['state'], 'confirmed')
@@ -181,6 +187,7 @@ function Start-FixtureProcess($FilePath, $WorkingDirectory, $WindowStyle, [switc
             fail = case in ('failed', 'restart-error')
             rollback = fail or case == 'crash'
             managed = case in ('managed', 'changed')
+            case_status = self.folder / f'status-{case}.json'
             self.target.write_bytes(b'old')
             download = guard.download_dest(cache, 'fixture.exe') if managed else self.folder / 'download.bin'
             download.write_bytes(b'new')
@@ -191,7 +198,7 @@ function Start-FixtureProcess($FilePath, $WorkingDirectory, $WindowStyle, [switc
                 'powershell', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
                 '-File', str(ps), '-PidToWait', '1', '-Installer', str(download),
                 '-Target', str(self.target), '-ExpectedSha256', guard.sha256_file(download),
-                '-OriginalSha256', guard.sha256_file(self.target), '-StatePath', str(self.status),
+                '-OriginalSha256', guard.sha256_file(self.target), '-StatePath', str(case_status),
                 '-Generation', self.gen, '-Tag', self.tag],
                 env=dict(os.environ, LOCALAPPDATA=str(self.folder), FIXTURE_CASE=case,
                          FLCLASHMONITOR_SCRIPT_SHA256=guard.sha256_file(ps),
@@ -207,7 +214,7 @@ function Start-FixtureProcess($FilePath, $WorkingDirectory, $WindowStyle, [switc
                 self.assertFalse(download.exists())
             else:
                 self.assertEqual(download.read_bytes(), b'new')
-            record = guard.read_upgrade_status(self.status)
+            record = guard.read_upgrade_status(case_status)
             if rollback:
                 if restarted:
                     self.assertEqual(record['state'], 'rolled-back')

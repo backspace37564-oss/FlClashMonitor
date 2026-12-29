@@ -680,9 +680,14 @@ class Backend:
                     if picks[group] != target['picks'].get(group):
                         recovered_pairs.append(group)
                     continue
-                policy = connection_policy(settings, group, target['picks'].get(group), delays, areas_map,
+                saved_pick = target['picks'].get(group)
+                prior_pick = (getattr(self.sources, 'picks', None) or {}).get(group)
+                group_op = (SelectionOperation.INITIAL
+                            if operation is SelectionOperation.INCREMENTAL and not saved_pick and not prior_pick
+                            else operation)
+                policy = connection_policy(settings, group, saved_pick, delays, areas_map,
                                            groups=groups, changing_primary=group in reselect,
-                                           manual_initial=group in manual_initial, operation=operation)
+                                           manual_initial=group in manual_initial, operation=group_op)
                 pin = policy.get('pinned_node')
                 areas = _pool_areas(policy)
                 if pin:
@@ -690,9 +695,9 @@ class Backend:
                         raise Problem(group+" 的锁定节点缺失或不可达，已保留原订阅。")
                     picks[group] = pin
                 else:
-                    saved = target['picks'].get(group)
+                    saved = saved_pick
                     paused = selection_paused(settings, group, groups, changing_primary=group in reselect,
-                                              manual_initial=group in manual_initial, operation=operation)
+                                              manual_initial=group in manual_initial, operation=group_op)
                     if paused and not saved:
                         raise Problem(group+' 已暂停自动换点，新范围没有可恢复的选点，已保留原订阅。')
                     chosen = connection_choice(names, areas, areas_map, saved,

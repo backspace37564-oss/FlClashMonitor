@@ -132,10 +132,11 @@ class LocalController(Controller):
         return response
 
     def patch_configs(self, payload):
-        core = self._require_owner()
         target = (payload.get('tun') or {}).get('enable')
+        core = self.owner
         if isinstance(payload.get('tun'), dict) and (core is None or not core.owned()):
             raise TunChangeError('local_owner', '无法确认独立内核归属，未更改 TUN。请重新检测。')
+        core = self._require_owner()
         transition = nullcontext()
         if core and target is True:
             from . import windows_tun

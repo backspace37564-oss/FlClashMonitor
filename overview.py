@@ -57,7 +57,8 @@ class HomePage(ScrollArea):
             open_rescue = getattr(getattr(command, "__self__", None), "open_rescue", None)
         self.surface = Dashboard(self.inner, command, self.canvas, open_rescue=open_rescue)
         self.surface.pack(fill="x")
-        self.canvas.bind("<Configure>", self.surface.viewport_changed, add="+")
+        if hasattr(self.canvas, "bind"):
+            self.canvas.bind("<Configure>", self.surface.viewport_changed, add="+")
 
     def apply_theme(self, palette):
         super().apply_theme(palette)
@@ -183,6 +184,7 @@ class Dashboard(PaintSurface):
         if self._session_revision != revision:
             had_previous = self._session_revision is not None
             self._session_revision = revision
+            self.bind_switch_target(None)
             if had_previous:
                 self.launch = None
                 self._invalidate_actions()
@@ -427,16 +429,17 @@ class Dashboard(PaintSurface):
         key = event.keysym
         if not self.model:
             return
-        if key in ("Left", "Right") and self.focus_key not in self.hits:
+        if key in ("Left", "Right") and self.focus_key and self.focus_key not in self.hits:
             self._move_focus(self._initial_focus())
             return "break"
-        if key in ("Left", "Right") and not self.focus_key.startswith("pick/"):
+        focus = self.focus_key or ""
+        tab_focus = (focus if focus.startswith("pick/") and focus in self.hits
+                     else ("pick/" + self.slot if not focus and "pick/" + self.slot in self.hits else ""))
+        if key in ("Left", "Right") and not tab_focus:
             key = "Up" if key == "Left" else "Down"
         if key in ("Left", "Right"):
             tabs = ["pick/" + slot for slot in ROUTE_ORDER if "pick/" + slot in self.hits]
-            if self.focus_key not in tabs:
-                return "break"
-            index = (tabs.index(self.focus_key) + (1 if key == "Right" else -1)) % len(tabs)
+            index = (tabs.index(tab_focus) + (1 if key == "Right" else -1)) % len(tabs)
             self.activate(tabs[index])
             self._move_focus(tabs[index])
         elif key in ("Down", "Up", "Tab", "ISO_Left_Tab"):
@@ -1289,7 +1292,10 @@ class Dashboard(PaintSurface):
             previous, self.pressed = self.pressed, ""
             self._pressed_view = None
             self._highlight(previous)
-        if self.focus_key not in self.hits and self._keyboard and self.focus_get() is self:
+        if self.focus_key in ("subscriptions", "profiles-next", "profiles-back") and self.focus_key not in self.hits:
+            self.focus_key = next((key for key in ("profiles-next", "profiles-back", "subscriptions")
+                                   if key in self.hits), "pick/" + self.slot)
+        elif self.focus_key not in self.hits and self._keyboard and self.focus_get() is self:
             self.focus_key = (next((k for k in ("profiles-next", "profiles-back", "subscriptions")
                                     if k in self.hits), "") if self._profiles_open else "") or self._initial_focus()
             if self.focus_key:

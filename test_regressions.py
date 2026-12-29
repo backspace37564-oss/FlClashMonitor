@@ -1801,6 +1801,9 @@ class PanelIntegrationTest(unittest.TestCase):
 
     def setUp(self):
         app = self.app
+        if hasattr(app, "_motion_clock"):
+            app._motion_clock.resume()
+            app._motion_clock.set_animation_enabled(True)
         app.s = Settings(group="Codex 出站", domestic_rules_verified=True)
         app._reset_github_account()
         app.busy = app.diagnostic_busy = app.diagnostic_repairing = False
@@ -1905,6 +1908,9 @@ class PanelIntegrationTest(unittest.TestCase):
         app, pane = self.app, self.app.app_routes
         pane.close()
         pane.state = None
+        pane._drafts.clear()
+        pane._conflicts.clear()
+        pane._scope = None
         pane._clear()
         self.addCleanup(pane.close)
         saved = Registry.new(1).change("Browser.exe", "muse") if installed else None
@@ -3175,11 +3181,11 @@ class PanelIntegrationTest(unittest.TestCase):
     def test_web_fallback_offers_in_app_install_on_manual_consent(self):
         app = self.app
         repo = app.s.update_repo
-        name = "FlClashMonitor-Setup-v4.7.5.exe"
-        href = f"/{repo}/releases/download/v4.7.5/{name}"
+        name = "FlClashMonitor-Setup-v5.1.0.exe"
+        href = f"/{repo}/releases/download/v5.1.0/{name}"
         sha = "sha256:" + "0" * 64
         responses = [SimpleNamespace(status_code=403, headers={"X-RateLimit-Remaining": "0"}),
-                     SimpleNamespace(status_code=302, headers={"Location": f"https://github.com/{repo}/releases/tag/v4.7.5"}),
+                     SimpleNamespace(status_code=302, headers={"Location": f"https://github.com/{repo}/releases/tag/v5.1.0"}),
                      SimpleNamespace(status_code=200, text=f'<li><a href="{href}">{name}</a><span>{sha}</span></li>')]
         with patch.object(app.root, "deiconify"), patch.object(app.root, "lift"), \
                 patch.object(app, "open_releases") as browser, patch.object(app, "start_upgrade") as start, \

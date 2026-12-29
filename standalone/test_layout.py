@@ -126,6 +126,9 @@ class Layout(unittest.TestCase):
                 from .engine import local_controller_scope
                 self.enterContext(local_controller_scope())
                 app=Desktop(br,b)
+                if getattr(app, '_startup_update_job', None):
+                    br.after_cancel(app._startup_update_job)
+                    app._startup_update_job = None
                 self.assertEqual(app.active_page,6)
                 self.assertEqual(len(app.nav_items),len(app.pages))
                 self.assertEqual(len(app.pages),8)

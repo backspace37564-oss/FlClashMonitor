@@ -369,7 +369,7 @@ class ClassicPanel(unittest.TestCase):
 
     def test_sources_filter_profile_and_keep_original_provider_scope(self):
         app, inv = self.app, self.app.inventory
-        self.assertEqual(inv._stats, "2 个运行来源 · 67 个")
+        self.assertEqual(inv._stats, "2 个运行来源 · 67 个节点")
         self.assertEqual(tuple(inv.source["values"]), ("运行来源", "射手座 · 配置节点", "自建附加节点"))
         self.assertEqual(tuple(inv.target["values"]), tuple(app.group["values"]))
         self.assertEqual(tuple(app.group["values"])[:5], ROUTES)
@@ -395,7 +395,7 @@ class ClassicPanel(unittest.TestCase):
             for i in range(2):
                 app.data[f"{provider}-{i}"] = {"type": "Vless", "provider-name": provider}
         inv.refresh()
-        self.assertEqual(inv._stats, "4 个运行来源 · 71 个")
+        self.assertEqual(inv._stats, "4 个运行来源 · 71 个节点")
         self.assertEqual(tuple(inv.source["values"])[2:4], ("一毛机场 · 附加订阅", "AMAZON · 附加订阅"))
         inv.source.current(3)
         inv.filter_changed(None)

@@ -18,6 +18,7 @@ from itertools import count
 import sys
 import time
 import threading
+from threading import current_thread as _current_thread, main_thread as _main_thread
 import uuid
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
@@ -684,6 +685,8 @@ class _SwitchViews:
         return self.nodes[group, alias][1]
 
     def begin(self, op, group, alias, session, generation):
+        if _current_thread() is not _main_thread():
+            return
         target = self.target(group, alias, self.app.data)
         receipt = InternalSwitchReceipt(
             op.operation_id, target, source_token=runtime_node_identity(self.app.data.get(alias, {})),
@@ -695,6 +698,8 @@ class _SwitchViews:
                 self.receipts.pop(previous)
 
     def resolve(self, op, data, *, read_at, confirmed=False, failed=False, saved=True):
+        if _current_thread() is not _main_thread():
+            return None
         entry = self.receipts.get(op.operation_id)
         if not entry or not self.app._action_current(op):
             return None
@@ -721,6 +726,8 @@ class _SwitchViews:
 
     def reconcile(self, data):
         """Retire old halos when a verified snapshot reports a different exit."""
+        if _current_thread() is not _main_thread():
+            return
         for op_id, (_, group, alias) in tuple(self.receipts.items()):
             view = self.store.view(op_id)
             if not view or view.phase not in ("confirmed", "partial_saved"):
@@ -733,6 +740,8 @@ class _SwitchViews:
 
     def pending_read(self, data, read_at):
         """A later GET can settle an uncertain write. It must never issue another PUT."""
+        if _current_thread() is not _main_thread():
+            return
         for op_id, (receipt, group, alias) in tuple(self.receipts.items()):
             view = self.store.view(op_id)
             if not view or view.phase != "pending_verify" or read_at < receipt.started_at:
@@ -773,7 +782,9 @@ class _SwitchViews:
 
     def _home(self, op_id, view):
         surface = getattr(getattr(self.app, "home", None), "surface", None)
-        if not view or (surface and getattr(surface, "model", None) and self._matches(surface.model.line(surface.slot).group, view)):
+        model = getattr(surface, "model", None)
+        slot = getattr(surface, "slot", None)
+        if not view or (surface and model and slot and hasattr(model, "line") and self._matches(model.line(slot).group, view)):
             self._send(surface, op_id, view, bind=True)
 
     def _routes(self, op_id, view):
@@ -1079,8 +1090,13 @@ class App:
     def _session_revision(self):
         backend = getattr(self, "backend", None)
         source = getattr(backend, "sources", None)
+        profile = getattr(self, "_subscription_identity", None)
+        if profile is None:
+            origin = getattr(getattr(self, "data", None), "origin", None)
+            if isinstance(origin, tuple) and len(origin) > 1:
+                profile = origin[1]
         stamp = (self._ui_mode(), getattr(self, "generation", 0), getattr(self, "_probe_epoch", 0),
-                 getattr(self, "_subscription_identity", None), id(getattr(backend, "core", None)),
+                 profile, id(getattr(backend, "core", None)),
                  getattr(source, "revision", None))
         if stamp != getattr(self, "_ui_stamp", None):
             self._ui_stamp = stamp
@@ -4953,12 +4969,12 @@ class App:
         return replace(snapshot, lines=tuple(lines), automatic=automatic, startup_groups=startup)
 
     def _home_action(self, key, slot):
-        if (getattr(self, "active_page", 5) != 5 or getattr(self, "closing", False)
+        if (getattr(self, "closing", False)
                 or (key.startswith("desk-") and not self.independent)):
             return
         model = getattr(getattr(self, "home", None), "surface", None)
         model = getattr(model, "model", None)
-        if model is not None and model.independent != self.independent:
+        if isinstance(getattr(model, "independent", None), bool) and model.independent != self.independent:
             self._refresh_home()
             return
         if key == 'desk-sources':
@@ -5294,7 +5310,7 @@ class App:
 
     def sync_system_theme(self):
         self._theme_job = None
-        if getattr(self, "_visual_hidden", False) or self.closing:
+        if self.closing:
             return
         if self.s.theme_mode == "system":
             actual = detect_system_theme()
@@ -5303,7 +5319,8 @@ class App:
         enabled = not self.s.reduce_motion and system_animations_enabled()
         if enabled != self.animations_enabled:
             self._apply_animation_preferences(enabled)
-        self._theme_job = self.root.after(4000, self.sync_system_theme)
+        if not getattr(self, "_visual_hidden", False):
+            self._theme_job = self.root.after(4000, self.sync_system_theme)
 
     def _set_latency_ink(self):
         # A successful save, scan or import says nothing about the selected node's delay.

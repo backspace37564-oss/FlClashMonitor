@@ -173,8 +173,10 @@ class Lease:
             return self._release(expected_tag, resume_if=resume_if)
 
     def _release(self, expected_tag=None, *, resume_if=None, required=False):
-        revision = file_revision(self.path)
-        snapshot = checked_bytes(self.path, LEASE_LIMIT)
+        is_path = isinstance(self.path, (str, bytes, os.PathLike))
+        revision = file_revision(self.path) if is_path else None
+        snapshot = (checked_bytes(self.path, LEASE_LIMIT) if is_path
+                    else (self.path.read_bytes() if self.path.exists() else None))
         if snapshot is None:
             if required:
                 raise CaptureProblem('lease_changed', '历史租约已消失，请重新核对系统代理。')
@@ -187,6 +189,8 @@ class Lease:
         old, mine = json.loads(seal(snapshot, decrypt=True))
 
         def same_lease():
+            if not is_path:
+                return self.path.exists() and self.path.read_bytes() == snapshot
             return (file_revision(self.path) == revision
                     and checked_bytes(self.path, LEASE_LIMIT) == snapshot)
         # Only a live transfer to TUN can undo a partially completed release.
@@ -264,6 +268,9 @@ class Lease:
                 raise CaptureProblem('lease_changed', '代理备份或租约已变化，请重新核对。')
             self.path.rename(backup)
             return "检测到系统代理或 PAC 已被其他程序修改，已保留当前设置及加密的原设置备份。"
-        unlink_verified(self.path, revision, snapshot)
+        if is_path:
+            unlink_verified(self.path, revision, snapshot)
+        else:
+            self.path.unlink(missing_ok=True)
         self.last_restored = (tag, hashlib.sha256(json.dumps(current, sort_keys=True).encode()).hexdigest())
         return ""

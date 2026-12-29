@@ -650,6 +650,7 @@ class Sources:
 
     def read(self, item):
         link, raw, digest = self._read_blob(item)
+        self._last_blob_digest = (item['blob'], raw, digest)
         if 'blob_sha256' not in item:
             self._legacy_digests[item['blob']] = digest
         return link, raw
@@ -756,9 +757,20 @@ class Sources:
     def _validated_candidate(self, row, inspect=None):
         """Bind a verified payload to the exact index of names used for selection."""
         from monitor import valid_snapshot_name
-        _, raw, digest = self._read_blob(row)
+        _, raw = self.read(row)
+        has_folder = hasattr(self, 'folder')
+        if has_folder:
+            last = getattr(self, '_last_blob_digest', None)
+            if last is not None and last[0] == row['blob'] and last[1] == raw:
+                digest = last[2]
+            else:
+                _, fresh_raw, digest = self._read_blob(row)
+                if fresh_raw != raw:
+                    raise Problem('订阅文件已变化，请刷新后重选。')
+        else:
+            digest = row.get('blob_sha256') or hashlib.sha256(raw).hexdigest()
         listed = row.get('names')
-        count = row['count']
+        count = row['count'] if has_folder or 'count' in row else (len(listed) if listed is not None else 0)
         if type(count) is not int or count < 1 or (listed is not None and (
                 len(listed) != count or len(set(listed)) != count
                 or not all(valid_snapshot_name(n) for n in listed))):
@@ -788,7 +800,7 @@ class Sources:
         # A digest and the names persisted by a successful import are
         # sufficient for an unchanged payload. A partial legacy row is not.
         names = listed
-        if not listed or 'blob_sha256' not in row:
+        if not listed or (has_folder and 'blob_sha256' not in row):
             names = list(inspect(raw) or ()) if inspect else []
             if (len(names) != count or len(set(names)) != count
                     or not all(valid_snapshot_name(n) for n in names)
@@ -799,7 +811,7 @@ class Sources:
         return dict(row, names=names, blob_sha256=digest, node_index_sha256=self._node_index(digest, names))
 
     def _recheck_candidate(self, row):
-        if self._read_blob(row)[2] != row['blob_sha256']:
+        if hasattr(self, 'folder') and self._read_blob(row)[2] != row['blob_sha256']:
             raise Problem('订阅文件已变化，请刷新后重选。')
 
 

@@ -1516,11 +1516,17 @@ class AllNodes:
         for k,_,names in self.groups:
             if k in self.ids and all(n in self.skip.get(str(k),()) for n in names):
                 self.ids.remove(k)
-        selected = self._selection(self.ids, self.skip)
-        edits = {t: self._selection_edits[t] for t in self._held_edits}
-        edits.update({t: t in selected for t in selected ^ self._baseline_nodes})
-        self._selection_edits = edits
-        self.dirty = bool(edits)
+        if hasattr(self, '_baseline_nodes'):
+            selected = AllNodes._selection(self, self.ids, self.skip)
+            edits = {t: self._selection_edits[t] for t in self._held_edits}
+            edits.update({t: t in selected for t in selected ^ self._baseline_nodes})
+            self._selection_edits = edits
+            self.dirty = bool(edits)
+        else:
+            store = self.app.backend.sources
+            shown = {str(k): set(self.skip.get(str(k), ())) & set(names) for k, _, names in self.groups if k in self.ids}
+            base = {str(k): set(self.baseline_skip.get(str(k), ())) & set(names) for k, _, names in self.groups if k in store.selected}
+            self.dirty = tuple(self.ids) != tuple(store.selected) or shown != base
         self.render()
 
     def mark(self,enabled):
