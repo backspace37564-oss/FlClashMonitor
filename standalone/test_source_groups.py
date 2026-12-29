@@ -123,7 +123,7 @@ class SourceGrouping(unittest.TestCase):
         self.assertFalse(store.display_groups.hidden(store.selected,store.mix['excluded']))
         self.assertEqual(store.read(local),original)
         self.assertEqual(store.mix,before)
-        self.assertIn('2/3',next(tiles(store)).detail)
+        self.assertIn('已选 2 个 · 共 3 条',next(tiles(store)).detail)
         token = local['id'],'节点 1'
         row = Entry(token,token[1],'','',None,'',True,False,False,self_hosted=True,local_number=2)
         self.assertEqual(row.caption,'自建 #2 · 节点 1')

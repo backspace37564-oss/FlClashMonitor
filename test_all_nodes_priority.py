@@ -75,6 +75,34 @@ class InventoryPriorityTests(unittest.TestCase):
         self.assertCountEqual([row.name for _, rows in sections for row in rows], expected)
         pane.app.manual_node.assert_not_called()
 
+    def test_delta_follows_source_id_across_reindex_absence_and_baseline_updates(self):
+        pane = inventory(local=True)
+        store = pane.app.backend.sources
+        pane.set_member(22, PRIMARY, False)
+        pane.normalize()
+        self.assertTrue(pane.dirty)
+        store.items[1]['blob'] = 'updated'
+        store.items[1]['names'].append('新增')
+        store.items[0]['names'].append(PRIMARY)
+        pane.refresh(reset=True)
+        self.assertFalse(pane.tokens[22, PRIMARY].active)
+        self.assertTrue(pane.tokens[11, PRIMARY].active)
+        self.assertTrue(pane.tokens[22, '新增'].active)
+        store.items[1]['names'].remove(PRIMARY)
+        pane.refresh()
+        self.assertTrue(pane.dirty)
+        self.assertEqual(len(pane._held_edits), 1)
+        names = store.items[1].pop('names')
+        pane.refresh(message='待读取')
+        self.assertTrue(pane.dirty)
+        store.items[1]['names'] = [*names, PRIMARY]
+        pane.refresh()
+        self.assertFalse(pane.tokens[22, PRIMARY].active)
+        store.mix = {'excluded': {'22': [PRIMARY, OTHER]}}
+        pane.refresh()
+        self.assertFalse(pane.dirty)
+        self.assertFalse(pane.tokens[22, OTHER].active)
+
     def test_normal_group_region_search_and_favorites_do_not_use_priority(self):
         with patch('priority_feedback.status', side_effect=AssertionError('unexpected priority lookup')):
             pane = inventory()

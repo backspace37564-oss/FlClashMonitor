@@ -172,6 +172,14 @@ class Subscriptions:
         return self.current.usage if self.current else Subscription()
 
 
+def profile_label(profile, *, full=False):
+    """A compact, stable display tag derived from the persisted FlClash profile ID."""
+    identity, name = profile.identity, profile.name
+    tag = str(identity) if full or abs(identity) < 100000 else str(identity)[-4:]
+    prefix = f"#{tag} "
+    return name if name.startswith(prefix) else prefix + name
+
+
 def catalog_others(summary):
     """Profiles available for preview, never evidence of which nodes are active."""
     return getattr(summary, 'listed', ()) or getattr(summary, 'others', ())
@@ -233,15 +241,17 @@ def _read_profiles(db, active, *, all_profiles, root=None):
         if type(identity) is not int:
             continue
         local = isinstance(kind_name, str) and kind_name.lower() in ("file", "local")
-        name = _display_name(raw, number, local)
+        name = _display_name(raw, identity, local)
         profiles.append((number, Profile(identity, name, Subscription() if local else parse_subscription(info), local)))
-    # Use the order in FlClash for differentiation. Never use labels as keys or
-    # renumber two identically named subscriptions when the active one changes.
+    # A profile may move, disappear from a filtered result or become primary.
+    # The directory ordinal is never a persistent identity.
     counts = Counter(profile.name.casefold() for _, profile in profiles)
+    short_labels = Counter(profile_label(profile).casefold() for _, profile in profiles)
     current, others, listed = None, [], []
     for number, profile in profiles:
         if counts[profile.name.casefold()] > 1:
-            profile = replace(profile, name=f"{number or '当前'} · {profile.name}")
+            use_full = short_labels[profile_label(profile).casefold()] > 1
+            profile = replace(profile, name=profile_label(profile, full=use_full))
         if profile.identity == active:
             current = profile
         else:

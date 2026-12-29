@@ -5,6 +5,7 @@ from math import ceil
 from tkinter import ttk
 
 from ui_kit import PaintSurface, WheelMotion, FONT_BOLD, FONT_SM, stroke_icon, service_icon_ink
+from ui_kit import SwitchFeedbackView, SwitchTarget, _SwitchLayer
 
 
 @dataclass(frozen=True)
@@ -120,7 +121,9 @@ class CardBrowser(PaintSurface):
     def __init__(self, parent, local, command):
         super().__init__(parent, 160, takefocus=True)
         self.bar = ttk.Scrollbar(parent, orient='vertical', command=self._scroll)
-        self.configure(yscrollcommand=self.bar.set, yscrollincrement=1)
+        self._feedback_layer = _SwitchLayer(self)
+        self._switch_tokens = {}
+        self.configure(yscrollcommand=self._report_scroll, yscrollincrement=1)
         self._wheel_motion = WheelMotion(self, invalidate=self._invalidate_hits,
                                          changed=self._schedule_paint, step_pixels=round(64*self.scale))
         self._wheel_motion.watch_scrollbar(self.bar)
@@ -145,6 +148,65 @@ class CardBrowser(PaintSurface):
         self.bind('<FocusIn>', self._focus_in)
         self.bind('<Key>', self._key)
 
+    def _report_scroll(self, first, last):
+        self.bar.set(first, last)
+        self._wheel_motion.observe(first, last)
+
+    def bind_switch_targets(self, targets):
+        """Map (source key, original node key) to opaque controller targets."""
+        positions = {}
+        scope = None
+        for token, target in targets.items():
+            if (type(target) is not SwitchTarget or (target.mode != 'classic') != self.local
+                    or not isinstance(token, tuple) or len(token) != 2 or token[1] is None
+                    or target in positions or (scope is not None and scope != target.scope)):
+                raise ValueError('Expected distinct node targets for one mode, session and group')
+            scope = target.scope
+            positions[target] = token
+        if self._switch_tokens == positions:
+            return
+        self._invalidate_hits()
+        layer = self._feedback_layer
+        if layer.view and positions.get(layer.view.target) != self._switch_tokens.get(layer.view.target):
+            layer.clear(layer.view.operation_id)
+        self._switch_tokens = positions
+        self._place_feedback()
+
+    @property
+    def switch_feedback(self):
+        return self._feedback_layer.view
+
+    @property
+    def switch_token(self):
+        view = self.switch_feedback
+        return self._switch_tokens.get(view.target) if view else None
+
+    def set_switch_feedback(self, view):
+        if type(view) is not SwitchFeedbackView or view.target not in self._switch_tokens:
+            return False
+        if not self._feedback_layer.accept(view):
+            return False
+        self._place_feedback(fresh=True)
+        return True
+
+    def clear_switch_feedback(self, operation_id):
+        return self._feedback_layer.clear(operation_id)
+
+    def _place_feedback(self, *, fresh=False):
+        layer = getattr(self, '_feedback_layer', None)
+        if not layer or not layer.view:
+            return
+        token = self._switch_tokens.get(layer.view.target)
+        box = self.targets.get(token) if self._layout_key else None
+        bounds = tuple(value * self.scale for value in box) if box else None
+        layer.place(bounds, self._palette, self.scale, fresh=fresh)
+
+    def destroy(self):
+        self._wheel_motion.cancel()
+        self._feedback_layer.drop()
+        self._switch_tokens.clear()
+        super().destroy()
+
     def show(self):
         if not self.winfo_manager():
             self.bar.pack(side='right',fill='y')
@@ -152,6 +214,7 @@ class CardBrowser(PaintSurface):
 
     def set_animation_enabled(self, enabled):
         self._wheel_motion.set_animation_enabled(enabled)
+        self._feedback_layer.set_animation_enabled(enabled)
 
     def _invalidate_hits(self):
         self._over(None)
@@ -159,11 +222,18 @@ class CardBrowser(PaintSurface):
 
     def hide(self):
         self._wheel_motion.takeover()
+        self._invalidate_hits()
+        self._feedback_layer.drop()
+        self._painted_band = None
         self.pack_forget()
         self.bar.pack_forget()
         self.down = self._last_click = None
 
-    def present(self, sections, compact, context, empty):
+    def present(self, sections, compact, context, empty, *, targets=None):
+        if targets is not None:
+            self.bind_switch_targets(targets)
+        elif getattr(self, '_switch_tokens', None) and context != self._context:
+            self.bind_switch_targets({})
         if context != self._context:
             if hasattr(self, '_wheel_motion'):
                 self._wheel_motion.takeover()
@@ -172,6 +242,9 @@ class CardBrowser(PaintSurface):
         self._context = context
         if (self.sections, self._compact, self.empty) == (sections, compact, empty):
             return
+        if hasattr(self, '_feedback_layer'):
+            self._feedback_layer.drop()
+            self._invalidate_hits()
         self.sections, self._compact, self.empty = sections,compact,empty
         self._layout_key = None
         self._schedule_paint()
@@ -244,6 +317,8 @@ class CardBrowser(PaintSurface):
         self._schedule_paint()
 
     def _press(self, event):
+        if hasattr(self, '_wheel_motion'):
+            self._wheel_motion.takeover()
         self.down = self._hit(event), self._context
         self._last_click = None
         if self.down[0]:
@@ -337,6 +412,9 @@ class CardBrowser(PaintSurface):
         short = self._compact or height/s < 138
         columns = _columns(w, short)
         if self._layout_key != (width,height):
+            if self._layout_key and hasattr(self, '_wheel_motion'):
+                self._wheel_motion.takeover()
+                self._invalidate_hits()
             # A drag inside one column breakpoint only changes horizontal
             # bounds. Keep row membership and the keyboard index intact.
             shape = len(columns), short
@@ -392,6 +470,8 @@ class CardBrowser(PaintSurface):
                 del self.targets[token]
             old = ()
         else:
+            if hasattr(self, '_feedback_layer'):
+                self._feedback_layer.drop()
             old = self.find_all()
             self.targets, self._tags, self._faces = {}, {}, {}
         if not self.rows:
@@ -407,6 +487,7 @@ class CardBrowser(PaintSurface):
         if self.hover is not None and self.hover not in self.targets:
             self._over(None)
         self._painted_band = band
+        self._place_feedback()
 
     def _tile(self,e,x,y,r,b):
         s,p = self.scale,self._palette
@@ -415,8 +496,8 @@ class CardBrowser(PaintSurface):
         self.targets[e.token] = x,y,r,b
         self._tags[e.token] = tag
         focus = self._keyboard and self.cursor_token==e.token
-        border = p['chart'] if e.current else p['border_strong'] if focus else ''
-        bg = p['card'] if e.header else p['primary_container'] if e.current else p['card_alt']
+        border = p['focus_ring'] if focus else p['active_border'] if e.current else ''
+        bg = p['card'] if e.header else p['active_card'] if e.current else p['card_alt']
         if not e.active and not e.header:
             bg = p['card']
         if not e.active and not e.header and not border:
@@ -447,7 +528,8 @@ class CardBrowser(PaintSurface):
                 title = '来源 ' + title
             label(a+21, y+19, title, room-used, 'text', FONT_BOLD, tail=True)
             return
-        ink = 'on_primary_container' if e.current else 'text' if e.active else 'muted'
+        # Current and inactive labels must stay legible on every accent tint.
+        ink = 'text' if e.active or e.current else 'muted'
         if e.badge:
             a += label(a, center, e.badge, min(78,r-a-78), 'on_primary_container', FONT_SM) + 5
         label(a, center, e.name, r-a-38, ink, FONT_BOLD, tail=True)

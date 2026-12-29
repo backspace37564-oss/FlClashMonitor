@@ -6,7 +6,11 @@ import unicodedata
 import surface_art as art
 from monitor import ROUTE_ORDER
 from service_evidence import Check
+from overview_state import effective_launch, viewport_density
 from ui_kit import (
+    SwitchFeedbackView,
+    SwitchTarget,
+    _SwitchLayer,
     FONT_FAMILY,
     MotionClock,
     _vector_panel,
@@ -53,6 +57,7 @@ class HomePage(ScrollArea):
             open_rescue = getattr(getattr(command, "__self__", None), "open_rescue", None)
         self.surface = Dashboard(self.inner, command, self.canvas, open_rescue=open_rescue)
         self.surface.pack(fill="x")
+        self.canvas.bind("<Configure>", self.surface.viewport_changed, add="+")
 
     def apply_theme(self, palette):
         super().apply_theme(palette)
@@ -70,6 +75,11 @@ class Dashboard(PaintSurface):
     # output of paint(), so its Configure must not trigger a second frame.
     _resize_delay = 0
     _stretch = True
+    _density = 0
+    _session_revision = None
+    _switch_anchor = None
+    _feedback_layer = None
+    _hero_bounds = None
 
     def _size_key(self, width, height):
         return width
@@ -83,6 +93,9 @@ class Dashboard(PaintSurface):
         self.view = viewport
         self.model = None
         self.launch = None
+        self._density = 0
+        self._session_revision = None
+        self._switch_anchor = self._feedback_layer = self._hero_bounds = None
         self.route_first = False
         from traffic_panel import Reading
         self.traffic_mode = 'off'
@@ -128,6 +141,8 @@ class Dashboard(PaintSurface):
 
     def set_animation_enabled(self, enabled):
         self._animate = bool(enabled)
+        if self._feedback_layer:
+            self._feedback_layer.set_animation_enabled(enabled)
         if not enabled:
             self._reading_layout = None
             self._stop_slide()
@@ -153,7 +168,71 @@ class Dashboard(PaintSurface):
             self._animation = None
         self._switch_frame()
 
-    def set_launch(self, launch):
+    def viewport_changed(self, event):
+        if event.height <= 1:
+            return
+        density = viewport_density(event.height, self.scale)
+        if density != self._density:
+            self._density = density
+            self._schedule_paint()
+
+    def _effective_launch(self):
+        return effective_launch(self.model, self.launch)
+
+    def set_session_revision(self, revision):
+        if self._session_revision != revision:
+            self._session_revision = revision
+            self.launch = None
+            self._invalidate_actions()
+            self._schedule_paint()
+
+    def _invalidate_actions(self):
+        self._shown_actions.clear()
+        self.hits.clear()
+        self.region_links.clear()
+        self._reading_layout = self._pressed_view = self._hero_bounds = None
+        self.pressed = self.hover = ""
+        self.bind_switch_target(None)
+
+    def bind_switch_target(self, target):
+        """Bind the selected route to an opaque target supplied by the controller."""
+        anchor = None
+        if target is not None and self.model:
+            if type(target) is not SwitchTarget:
+                raise TypeError("Expected SwitchTarget")
+            if self.model.independent == (target.mode != "classic"):
+                anchor = (self.slot, self.model.line(self.slot).group, target)
+        if anchor != getattr(self, "_switch_anchor", None):
+            layer = self._feedback_layer
+            if layer and layer.view:
+                layer.clear(layer.view.operation_id)
+            self._switch_anchor = anchor
+
+    def _matches_switch(self):
+        return (self._switch_anchor and self.model and
+                self._switch_anchor[:2] == (self.slot, self.model.line(self.slot).group) and
+                self.model.independent == (self._switch_anchor[2].mode != "classic"))
+
+    def set_switch_feedback(self, view):
+        if (type(view) is not SwitchFeedbackView or not self._matches_switch()
+                or self._switch_anchor[2] != view.target):
+            return False
+        if self._feedback_layer is None:
+            self._feedback_layer = _SwitchLayer(self)
+            self._feedback_layer.set_animation_enabled(self._animate)
+        if not self._feedback_layer.accept(view):
+            return False
+        self._feedback_layer.place(self._hero_bounds, self._palette, self.scale, fresh=True)
+        return True
+
+    def clear_switch_feedback(self, operation_id):
+        return bool(self._feedback_layer and self._feedback_layer.clear(operation_id))
+
+    def set_launch(self, launch, *, revision=None):
+        if revision is not None and revision != self._session_revision:
+            return
+        if launch is not None and self.model is not None and not self.model.independent:
+            return
         if launch != self.launch:
             self.launch = launch
             self._schedule_paint()
@@ -163,6 +242,16 @@ class Dashboard(PaintSurface):
             return
         old = self.model
         self.model = model
+        if not model.independent:
+            self.launch = None
+        if old and old.independent != model.independent:
+            self.launch = None
+            self._invalidate_actions()
+            self._stop_reveal()
+            self._stop_slide()
+            self.tools = self.expanded = self._profiles_open = False
+        elif self._switch_anchor and not self._matches_switch():
+            self.bind_switch_target(None)
         if len(model.profiles) < 2:
             self._profiles_open = False
         if not self._profiles_open or (old and old.profiles and old.profiles[0].name != model.profiles[0].name):
@@ -191,6 +280,7 @@ class Dashboard(PaintSurface):
         self.configure(cursor="")
 
     def destroy(self):
+        self.bind_switch_target(None)
         self._stop_reveal()
         self._stop_slide()
         self._stop_switch()
@@ -235,12 +325,16 @@ class Dashboard(PaintSurface):
     def _action_identity(self, key):
         if not self.model:
             return None
+        return (self.model.independent, getattr(self, "_session_revision", None),
+                Dashboard._action_context(self, key))
+
+    def _action_context(self, key):
         if key == "rescue":
             return key
         if key.startswith('traffic-'):
             return key, self.traffic_mode, self.model.connected
         if key.startswith("desk-"):
-            return key, self.launch, self.region_links.get(key)
+            return key, effective_launch(self.model, getattr(self, "launch", None)), self.region_links.get(key)
         row = self.model.line(self.slot)
         if key == "applications":
             return key, self.model.connected, self.model.line("other").group
@@ -324,19 +418,24 @@ class Dashboard(PaintSurface):
         if self._keyboard and self.focus_key in self.hits:
             a, b, c, d = self.hits[self.focus_key]
             self._box(max(1, a-1), b-1, min(self._content_width-1, c+1), d+1, 11, "",
-                      self._palette["active_border"], tags="key-ring")
+                      self._palette["focus_ring"], tags="key-ring")
 
     def _key(self, event):
         key = event.keysym
         if not self.model:
             return
-        if key in ("Left","Right") and ((self.focus_key and not self.focus_key.startswith("pick/"))
-                                      or "pick/"+self.slot not in self.hits):
-            key = {"Left":"Up", "Right":"Down"}.get(key, key)
+        if key in ("Left", "Right") and self.focus_key not in self.hits:
+            self._move_focus(self._initial_focus())
+            return "break"
+        if key in ("Left", "Right") and not self.focus_key.startswith("pick/"):
+            key = "Up" if key == "Left" else "Down"
         if key in ("Left", "Right"):
-            index = (ROUTE_ORDER.index(self.slot) + (1 if key == "Right" else -1)) % len(ROUTE_ORDER)
-            self.activate("pick/" + ROUTE_ORDER[index])
-            self._move_focus("pick/" + self.slot)
+            tabs = ["pick/" + slot for slot in ROUTE_ORDER if "pick/" + slot in self.hits]
+            if self.focus_key not in tabs:
+                return "break"
+            index = (tabs.index(self.focus_key) + (1 if key == "Right" else -1)) % len(tabs)
+            self.activate(tabs[index])
+            self._move_focus(tabs[index])
         elif key in ("Down", "Up", "Tab", "ISO_Left_Tab"):
             keys = tuple(self.hits)
             if not keys:
@@ -348,6 +447,8 @@ class Dashboard(PaintSurface):
                 return
             self._move_focus(keys[nxt % len(keys)])
         elif key == "Escape":
+            if not (self._profiles_open or self.expanded or self.tools or self._reveal):
+                return
             self._stop_reveal()
             if self._profiles_open:
                 self._profiles_open = False
@@ -375,6 +476,8 @@ class Dashboard(PaintSurface):
 
     def activate(self, key):
         if not self.model:
+            return
+        if key.startswith("desk-") and (not self._effective_launch() or key not in self.hits):
             return
         if key == "rescue":
             if self.open_rescue:
@@ -429,6 +532,7 @@ class Dashboard(PaintSurface):
         elif key != "explain" and self.command:
             self.command(key, self.slot)
         if previous != self.slot:
+            self.bind_switch_target(None)
             if getattr(self, 'remember', None):
                 self.remember(self.slot)
             self._stop_reveal()
@@ -524,22 +628,23 @@ class Dashboard(PaintSurface):
         half = 54 if compact else 69
         key = "configure" if configure else "pause"
         hot = bool(self._state(key))
-        self._face(key, cx-half, 20, cx+half, 146, 23, p["glass"], p["card"], p["rim"])
-        self._text(cx, 45, "自动切换总开关", 2*half-8, 9 if compact else 10, "text", True, "center")
+        trim = getattr(self, "_hero_trim", 0)
+        self._face(key, cx-half, 20, cx+half, 146-trim, 23, p["glass"], p["card"], p["rim"])
+        self._text(cx, 45-trim*.4, "自动切换总开关", 2*half-8, 9 if compact else 10, "text", True, "center")
         if configure:
             # No enabled group: show a setup action, never a fake toggle.
             controls = d.line(self.slot).controls
             action = "设置本组" if controls and controls.automatic else "设置分流"
-            self._text(cx, 77, "各组均未开启", 2*half-8, 9, "muted", anchor="center")
-            self._box(cx-41, 99, cx+41, 131, 10, p["primary_container"])
-            self._text(cx, 115, action, 78, 9, "on_primary_container", True, "center")
+            self._text(cx, 77-trim*.65, "各组均未开启", 2*half-8, 9, "muted", anchor="center")
+            self._box(cx-41, 99-trim, cx+41, 131-trim, 10, p["primary_container"])
+            self._text(cx, 115-trim, action, 78, 9, "on_primary_container", True, "center")
             return
-        self._switch_position = (cx, 83, hot)
+        self._switch_position = (cx, 83-trim*.65, hot)
         self._switch_frame()
         state = ("本次已暂停" if d.temporary else "已暂停") if d.paused else (
             f"日常开 {d.automatic} 组" if d.automatic else "仅启动时选点")
         self._switch_labels = (state, "恢复各组" if d.paused else "暂停各组")
-        self._text(cx, 122, self._switch_labels[hot], 2*half-8, 9, "muted", anchor="center", tags="switch-label")
+        self._text(cx, 122-trim, self._switch_labels[hot], 2*half-8, 9, "muted", anchor="center", tags="switch-label")
 
     def _chips(self, x, y, end, row):
         p = self._palette
@@ -647,14 +752,15 @@ class Dashboard(PaintSurface):
         compact_alert = d.connected and count and w < 555
         notice = row.alternate or row.shared
         hint_height = (32 + 30 * bool(compact_alert) + 23 * bool(notice)) if d.connected else 0
-        bottom = 221 + (46 if cols == 3 else 0) + extra + hint_height
+        trim = self._hero_trim = (0, 8, 16, 22)[self._density]
+        bottom = 221 - trim + (46 if cols == 3 else 0) + extra + hint_height
         self._box(1, 3, w-1, bottom+2, 22, p["shade"])
-        self._box(1, 1, w-1, bottom, 22, p["card"])
+        self._box(1, 1, w-1, bottom, 22, p["card"], p["border_subtle"])
         end = w - (136 if small else 181)
         globe = 0
-        if _live_catalog(d, self.launch):
+        if _live_catalog(d, self._effective_launch()):
             from landing import draw_globe, globe_size
-            globe = globe_size(w, live=True)
+            globe = globe_size(w, live=True) if self._density < 2 else 0
             if globe:
                 # The smaller globe starts below the alert row, beside the title.
                 draw_globe(self, end-globe, 153-globe, globe)
@@ -664,7 +770,7 @@ class Dashboard(PaintSurface):
                                                 (720, 474), (850, 538), (1050, 700), (1400, 804),
                                                 (float("inf"), 996)) if w < limit)
             art_width = max(1, round(min(band, w-2-22)*s))
-            self.stamp(round((w-1)*s)-art_width, s, art.header, art_width, round((162+extra)*s),
+            self.stamp(round((w-1)*s)-art_width, s, art.header, art_width, round((162+extra-trim)*s),
                        round(22*s), p["name"] == "dark", p["silk"], static=True)
         link = p["success" if d.connected else ("danger" if row.tone == "danger" else "muted")]
         pill = min(end-pad-91, 112 if d.connected else max(78, min(135, self.measure(d.connection, FONT_BADGE)/s+37)))
@@ -686,7 +792,7 @@ class Dashboard(PaintSurface):
                 if severe:
                     summary = (f"{severe} 异常 {count-severe} 提示 ›" if severe < count and room >= 112
                                else f"{severe} 异常 ›")
-                cy = 201 + extra + 23 * bool(notice) if compact_alert else 33
+                cy = 201 - trim + extra + 23 * bool(notice) if compact_alert else 33
                 hot = self._hot("attention", left, cy-15, left+room, cy+15)
                 self._text(left+2, cy, summary, room-2, 9, "text" if hot else "danger" if severe else "warn", True,
                            tags="hint-attention")
@@ -696,19 +802,19 @@ class Dashboard(PaintSurface):
         heading = pad
         accent = accent_for(row.slot, p)
         if d.connected and w >= 640:
-            self._box(pad, 62, pad+42, 104, 14, mix_color(p["card"], accent, .11))
-            self._icon(row.slot, pad+7, 69, 28, service_icon_ink(row.slot, p))
+            self._box(pad, 62-trim*.35, pad+42, 104-trim*.35, 14, mix_color(p["card"], accent, .11))
+            self._icon(row.slot, pad+7, 69-trim*.35, 28, service_icon_ink(row.slot, p))
             heading += 55
         while self.measure(row.title, (FONT_FAMILY, size, "bold")) / s > end-heading-4 and size > 14:
             size -= 1
         if tiny and d.connected and len(row.title) > 7:
-            self._text(pad, 79, row.name, end-pad, 13, "muted", True)
-            self._text(pad, 116, row.status, end-pad, 16, "text", True)
+            self._text(pad, 79-trim*.35, row.name, end-pad, 13, "muted", True)
+            self._text(pad, 116-trim*.55, row.status, end-pad, 16, "text", True)
         else:
-            self._text(heading, 96 if tiny and d.connected else 82, row.title, end-heading, size, "text", True)
+            self._text(heading, 96 if tiny and d.connected else 82-trim*.35, row.title, end-heading, size, "text", True)
         if d.connected:
-            self._chips(pad, 133+extra, w-pad if tiny else end, row)
-            y = 169 + extra
+            self._chips(pad, 133+extra-trim*.85, w-pad if tiny else end, row)
+            y = 169 - trim + extra
             hot = self._hot("explain", pad, y-16, w-pad, y+16)
             self._text(pad, y, row.reason, w-2*pad-74, 9 if w < 490 else 10, "text")
             self._text(w-pad, y, "查看操作 ›", 72, 9, "text" if hot else "on_primary_container", True, "e")
@@ -717,8 +823,8 @@ class Dashboard(PaintSurface):
         else:
             hint = ("无需 FlClash，可导入订阅" if d.offer_import else
                     "检查本机代理" if d.independent else "检查 FlClash 连接")
-            self._text(pad, 126, hint, end-pad, 10, "muted")
-        self._service_strip(w, pad, 189+extra+hint_height, cols)
+            self._text(pad, 126-trim, hint, end-pad, 10, "muted")
+        self._service_strip(w, pad, 189+extra-trim+hint_height, cols)
         return bottom
 
     def _value(self, x, y, value, room, tone="text", size=16):
@@ -920,7 +1026,7 @@ class Dashboard(PaintSurface):
     def _metrics(self, w, pad, y):
         compact = w < 590
         width = w if compact else (2*w-13)/3
-        catalog = _live_catalog(self.model, self.launch)
+        catalog = _live_catalog(self.model, self._effective_launch())
         self._subscription_card(width, y, catalog)
         bottom = y+114
         if not compact:
@@ -1043,7 +1149,7 @@ class Dashboard(PaintSurface):
         if self.expanded:
             height += 52 + (73 if horizontal else 12+len(records)*36)
         self._box(1, y+2, w-1, y+height+2, 21, p["shade"])
-        self._box(1, y, w-1, y+height, 21, p["card"])
+        self._box(1, y, w-1, y+height, 21, p["card_elevated"], p["border"])
         self._sections["route"] = (y, y+187+(48 if narrow else 0)+top_offset)
         label = f"{row.name} · {row.rule}" if d.connected else "连接检查"
         self._text(pad, y+31, label, w-2*pad-(218 if service and not stacked else 104), 11, "text", True)
@@ -1068,7 +1174,7 @@ class Dashboard(PaintSurface):
         elif service and row.slot != "domestic":
             note = "复测看节点延迟，检查入口看该服务的网络响应。"
         if row.action == "entry":
-            local = self.launch
+            local = self._effective_launch()
             if (d.independent and local and local.live and not local.interrupted
                     and not local.task and not local.owned and local.port):
                 note = f"请核对应用代理 127.0.0.1:{local.port}，再试访问。"
@@ -1122,8 +1228,10 @@ class Dashboard(PaintSurface):
         if not self.model or width < 32:
             return
         w = width / self.scale
+        launch = self._effective_launch()
+        gap = (13, 10, 8, 6)[self._density]
         pad = 24 if w >= 720 else (18 if w >= 490 else 12)
-        layout = (width, self.scale, self.model, self.launch, self.slot, self.traffic_mode, self.service_checks,
+        layout = (width, self.scale, self.model, launch, self._density, self.slot, self.traffic_mode, self.service_checks,
                   self.route_first, self.tools, self.expanded, self._profiles_open, self._profile_page)
         if (self._reading_layout == layout and not self._reveal
                 and self._shown_reading != self.traffic):
@@ -1135,6 +1243,9 @@ class Dashboard(PaintSurface):
         self._reading_layout = None
         # Keep the last frame attached until shared Tk image handles acquire
         # their new owners. Detaching every image first recreates native pixmaps.
+        if self._feedback_layer:
+            self._feedback_layer.drop()
+        self._hero_bounds = None
         prior = self.find_all()
         self._faces.clear()
         self.hits = {}
@@ -1142,12 +1253,13 @@ class Dashboard(PaintSurface):
         self._sections = {}
         self._content_width = w
         row = self.model.line(self.slot)
-        if self.launch and not self.launch.live:
+        if launch and not launch.live:
             from landing import offline
             self._switch_position = self._tab_item = None
-            bottom = offline(self, w, pad, self.launch)
+            bottom = offline(self, w, pad, launch)
         else:
             top = self._hero(w, pad, row)
+            self._hero_bounds = (self.scale, self.scale, width-self.scale, top*self.scale)
             from traffic_panel import draw
             top, reading_top = draw(self, w, pad, top)
             if reading_top is not None:
@@ -1155,10 +1267,10 @@ class Dashboard(PaintSurface):
                 self._shown_reading = self.traffic
                 self._reading_layout = layout
             if self.route_first:
-                bottom = self._metrics(w, pad, top+26+self._detail(w, pad, top+13, row))
+                bottom = self._metrics(w, pad, top+2*gap+self._detail(w, pad, top+gap, row))
             else:
-                bottom = self._metrics(w, pad, top+13)
-                bottom += 13+self._detail(w, pad, bottom+13, row)
+                bottom = self._metrics(w, pad, top+gap)
+                bottom += gap+self._detail(w, pad, bottom+gap, row)
         if prior:
             self.delete(*prior)
         if self.hover and self.hover not in self.hits:
@@ -1169,9 +1281,14 @@ class Dashboard(PaintSurface):
             previous, self.pressed = self.pressed, ""
             self._pressed_view = None
             self._highlight(previous)
-        if self.focus_key in ("subscriptions", "profiles-next", "profiles-back") and self.focus_key not in self.hits:
-            self.focus_key = next((key for key in ("profiles-next", "profiles-back", "subscriptions")
-                                   if key in self.hits), "pick/" + self.slot)
+        if self.focus_key not in self.hits and self._keyboard and self.focus_get() is self:
+            self.focus_key = (next((k for k in ("profiles-next", "profiles-back", "subscriptions")
+                                    if k in self.hits), "") if self._profiles_open else "") or self._initial_focus()
+            if self.focus_key:
+                _, top, _, end = self.hits[self.focus_key]
+                self._show_range(top, end)
+        if self._feedback_layer and self._matches_switch():
+            self._feedback_layer.place(self._hero_bounds, self._palette, self.scale)
         self._shown_actions = {key: self._action_identity(key) for key in self.hits}
         self._draw_focus()
         extent = round((bottom+3)*self.scale)

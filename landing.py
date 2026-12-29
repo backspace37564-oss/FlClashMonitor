@@ -158,10 +158,13 @@ def offline(surface, w, pad, d):
     text, box = surface._text, surface._box
     wide = w >= 580
     small = w < 450
-    art = globe_size(w, live=False)
+    dense = getattr(surface, '_density', 0) in (2, 3)
+    art = 0 if dense else globe_size(w, live=False)
     end = w-pad-art
     ready = bool(d.sources and d.selected and not d.recovery)
     bottom = 222 if not small or not ready else 267
+    offset = (22 if d.draft and d.sources else 0) - (20 if dense else 0)
+    bottom += offset
     box(1, 1, w-1, bottom, 21, p['card'], p['border'])
     if art:
         draw_globe(surface, w-art-16, (bottom-art)/2, art)
@@ -174,31 +177,33 @@ def offline(surface, w, pad, d):
     if d.recovery:
         title, note = '订阅目录需要恢复', '已暂停连接，原文件仍保留。请先核对本机副本。'
     elif d.sources and not d.selected:
-        title, note = '先选择节点', '已添加订阅。请在「全部节点」勾选要使用的节点并应用。'
+        title = '先选择节点'
+        note = f'{d.sources} 个来源 · 已选 0 个节点 · 共 {d.total} 条记录'
     elif d.sources:
-        note = f'{d.name}   ·   已选 {d.selected} 个节点'
-    if d.draft and ready:
-        note = '有未应用的节点勾选，连接时仍使用上次生效的范围。'
-    text(pad, 79, d.task or title, end-pad, 20 if small else 23, 'text', True)
-    text(pad, 118, note, end-pad, 10, 'muted')
+        note = f'{d.sources} 个来源 · 已选 {d.selected} 个节点 · 共 {d.total} 条记录'
+    text(pad, 71 if dense else 79, d.task or title, end-pad, 20 if small or dense else 23, 'text', True)
+    text(pad, 100 if dense else 118, note, end-pad, 10, 'muted')
+    if d.draft and d.sources:
+        hint = '勾选待应用，连接仍用上次生效的范围' if ready else '节点勾选尚未应用'
+        text(pad, 122 if dense else 140, hint, end-pad, 9, 'warn', True)
     if d.task:
-        text(pad, 166, '正在核对，请稍候…', end-pad, 10, 'on_primary_container', True)
+        text(pad, 166+offset, '正在核对，请稍候…', end-pad, 10, 'on_primary_container', True)
     elif ready:
-        surface._button('desk-connect', pad, 165, 167, '连接并启用系统代理', dark=True)
-        surface._button('desk-port', pad if small else pad+178, 208 if small else 165, 122, '仅开本机端口')
+        surface._button('desk-connect', pad, 165+offset, 167, '连接并启用系统代理', dark=True)
+        surface._button('desk-port', pad if small else pad+178, (208 if small else 165)+offset, 122, '仅开本机端口')
         text(pad, bottom-19, '仅开端口时，只有指定了该端口的应用使用代理。', w-pad*2-art, 9, 'muted')
     elif d.sources and not d.recovery:
-        surface._button('desk-nodes', pad, 168, 124, '选择节点', dark=True)
+        surface._button('desk-nodes', pad, 168+offset, 124, '选择节点', dark=True)
     else:
-        surface._button('desk-sources', pad, 168, 124, '恢复订阅目录' if d.recovery else '添加订阅', dark=True)
-    y = bottom + 14
+        surface._button('desk-sources', pad, 168+offset, 124, '恢复订阅目录' if d.recovery else '添加订阅', dark=True)
+    y = bottom + (8 if dense else 14)
     if not ready:
         if d.sources and not d.recovery:
             surface._button('desk-sources', pad, y+22, 110, '管理订阅')
             return y+54
         surface._button('desk-design', pad, y+22, 110, '外观与布局')
         return y+54
-    count = f'{d.selected} / {d.total}'
+    count = f'已选 {d.selected} 个节点'
     def summary(key, x, top, width):
         source = key == 'sources'
         surface._face('desk-'+key, x, top, x+width, top+144, 18, p['card'], p['card_hover'], p['border'])
@@ -218,8 +223,9 @@ def offline(surface, w, pad, d):
             text(left,top+128,d.expires or '管理订阅',room,9,'muted')
         else:
             total_label = d.source_label or f'{d.sources} 份订阅'
-            text(left,top+93, f'共收录 {total_label}' + ('，有待应用的勾选' if d.draft else ''),room,10,'muted')
-            text(left,top+123,'勾选节点与保存方案',room,9,'on_primary_container',True)
+            text(left,top+93, f'{total_label} · 共 {d.total} 条记录',room,10,'muted')
+            text(left,top+123,'勾选待应用' if d.draft else '勾选节点与保存方案',
+                 room,9,'warn' if d.draft else 'on_primary_container',True)
     half = (w-14)/2 if wide else w-2
     first, second = ('nodes','sources') if surface.route_first else ('sources','nodes')
     summary(first,1,y,half)
@@ -254,14 +260,19 @@ def distribution(surface, w, pad, y, d):
     title_room = actions[0][1]-pad-6
     center = y + (26 if d.live else 29)
     bar = y + (51 if d.live else 60)
+    compact = d.live and title_room < 360
+    if compact:
+        bar += 23
+    if d.live and d.draft:
+        bar += 22
     surface._box(1, y, w-1, bar+57, 18, p['card'], p['border'])
-    compact = d.live and title_room < 290
-    text(pad, y+16 if compact else center, '已选节点分布', min(100, title_room), 11, 'text', True)
+    text(pad, center, '已选节点分布', min(100, title_room), 11, 'text', True)
     if d.live:
         offset = 0 if compact else 106
-        count = f'{d.selected} / {d.total}' + (' · 勾选待应用' if d.draft else '')
-        text(pad+offset, y+37 if compact else center, count, title_room-offset, 9,
-             'warn' if d.draft else 'muted')
+        count = f'{d.sources} 个来源 · 已选 {d.selected} 个 · 共 {d.total} 条'
+        text(pad+offset, y+56 if compact else center, count, room if compact else title_room-offset, 9, 'muted')
+        if d.draft:
+            text(pad, bar-12, '勾选待应用，运行中的组合保持不变', room, 9, 'warn', True)
     for key, x, width, label in actions:
         surface._button(key, x, center, width, label)
     cells = region_cells(d.regions, room)
@@ -281,6 +292,6 @@ def distribution(surface, w, pad, y, d):
         key = f'desk-region/{i}'
         surface._face(key, x-4, bar+15, x+cell-5, bar+49, 10, p['card'], p['card_hover'])
         surface._dot(x+8, bar+32, 3.5, ink)
-        text(x+20, bar+32, f'{name}  {amount}', cell-28, 9, 'text')
+        text(x+20, bar+32, f'{name}  {amount} 个', cell-28, 9, 'text')
         surface.region_links[key] = places
     return bar+60

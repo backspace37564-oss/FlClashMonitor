@@ -2,7 +2,7 @@
 import sqlite3
 import threading
 import tkinter as tk
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
@@ -26,6 +26,7 @@ from flclash_setup import SetupError, find_root
 from monitor import ControllerHTTPError, controller_backoff
 from traffic_watch import ConnectionWatch, Controller, ControllerSource
 from ui_kit import FONT_BOLD, FONT_SM, PillButton
+from overview_state import ActionState
 
 READ_ERRORS = (OSError, sqlite3.Error, KeyError, ValueError, TypeError, RuntimeError, OverflowError)
 DEFAULT = "跟随原规则"
@@ -33,6 +34,29 @@ NORMAL = "保留 AI 分流"
 FIRST = "应用优先"
 LABELS = {**CHANNELS, "other": "其他流量组", None: DEFAULT}
 OPTIONS = {label: key for key, label in LABELS.items()}
+
+
+def _rule_value(state, name):
+    rule = saved_rule(state, name)
+    return (rule.channel, bool(rule.first)) if rule else (None, False)
+
+
+@dataclass(frozen=True, repr=False)
+class _RuleEdit:
+    """Only edited fields belong to the draft. Other apps always follow disk."""
+    name: str
+    baseline: tuple
+    changes: tuple
+
+    def replay(self, current):
+        result = list(current)
+        for index, value in self.changes:
+            if current[index] != self.baseline[index] and current[index] != value:
+                return None
+            result[index] = value
+        if result[0] is None:
+            result[1] = False
+        return tuple(result)
 
 
 def _read(settings, source):
@@ -73,6 +97,10 @@ class AppRoutesPane:
         self.expanded = self.loading = self.writing = False
         self.ticket = 0
         self.edited = False
+        self._drafts = {}
+        self._conflicts = {}
+        self._scope = None
+        self._submission = None
         self.previous = self.expiry = None
         self.toggle = self._button(header, "应用分流 ▸", self.open)
         self.toggle.pack(side="right", padx=(4, 6))
@@ -247,21 +275,72 @@ class AppRoutesPane:
         except RuntimeError:
             failed()
 
+    def _remember_edit(self):
+        if not self.state or not self.edited or self.issue or not self._scope:
+            return
+        name = self.last_name or self.name_var.get().strip().lower()
+        if not name or self.channel.get() not in OPTIONS:
+            return
+        base = _rule_value(self.state, name)
+        wanted = (OPTIONS[self.channel.get()], self.priority.get() == FIRST and self.channel.get() != DEFAULT)
+        changes = tuple((i, value) for i, value in enumerate(wanted) if value != base[i])
+        if changes:
+            self._drafts[self._scope] = _RuleEdit(name, base, changes)
+        else:
+            self._drafts.pop(self._scope, None)
+            self.edited = False
+
+    @property
+    def has_draft(self):
+        return bool(self.edited or self._drafts or self._conflicts)
+
+    def _replay_edit(self, state, issue, message):
+        if not state:
+            return message
+        scope = (self.app.independent, state.controller, state.profile[0])
+        changed = self._scope is not None and self._scope != scope
+        if changed:
+            self._clear()
+            message = "订阅或控制器已变化，已读取当前订阅的应用记录。"
+        self._scope = scope
+        draft = self._drafts.get(scope)
+        if issue or not draft:
+            return message
+        current = _rule_value(state, draft.name)
+        wanted = draft.replay(current)
+        if wanted is None:
+            self._conflicts[scope] = self._drafts.pop(scope)
+            self.edited = False
+            return "已保存的通道发生变化，已重新载入。原草稿已隔离，请核对后再修改。"
+        if self.last_name != draft.name or changed:
+            self.last_name = draft.name
+            self.name.set(draft.name)
+        if current == wanted:
+            self._drafts.pop(scope)
+            self.edited = False
+        else:
+            self.edited = True
+            self.channel.set(LABELS[wanted[0]])
+            self.priority.set(FIRST if wanted[1] else NORMAL)
+            if message:
+                message += " 未应用的选择已保留。"
+        return message
+
     def reload(self, *, reset=False):
         if not self.expanded or self.writing:
             return
         self.ticket += 1
         ticket, settings = self.ticket, self.app.s
+        self._remember_edit()
+        self.loading = True
         source = ControllerSource.capture(self.app)
         reset = reset or source != self.source
         self.source = source
         if reset:
             self.forget_connections()
             self.state = None
-            self._clear()
             self._rows()
         self._read_epoch = getattr(self.app, '_probe_epoch', 0)
-        self.loading = True
         self._lock(True)
         self.summary.configure(text="正在核对订阅和应用规则…")
 
@@ -307,28 +386,41 @@ class AppRoutesPane:
             owner.runtime_busy = self.writing = False
             owner.runtime_next_due = 0
             owner._invalidate_evidence("应用分流或连接状态已更新，请重新自查。")
-        self.loading = False
+        if hasattr(self, '_scope'):
+            self._remember_edit()
+        self.loading = True  # prevent StringVar traces while rebinding a source
         if ((settings.api, settings.secret) != (owner.s.api, owner.s.secret)
                 or self.source != ControllerSource.capture(owner)):
             self.state = None
             self.forget_connections()
-            self._clear()
+            self.loading = False
+            if getattr(self, '_submission', None):
+                self.action.clear_feedback(self._submission[0])
+                self._submission = None
             self._rows()
             self._lock(False)
             self.reload(reset=True)
             return
-        selected = self.name_var.get().strip()
-        if self.state and (not state or self.state.profile[0] != state.profile[0]
-                           or self.state.controller != state.controller):
-            self._clear()
+        if not state and not issue:
+            issue = UNAVAILABLE
+        if not hasattr(self, '_scope'):
+            self._drafts, self._conflicts = {}, {}
+            self._scope = ((owner.independent, self.state.controller, self.state.profile[0])
+                           if self.state else None)
+            self._remember_edit()
+        old_scope = self._scope
+        message = self._replay_edit(state, issue, message)
+        if not state or self._scope != old_scope:
             previous = None
-            if state:
-                message = "订阅或控制器已变化，已读取当前订阅的应用记录。"
-        elif (not message and not issue and self.state and self.edited
-              and saved_rule(state, selected) != saved_rule(self.state, selected)):
-            message = "已保存的通道发生变化，已重新载入。请核对后再修改。"
-        if message:
-            self.edited = False
+        self.loading = False
+        submitted = getattr(self, '_submission', None)
+        if submitted and submitted[0] == ticket:
+            self._submission = None
+            if (state and state.installed and not issue and self._scope == old_scope
+                    and state.saved == submitted[1]):
+                self.action.flash_confirm(ticket, "已核对")
+            else:
+                self.action.flash_error(ticket, "未确认" if issue or not state else "未应用")
         if not previous and not message and not issue and self.state == state:
             previous = self.previous
         self.names = names if self.expanded else ()
@@ -439,6 +531,7 @@ class AppRoutesPane:
         if self.last_name and self.last_name != name:
             if self.edited and name:
                 self.summary.configure(text="已换应用，上一个应用的未提交选择不会带到这里。")
+            self._drafts.pop(self._scope, None)
             self.edited = False
         self.last_name = name
         current = saved_rule(self.state, name)
@@ -472,11 +565,15 @@ class AppRoutesPane:
     def edited_choice(self, _event=None):
         self.focus()
         self.edited = True
+        self._conflicts.pop(self._scope, None)
+        self._remember_edit()
         self.describe()
 
     def discard_draft(self):
         if not self.expanded or self.loading or self.writing or self.issue or not self.state:
             return
+        self._drafts.pop(self._scope, None)
+        self._conflicts.pop(self._scope, None)
         self.edited = False
         self.pick()
         self.summary.configure(text="已撤销未应用的修改。已保存的规则和现有连接保持不变。")
@@ -522,28 +619,43 @@ class AppRoutesPane:
                     if not ready and self.state:
                         action = "跟随原规则" if follow else "已保存"
             hint += " 同名进程共用，仅影响新连接。"
-        self.detail.configure(text=hint)
+        state = self._availability()
+        if state.enabled and not ready:
+            state = replace(state, enabled=False, reason=hint, reason_code="unchanged_or_incomplete")
+        self.action_state = state
+        self.detail.configure(text=state.reason or hint)
         locked = self.loading or self.writing or not self.state
-        self.action.configure(text=action, state="normal" if ready and not locked else "disabled")
+        self.action.configure(text=action, state="normal" if state.enabled else "disabled")
         self.priority.configure(state="disabled" if follow or locked or self.issue else "readonly")
         self.watch.sync()
 
-    def _available(self):
+    def _availability(self):
         app = self.app
-        if not self.state or self.writing or self.loading:
-            return False
+        target = ("route", self.last_name)
+        def blocked(code, reason, recovery=""):
+            return ActionState(target, False, reason, code, code if code == "busy" else "",
+                               self.ticket, recovery)
+        if self.loading or self.writing:
+            return blocked("busy", "正在核对应用分流，请稍候。")
+        if not self.state:
+            return blocked("unreadable", self.issue or UNAVAILABLE, "refresh")
         if self.source != ControllerSource.capture(app) or (app.independent and not app._live()):
-            self.summary.configure(text="当前连接已变化，请刷新应用分流后再操作。")
-            return False
+            return blocked("source", "当前连接已变化，请刷新应用分流后再操作。", "refresh")
         if (app.override_cancel is not None or app.updating or app.runtime_busy or app.closing
                 or app.diagnostic_busy or app.diagnostic_repairing or app.egress_busy or app._binding_in_progress()
                 or app.config_read_failed or (app.busy and app.last_launch_kind == "manual")):
-            self.summary.configure(text="当前任务尚未完成或配置待读取，完成后再试。")
-            return False
+            return blocked("busy", "当前任务尚未完成或配置待读取，完成后再试。")
         if app._repair_draft():
-            self.summary.configure(text="请先保存或撤销设置页的修改，再应用分流。")
-            return False
-        return True
+            return blocked("settings", "请先保存或撤销设置页的修改，再应用分流。", "settings")
+        if self.issue and self.issue not in (REPAIR, OFF, MISSING):
+            return blocked("unverified", self.issue, "refresh")
+        return ActionState(target, revision=self.ticket)
+
+    def _available(self):
+        state = self._availability()
+        if not state.enabled:
+            self.summary.configure(text=state.reason)
+        return state.enabled
 
     def submit(self):
         app, state = self.app, self.state
@@ -569,6 +681,7 @@ class AppRoutesPane:
             except AppRuleError as exc:
                 self.summary.configure(text=str(exc))
                 return
+        self._remember_edit()
         self.watch.clear()
         if not state.installed or self.issue in (OFF, MISSING):
             app.configure_override(apps=Install(state, target))
@@ -580,6 +693,8 @@ class AppRoutesPane:
         self.ticket += 1
         ticket, settings, names = self.ticket, app.s, self.names
         source = self.source
+        self._submission = (ticket, target)
+        self.action.set_busy(ticket, "正在核对")
         label = "已重新同步上次保存的规则" if repair else (
             f"{self.name_var.get().strip()} 已恢复跟随原规则" if self.channel.get() == DEFAULT
             else f"{self.name_var.get().strip()} 已切到「{self.channel.get()}」")

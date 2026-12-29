@@ -45,7 +45,7 @@ class ClassicInventoryTests(unittest.TestCase):
             current=SimpleNamespace(name='A',identity=1), others=(SimpleNamespace(name='B',identity=2), SimpleNamespace(name='C',identity=3)))
         self.pane.refresh()
         labels = self.pane.profile_box.configure.call_args.kwargs['values']
-        self.assertEqual(labels[1:], ('当前配置 · A', '其他配置 · B', '其他配置 · C'))
+        self.assertEqual(labels[1:], ('当前配置 · #1 A', '其他配置 · #2 B', '其他配置 · #3 C'))
         self.assertEqual(self.pane.source.configure.call_args.kwargs['values'], ('运行来源','源 · 附加节点源'))
         self.assertEqual(len(self.pane.groups), 1)
         self.pane.profile_box.current.return_value=2
@@ -65,7 +65,7 @@ class ClassicInventoryTests(unittest.TestCase):
         self.app.source_hub = SimpleNamespace(multisub_state=mounts)
         self.pane.refresh()
         labels = self.pane.profile_box.configure.call_args.kwargs['values']
-        self.assertEqual(labels[1:], ('当前配置 · 主配置', '其他配置 · 源', '已挂载 · 源'))
+        self.assertEqual(labels[1:], ('当前配置 · #1 主配置', '其他配置 · #2 源', '已挂载 · #3 源'))
         self.assertNotIn('未启用', labels[0])
         mounts.current_profile_id = 4
         self.pane.refresh()

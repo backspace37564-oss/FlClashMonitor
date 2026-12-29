@@ -163,6 +163,20 @@ class HistoryChart(PaintSurface):
         self._cursor()
 
 
+def trend_title(slot, path, *, held, expired):
+    if slot == "domestic":
+        return "国产模型 · 直连"
+    if not path:
+        return "等待确认当前出口"
+    if held and expired:
+        return "上次记录（已过期） · " + path[-1]
+    if held:
+        return "上次记录 · " + path[-1]
+    if expired:
+        return "历史记录 · 建议重新评估"
+    return "当前节点 · " + path[-1]
+
+
 class ObservationPage(ScrollArea):
     """Selecting a tab never changes the monitored group or schedules a probe."""
 
@@ -305,13 +319,7 @@ class ObservationPage(ScrollArea):
         if full and series.grade:
             grade = "" if series.grade == "—" else f"{series.grade} 级 · "
             subtitle += f"   历史 {grade}{series.score} 分"
-        title = path[-1] if path else "正在等待节点加载"
-        if slot == "domestic":
-            title = "国产模型 · 直连"
-        elif stale:
-            title = "上次节点  " + title
-        else:
-            title = "当前节点  " + title
+        title = trend_title(slot, path, held=held, expired=series.stale)
         badges = tuple(str(text) for text in card._badges if "勾选" not in text and "收起" not in text)
         context = "  ·  ".join((" → ".join(path[:-1]) or group, *badges))
         if full:

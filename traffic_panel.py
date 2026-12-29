@@ -218,10 +218,13 @@ def draw(surface,w,pad,top):
     """Toolbar and optional panel. A chart never changes the service selection."""
     p = surface._palette
     text,button = surface._text,surface._button
-    state,mode = surface.launch,surface.traffic_mode
+    from overview_state import effective_launch
+    state = (surface._effective_launch() if hasattr(surface, '_effective_launch')
+             else effective_launch(surface.model, getattr(surface, 'launch', None)))
+    mode = surface.traffic_mode
     if not state and not surface.model.connected:
         return top, None
-    y=top+30
+    y = top + (24 if getattr(surface, "_density", 0) else 30)
     if state:
         title = state.task or ('连接已中断' if state.interrupted else (
             getattr(state, 'capture_label', '') or ('已接入系统代理' if state.owned else '仅开本机端口')))

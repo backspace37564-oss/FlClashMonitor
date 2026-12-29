@@ -24,6 +24,28 @@ from subscription_summary import Subscription, Subscriptions, format_bytes, cata
 NAMES = {"google": "Google", "codex": "Codex", "claude": "Claude", "muse": "Muse",
          "domestic": "国产模型", "other": "其他流量"}
 
+@dataclass(frozen=True, slots=True)
+class ActionState:
+    """A display decision. The command must still validate its own inputs."""
+    target: object = field(repr=False)
+    enabled: bool = True
+    reason: str = ""
+    reason_code: str = ""
+    blocking_task: str = ""
+    revision: object = field(default=None, repr=False)
+    recovery: str = ""
+
+
+def viewport_density(height, scale=1):
+    """Only pass the allocated viewport height, never the content request."""
+    logical = height / max(scale, 1)
+    return 0 if logical >= 620 else 1 if logical >= 460 else 2 if logical >= 350 else 3
+
+
+def effective_launch(model, launch):
+    """The independent catalog has no authority over a classic page."""
+    return launch if getattr(model, "independent", False) and not callable(launch) else None
+
 
 @dataclass(frozen=True)
 class Controls:
@@ -233,7 +255,7 @@ class Signals:
             subscription = subscription.active
         labels = {True: "开", False: "关", None: "未知"}
         system = f"TUN {labels.get(self.tun, '未知')}  ·  系统代理 {labels.get(self.system_proxy, '未知')}"
-        quick = "重新读取" if self.failed else ("一键连接" if not self.config else "一键自查")
+        quick = "重新读取" if self.failed else ("一键连接" if not self.config and not self.independent else "一键自查")
         offer_import = not (self.independent or connected or self.data or self.failed or pending)
         inventory = (0, 0)
         if connected and profiles and profiles[0].local and not self.independent:

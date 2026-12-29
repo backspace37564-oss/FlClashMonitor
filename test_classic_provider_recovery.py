@@ -170,9 +170,9 @@ class ProviderRecovery(fixtures.ClassicStoreFixture):
         self.assertEqual(catalog_others(summary)[1].usage, Subscription())
         self.assertEqual(catalog_others(read_subscriptions(settings,self.root,all_profiles=False)), ())
         tile=profile_tiles(summary)[2]
-        self.assertEqual((tile.label, tile.checked, tile.badge), ('AMAZON', False, ''))
+        self.assertEqual((tile.label, tile.checked, tile.badge), ('#4001 AMAZON', False, ''))
         self.assertIn('无订阅日期', tile.note)
-        self.assertIn('其他配置 · AMAZON', profile_lines(summary))
+        self.assertIn('其他配置 · #4001 AMAZON', profile_lines(summary))
         self.assertEqual(self.snapshot(), before)
 
     def test_manual_refresh_respects_shared_retry_after(self):
@@ -258,7 +258,7 @@ class ProviderRecovery(fixtures.ClassicStoreFixture):
         self.assertEqual([t.badge for t in rows], ["主配置", "为空", "部分载入"])
         self.assertIn('7 / 22', rows[2].hint)
         self.assertIn('0 / 10', rows[1].hint)
-        self.assertEqual(profile_lines(summary, status=status)[1:], ("已挂载 · 同名", "已挂载 · 同名"))
+        self.assertEqual(profile_lines(summary, status=status)[1:], ("已挂载 · #4001 同名", "已挂载 · #4000 同名"))
         app = SimpleNamespace(data=self.visible(), s=self.settings, _home_subscription=summary,
                               _hydration=self.guard, launch=Mock(), apply_classic_multisub=Mock())
         self.assertEqual(multi.hydration_hint(app), status.short_hint())

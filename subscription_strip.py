@@ -1,7 +1,8 @@
 """Subscription previews share the dashboard's units and never connect on click."""
 from dataclasses import dataclass, replace
 from classic_multisub import hydration_status, retry_hydration
-from subscription_summary import NO_DATE, Subscription, catalog_others
+from subscription_summary import NO_DATE, Subscription, catalog_others, profile_label
+from overview_state import ActionState, viewport_density
 from ui_kit import PaintSurface, FONT_SM, FONT_BOLD, stroke_icon, draw_rounded_rect, mix_color
 
 
@@ -16,6 +17,61 @@ class Tile:
     hint: str = ''
     badge: str = ''
     pending: str = ''
+    relationship: str = ''
+
+    @property
+    def anomaly(self):
+        return self.badge if self.badge in ('为空', '部分载入', '数量不符', '待核对') else ''
+
+
+def _node_index(root, state, previous=None):
+    """Worker only. Retain opaque IDs for equality, never YAML, URLs or node names."""
+    import hashlib
+    import json
+    from classic_multisub import _config, _confirmed_config, _imported_node, _nodes
+    index = {}
+    for profile in state.profiles:
+        if previous and profile.digest and previous.get(profile.identity, (None,))[0] == profile.digest:
+            index[profile.identity] = previous[profile.identity][1]
+            continue
+        if not profile.available:
+            continue
+        try:
+            nodes = _nodes(_config(_confirmed_config(root, profile)))
+            identities = set()
+            count = 0
+            for count, raw in enumerate(nodes, 1):
+                item = _imported_node(raw, count)
+                # Aliases are allocated independently by each recipient. Distinct
+                # endpoint options (including auth and transport) remain distinct.
+                if item.get('server') or item.get('peers'):
+                    item.pop('name', None)
+                data = json.dumps(item, sort_keys=True, allow_nan=False, separators=(',', ':'))
+                identities.add(hashlib.sha256(data.encode('ascii')).digest())
+            if count == profile.node_count:
+                index[profile.identity] = frozenset(identities)
+        except (OSError, ValueError, TypeError, OverflowError, RecursionError):
+            continue
+    return index
+
+
+def plan_counts(state, ids, index):
+    """The plan covers local profiles. Legacy private providers are counted separately."""
+    selected = {k for k in ids if k is not None}
+    if state.current_profile_id is not None:
+        selected.add(state.current_profile_id)
+    profiles = {p.identity: p for p in state.profiles}
+    entries = (sum(profiles[k].node_count for k in selected)
+               if selected and all(k in profiles and profiles[k].available for k in selected) else None)
+    unique = (len(set().union(*(index[k] for k in selected)))
+              if entries is not None and selected <= index.keys() else None)
+    return len(selected), entries, unique
+
+
+def _count_text(sources, entries, unique):
+    rows = f'{entries} 条节点记录' if entries is not None else '节点条目待核对'
+    nodes = f'{unique} 个唯一节点' if unique is not None else '唯一节点数待核对'
+    return f'{sources} 个来源 · {rows} · {nodes}'
 
 
 def tiles(source):
@@ -59,8 +115,11 @@ def tiles(source):
         if item['id'] in active:
             hidden += sum(child['id'] not in source.selected or name in excluded.get(str(child['id']), ())
                           for child in children for name in child.get('names', ()))
-        count = f'{max(0,total-hidden)}/{total} 个节点' if hidden else f'{total} 个节点'
-        yield Tile(item['id'], captions[source_label(item)], item['id'] in active,
+        count = f'已选 {max(0,total-hidden)} 个 · 共 {total} 条' if hidden else f'{total} 个节点'
+        label = captions[source_label(item)]
+        if not label.startswith(f"#{item['number']} "):
+            label = f"#{item['number']} {label}"
+        yield Tile(item['id'], label, item['id'] in active,
                    count + (' · '+usage if item.get('web') or report.used is not None else ''),
                    note, fraction, report.hint(), badge)
 
@@ -88,6 +147,263 @@ def preview_window(rows, current, width, text_width):
             rows[end].identity if end < len(rows) else None)
 
 
+def selected_counts(source):
+    """Count only the selected plan. Never merge independent nodes by name."""
+    from standalone.source_groups import display
+    groups = display(source)
+    ids = set(source.selected)
+    items = [p for p in source.items if p['id'] in ids]
+    excluded = source.mix.get('excluded', {})
+    sources = len({groups.owner(k) for k in ids})
+    if len(items) != len(ids) or any(not p.get('names') for p in items):
+        return sources, None, None
+    hidden = groups.hidden(ids, excluded)
+    entries = unique = 0
+    for item in items:
+        key = item['id']
+        skipped = set(excluded.get(str(key), ()))
+        for name in item['names']:
+            if name not in skipped:
+                entries += 1
+                unique += (key, name) not in hidden
+    return sources, entries, unique
+
+
+class StandaloneActions:
+    """Fixed sibling of the scroll area. The desktop retains all write authority."""
+    def __init__(self, strip, app):
+        import tkinter as tk
+        from ui_kit import CardFrame, PillButton
+        self.strip, self.app = strip, app
+        self.pending = {}
+        self._usage_full = self._usage_shown = ''
+        self._detail_shown = self._detail_full = ''
+        self._job = self._shown = None
+        area = app.local_area
+        page = area.master
+        self.footer = CardFrame(page, padx=12, pady=6)
+        self.footer.pack(side='bottom', fill='x', before=area, padx=(0, 7), pady=(4, 0))
+        self.summary = tk.Label(self.footer.body, anchor='w', width=1, height=1, bd=0, font=FONT_BOLD)
+        self.reason = tk.Label(self.footer.body, anchor='w', width=1, height=1, bd=0, font=FONT_SM)
+        for line in (self.summary, self.reason):
+            line.pack(fill='x', pady=1)
+        row = self._row = tk.Frame(self.footer.body, bd=0)
+        row.pack(fill='x', pady=(4, 0))
+        self.use = PillButton(row, '使用此订阅', self._use, variant='primary', padx=10, pady=5)
+        self.resident = PillButton(row, '设为常驻', self.stage, padx=10, pady=5)
+        self.review = PillButton(row, '查看来源', self._review, padx=10, pady=5)
+        app._button_row(row, self.use, self.resident, self.review)
+        app._card_frames.append(row)
+        app._text_labels.append(self.summary)
+        app._muted_labels.append(self.reason)
+        app._themed_widgets.extend((self.footer, self.use, self.resident, self.review))
+        for widget in (self.footer, self.use, self.resident, self.review):
+            widget.apply_theme(app.palette)
+        row.configure(bg=app.palette['card'])
+        self.summary.configure(bg=app.palette['card'], fg=app.palette['text'])
+        self.reason.configure(bg=app.palette['card'], fg=app.palette['muted'])
+        # Both entry points must use the same staging and authority checks.
+        self._old_resident_cmd = getattr(app.resident_btn, 'command', None)
+        app.resident_btn.configure(command=self.stage)
+        self._closed = False
+        self._bindings = [(page, '<Configure>', page.bind('<Configure>', self._resize, add='+'))]
+        if hasattr(app, 'switch_prompt'):
+            for event in ('<Map>', '<Unmap>'):
+                token = app.switch_prompt.bind(event, lambda _: self.queue(), add='+')
+                self._bindings.append((app.switch_prompt, event, token))
+        strip.bind('<Destroy>', self._destroy, add='+')
+        self._density(page.winfo_height())
+
+    def _destroy(self, _):
+        if self._closed:
+            return
+        self._closed = True
+        for widget, event, token in self._bindings:
+            if token and widget.winfo_exists():
+                widget.unbind(event, token)
+        self._bindings.clear()
+        if self._job is not None:
+            self.strip.after_cancel(self._job)
+            self._job = None
+        app = self.app
+        if getattr(self, '_old_resident_cmd', None) is not None and app.resident_btn.winfo_exists():
+            app.resident_btn.configure(command=self._old_resident_cmd)
+        for group, items in (
+            (app._card_frames, (self._row,)),
+            (app._text_labels, (self.summary,)),
+            (app._muted_labels, (self.reason,)),
+            (app._themed_widgets, (self.footer, self.use, self.resident, self.review)),
+        ):
+            for item in items:
+                while item in group:
+                    group.remove(item)
+        if self.footer.winfo_exists():
+            self.footer.destroy()
+        if getattr(self.strip, 'action_bar', None) is self:
+            self.strip.action_bar = None
+
+    def _resize(self, event):
+        if not self._closed and event.widget is self.footer.master:
+            self._density(event.height)
+
+    def _density(self, height):
+        if height <= 1:
+            return
+        compact = viewport_density(height, self.strip.scale) >= 1
+        if compact != self.strip.compact:
+            self.strip.set_compact(compact)
+            self.queue()
+
+    def queue(self):
+        # Desktop updates the selection, button eligibility and prompt after
+        # presenting the tiles. Coalesce them into a single projection.
+        if not self._closed and self._job is None:
+            self._job = self.strip.after_idle(self.sync)
+
+    def _identity(self):
+        app = self.app
+        store = app.backend.sources
+        return (id(store), store.revision, app._source_target_id, app._source_shown,
+                id(app.backend.core), getattr(app, 'generation', None))
+
+    def _target(self):
+        if self._closed:
+            return None
+        app = self.app
+        if (not app.independent or app.local_task or self.strip.disabled
+                or getattr(app, '_switch_offer', None) or self._shown != self._identity()
+                or app.backend.sources.recovery_required):
+            self.queue()
+            return None
+        return app._source_target()
+
+    def _review(self):
+        if self._closed:
+            return
+        app = self.app
+        if getattr(app, '_switch_offer', None):
+            app.local_area.reveal(app.switch_prompt)
+        elif self.strip.rows:
+            app.local_area.reveal(app.source_card)
+        else:
+            app.local_area.reveal(app.add_card)
+
+    def _use(self):
+        if self._closed:
+            return
+        item = self._target()
+        if not item:
+            return
+        key = item['id']
+        if key not in self.pending:
+            if not self.app.use_btn._disabled:
+                self.app._use_selected()
+                self.queue()
+            return
+        if self.app.resident_btn._disabled:
+            return
+        enabled, stamp = self.pending[key]
+        if stamp != self._shown:
+            self.pending[key] = (enabled, self._shown)
+            self._refresh_now()
+            return
+        if enabled != (key in self.app.backend.sources.resident_ids):
+            self.app._toggle_resident()
+
+    def stage(self):
+        if self._closed:
+            return
+        from standalone.resident import change
+        item = self._target()
+        if not item or self.app.resident_btn._disabled:
+            return
+        store, key = self.app.backend.sources, item['id']
+        if key in self.pending:
+            self.pending.pop(key)
+        else:
+            enabled = key not in store.resident_ids
+            _, ids, _ = change(store, key, enabled)
+            if tuple(ids) == tuple(store.selected):
+                self.app._toggle_resident()
+                return
+            self.pending[key] = (enabled, self._shown)
+        self._refresh_now()
+
+    def _refresh_now(self):
+        if self._job is not None:
+            self.strip.after_cancel(self._job)
+        self.sync()
+
+    def sync(self):
+        if self._closed:
+            return
+        self._job = None
+        app = self.app
+        store = app.backend.sources
+        key = app._source_target_id
+        self._shown = self._identity()
+        by_id = {p['id']: p for p in store.items}
+        for identity, (enabled, _) in tuple(self.pending.items()):
+            if identity not in by_id or enabled == (identity in store.resident_ids):
+                self.pending.pop(identity)
+        draft = self.pending.get(key)
+        if getattr(app, '_switch_offer', None):
+            reason, code = '请先核对当前切换提议。', 'offer'
+        elif app.local_task or self.strip.disabled or store.recovery_required:
+            reason, code = app.local_task or '请先核对连接和订阅目录。', 'busy'
+        elif key not in by_id:
+            reason, code = '添加来源后可以选择主订阅。', 'empty'
+        elif draft and app._has_inventory_draft():
+            reason, code = '请先应用或撤销「全部节点」中的勾选。', 'inventory'
+        elif draft and draft[1] != self._shown:
+            reason, code = '来源或会话已变化，先重新核对，再应用。', ''
+        elif draft:
+            reason = ('待设常驻 · 待加入当前组合' if draft[0] else '待取消常驻 · 待移出当前组合')
+            code = ''
+        elif app.use_btn._disabled:
+            reason, code = '当前选择已生效。可管理常驻或预览其他来源。', 'unchanged'
+        else:
+            reason, code = '预览不会换线。使用此来源前请核对当前组合。', ''
+        blocked = code in ('offer', 'busy', 'empty')
+        enabled = not blocked and (not app.resident_btn._disabled and code != 'inventory'
+                                   if draft else not app.use_btn._disabled)
+        self.action_state = ActionState(('resident' if draft else 'use', key), enabled, reason,
+                                        code, app.local_task, self._shown, 'review')
+        title = ('重新核对' if draft[1] != self._shown else '应用更改') if draft else app.use_btn.label.cget('text')
+        self.use.configure(text=title, state='normal' if enabled else 'disabled')
+        pin = '撤销更改' if draft else '取消常驻' if key in store.resident_ids else '设为常驻'
+        self.resident.configure(text=pin, state='disabled' if blocked or app.resident_btn._disabled else 'normal')
+        app.resident_btn.set_text(pin)
+        self.review.set_text('查看提议' if code == 'offer' else '查看来源' if self.strip.rows else '添加来源')
+        counts = selected_counts(store)
+        providers = sum(bool(p.get('provider_key')) for p in store.items if p['id'] in store.selected)
+        self.summary.configure(text='已选 ' + _count_text(*counts) + f' · {providers} 个本地提供器')
+        number = f"#{by_id[key]['number']} · " if key in by_id else ''
+        self.reason.configure(text=number + reason)
+        # Preserve the complete explanation for the expanded view. Only
+        # project the short line while the external viewport is constrained.
+        usage = app.usage_label
+        line = usage.cget('text')
+        if line != self._usage_shown:
+            self._usage_full = line.replace('取消常驻后立即从当前组合移除', '应用后取消常驻并移出当前组合').replace(
+                '设为常驻后立即加入当前组合', '应用后设为常驻并加入当前组合')
+        head, _, detail = self._usage_full.partition('\n')
+        self._usage_shown = head if self.strip.compact else self._usage_full
+        usage.configure(text=self._usage_shown)
+        if hasattr(app, 'source_details'):
+            original = app.source_details.cget('text')
+            if original != self._detail_shown:
+                self._detail_full = original
+            self._detail_shown = '\n'.join(filter(None, (
+                detail if self.strip.compact else '', self._detail_full)))
+            app.source_details.configure(text=self._detail_shown)
+        groups = store.display_groups
+        changes = {groups.owner(k): ('待加入当前组合' if value else '待移出当前组合')
+                   for k, (value, _) in self.pending.items() if k in by_id}
+        rows = tuple(replace(row, pending=changes.get(row.identity, '')) for row in self.strip.rows)
+        self.strip.present_rows(rows, self.strip.reviewed, self.strip.live, self.strip.disabled)
+
+
 class SubscriptionStrip(PaintSurface):
     def __init__(self, parent, command):
         super().__init__(parent, 113, takefocus=True)
@@ -97,6 +413,8 @@ class SubscriptionStrip(PaintSurface):
         self.reviewed = self.hover = self.pressed = None
         self.live = self.disabled = self.focused = False
         self.command = command
+        self.compact = False
+        self.action_bar = None
         self.bind('<Motion>',lambda e:self._hover(self._hit(e)))
         self.bind('<Leave>',lambda _:self._hover(None))
         self.bind('<ButtonPress-1>', self._press)
@@ -106,8 +424,26 @@ class SubscriptionStrip(PaintSurface):
         for key in ('Left','Right','Home','End'):
             self.bind('<'+key+'>',self._move)
 
+    def set_compact(self, compact):
+        if bool(compact) != self.compact:
+            self.compact = bool(compact)
+            self.configure(height=round((68 if compact else 113) * self.scale))
+            self._schedule_paint()
+
+    def attach_standalone(self, app):
+        if self.action_bar is None:
+            self.action_bar = StandaloneActions(self, app)
+        return self.action_bar
+
+    @property
+    def has_draft(self):
+        return bool(self.action_bar and self.action_bar.pending)
+
     def present(self, source, reviewed, live, disabled):
         self.present_rows(tuple(tiles(source)),reviewed,live,disabled)
+        app = getattr(self.command, '__self__', None)
+        if app is not None and getattr(app, 'strip', None) is self and hasattr(app, 'local_area'):
+            self.attach_standalone(app).queue()
 
     def with_hint(self, text):
         hint = next((row.hint for row in self.rows if row.identity == self.reviewed), '')
@@ -174,7 +510,9 @@ class SubscriptionStrip(PaintSurface):
             self.hits.clear()
             return
         s,p = self.scale,self._palette
-        longest = max(self.measure(line, FONT_SM) for row in self.rows for line in (row.detail, row.note))
+        compact = self.compact or height < 90*s
+        longest = max(self.measure(line, FONT_SM) for row in self.rows
+                      for line in ((row.pending or row.detail,) if compact else (row.detail, row.note)))
         rows, gutter, before, after = preview_window(self.rows,self.reviewed,width/s,longest/s)
         inset = round(gutter*s)
         step = (width-2*inset+10*s)/len(rows)
@@ -203,9 +541,8 @@ class SubscriptionStrip(PaintSurface):
             self.face(k,(x,1,right,height-1),14*s,(bg,hover),
                       outlines=(border,p['active_border']),state=int(self.hover==k))
             left,end = x+padding,right-padding
-            status = row.pending or row.badge or (('使用中' if self.live else '已选') if row.checked else '未选')
-            tone = ('chart' if row.pending else 'warn' if status in ('为空','部分载入','数量不符') else 'muted' if not row.checked else
-                    'success' if self.live and status in ('使用中','已载入') else 'chart')
+            status = row.relationship or row.badge or ('已选' if row.checked else '未选')
+            tone = 'chart' if row.checked else 'muted'
             badge = min(self.measure(status,FONT_SM) + 14*s, max(0,end-left-42*s))
             if row.checked or row.pending or tone == 'warn':
                 draw_rounded_rect(self,end-badge,12*s,end,35*s,10*s,fill=mix_color(bg,p[tone],.12))
@@ -214,13 +551,17 @@ class SubscriptionStrip(PaintSurface):
             self.label(left+24*s,23*s,row.label,end-left-badge-29*s,FONT_BOLD,fg)
             if chosen and self.focused and self.hover != k:
                 draw_rounded_rect(self,x+4*s,11*s,x+7*s,35*s,2*s,fill=fg)
-            self.label(left,50*s,row.detail,end-left,FONT_SM,p['text'])
+            issue = row.anomaly
+            detail = ' · '.join(filter(None, (row.pending, issue))) or row.detail
+            self.label(left,50*s,detail,end-left,FONT_SM,p['warn' if issue else 'chart' if row.pending else 'text'])
+            if compact:
+                continue
             if row.ratio is not None:
                 draw_rounded_rect(self,left,65*s,end,70*s,2*s,fill=p['border'])
                 if row.ratio > 0:
                     draw_rounded_rect(self,left,65*s,min(end,left+max(4*s,(end-left)*row.ratio)),
                                       70*s,2*s,fill=p['warn' if row.ratio>=.9 else 'chart'])
-            self.label(left,88*s,row.note,end-left,FONT_SM,p['muted'])
+            self.label(left,88*s,row.detail if issue or row.pending else row.note,end-left,FONT_SM,p['muted'])
         if old:
             self.delete(*old)
 
@@ -239,7 +580,8 @@ def profile_tiles(summary, mounted=(), status=None, residents=()):
     rows = []
     loads = {s.profile_id: s for s in status.sources} if status and status.profile_id == current.identity else {}
     items = (current,*catalog_others(summary))
-    for item, label in zip(items, _distinct_labels([p.name for p in items])):
+    for item in items:
+        label = profile_label(item)
         usage = getattr(item, 'usage', None) or Subscription()
         local = getattr(item, 'local', False)
         used, fraction, date = usage.compact(web=not local)
@@ -260,11 +602,12 @@ def profile_tiles(summary, mounted=(), status=None, residents=()):
                              '数量不符' if load.count > load.expected else '已载入')
                 hint = '  '.join(filter(None, (load.detail()+'。',hint)))
         note = date or ('无订阅日期' if local else NO_DATE)
+        relationship = '主配置' if item is current else '已挂载' if item.identity in mounted else '未启用'
         if item.identity in residents:
-            note += ' · 常驻'
+            relationship += ' · 常驻'
         rows.append(Tile(item.identity,label,item is current or item.identity in mounted,
                          used if not local else '本地文件',
-                         note,fraction,hint,badge))
+                         note,fraction,hint,badge,relationship=relationship))
     return tuple(rows)
 
 
@@ -274,13 +617,17 @@ def _draft_badges(state, local, pins):
     old_pins = set(catalog.pins if catalog else ())
     old_local = set(catalog.local if catalog else state.extra_profile_ids)
     after = set(local) | set(pins) | {state.current_profile_id}
-    before = old_local | old_pins | {state.current_profile_id}
-    changes = {k: '待加入' if k in after else '待移除' for k in before ^ after}
+    before = set(state.extra_profile_ids) | {state.current_profile_id}
+    changes = {k: '待加入当前组合' if k in after else '待移出当前组合' for k in before ^ after}
     for k in old_pins ^ set(pins):
         if k in pins:
             changes[k] = '待设常驻'
-        elif k in after:
+        elif k not in changes:
             changes[k] = '待取消常驻'
+    # Keeping a pinned source locally changes what happens after a future unpin.
+    for k in old_local ^ set(local):
+        if k not in changes and k in pins:
+            changes[k] = '待保留在主配置' if k in local else '待改为仅常驻'
     return changes
 
 
@@ -298,6 +645,11 @@ class ClassicSources:
         page = tk.Frame(app.page_host,bd=0)
         app._bg_frames.append(page)
         app.pages.append(page)
+        self._dense = self._details_open = False
+        self._node_index = {}
+        footer = self.footer = CardFrame(page, padx=12, pady=6)
+        footer.pack(side='bottom', fill='x', padx=(0, 7), pady=(4, 0))
+        app._themed_widgets.append(footer)
         self.area = area = ScrollArea(page,bg_key='bg')
         area.pack(fill='both',expand=True)
         app._themed_widgets.extend((nav,area))
@@ -306,9 +658,10 @@ class ClassicSources:
             c.pack(fill='x',padx=(0,7),pady=(0,12))
             app._themed_widgets.append(c)
             return c.body
-        def label(parent,value,font=FONT_SM,muted=True):
+        def label(parent,value,font=FONT_SM,muted=True, *, wrap=True):
             w=tk.Label(parent,text=value,anchor='w',justify='left',font=font,bd=0)
-            app._wrap_text(w)
+            if wrap:
+                app._wrap_text(w)
             w.pack(fill='x',pady=3)
             (app._muted_labels if muted else app._text_labels).append(w)
             return w
@@ -333,7 +686,7 @@ class ClassicSources:
         self.load_button, = actions(self.load_panel, ('补载附加来源',lambda:retry_hydration(app)))
         multi=card()
         label(multi,'多订阅同时启用',FONT_BOLD,False)
-        self.multi_help=label(multi,'勾选附加订阅后点「应用多订阅到 FlClash」。换主订阅也想保留的来源，可设为常驻。')
+        self.multi_help=label(multi,'勾选仅修改当前组合。需要跨主配置保留的来源，可另设为常驻。')
         self.multisub_state = self._scan_key = None
         self.profile_vars = {}
         self.resident_vars = {}
@@ -354,16 +707,23 @@ class ClassicSources:
         self.pin_panel = tk.Frame(multi, bd=0)
         self.pin_choices = tk.Frame(self.pin_panel, bd=0)
         app._card_frames.extend((self.pin_panel, self.pin_choices))
-        label(self.pin_panel, '勾选后点「应用多订阅到 FlClash」并确认才生效。常驻来源只提供节点，作为主订阅时只载入一次。')
+        label(self.pin_panel, '取消常驻并保留当前组合时，直接进入确认。改变组合的勾选请点「应用选择」。主配置只载入一次。')
         self.pin_choices.pack(fill='x')
         app._themed_widgets.append(self)
+        self.details_btn, = actions(multi, ('展开详情', self._toggle_details))
+        self.details_btn.set_variant('tonal')
         self.multisub_summary = label(multi,'正在核对当前主配置。',FONT_SM,False)
+        self.bar_summary = label(footer.body, '正在核对本机来源…', FONT_BOLD, False, wrap=False)
+        self.bar_reason = label(footer.body, '', FONT_SM, wrap=False)
+        for line in (self.bar_summary, self.bar_reason):
+            line.configure(wraplength=0, height=1, width=1)
+            line.pack_configure(pady=1)
         self._waiting_for = None
-        self.cancel_wait = PillButton(multi, text='取消等待', command=self._cancel_wait,
+        self.cancel_wait = PillButton(footer.body, text='取消等待', command=self._cancel_wait,
                                       variant='tonal', padx=12, pady=6)
         app._themed_widgets.append(self.cancel_wait)
         self.multisub_apply, self.undo_draft, self.multisub_restore = actions(
-            multi, ('应用多订阅到 FlClash', self._apply_multisub), ('撤销勾选',self._discard_draft),
+            footer.body, ('应用选择', self._apply_multisub), ('撤销勾选',self._discard_draft),
             ('还原之前的覆写', self._restore_multisub))
         self.undo_draft.configure(state='disabled')
         self.multisub_apply.configure(state='disabled')
@@ -387,6 +747,62 @@ class ClassicSources:
         actions(extra,('导入到独立模式',lambda:app.inventory.repair_sources()),
                 ('切换到独立代理',lambda:app.switch_client_mode()))
         label(extra,'导入会先让你确认，再切换到独立模式，加密保存缺少的订阅和本地节点。不会修改 FlClash。')
+        self._details_open = True
+        self._layout_details()
+        page.bind('<Configure>', self._resize_page, add='+')
+
+    @property
+    def has_draft(self):
+        return bool(self._draft_edits() or self._drafts)
+
+    def _resize_page(self, event):
+        if event.height <= 1:
+            return
+        dense = viewport_density(event.height, self.strip.scale) >= 1
+        if dense != self._dense:
+            self._dense = dense
+            self.strip.set_compact(dense)
+            self._details_open = not dense
+            self._layout_details()
+            if self.multisub_apply.master.winfo_manager():
+                self.multisub_apply.master.pack_configure(pady=(3 if dense else 8, 0))
+
+    def _toggle_details(self):
+        self._details_open = not self._details_open
+        self._layout_details()
+
+    def _layout_details(self):
+        self.details_btn.set_text('收起详情  ▴' if self._details_open else '展开详情  ▾')
+        for widget in (self.multisub_summary, self.load_note, self.more):
+            if self._details_open:
+                widget.pack(fill='x', pady=3)
+            else:
+                widget.pack_forget()
+        if self._dense or not self.multisub_state:
+            self.multi_help.pack_forget()
+        else:
+            self.multi_help.pack(fill='x', before=self.multisub_panel, pady=3)
+
+    def _bar(self, title, reason=''):
+        if hasattr(self, 'bar_summary'):
+            self.bar_summary.configure(text=title)
+            self.bar_reason.configure(text=reason.splitlines()[0] if reason else '')
+
+    def _resident_clicked(self, key):
+        """A direct gesture may request confirmation. Replays never issue commands."""
+        state = self.multisub_state
+        ready = self._update_multisub()
+        edits = self._draft_edits()
+        if not ready or not edits or not state.resident or state.resident.pending or state.resident.local_pending:
+            return
+        ids, keep, flatten, pins = ready
+        only_unpin = (edits[2] == {key: False} and set(edits[1]) <= {key} and edits[3] is None
+                      and key in (state.current_profile_id, *ids) and not self._unavailable_edits
+                      and (not flatten or (state.flatten_private and keep == state.keep_private)))
+        effective = (set(ids) | set(pins or ())) - {state.current_profile_id}
+        if only_unpin and effective == set(state.extra_profile_ids):
+            self._apply_multisub(marker_only=True)
+
 
     def reload(self):
         self._scan_key = None
@@ -404,17 +820,18 @@ class ClassicSources:
     def _toggle_residents(self):
         self.resident_open = not self.resident_open
         if self.resident_open:
-            self.pin_panel.pack(fill='x', before=self.multisub_summary, pady=(5, 0))
+            self.pin_panel.pack(fill='x', before=self.details_btn.master, pady=(5, 0))
         else:
             self.pin_panel.pack_forget()
         self._update_multisub()
 
     def _source_clicked(self, key):
         if key not in self.resident_vars or not self.resident_vars[key].get():
+            self.profile_vars[key].set(self.effective_vars[key].get())
             return self._update_multisub()
         # The top row shows effective membership. Opening it must never
         # silently remove a source from every other main subscription.
-        self._effective.set(True)
+        self.effective_vars[key].set(True)
         if not self.resident_open:
             self._toggle_residents()
         self._pin_widgets[key].focus_set()
@@ -467,20 +884,19 @@ class ClassicSources:
         self.resident_vars.clear()
         self._unavailable_edits = None
         self._pin_widgets, self._source_rows = {}, {}
-        self._effective = tk.BooleanVar(panel, value=True)
+        self.effective_vars = {}
         catalog = getattr(state, "resident", None)
         self.pin_button.configure(state='normal' if catalog and catalog.recipients[0].ready else 'disabled')
         self.multisub_state = state
-        if hasattr(self,'multi_help'):
+        if hasattr(self, 'multi_help'):
             if state is None:
-                for row in (self.multi_help, self.pin_button.master, self.pin_panel, self.multisub_apply.master):
+                for row in (self.pin_button.master, self.pin_panel):
                     row.pack_forget()
-            elif not self.multi_help.winfo_manager():
-                self.multi_help.pack(fill='x',before=panel,pady=3)
-                self.pin_button.master.pack(fill='x',before=self.multisub_summary,pady=(8,0))
+            else:
+                self.pin_button.master.pack(fill='x',before=self.details_btn.master,pady=(8,0))
                 if self.resident_open:
-                    self.pin_panel.pack(fill='x',before=self.multisub_summary,pady=(5,0))
-                self.multisub_apply.master.pack(fill='x',pady=(8,0))
+                    self.pin_panel.pack(fill='x',before=self.details_btn.master,pady=(5,0))
+            self._layout_details()
         if state is None:
             self._set_pending_profiles({})
             if hasattr(self,'undo_draft'):
@@ -489,6 +905,8 @@ class ClassicSources:
             self.multisub_apply.configure(state='disabled')
             self.multisub_restore.configure(state='disabled')
             self.multisub_summary.configure(text='请核对本机 FlClash 的当前配置，然后点「刷新」。')
+            self.apply_state = ActionState('apply', False, '请刷新并核对主配置。', 'unavailable', recovery='refresh')
+            self._bar('主配置待核对', self.apply_state.reason)
             return
 
         def check(text, variable, disabled=False, parent=panel, *, command=None):
@@ -504,19 +922,23 @@ class ClassicSources:
             return widget
 
         profiles = sorted(state.profiles, key=lambda p: p.identity != state.current_profile_id)
-        for p, name in zip(profiles, _distinct_labels([p.name for p in profiles])):
+        labels = {r.identity: r.label for r in getattr(self, 'rows', ())}
+        for p in profiles:
+            name = labels.get(p.identity, profile_label(p))
             current = p.identity == state.current_profile_id
             mounted = p.identity in state.extra_profile_ids
             pinned = bool(catalog and p.identity in catalog.pins)
             local = p.identity in catalog.local if catalog else mounted
             var = self.profile_vars[p.identity] = tk.BooleanVar(panel, value=current or local)
-            count = f'本地配置 {p.node_count} 个节点' if p.available else '无法读取节点'
-            row = check(f'{name} · {count}', var, command=lambda k=p.identity: self._source_clicked(k))
+            effective = self.effective_vars[p.identity] = tk.BooleanVar(panel, value=current or local or pinned)
+            count = f'本地 {p.node_count} 条节点记录' if p.available else '无法读取节点'
+            row = check(f'{name} · {count}', effective, command=lambda k=p.identity: self._source_clicked(k))
             keep_local = None
             if catalog and catalog.recipients[0].ready:
                 pin = self.resident_vars[p.identity] = tk.BooleanVar(panel, value=pinned)
                 self._pin_widgets[p.identity] = check(f'{name} · {count}', pin,
-                                                     not pinned and not p.node_count, self.pin_choices)
+                                                     not pinned and not p.node_count, self.pin_choices,
+                                                         command=lambda k=p.identity: self._resident_clicked(k))
                 if not current:
                     keep_local = check(f'    取消常驻后，仍在此主订阅中使用 {name}', var, False, self.pin_choices)
                     keep_local.pack_forget()
@@ -550,6 +972,7 @@ class ClassicSources:
             current = key == state.current_profile_id
             pinned = key in pins
             local = self.profile_vars[key]
+            self.effective_vars[key].set(current or pinned or local.get())
             if keep is not None:
                 # Keep this choice visible at the moment a resident is
                 # unpinned. It affects only the displayed main subscription.
@@ -572,7 +995,7 @@ class ClassicSources:
             if getattr(row, '_membership', None) != presentation:
                 row._membership = presentation
                 row.configure(text=f'{name}{tag} · {count}', state='disabled' if disabled else 'normal',
-                              variable=self._effective if pinned else local)
+                              variable=self.effective_vars[key])
 
     def _update_multisub(self):
         state = self.multisub_state
@@ -597,14 +1020,35 @@ class ClassicSources:
         scanning = getattr(self, '_scan_pending', False)
         idle = getattr(self.app, 'override_cancel', None) is None and not scanning
         can_apply = callable(getattr(self.app, 'apply_classic_multisub', None))
-        ready = valid and changed and idle and can_apply
+        reason, code, recovery = '', '', ''
+        if scanning:
+            reason, code = '正在核对本机来源，请稍候。', 'scanning'
+        elif not idle:
+            reason, code = '正在更新覆写，请等待任务完成。', 'busy'
+        elif not can_apply:
+            reason, code = '当前仅可预览，应用入口不可用。', 'unsupported'
+        elif not valid:
+            reason, code, recovery = '请刷新主配置或取消勾选不可用的来源。', 'invalid_source', 'refresh'
+        elif not changed:
+            reason, code = '勾选未变。更改当前组合或常驻标记后可应用。', 'unchanged'
+        self.apply_state = ActionState(('apply', state.current_profile_id), not code, reason, code,
+                                       code if not idle else '', state.script_revision, recovery)
+        ready = self.apply_state.enabled
         restore = state.managed and idle and callable(getattr(self.app, 'configure_override', None))
         self.multisub_apply.configure(state='normal' if ready else 'disabled')
         self.multisub_restore.configure(state='normal' if restore else 'disabled')
         if hasattr(self, 'undo_draft'):
             self.undo_draft.configure(state='normal' if idle and self._draft_edits() else 'disabled')
-        count = sum(p.node_count for p in state.profiles if p.identity in loaded)
-        summary = ('待应用' if changed else '当前配置') + f' · 已选 {len(loaded)} 份订阅 · 本地共 {count} 个节点'
+        counts = plan_counts(state, loaded, getattr(self, '_node_index', {}))
+        summary = ('待应用' if changed else '当前组合') + ' · ' + _count_text(*counts)
+        if state.private_count and keep:
+            summary += f' · 另有 {state.private_count} 个自建提供器'
+        detail = reason or '应用前会确认挂载范围和重连影响。'
+        if getattr(self, '_unavailable_edits', None):
+            detail = '部分勾选等待来源恢复，仅应用可核对的变更。'
+        elif ready and catalog and set(catalog.pins) - set(pins or ()):
+            detail = '取消常驻可能影响其他主配置。请在确认时核对范围。'
+        self._bar(summary, detail)
         if scanning:
             summary += ' · 正在核对本机来源'
         elif not idle:
@@ -660,7 +1104,7 @@ class ClassicSources:
         if ready:
             return ids, keep, flatten, pins if self.resident_vars and (pins or catalog.pins) else None
 
-    def _apply_multisub(self):
+    def _apply_multisub(self, *, marker_only=False):
         draft = self._update_multisub()
         if draft is None:
             return
@@ -670,9 +1114,16 @@ class ClassicSources:
                                                  resident_ids=pins)
         except ValueError as exc:
             self.multisub_summary.configure(text=str(exc))
+            self._bar('无法应用当前组合', str(exc))
             self.multisub_apply.configure(state='disabled')
             return
-        self.app.apply_classic_multisub(plan)
+        # Preserve the existing cross-profile transaction and confirmation.
+        # A host with a marker-only transaction can avoid a client restart.
+        apply_marker = getattr(self.app, 'apply_classic_resident_marker', None)
+        if marker_only and callable(apply_marker):
+            apply_marker(plan)
+        else:
+            self.app.apply_classic_multisub(plan)
         self._watch_override()
 
     def _restore_multisub(self):
@@ -700,6 +1151,9 @@ class ClassicSources:
             self._show_multisub(None)
             last = self.app._client_progress or '正在核对附加订阅…'
             self.multisub_summary.configure(text=last)
+            self._bar('正在更新覆写', last)
+            if hasattr(self, 'footer'):
+                self.multisub_apply.master.pack_forget()
             self.cancel_wait.configure(state='normal')
             self.cancel_wait.pack(anchor='w', pady=(8, 0))
 
@@ -710,12 +1164,15 @@ class ClassicSources:
                 if self.app.override_cancel is not token:
                     self._waiting_for = None
                     self.cancel_wait.pack_forget()
+                    if hasattr(self, 'footer'):
+                        self.multisub_apply.master.pack(fill='x', pady=(3, 0))
                     self.refresh()
                 else:
                     message = self.app._client_progress
                     if message and message != last and not token.is_set():
                         last = message
                         self.multisub_summary.configure(text=last)
+                        self._bar('正在更新覆写', last)
                     self.multisub_panel.after(300, wait)
             self.multisub_panel.after(300, wait)
 
@@ -742,19 +1199,28 @@ class ClassicSources:
             self._update_multisub()
         else:
             self.multisub_summary.configure(text='正在读取本机订阅节点…')
+            self._bar('正在核对本机来源', '读取结束后可编辑当前组合。')
 
         # Parsing all saved YAMLs can be expensive. Only the Tk thread touches
         # widgets. A late reply cannot replace a newer profile or manual reload.
         result = SimpleQueue()
+        previous = {p.identity: (p.digest, self._node_index[p.identity])
+                    for p in getattr(self.multisub_state, 'profiles', ()) if p.identity in self._node_index}
         def read():
             try:
                 from classic_multisub import inspect_classic_sources
                 from flclash_setup import find_root
-                state = inspect_classic_sources(find_root(), identity)
+                root = find_root()
+                state = inspect_classic_sources(root, identity)
             except Exception:
                 # Errors may contain local paths or private YAML fragments.
                 state = None
-            result.put(state)
+            try:
+                index = _node_index(root, state, previous) if state else {}
+            except Exception:
+                # An incomplete equality index must not suppress the source editor.
+                index = {}
+            result.put((state, index))
 
         def finish():
             if self._scan_key is not key:
@@ -762,7 +1228,7 @@ class ClassicSources:
             if result.empty():
                 self.multisub_panel.after(75, finish)
                 return
-            state = result.get()
+            state, self._node_index = result.get()
             self._scan_pending = False
             if keep_editor:
                 # Include gestures that finished during the background read.
@@ -853,7 +1319,7 @@ class ClassicSources:
         # pre-catalog recheck prompt even if the first UI summary is not ready.
         mounts = getattr(self, 'multisub_state', None)
         mounted = mounts.extra_profile_ids if mounts and mounts.current_profile_id == current else ()
-        if status and status.sources:
+        if status and status.sources and status.profile_id == current:
             mounted = tuple(s.profile_id for s in status.sources if s.profile_id is not None)
         residents = getattr(getattr(mounts,'resident',None),'pins',()) if mounts and mounts.current_profile_id == current else ()
         rows=self.rows=profile_tiles(summary, mounted, status, residents)
@@ -861,7 +1327,8 @@ class ClassicSources:
             self.reviewed=rows[0].identity if rows else None
         active=rows[0].label if rows else '待核对'
         nodes=[n for n in app.data if _proxy_node(app.data,n)] if connected else []
-        tracked = {s.name for s in status.sources if s.profile_id is not None and s.count} if status else set()
+        tracked = ({s.name for s in status.sources if s.profile_id is not None and s.count}
+                   if status and status.profile_id == current else set())
         providers=sorted({raw for n in nodes if isinstance(raw:=app.data[n].get('provider-name'),str)
                           and raw and raw != 'default' and raw not in tracked})
         extra=_distinct_labels([_display_name(raw,i,True) for i,raw in enumerate(providers,1)])
@@ -871,7 +1338,9 @@ class ClassicSources:
         self._state = state
         self.title.configure(text=('正在同步新订阅' if syncing else 'FlClash 已连接' if connected and rows else
                                    '已连接代理核心' if connected else '等待连接 FlClash'))
-        self.status.configure(text=f'当前配置 · {active}    运行节点 {len(nodes)} 个' if connected else
+        provider_count = len({app.data[n].get('provider-name') for n in nodes
+                              if app.data[n].get('provider-name') not in (None, '', 'default')})
+        self.status.configure(text=f'当前配置 · {active}    运行节点 {len(nodes)} 个 · {provider_count} 个提供器' if connected else
                               '正在核对当前订阅与运行节点…' if syncing else
                               '请连接本机 FlClash，再点「刷新」核对订阅。')
         if hasattr(self, 'load_button'):
@@ -904,7 +1373,7 @@ class ClassicSources:
                 self.load_panel.pack_forget()
         self.count.configure(text=f'配置与用量预览 · {len(rows)} 份' if rows else '配置与用量预览')
         self._present_profiles(connected)
-        self.extra.configure(text=f'额外的节点来源 · {len(extra)} 个' if connected else '额外的节点来源')
+        self.extra.configure(text=f'其他提供器 · {len(extra)} 个' if connected else '额外的节点来源')
         self.more.configure(text='、'.join(extra) if extra else
                             '运行列表中没有额外来源的节点。' if connected else '连接后可查看实际运行的节点提供器。')
 
@@ -922,7 +1391,8 @@ class ClassicSources:
         rows = tuple(replace(row, pending=pending[row.identity]) if row.identity in pending else row
                      for row in self.rows)
         self.strip.present_rows(rows, self.reviewed, connected, not rows)
-        self.choice.configure(values=tuple(r.label+' · '+(r.pending or r.badge or '未启用') for r in rows),
+        self.choice.configure(values=tuple(' · '.join(filter(None, (r.label, r.relationship, r.pending, r.anomaly)))
+                                           for r in rows),
                               state='readonly' if rows else 'disabled')
         if rows:
             if not self.strip.winfo_manager():
@@ -930,7 +1400,7 @@ class ClassicSources:
                 self.choice.pack(fill='x',before=self.note)
             idx=next(i for i,r in enumerate(rows) if r.identity==self.reviewed)
             self.choice.current(idx)
-            note = (f'当前状态为「{rows[idx].badge or "未启用"}」。点击「应用多订阅到 FlClash」并确认后生效。' if rows[idx].pending else
+            note = (f'当前状态为「{rows[idx].badge or "未启用"}」。点击「应用选择」并确认后生效。' if rows[idx].pending else
                     '主配置由 FlClash 管理。点击卡片只预览，不会换线。' if idx==0 else
                     '已配置附加来源，实际载入情况待核对。' if rows[idx].badge=='已挂载' else
                     '请在上方核对附加来源。' if rows[idx].badge in ('为空','部分载入','数量不符','待核对') else

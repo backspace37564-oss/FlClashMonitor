@@ -217,6 +217,72 @@ class LocalViews(unittest.TestCase):
         self.assertEqual([p.read_bytes() for p in self.home.glob('desktop-views.*.bak')],[b'cannot decode'])
         self.assertEqual(self.catalog.index.read_bytes(), pair[1])
 
+    def test_standalone_fixed_bar_preserves_preview_and_stages_membership(self):
+        import tkinter as tk
+        from main import App
+        from ui_kit import ScrollArea, PillButton, THEMES
+        from subscription_strip import SubscriptionStrip
+        from unittest.mock import Mock
+        from types import SimpleNamespace as NS
+
+        root = tk.Tk()
+        root.withdraw()
+        errors = []
+        root.report_callback_exception = lambda kind, value, tb: errors.append(str(value))
+        self.addCleanup(self.assertEqual, errors, [])
+        self.addCleanup(root.destroy)
+        class Page(NS):
+            def review(self, _key):
+                pass
+        area = ScrollArea(root)
+        area.pack(fill='both', expand=True)
+        store = self.catalog
+        store.select(self.a)
+        app = Page(local_area=area, backend=NS(sources=store, core=None),
+                   _themed_widgets=[], _text_labels=[], _muted_labels=[], _card_frames=[],
+                   _button_row=App._button_row, palette=THEMES['dark'], independent=True,
+                   local_task='', _source_target_id=self.b['id'], _source_shown=(),
+                   resident_btn=PillButton(area.inner), use_btn=PillButton(area.inner, '使用此订阅'),
+                   usage_label=tk.Label(area.inner, text='预览\n完整提示'), source_details=tk.Label(area.inner),
+                   _has_inventory_draft=lambda: False, _toggle_resident=Mock(), _source_target=lambda: self.b)
+        strip = app.strip = SubscriptionStrip(area.inner, app.review)
+        strip.present(store, self.b['id'], False, False)
+        root.update_idletasks()
+        bar = strip.action_bar
+        self.assertIs(bar.footer.master, area.master)
+        self.assertEqual(bar.footer.pack_info()['side'], 'bottom')
+        bar._density(round(514 * strip.scale))
+        root.update_idletasks()
+        self.assertLess(bar.footer.winfo_reqheight()/strip.scale, 145)
+        self.assertTrue(strip.compact)
+        self.assertEqual(app.usage_label.cget('text'), '预览')
+        self.assertIn('完整提示', app.source_details.cget('text'))
+        bar.stage()
+        self.assertTrue(strip.has_draft)
+        self.assertIn('待加入当前组合', bar.reason.cget('text'))
+        app._toggle_resident.assert_not_called()
+        bar._use()
+        app._toggle_resident.assert_called_once()
+        bar.stage()
+        self.assertFalse(strip.has_draft)
+        self.assertEqual(store.selected, (self.a['id'],))
+        bar._density(round(800 * strip.scale))
+        root.update_idletasks()
+        self.assertIn('完整提示', app.usage_label.cget('text'))
+        app._source_target_id = self.a['id']
+        app._source_target = lambda: self.a
+        strip.present(store, self.a['id'], False, False)
+        root.update_idletasks()
+        bar.stage()
+        self.assertFalse(strip.has_draft)
+        self.assertEqual(app._toggle_resident.call_count, 2)
+        bar.queue()
+        strip.destroy()
+        root.update_idletasks()
+        self.assertTrue(bar._closed)
+        self.assertFalse(bar._bindings)
+        self.assertIsNone(bar._job)
+
     def test_names_can_change_without_losing_selected_mix_usage_or_provider_identity(self):
         a,b = self.ids
         mix = {'ids':[a,b],'picks':{'X':'US-test'},'excluded':{str(b):['UK-test']}}
@@ -233,9 +299,9 @@ class LocalViews(unittest.TestCase):
         self.assertEqual(new.selected,(a,b))
         self.assertEqual(new.mix,mix)
         rows = list(tiles(new))
-        self.assertIn('2/3',rows[1].detail)
+        self.assertIn('已选 2 个 · 共 3 条',rows[1].detail)
         self.assertNotEqual(rows[0].note,rows[1].note)
-        self.assertTrue(rows[1].label.startswith('常用 2'))
+        self.assertTrue(rows[1].label.startswith(f"#{renamed['number']} 常用 2"))
         self.assertEqual([x.ratio for x in rows],[.75,1.])
         self.assertEqual(visible(rows,b,225),rows[1:])
         self.assertEqual(visible(rows,b,748),rows)
@@ -252,7 +318,7 @@ class LocalViews(unittest.TestCase):
         a,b = self.ids
         mix = {'ids':[a,b], 'picks':{}, 'excluded':{str(b):['US-test','obsolete','US-test'],'999':['old']}}
         self.catalog.commit(self.catalog.items,a,mix=mix)
-        self.assertIn('2/3',list(tiles(self.catalog))[1].detail)
+        self.assertIn('已选 2 个 · 共 3 条',list(tiles(self.catalog))[1].detail)
         self.assertNotIn('999', self.catalog.mix['excluded'])
         self.assertFalse(propose(self.catalog, [a], mix['excluded'], Settings())['excluded'])
         self.catalog.select(self.a)
@@ -302,7 +368,7 @@ class LocalViews(unittest.TestCase):
         changed = update(review=review)
         self.assertEqual(changed['picks'], {})
         self.assertEqual(self.catalog.picks, {'g':'US-test 〔2〕'})
-        self.assertIn('1/2', list(tiles(self.catalog))[1].detail)
+        self.assertIn('已选 1 个 · 共 2 条', list(tiles(self.catalog))[1].detail)
         self.assertFalse(self.catalog.file(old).exists())
 
     def test_unreported_usage_stays_unknown(self):
@@ -1012,3 +1078,50 @@ class CatalogTests(unittest.TestCase):
         probe.finish(job,'finished',{'one':Mock()})
         self.assertIn('丢弃',pane.refresh.call_args.kwargs['message'])
         self.assertFalse(probe.samples)
+
+
+class RuleReplayTests(unittest.TestCase):
+    def test_failed_write_unknown_read_and_new_source_preserve_the_right_draft(self):
+        import tkinter as tk
+        from types import SimpleNamespace as NS
+        from unittest.mock import Mock
+        import app_routes_ui as editor
+        root = tk.Tk()
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        p = editor.AppRoutesPane.__new__(editor.AppRoutesPane)
+        settings = NS(api='local', secret='')
+        p.app = NS(s=settings, independent=False)
+        p.source = editor.ControllerSource.capture(p.app)
+        p._scope = (False, 'endpoint', 1)
+        p._drafts, p._conflicts = {}, {}
+        p.ticket, p.expanded, p.edited = 2, True, True
+        p.writing = p.loading = False
+        p.issue = ''
+        p.previous = None
+        p.name_var = p.name = tk.StringVar(root, 'demo.exe')
+        p.last_name = 'demo.exe'
+        p.channel = tk.StringVar(root, editor.LABELS['claude'])
+        p.priority = tk.StringVar(root, editor.FIRST)
+        p._rows, p._lock, p.summary, p.forget_connections, p.pick = (Mock() for _ in range(5))
+        rule = NS(name='demo.exe', channel='google', first=False)
+        base = p.state = NS(controller='endpoint', profile=(1,), installed=True, saved=NS(rules=(rule,)))
+        p.accept(2, settings, base, '', (), '保存失败')
+        self.assertTrue(p.edited)
+        self.assertIn('保留', p.summary.configure.call_args.kwargs['text'])
+        p.accept(2, settings, None, '暂不可读', (), '')
+        self.assertTrue(p.edited)
+        p.accept(2, settings, NS(controller='endpoint', profile=(2,), installed=True, saved=base.saved), '', (), '')
+        self.assertFalse(p.edited)
+        self.assertTrue(p.has_draft)
+        p.accept(2, settings, base, '', (), '')
+        self.assertEqual((p.channel.get(), p.priority.get()), (editor.LABELS['claude'], editor.FIRST))
+        rule.channel, rule.first = 'claude', True
+        p.accept(2, settings, base, '', (), '已核对')
+        self.assertFalse(p.has_draft)
+
+    def test_rule_diff_replays_only_changed_fields_and_isolates_a_conflict(self):
+        from app_routes_ui import _RuleEdit
+        change = _RuleEdit('demo.exe', ('google', False), ((0, 'claude'),))
+        self.assertEqual(change.replay(('google', True)), ('claude', True))
+        self.assertIsNone(change.replay(('codex', False)))

@@ -212,6 +212,37 @@ class HomeTests(unittest.TestCase):
         home.launch = NS(live=True, owned=False, interrupted=False, task="", port=1234)
         home.traffic_mode = "graph"
 
+    def test_classic_ignores_cached_launch_and_press_cannot_cross_modes(self):
+        home = self.home
+        home.paint(1020, 650)
+        left, top, right, bottom = home.hits['desk-stop']
+        event = NS(x=(left+right)*home.scale/2, y=(top+bottom)*home.scale/2)
+        home._press(event)
+        home.model = replace(home.model, independent=False)
+        home._release(event)
+        home.activate('desk-stop')
+        home.command.assert_not_called()
+        home.paint(1020, 650)
+        self.assertFalse(any(k.startswith('desk-') for k in home.hits))
+        self.assertIn('traffic-toggle', home.hits)
+        home.launch.live = False
+        home.paint(1020, 650)
+        self.assertFalse(any(k.startswith('desk-') for k in home.hits))
+
+    def test_focus_tracks_the_visible_tab_and_density_only_tracks_the_viewport(self):
+        home = self.home
+        home.hits = {k: (0,0,10,10) for k in ('pick/google', 'pick/codex', 'rescue')}
+        home._move_focus, home.activate = Mock(), Mock()
+        home._key(NS(keysym='Left', state=0))
+        home.activate.assert_not_called()
+        home.focus_key = 'pick/google'
+        home._key(NS(keysym='Right', state=0))
+        home.activate.assert_called_once_with('pick/codex')
+        home.viewport_changed(NS(height=640))
+        home.viewport_changed(NS(height=641))
+        home._schedule_paint.assert_called_once()
+        self.assertEqual(home._size_key(800, 300), home._size_key(800, 1200))
+
     def test_toolbar_and_profile_have_independent_hits_and_same_destination(self):
         home = self.home
         for width in (360, 620, 920):
@@ -373,3 +404,142 @@ class GridTests(unittest.TestCase):
         view.paint(520, 250)
         self.assertEqual(view._tile.call_args.args[0].delay, 45)
         self.assertNotIn(nodes[-1].token, view._positions)
+
+
+class PageWidgets(unittest.TestCase):
+    def setUp(self):
+        import tkinter as tk
+        self.root = tk.Tk()
+        self.root.withdraw()
+        self.addCleanup(self.root.destroy)
+
+    def test_inventory_feedback_uses_the_complete_opaque_target(self):
+        from ui_kit import SwitchFeedbackView, SwitchTarget
+        grid = CardBrowser(self.root, True, Mock())
+        grid.set_animation_enabled(False)
+        head = Entry((1, None), '来源', '', '', None, 'open', True, False, False)
+        rows = tuple(replace(head, token=(i, 'A'), name='A', state='可切换') for i in (1, 2))
+        targets = {r.token: SwitchTarget('independent', 7, 8, r.token[0]) for r in rows}
+        grid.present(((head, rows),), False, 7, '', targets=targets)
+        grid.paint(820, 350)
+        view = SwitchFeedbackView(3, targets[2, 'A'], 'switching')
+        self.assertTrue(grid.set_switch_feedback(view))
+        self.assertEqual(grid._feedback_layer.bounds, tuple(v*grid.scale for v in grid.targets[2, 'A']))
+        self.assertFalse(grid.set_switch_feedback(replace(view, target=replace(view.target, session_id=8))))
+        self.assertTrue(grid.set_switch_feedback(replace(view, phase='confirmed')))
+        self.assertFalse(grid.clear_switch_feedback(2))
+        self.assertTrue(grid.clear_switch_feedback(3))
+        self.assertFalse(grid.find_withtag('switch-effect'))
+
+    def test_classic_actions_stay_outside_the_list_and_can_collapse(self):
+        from subscription_strip import ClassicSources
+        from test_classic_source_actions import catalog
+        from main import App
+        app = NS(rail=self.root, page_host=self.root, nav_items=[], pages=[], _bg_frames=[],
+                 _themed_widgets=[], _muted_labels=[], _text_labels=[], _card_frames=[],
+                 _wrap_text=App._wrap_text, _button_row=App._button_row, palette=THEMES['dark'],
+                 apply_classic_multisub=Mock(), configure_override=Mock(), override_cancel=None)
+        editor = ClassicSources(app)
+        editor._show_multisub(catalog(True, True))
+        editor._resize_page(NS(height=round(514 * editor.strip.scale)))
+        self.root.update_idletasks()
+        self.assertIs(editor.footer.master, editor.area.master)
+        self.assertEqual(editor.footer.pack_info()['side'], 'bottom')
+        self.assertLess(editor.footer.winfo_reqheight()/editor.strip.scale, 145)
+        self.assertFalse(editor.multisub_summary.winfo_manager())
+        self.assertTrue(editor.strip.compact)
+        editor._toggle_details()
+        self.assertEqual(editor.multisub_summary.winfo_manager(), 'pack')
+        self.assertEqual(editor.apply_state.reason_code, 'unchanged')
+
+    def test_home_draws_both_themes_and_only_bound_feedback_without_mapping_window(self):
+        from ui_kit import ACCENTS, SwitchFeedbackView, SwitchTarget, palette_for
+        from landing import Launch
+        home = Dashboard(self.root, Mock())
+        home.set_animation_enabled(False)
+        lines = tuple(Line(key, 'muted', '等待测速', '') for key in ROUTE_ORDER)
+        usage = ('未提供', '', 'muted')
+        model = Overview(lines, True, False, '不足 1 分钟', 0, '已连接', '', usage, usage, None, '自查')
+        home.present(model)
+        for base in THEMES.values():
+            for accent in ACCENTS:
+                home.apply_theme(palette_for(base, accent))
+                for logical in (330, 405, 514, 660):
+                    home.viewport_changed(NS(height=round(logical*home.scale)))
+                    home.paint(round(630*home.scale), round(logical*home.scale))
+                    self.assertIn('pick/' + home.slot, home.hits)
+                    self.assertLess(home.hits['pick/' + home.slot][3], logical)
+                    self.assertFalse(any(key.startswith('desk-') for key in home.hits))
+        target = SwitchTarget('classic', 1, 1, 8)
+        home.bind_switch_target(target)
+        view = SwitchFeedbackView(1, target, 'switching')
+        self.assertFalse(home.set_switch_feedback(replace(view, target=replace(target, node_id=9))))
+        self.assertTrue(home.set_switch_feedback(view))
+        self.assertTrue(home.find_withtag('switch-effect'))
+        home.set_session_revision(2)
+        self.assertFalse(home.find_withtag('switch-effect'))
+        launch = Launch((), 2, 85, 52, (('日本', 52),), 'A', '用量', .4, '', '', False,
+                        0, False, False, True)
+        home.set_launch(launch)
+        self.assertIsNone(home.launch)
+        home.present(replace(model, independent=True, connected=False))
+        home.set_launch(launch, revision=2)
+        home.viewport_changed(NS(height=round(410*home.scale)))
+        home.paint(round(660*home.scale), 400)
+        texts = [home.itemcget(i, 'text') for i in home.find_all() if home.type(i) == 'text']
+        self.assertTrue(any('勾选待应用' in t for t in texts))
+        self.assertTrue(any('52 个' in t and '85 条' in t for t in texts))
+        self.assertIn('desk-connect', home.hits)
+        self.assertFalse(self.root.winfo_ismapped())
+
+    def test_held_and_expired_titles_never_report_current_selection(self):
+        from route_insights import trend_title
+        self.assertEqual(trend_title('claude', ('G', 'A'), held=True, expired=False), '上次记录 · A')
+        self.assertEqual(trend_title('claude', (), held=True, expired=False), '等待确认当前出口')
+        self.assertIn('历史记录', trend_title('claude', ('A',), held=False, expired=True))
+        self.assertEqual(trend_title('domestic', (), held=True, expired=True), '国产模型 · 直连')
+
+    def test_primary_and_secondary_text_meet_the_page_contrast_floor(self):
+        from ui_kit import ACCENTS, palette_for
+
+        def light(value):
+            channels = (int(value[i:i+2], 16)/255 for i in (1, 3, 5))
+            return sum(w * (c/12.92 if c <= .04045 else ((c+.055)/1.055)**2.4)
+                       for w, c in zip((.2126, .7152, .0722), channels))
+
+        for base in THEMES.values():
+            for accent in ACCENTS:
+                p = palette_for(base, accent)
+                pairs = [(fg, bg) for fg in ('text', 'muted', 'on_primary_container', 'warn')
+                         for bg in ('card', 'card_alt', 'card_hover', 'active_card', 'primary_container')]
+                pairs += [('primary_fg', bg) for bg in ('primary', 'primary_hover', 'primary_pressed')]
+                for fg, bg in pairs:
+                    a, b = sorted((light(p[fg]), light(p[bg])))
+                    self.assertGreaterEqual((b+.05)/(a+.05), 4.67, (base['name'], accent, fg, bg))
+
+    def test_inventory_feedback_in_table_preserves_focus_and_excludes_other_sources(self):
+        from tkinter import ttk
+        from all_nodes import AllNodes
+        from ui_kit import SwitchFeedbackView, SwitchTarget
+        pane = AllNodes.__new__(AllNodes)
+        pane.app = NS(views=NS(values={'view': 'table'}))
+        pane.cards = CardBrowser(self.root, True, Mock())
+        pane.cards.set_animation_enabled(False)
+        pane._session = lambda: (3, 'group')
+        pane._id_context = (*pane._session(), ())
+        pane.table = ttk.Treeview(self.root, columns=('state',))
+        pane.tokens = {(i, 'A'): Entry((i, 'A'), 'A', '', '', None, '已选', True, False, False)
+                       for i in (1, 2)}
+        pane._table_ids = {t: pane.table.insert('', 'end', values=('已选',)) for t in pane.tokens}
+        pane.table.focus(pane._table_ids[1, 'A'])
+        targets = {t: SwitchTarget('independent', 3, 7, t[0]) for t in pane.tokens}
+        pane.bind_switch_targets(targets)
+        view = SwitchFeedbackView(5, targets[2, 'A'], 'switching')
+        self.assertTrue(pane.set_switch_feedback(view))
+        self.assertEqual(pane.table.set(pane._table_ids[2, 'A'], 'state'), '切换中')
+        self.assertEqual(pane.table.set(pane._table_ids[1, 'A'], 'state'), '已选')
+        self.assertTrue(pane.set_switch_feedback(replace(view, phase='confirmed')))
+        self.assertEqual(pane.table.focus(), pane._table_ids[1, 'A'])
+        self.assertFalse(pane.clear_switch_feedback(4))
+        self.assertTrue(pane.clear_switch_feedback(5))
+        self.assertEqual(pane.table.set(pane._table_ids[2, 'A'], 'state'), '已选')

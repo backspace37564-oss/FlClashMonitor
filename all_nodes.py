@@ -20,7 +20,7 @@ from ui_kit import CardFrame, FONT_TITLE, FONT_SM, FONT_BOLD, PillButton, NavRai
 
 
 from exit_regions import Scan, local_reader
-from subscription_summary import catalog_others
+from subscription_summary import catalog_others, profile_label
 star_key = lru_cache(maxsize=8192)(_star_key)
 
 
@@ -128,14 +128,14 @@ def node_source_titles(app, names):
 
 def profile_lines(summary, mounts=None, status=None):
     active = getattr(summary, 'current', None)
-    lines = ['当前配置 · ' + active.name] if active else ['当前配置待确认']
+    lines = ['当前配置 · ' + profile_label(active)] if active else ['当前配置待确认']
     # A named runtime provider need not be a profile of the same name.
     # Only the active profile's managed marker can identify attached profiles.
     attached = (mounts.extra_profile_ids if active and mounts and mounts.managed
                 and mounts.current_profile_id == active.identity else ())
     if active and status and status.sources and status.profile_id == active.identity:
         attached = tuple(s.profile_id for s in status.sources if s.profile_id is not None)
-    lines.extend(('已挂载 · ' if p.identity in attached else '其他配置 · ') + p.name
+    lines.extend(('已挂载 · ' if p.identity in attached else '其他配置 · ') + profile_label(p)
                  for p in catalog_others(summary))
     if getattr(summary, 'truncated', False):
         lines.append('仅显示部分配置')
@@ -289,7 +289,7 @@ class AllNodes:
         app._card_frames.append(self.footer)
         if self.local:
             self.apply_btn = button(self.footer,'应用选择',self.apply,True)
-            self.undo_btn = button(self.footer,'撤销',lambda:self.refresh(reset=True,message='已撤销未应用的勾选。'))
+            self.undo_btn = button(self.footer,'撤销',self.discard_draft)
         self.measure_btn = button(self.footer,'测速所示',self.probe.press)
         self.measure_btn.pack_configure(side='left',padx=(0,6))
         self.locate_btn = button(self.footer,'定位当前', self.locate)
@@ -611,6 +611,8 @@ class AllNodes:
                 self.cards.locate(token)
             else:
                 # Use deferred positioning without taking focus from search or the group selector.
+                self.cards._wheel_motion.takeover()
+                self.cards._invalidate_hits()
                 self.cards._locate = token
                 self.cards._schedule_paint()
         else:
@@ -895,6 +897,59 @@ class AllNodes:
         app._work('fill_sources', '正在补齐订阅',
                   lambda: flcache.fill_missing(app.backend, options, settings=settings))
 
+    def discard_draft(self):
+        if self.local and not self.app.local_task:
+            self._selection_edits = {}
+            self.dirty = False
+            self.refresh(reset=True, message='已撤销未应用的勾选。')
+
+    @staticmethod
+    def _source_identity(item):
+        # The catalog revision changes on refresh. A recycled ID must not
+        # inherit edits from an unrelated provider or another imported profile.
+        return (item['id'], item.get('number'), item.get('profile_id'), item.get('provider_key'))
+
+    def _selection(self, ids, skip):
+        enabled = set(ids)
+        return {(self._source_ids[k], name) for k, _, names in self.groups if k in enabled
+                for name in names if name not in skip.get(str(k), ())}
+
+    def _rebase_selection(self, store):
+        """Replay only explicit node additions/removals over the latest saved mix."""
+        edits = getattr(self, '_selection_edits', {}) if self.dirty else {}
+        self._source_ids = {p['id']: self._source_identity(p) for p in store.items}
+        self._baseline_ids = tuple(store.selected)
+        self.baseline_skip = {str(k): set(v) for k, v in store.mix.get('excluded', {}).items()}
+        self._baseline_nodes = self._selection(self._baseline_ids, self.baseline_skip)
+        self._known_nodes = self._selection(self._source_ids, {})
+        self._selection_edits = {token: value for token, value in edits.items()
+                                 if token not in self._known_nodes or (token in self._baseline_nodes) != value}
+        desired = self._baseline_nodes.copy()
+        for token, value in self._selection_edits.items():
+            if token in self._known_nodes:
+                (desired.add if value else desired.discard)(token)
+        prior_order = tuple(getattr(self, 'ids', ()))
+        self.ids = list(self._baseline_ids)
+        self.skip = {k: v.copy() for k, v in self.baseline_skip.items()}
+        for key, _, names in self.groups:
+            blocked = {name for name in names if (self._source_ids[key], name) not in desired}
+            if len(blocked) == len(names):
+                if key in self.ids:
+                    self.ids.remove(key)
+            else:
+                if key not in self.ids:
+                    self.ids.append(key)
+                # Keep dormant exclusions for previously missing names.
+                self.skip[str(key)] = blocked | (self.skip.get(str(key), set()) - set(names))
+        # Preserve the user's primary and addition order for new members only.
+        additions = set(self.ids).difference(self._baseline_ids)
+        if additions:
+            new_order = tuple(dict.fromkeys((*prior_order, *self.ids)))
+            self.ids = [key for key in self.ids if key not in additions]
+            self.ids.extend(key for key in new_order if key in additions)
+        self.dirty = bool(self._selection_edits)
+        self._held_edits = self._selection_edits.keys() - self._known_nodes
+
     def refresh(self, reset=False, message=''):
         if self.job is not None:
             self.app.root.after_cancel(self.job)
@@ -903,18 +958,19 @@ class AllNodes:
         if self.local:
             store = app.backend.sources
             stamp = tuple((p['id'],p['blob']) for p in store.items)
-            if reset or self.stamp != stamp or not self.dirty:
-                self.ids = list(store.selected)
-                self.skip = {k:set(v) for k,v in store.mix.get('excluded',{}).items()}
-                self.baseline_skip = {k:set(v) for k,v in self.skip.items()}
-                self.stamp, self.dirty = stamp, False
-            if any(not p.get('names') for p in store.items):
+            # reset is also requested on indexing and external source updates.
+            # Only discard_draft() explicitly drops an unconfirmed difference.
+            self._catalog_unavailable = any(not p.get('names') for p in store.items)
+            if self._catalog_unavailable:
+                self.apply_btn.configure(state='disabled')
                 self.hint.configure(text=message or '正在读取旧版订阅的节点名称…')
                 if not (app.local_task or message):
                     app._work('index','正在读取订阅目录',app.backend.index_names)
                 return
             from standalone.poolset import source_label
             self.groups = [(p['id'],source_label(p),p['names']) for p in store.items]
+            self.stamp = stamp
+            self._rebase_selection(store)
         else:
             status = hydration_status(app)
             if hasattr(self, 'load_bar'):
@@ -1035,6 +1091,8 @@ class AllNodes:
         self._last_filters = filters
         self.shown, self.live, self.tokens = [], {}, {}
         context = self._session() + (filters,)
+        if getattr(self, '_switch_bindings', None) and self._switch_session != context[:-1]:
+            self.bind_switch_targets({})
         if self._id_context != context:
             self._pending_click = None
         self._id_context = context
@@ -1163,7 +1221,7 @@ class AllNodes:
                 rows.sort(key=lambda e:(not e.delay,e.delay is None,e.delay or 0))
             self.shown.extend(row.token for row in rows)
             count = sum(row.active for row in rows)
-            amount = f'{count}/{len(rows)}' if self.local else str(len(rows))
+            amount = f'{count} 个，共 {len(rows)}' if self.local else str(len(rows))
             opened = (self.opened.get(section,True) if not query else self.search_open.get(section,True))
             head = Entry((section,None),caption,amount+' 个','',None,'open' if opened else 'folded',
                          count==len(rows),False,False,0<count<len(rows))
@@ -1179,18 +1237,21 @@ class AllNodes:
         self._present_rows(sections, empty, filters)
         if reveal is not None:
             self._position_token(reveal, focus=False)
-        self._stats = f'来源 {len({view.owner(k) for k in self.ids})}/{len(keys)} · 节点 {chosen}/{total}' if self.local else f'{len(self.groups)} 个运行来源 · {total} 个'
-        self._abbr = f'{chosen}/{total}' if self.local else f'{total} 个'
+        self._stats = (f'已选 {len({view.owner(k) for k in self.ids})} 个来源 · {chosen} 个节点 · 目录共 {total} 个节点'
+                       if self.local else f'{len(self.groups)} 个运行来源 · {total} 个节点')
+        self._abbr = f'已选 {chosen} 个 · 共 {total} 个' if self.local else f'{total} 个节点'
         if not self.local and getattr(app, '_profile_confirming', False):
             self._stats = self._abbr = '正在同步新订阅'
         elif not self.local and getattr(app, 'connection_stale', False):
             self._stats = self._abbr = '待重新连接'
         filtered = query or self.scope != 'all' or self._source_key is not None
-        self._filter_count = f'筛选 {seen}/{total}' if filtered else ''
+        self._filter_count = f'筛选 {seen} 个，共 {total} 个' if filtered else ''
         self._update_stats()
         if self.local:
             ready = self.dirty and not app.local_task
-            self.apply_btn.configure(state='normal' if ready and chosen and (not app.backend.core or app._live()) else 'disabled')
+            applicable = ready and not getattr(self, '_catalog_unavailable', False) and bool(
+                self._selection_edits.keys() & self._known_nodes)
+            self.apply_btn.configure(state='normal' if applicable and chosen and (not app.backend.core or app._live()) else 'disabled')
             self.undo_btn.configure(state='normal' if ready else 'disabled')
             self.all_btn.configure(state='normal' if seen and not app.local_task else 'disabled')
             self.none_btn.configure(state='normal' if seen and not app.local_task else 'disabled')
@@ -1205,7 +1266,7 @@ class AllNodes:
         if not seen:
             hint = empty
         elif len(self.shown)!=total:
-            hint = f'显示 {seen} / {total} 个。'+('批量操作只改筛选结果。' if self.local and not planning else hint)
+            hint = f'显示 {seen} 个，共 {total} 个。'+('批量操作只改筛选结果。' if self.local and not planning else hint)
         if self.local and self.dirty:
             hint = f'待启用 {added} 个，移除 {removed} 个。'+('至少保留一个节点。' if not chosen else
                     '应用后只影响新连接。' if app.backend.core else '已勾选，尚未应用。')
@@ -1215,7 +1276,9 @@ class AllNodes:
             elif readings:
                 hint = '手测仅供参考，本组复测后更新，最长保留 10 分钟。'
         if self._tight and self.dirty:
-            hint = f'新增 {added}，移除 {removed}。' if chosen else '至少保留一个节点。'
+            hint = f'新增 {added} 个，移除 {removed} 个。' if chosen else '至少保留一个节点。'
+        if self.local and getattr(self, '_held_edits', None):
+            hint = f'{len(self._held_edits)} 项勾选等待来源恢复，仅应用可核对的变更。'
         if preferred_names is not None and seen and not self.dirty and not self.probe.job:
             hint = f'本组首选 · {seen} 个。可先测速，{gesture}节点切换。'
         if app.data or self.probe.job:
@@ -1235,13 +1298,57 @@ class AllNodes:
             note = self._notice if self._note_until > time.monotonic() else ''
             self.hint.configure(text=getattr(geo,'progress','') or self.probe.progress or note or hint)
 
+    def bind_switch_targets(self, targets):
+        """Called by the session owner, with keys from this inventory's tokens."""
+        bound = dict(targets)
+        session = self._id_context[:-1] if self._id_context else None
+        if bound == getattr(self, '_switch_bindings', None) and session == self._switch_session:
+            return
+        self.cards.bind_switch_targets(bound)
+        self._switch_bindings = bound
+        self._switch_session = session
+        self._pending_click = None
+        self._sync_table_feedback()
+
+    def set_switch_feedback(self, view):
+        if (not getattr(self, '_switch_bindings', None) or self._switch_session != self._session()
+                or not self.cards.set_switch_feedback(view)):
+            return False
+        self._sync_table_feedback()
+        return True
+
+    def clear_switch_feedback(self, operation_id):
+        if not self.cards.clear_switch_feedback(operation_id):
+            return False
+        self._sync_table_feedback()
+        return True
+
+    def _sync_table_feedback(self):
+        if not hasattr(self, '_switch_bindings') or self.app.views.values['view'] == 'cards':
+            return
+        # Only touch the previous and new status cells. Do not move focus,
+        # rebuild the Treeview, or overwrite text fitted by NodeTableLayout.
+        view = self.cards.switch_feedback
+        active = self.cards.switch_token
+        labels = {'switching': '切换中', 'confirmed': '已确认', 'pending_verify': '待核对',
+                  'failed': '切换失败', 'partial_saved': '保存未完成'}
+        for token in {getattr(self, '_table_feedback_token', None), active}:
+            iid = getattr(self, '_table_ids', {}).get(token)
+            row = self.tokens.get(token)
+            if iid and row:
+                tags = ('current',) if active == token or row.current else ('inactive',) if not row.active else ()
+                self.table.item(iid, tags=tags)
+                self.table.set(iid, 'state', labels[view.phase] if active == token else row.display_state)
+        self._table_feedback_token = active
+
     def _present_rows(self, sections, empty, filters):
         options = self.app.views.values
         view = options['view']
         reset = self._view_filters.get(view) != filters
         if view == 'cards':
             visible = tuple((head, rows if head.state == 'open' else ()) for head, rows in sections)
-            self.cards.present(visible, options['density'] == 'compact', self._id_context, empty)
+            self.cards.present(visible, options['density'] == 'compact', self._id_context, empty,
+                               targets=getattr(self, '_switch_bindings', None))
             if reset:
                 self.cards.yview_moveto(0)
                 self.cards._schedule_paint()
@@ -1256,10 +1363,13 @@ class AllNodes:
     def _render_table(self,sections,reset):
         t = self.table
         if self._tree_view == sections and not reset:
+            if hasattr(self, '_switch_bindings'):
+                self._sync_table_feedback()
             return
         y = t.yview()[0] if t.get_children() and not reset else 0
         focused = self.lookup.get(t.focus())
         self.lookup.clear()
+        self._table_ids = {}
         self._layout.clear()
         t.delete(*t.get_children())
         self._tree_view = sections
@@ -1285,11 +1395,14 @@ class AllNodes:
                                        '★' if row.star else '☆'),
                                tags=('current',) if row.current else ('inactive',) if not row.active else ())
                 self.lookup[iid] = row.token
+                self._table_ids[row.token] = iid
                 if focused == row.token and head.state == 'open':
                     t.focus(iid)
                     t.selection_set(iid)
         t.yview_moveto(y)
         self._layout.fit_labels()
+        if hasattr(self, '_switch_bindings'):
+            self._sync_table_feedback()
 
     def _session(self):
         app = self.app
@@ -1300,7 +1413,7 @@ class AllNodes:
                 getattr(app,'_subscription_identity',None), getattr(app,'_probe_epoch',0))
 
     def _fresh(self, token):
-        if not token or not self._id_context:
+        if getattr(self, "_catalog_unavailable", False) or not token or not self._id_context:
             return False
         if self._id_context[:-1] != self._session():
             self.refresh(message='策略组或订阅已变化，请重新选择节点。')
@@ -1393,15 +1506,15 @@ class AllNodes:
         for k,_,names in self.groups:
             if k in self.ids and all(n in self.skip.get(str(k),()) for n in names):
                 self.ids.remove(k)
-        before = self.app.backend.sources.selected
-        # Plans contain current names only. Ignore dormant exclusions when comparing drafts.
-        self.dirty = (set(self.ids) != set(before) or any(
-            (self.skip.get(str(k), set()) ^ self.baseline_skip.get(str(k), set())).intersection(names)
-            for k, _, names in self.groups if k in self.ids))
+        selected = self._selection(self.ids, self.skip)
+        edits = {t: self._selection_edits[t] for t in self._held_edits}
+        edits.update({t: t in selected for t in selected ^ self._baseline_nodes})
+        self._selection_edits = edits
+        self.dirty = bool(edits)
         self.render()
 
     def mark(self,enabled):
-        if self.app.local_task:
+        if self.app.local_task or getattr(self, "_catalog_unavailable", False):
             return
         # Bulk actions must use the text already in the search box, even before debounce.
         if self.job is not None:
@@ -1476,6 +1589,14 @@ class AllNodes:
     def apply(self):
         app = self.app
         if not self.dirty or not self.ids or app.local_task or (app.backend.core and not app._live()):
+            return
+        if getattr(self, '_catalog_unavailable', False) or not (self._selection_edits.keys() & self._known_nodes):
+            return
+        store = app.backend.sources
+        if (self.stamp != tuple((p['id'], p['blob']) for p in store.items)
+                or self._baseline_ids != tuple(store.selected)
+                or self.baseline_skip != {str(k): set(v) for k, v in store.mix.get('excluded', {}).items()}):
+            self.refresh(message='来源已更新，已保留勾选，请核对后再应用。')
             return
         ids = tuple(self.ids)
         excluded = {k:sorted(v) for k,v in self.skip.items()}

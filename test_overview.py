@@ -204,9 +204,9 @@ class SubscriptionTest(unittest.TestCase):
         self.modern_profiles()
         before = self.db.read_bytes()
         first = read_subscriptions(self.s, self.root)
-        self.assertEqual((first.current.name, first.active), ("1 · 备用线路", Subscription(3, 100, 1900000000)))
+        self.assertEqual((first.current.name, first.active), ("#2 备用线路", Subscription(3, 100, 1900000000)))
         self.assertEqual([(p.name, p.usage.expires) for p in first.others],
-                         [("2 · 备用线路", 2000000000), ("无日期", None)])
+                         [("#1 备用线路", 2000000000), ("无日期", None)])
         self.set_profile(1)
         second = read_subscriptions(self.s, self.root)
         self.assertEqual(second.current, first.others[0])
@@ -215,6 +215,35 @@ class SubscriptionTest(unittest.TestCase):
         self.assertEqual(self.db.read_bytes(), before)
         self.assertNotIn("备用线路", repr(first))
         self.assertNotIn("test-secret", repr(second))
+
+    def test_persistent_numbers_survive_reordering_insertion_and_another_read(self):
+        from subscription_strip import profile_tiles
+        self.modern_profiles()
+        labels = {r.identity: r.label for r in profile_tiles(read_subscriptions(self.s, self.root))}
+        with closing(sqlite3.connect(self.db)) as db:
+            db.execute('UPDATE profiles SET "order"=-id')
+            db.execute('INSERT INTO profiles(id,type,label,"order") VALUES(7,"url","备用线路",-9)')
+            db.commit()
+        self.set_profile(1)
+        rows = profile_tiles(read_subscriptions(self.s, self.root))
+        self.assertTrue(all(r.label == labels[r.identity] for r in rows if r.identity in labels))
+        self.assertEqual(len({r.label for r in rows}), len(rows))
+
+    def test_plan_counts_deduplicate_physical_nodes_not_labels(self):
+        import hashlib
+        from classic_multisub import ClassicProfile, ClassicMultiSubState
+        from subscription_strip import _node_index, plan_counts
+        folder = self.root / "profiles"
+        folder.mkdir(exist_ok=True)
+        rows = []
+        for pid, name, host in ((11, "A", "one"), (12, "B", "one"), (13, "A", "two")):
+            raw = f"proxies: [{{name: {name}, type: ss, server: {host}, port: 443}}]".encode()
+            (folder / f"{pid}.yaml").write_bytes(raw)
+            rows.append(ClassicProfile(pid, name, 1, True, hashlib.sha256(raw).digest()))
+        state = ClassicMultiSubState(11, tuple(rows))
+        index = _node_index(self.root, state)
+        self.assertEqual(plan_counts(state, (11, 12, 13, 11), index), (3, 3, 2))
+        self.assertEqual(plan_counts(state, (12,), {}), (2, 2, None))
 
     def test_unavailable_expiry_and_local_file_never_borrow_another_profiles_usage(self):
         self.modern_profiles()
