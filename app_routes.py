@@ -6,7 +6,8 @@ import sqlite3
 import threading
 import time
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from file_ops import file_revision
 from datetime import datetime
 
 import requests
@@ -20,6 +21,7 @@ from app_rules import (
     Registry,
     changes,
     load_registry,
+    manifest,
     safe_file,
     spec_from_script,
 )
@@ -234,6 +236,7 @@ def _ready(api):
         raise AppRuleError("当前不是规则模式。请在首页切回规则模式后刷新。")
     if cfg.get("find-process-mode") not in ("strict", "always"):
         raise AppRuleError(OFF)
+    return core_mode(cfg), cfg.get("find-process-mode")
 
 
 def _check_providers(root, api, registry, *, verify=True):
@@ -261,13 +264,14 @@ def _check_providers(root, api, registry, *, verify=True):
 
 def inspect_live(root, api, state, *, repair=False):
     _check_api(state, api)
-    _ready(api)
+    runtime = _ready(api)
     _check_order(state, api.raw_rules())
     if not repair and changes(root, state.saved, state.saved, repair=True):
         raise AppRuleError(REPAIR)
     _check_providers(root, api, state.saved, verify=not repair)
     if read_state(root) != state:
         raise AppRuleError(STALE)
+    return runtime
 
 
 def read_app_connections(root, api, state, cancelled):
@@ -362,15 +366,40 @@ class LiveResult:
     previous: OldConnections | None
 
 
+class AppliedPendingReview(AppRuleError):
+    """The manifest committed. Do not refresh providers or undo files on this path."""
+    committed = True
+    reason = "external_change"
+
+    def __init__(self):
+        super().__init__("应用分流已应用，外部状态已变化或无法核实，请刷新后核对。")
+
+
+def expected_after_commit(state, target):
+    """Backends declare deterministic normalization before any side effects."""
+    expected = replace(state, saved=target)
+    declare = getattr(fl.local_backend, 'expected_app_state', None)
+    if declare is None:
+        return expected
+    declared = declare(expected)
+    if (not isinstance(declared, AppState) or declared.profile != state.profile
+            or declared.controller != state.controller or declared.saved != target):
+        raise AppRuleError(STALE)
+    return declared
+
+
+
 def apply_live(root, api, state, target, *, repair=False):
     """Update only changed files. Preserve previous routing on recoverable failure."""
     if not _CHANGES.acquire(blocking=False):
         raise AppRuleError("正在切换应用通道，请稍候。")
     batch = FileBatch()
+    committed = False
     try:
         if state != read_state(root) or not state.installed or (repair and target != state.saved):
             raise AppRuleError(STALE)
-        inspect_live(root, api, state, repair=repair)
+        expected = expected_after_commit(state, target)
+        runtime = inspect_live(root, api, state, repair=repair)
         updates = changes(root, target, state.saved, repair=repair)
         change = one_change(state.saved, target)
         previous = capture(api, state, target, change) if not repair else None
@@ -393,11 +422,25 @@ def apply_live(root, api, state, target, *, repair=False):
         if read_state(root) != state or changes(root, target, target):
             raise AppRuleError(STALE)
         batch.commit(root, target, state.saved)
+        committed = True
         updated = read_state(root)
-        if updated.saved != target or updated.controller != state.controller or updated.script != state.script:
+        if updated != expected:
             raise AppRuleError(STALE)
+        if inspect_live(root, api, updated) != runtime:
+            raise AppRuleError(STALE)
+        batch.check()
         return LiveResult(updated, previous)
     except Exception as exc:
+        # A rename can succeed before staging cleanup or the last FileBatch
+        # check fails. Only the pre-publication side of that boundary may undo.
+        if not committed and batch.done and batch.done[-1].path == manifest(root, target.profile):
+            intent = batch.done[-1]
+            try:
+                committed = file_revision(intent.path) != intent.publication.before
+            except OSError:
+                committed = True
+        if committed:
+            raise AppliedPendingReview() from exc
         if not batch.done:
             if isinstance(exc, AppRuleError):
                 raise

@@ -1,5 +1,8 @@
 """Network first aid for both Windows modes. Measurements never become switching evidence."""
-from dataclasses import dataclass
+from collections import deque
+from copy import deepcopy
+from dataclasses import dataclass, replace
+from uuid import uuid4
 import socket
 import threading
 import time
@@ -10,9 +13,10 @@ from diagnostics import redact_text, shared_submenu
 from standalone import pair_policy
 from monitor import (ControllerHTTPError, ProbeCoordinator, ProbeUnavailable, candidate_pool,
                      controller_backoff, group_policy, nested_node,
-                     read_windows_proxy_state, route_cooldown_remaining)
+                     read_windows_proxy_state)
 from network_watch import Watch, current_network
-from probe_recheck import recheck_failures, review_wait, submenu_state
+from probe_recheck import (RescueIdentity, diff_identity, recheck_failures, review_wait,
+                           submenu_state, target_cooling)
 from system_proxy import describe, endpoint
 from traffic_watch import ControllerSource
 from ui_kit import CardFrame, FONT_BOLD, FONT_SM, PillButton
@@ -28,6 +32,36 @@ class Advice:
     button: str = '完整自查'
     action: str = 'diagnostics'
     evidence: str = ''
+
+
+HISTORY_LIMIT = 12
+
+
+@dataclass(frozen=True)
+class RescueView:
+    """Read-only Phase 4 contract. No endpoint, password, controller or raw snapshot."""
+    task_id: str
+    slot: str
+    group: str
+    observed_at: float
+    title: str
+    detail: str
+    evidence: str
+    status: str
+    reason: str
+    can_apply: bool
+    can_retry: bool
+    can_recheck: bool
+
+
+def _eligibility(app):
+    backend = getattr(app, 'backend', None)
+    core = getattr(backend, 'core', None)
+    return (bool(getattr(app, 'connection_stale', False)), bool(getattr(app, 'config_read_failed', False)),
+            bool(getattr(app, 'connection_loss', False)), bool(getattr(app, '_port_misses', 0)),
+            bool(getattr(getattr(core, 'live', None), 'failed', False)),
+            bool(getattr(getattr(backend, 'sources', None), 'recovery_required', False)))
+
 
 
 def automatic_allowed(settings, slot):
@@ -137,7 +171,7 @@ def sample(settings, data, slot, source, valid, external):
         return Advice(title + '抽测未连通', detail, '检查基础网络', 'baseline', 'unreachable')
     evidence = {'denied':'denied', 'throttled':'limited'}.get(result.status, 'unknown')
     reason = {'denied': '控制器拒绝访问', 'throttled': '控制器限流', 'budget': '复测达到时间上限',
-              'busy': '已有复查正在进行', 'empty': '没有可复测的节点',
+              'busy': '已有复查正在进行', 'cooldown': '测速目标正在冷却', 'empty': '没有可复测的节点',
               'inconclusive': '未获得有效读数'}.get(result.status, '暂未确认')
     if result.status == 'denied':
         return Advice(title + reason, detail, '检查连接', 'connect', evidence)
@@ -198,6 +232,9 @@ class RescuePanel:
     def __init__(self, app, path):
         self.app, self.watch = app, Watch(path)
         self.slot = ''
+        self.history = deque(maxlen=HISTORY_LIMIT)
+        self.task_id = ''
+        self._record_view = None
         self.task = self.pending = self.stamp = None
         self.next_auto = 0.
         self.revalidate = ''
@@ -215,9 +252,10 @@ class RescuePanel:
         self.bar = tk.Frame(body, bd=0)
         app._card_frames.append(self.bar)
         self.hide = PillButton(self.bar, text='收起', command=self.close, padx=8, pady=3)
-        self.repeat = PillButton(self.bar, text='复查', command=self.repeat_check, padx=8, pady=3)
+        self.repeat = _AdviceButton(self.bar, text='复查', command=self.repeat_check, padx=8, pady=3,
+                                     target=lambda: (self.task_id, self.stamp))
         self.act = _AdviceButton(self.bar, text='完整自查', command=self.apply, variant='primary',
-                                 target=lambda: (self.advice, self.stamp), padx=8, pady=3)
+                                 target=lambda: (self.task_id, self.advice, self.stamp), padx=8, pady=3)
         self.pref = _AdviceButton(self.bar, text='本网络静默', command=self.preference,
                                   target=lambda: (self.pref_key, self.watch.muted), padx=8, pady=3)
         app._themed_widgets.extend((self.hide, self.repeat, self.act, self.pref))
@@ -288,31 +326,64 @@ class RescuePanel:
 
     def close(self):
         self.pending = self.advice = self.task = self.stamp = None
-        self.slot = self.pref_key = ''
+        self.slot = self.pref_key = self.task_id = ''
+        self._record_view = None
         self.automatic = False
         self.card.pack_forget()
 
     def state(self):
-        # Also read by the probe cancellation callback. No Tk variables or I/O.
-        a = self.app
-        backend = getattr(a, 'backend', None)
-        core = getattr(backend, 'core', None)
-        sources = getattr(backend, 'sources', None)
-        group = a.s.route_bindings.get(self.slot)
-        runtime = getattr(a, 'runtime', {})
-        tun = runtime.get('tun')
-        return (self.network_epoch, a.generation, a.evidence_revision, getattr(a, '_probe_epoch', 0),
-                a.runtime_revision, a.quality_signature, a.connection_stale, a.config_read_failed,
-                runtime.get('mode'), tun.get('enable') if isinstance(tun, dict) else None,
-                id(core), getattr(backend, 'engine_root', None),
-                getattr(getattr(core, 'pools', None), 'revision', None),
-                getattr(getattr(core, 'live', None), 'failed', False),
-                getattr(sources, 'revision', None), getattr(sources, 'recovery_required', False),
-                getattr(a, 'connection_loss', False), getattr(a, '_port_misses', 0),
-                hash((a.s.api, a.s.secret)), a.s.group, tuple(a.s.route_bindings.items()),
-                group, a.data.get(group, {}).get('now'), submenu_state(a.s, a.data, group),
-                group_policy(a.s, group) if group else None,
-                getattr(a, '_home_proxy', None), getattr(a, '_home_pac', None))
+        # Worker-safe: no Tk calls, disk I/O or global quality counters.
+        network = self.network_key() if getattr(self, 'watch', None) else ''
+        return RescueIdentity.capture_from(self.app, self.slot, self.network_epoch, network)
+
+    def _reason(self, now):
+        changed = diff_identity(self.stamp, self.state())
+        if changed:
+            return changed
+        if getattr(self, '_eligibility_stamp', None) not in (None, _eligibility(self.app)):
+            return 'access_changed'
+        if self.slot and self.stamp.group:
+            if getattr(self.app, 'group_retry_until', {}).get(self.stamp.group, 0) > now:
+                return 'group_backoff'
+            if target_cooling(self.app.s, group_policy(self.app.s, self.stamp.group)['probe_url']):
+                return 'target_cooldown'
+        if now - self.shown_at >= AUTO_INTERVAL or now < self.shown_at:
+            return 'expired_180s'
+        return ''
+
+    def projection(self, now=None):
+        """Resolve authorization at consumption time without resetting the observation clock."""
+        view = getattr(self, '_record_view', None)
+        if not view:
+            return None
+        now = time.monotonic() if now is None else now
+        reason = self._reason(now)
+        if not reason:
+            return view
+        status = ('expired' if reason == 'expired_180s' else
+                  'blocked' if reason in ('access_changed', 'target_cooldown', 'group_backoff')
+                  else 'old_environment')
+        if view.status != 'current' and view.status == status and view.reason == reason:
+            return view
+        return replace(view, status=status, reason=reason, can_apply=False, can_retry=False,
+                       can_recheck=reason not in ('group_changed', 'target_cooldown', 'group_backoff'))
+
+    def history_views(self):
+        """Bounded read-only history. Old task IDs never regain authorization."""
+        current = self.projection()
+        result = []
+        for stamp, view in getattr(self, 'history', ()):
+            if current and view.task_id == current.task_id:
+                view = current
+            else:
+                key = self.network_key() if getattr(self, 'watch', None) else ''
+                reason = diff_identity(stamp, RescueIdentity.capture_from(self.app, stamp.slot,
+                                                                         self.network_epoch, key))
+                view = replace(view, status='old_environment' if reason else 'history',
+                               reason=reason or 'superseded')
+            result.append(replace(view, can_apply=False, can_retry=False, can_recheck=False))
+        return tuple(result)
+
 
     def present(self, advice, *, automatic=False):
         if not advice or self.app.closing:
@@ -322,10 +393,24 @@ class RescuePanel:
                             normal=advice.evidence == 'current')
         if automatic and (self.watch.muted or self.watch.pending or self.revalidate):
             return
+        if not self.slot and advice.action in SLOTS:
+            self.slot = advice.action
         self.stamp = self.state()
         self.shown_at = time.monotonic()
+        self._eligibility_stamp = _eligibility(self.app)
         self.automatic = automatic
         self.advice = advice
+        self.task_id = getattr(self, '_delivering_id', '') or uuid4().hex
+        self._record_view = None
+        if advice.action and isinstance(self.stamp, RescueIdentity):
+            clean = lambda value: redact_text(value, self.app.s.secret)
+            self._record_view = RescueView(
+                self.task_id, self.slot, clean(self.stamp.group), time.time(), clean(advice.title),
+                clean(advice.detail), clean(advice.evidence), 'current', '', True, True, True)
+            if not automatic:
+                if not hasattr(self, 'history'):
+                    self.history = deque(maxlen=HISTORY_LIMIT)
+                self.history.append((self.stamp, self._record_view))
         self.draw()
 
     def start_failed(self, error):
@@ -382,9 +467,27 @@ class RescuePanel:
             return Advice('控制器未连接', '保留原线路，重新核对控制器。', '检查连接', 'connect')
         return None
 
-    def repeat_check(self):
-        if not self.task and not self.pending and self.advice:
-            self.request(self.slot)
+    def repeat_check(self, task_id=None):
+        """An old retry requires its exact task. A separate click starts a new read-only check."""
+        if self.task or self.pending or not self.advice:
+            return False
+        if task_id is not None and task_id != getattr(self, 'task_id', None):
+            self.app.display('原任务已变化，请核对最新结果。', '#deab22')
+            return False
+        stamp = getattr(self, 'stamp', None)
+        if isinstance(stamp, RescueIdentity) and stamp.slot:
+            if (self.app.s.route_bindings.get(stamp.slot) != stamp.group
+                    or (stamp.group not in self.app.data and not self.offline())):
+                self.expired('原组已变化')
+                self.app.display('原组已变化，请重新选择要复查的组。', '#deab22')
+                return False
+        if task_id is not None:
+            view = self.projection()
+            if not view or not view.can_retry:
+                self.expired()
+                return False
+        self.request(stamp.slot if isinstance(stamp, RescueIdentity) else self.slot)
+        return True
 
     def blocked(self):
         a = self.app
@@ -409,6 +512,10 @@ class RescuePanel:
             return
         elif self.pending and not self.pending[1]:
             return
+        if not slot and not automatic:
+            a = self.app
+            slot = next((k for k in (a.route_for_group(a.s.group), *SLOTS) if k in SLOTS and
+                         a.s.route_bindings.get(k) in a.data), '')
         self.slot = slot
         self.pending = (slot, automatic, now + 30, self.state())
         if not automatic:
@@ -447,19 +554,19 @@ class RescuePanel:
             self.present(advice, automatic=auto)
             return
         if slot and (slot not in SLOTS or a.s.route_bindings.get(slot) not in a.data):
-            self.slot = ''
-            self.present(Advice('本组已变化', '未继续复查旧策略组，请核对当前节点。', '查看节点', 'nodes'),
+            self.present(Advice('原组已变化', '未继续复查旧策略组，请核对当前节点。', '查看节点', 'nodes'),
                          automatic=auto)
             return
-        if not slot:
-            slot = next((k for k in (a.route_for_group(a.s.group), *SLOTS) if k in SLOTS and
-                         a.s.route_bindings.get(k) in a.data), '')
-        self.slot = slot
         if slot and (a.group_retry_until.get(a.s.route_bindings[slot], 0) > time.monotonic()
-                     or route_cooldown_remaining(a.s, slot)):
+                     or target_cooling(a.s, group_policy(a.s, a.s.route_bindings[slot])['probe_url'])):
             self.present(Advice('本组仍在等待重试', '等待冷却结束后再复查。', '查看日志', 'log'), automatic=auto)
             return
-        settings, data, source = a.s, a.data, ControllerSource.capture(a)
+        # Recheck the closure after copying. Do not pair a new core with old nodes.
+        settings, data, source = deepcopy(a.s), deepcopy(a.data), ControllerSource.capture(a)
+        if stamp != self.state():
+            if not auto:
+                self.expired()
+            return
         self.start(lambda valid: review(settings, data, slot, source, valid), auto)
 
     def start(self, work, auto):
@@ -467,13 +574,19 @@ class RescuePanel:
             return
         token = self.task = object()
         state = self.task_stamp = self.state()
+        self._worker_id = uuid4().hex
+        access = self._task_access = _eligibility(self.app)
         if not auto:
             self.present(Advice('正在核对网络', '检查本机状态和可用线路，不修改分流或当前节点。', '', ''))
 
         def valid():
             return (self.task is token and not self.app.closing and self.state() == state
+                    and _eligibility(self.app) == access
                     and (not auto or not self.slot or automatic_allowed(self.app.s, self.slot)))
 
+        # Cross-target checks can have a different cooldown than the
+        # original URL. Consult current settings at each dispatch boundary.
+        valid.target_cooling = lambda url: target_cooling(self.app.s, url)
         failure = Advice('本次检查未完成', '保留原设置，请稍后复查。', '查看日志', 'log')
 
         def worker():
@@ -500,7 +613,8 @@ class RescuePanel:
         if auto and getattr(self, 'slot', '') and not automatic_allowed(self.app.s, self.slot):
             result = None
         auto = auto and self.advice is None
-        if self.state() != stamp or not result:
+        if (self.state() != stamp or not result
+                or getattr(self, '_task_access', None) not in (None, _eligibility(self.app))):
             if not auto:
                 self.expired()
             return
@@ -508,21 +622,40 @@ class RescuePanel:
         if history is not None and result.evidence:
             # present() logs the live detail. Retain just the allowlisted cause on disk.
             history.append('review', result.evidence, slot=getattr(self, 'slot', ''))
-        self.present(result, automatic=auto)
+        self._delivering_id = getattr(self, '_worker_id', '')
+        try:
+            self.present(result, automatic=auto)
+        finally:
+            self._delivering_id = ''
 
     def stale(self, now):
-        # A displayed measurement should not outlive the next automatic check.
-        return (self.state() != self.stamp or
-                (self.advice.action not in ('config', 'log', 'restore', 'reconnect', 'nodes')
-                 and now - self.shown_at >= AUTO_INTERVAL))
+        return bool(self._reason(now))
 
-    def expired(self, reason='需要重新复查'):
-        previous = getattr(self, 'advice', None)
-        self.slot = ''
-        note = '连接或策略已变化，旧结果不能用于操作。'
-        if previous and previous.evidence:
-            note += ' 上次复查（已过期） · ' + previous.title
-        self.present(Advice(reason, note, '重新复查', 'retry'))
+    def expired(self, reason='需要重新复查', *, now=None):
+        # Retain the original identity, clock and complete redacted detail.
+        view = self.projection(now)
+        if not view:
+            # Cancelled workers have no result to retain. Bind the message
+            # to the original group even when the pending callback was late.
+            original = getattr(self, 'stamp', None)
+            self.present(Advice(reason, '连接或策略已变化，旧结果不能用于操作。', '重新复查', 'retry'))
+            if isinstance(original, RescueIdentity):
+                self.stamp = original
+            return
+        if view.status == 'current':
+            view = replace(view, status='blocked', reason='access_changed', can_apply=False, can_retry=False)
+        self._record_view = view
+        if view.reason == 'group_changed':
+            reason = '原组已变化'
+        elif view.status == 'old_environment':
+            reason = '旧环境记录'
+        elif view.status == 'expired':
+            reason = '上次结果，需复查后操作'
+        note = view.title + ' · ' + view.detail
+        if view.status == 'old_environment':
+            note = '原环境的结论已失效，仅供回顾。' + note
+        self.advice = Advice(reason, note, '重新复查', 'retry')
+        self.draw()
 
     def check_baseline(self):
         a = self.app
@@ -552,7 +685,10 @@ class RescuePanel:
 
         self.start(check, False)
 
-    def apply(self):
+    def apply(self, task_id=None):
+        if task_id is not None and task_id != getattr(self, 'task_id', None):
+            self.app.display('原任务已变化，请核对最新结果。', '#deab22')
+            return
         a = self.app
         advice = self.advice
         if a.closing or self.confirming or self.pending or self.task or not advice or not advice.action:
@@ -562,7 +698,12 @@ class RescuePanel:
             return
         key = advice.action
         if key == 'retry':
-            self.request()
+            if task_id is not None and task_id == getattr(self, 'task_id', None):
+                view = self.projection()
+                if view and view.can_recheck:
+                    self.repeat_check(None)
+                    return
+            self.repeat_check(task_id)
             return
         if self.stale(time.monotonic()) or self.watch.pending or self.revalidate:
             self.expired()
@@ -670,7 +811,8 @@ class RescuePanel:
         if a.closing:
             return
         self.observe(now)
-        if self.task and self.task_stamp != self.state():
+        if self.task and (self.task_stamp != self.state() or
+                          getattr(self, '_task_access', None) not in (None, _eligibility(a))):
             self.task = None
             if self.advice:
                 self.expired()
@@ -691,5 +833,5 @@ class RescuePanel:
             if self.automatic:
                 self.close()
             else:
-                self.expired()
+                self.expired(now=now)
         self.run_pending()

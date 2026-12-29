@@ -1,5 +1,6 @@
 """Keep source identity when reloading preferences or changing the active pool."""
 from dataclasses import replace
+from enum import Enum
 import hashlib
 import json
 
@@ -131,7 +132,41 @@ def source_owners(store, source_ids, groups=None):
     return {name: groups.owner(key) for name, key in source_ids.items()}
 
 
-def selection_paused(settings, group, groups=None, *, changing_primary=False, manual_initial=False):
+class SelectionOperation(Enum):
+    INITIAL = 'initial'
+    RECONNECT = 'reconnect'
+    PRIMARY = 'primary'
+    RESTORE = 'restore'
+    INCREMENTAL = 'incremental'
+    MANUAL = 'manual'
+
+
+def selection_operation(*, connected=False, switching=False, restoring=False, saved=False, manual=False):
+    """Classify intent independently of labels, latency, and the new primary's ID."""
+    if manual:
+        return SelectionOperation.MANUAL
+    if restoring:
+        return SelectionOperation.RESTORE
+    if switching:
+        return SelectionOperation.PRIMARY
+    if connected:
+        return SelectionOperation.INCREMENTAL
+    return SelectionOperation.RECONNECT if saved else SelectionOperation.INITIAL
+
+
+def retain_only(settings, group, operation):
+    """A paused group can be initialized or explicitly chosen, never silently rotated."""
+    return (operation in (SelectionOperation.INCREMENTAL, SelectionOperation.RECONNECT)
+            and settings.group_policies.get(group, {}).get('monitor_enabled') is False)
+
+
+def selection_paused(settings, group, groups=None, *, changing_primary=False, manual_initial=False,
+                     operation=SelectionOperation.INITIAL):
+    if operation is SelectionOperation.MANUAL:
+        # preselection_label independently enforces origin, pin and area.
+        return False
+    if retain_only(settings, group, operation):
+        return True
     if groups is not None and resolve(settings.group_policies.get(group, {}), True, groups.owners).blocked:
         return True
     if settings.paused and not manual_initial:
@@ -143,14 +178,14 @@ def selection_paused(settings, group, groups=None, *, changing_primary=False, ma
 
 
 def connection_policy(settings, group, saved, candidates, areas_map=None, *, groups=None,
-                      changing_primary=False, manual_initial=False):
+                      changing_primary=False, manual_initial=False, operation=SelectionOperation.INITIAL):
     """A cleared pool allows retention, never automatic substitution."""
     policy = group_policy(settings, group)
     state = resolve(policy, True, getattr(groups, 'owners', None))
     if FIELD in policy:
         policy[FIELD] = list(state.order)
     if selection_paused(settings, group, groups, changing_primary=changing_primary,
-                        manual_initial=manual_initial) and not policy['pinned_node']:
+                        manual_initial=manual_initial, operation=operation) and not policy['pinned_node']:
         areas = _pool_areas(policy)
         if state.blocked and (saved not in candidates or (areas and region(saved, areas_map) not in areas)):
             raise Problem(f'「{group}」' + RECONFIRM)

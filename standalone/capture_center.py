@@ -200,12 +200,21 @@ class CaptureState:
         pac = {True: '已配置', False: '无', None: '未知'}[self.pac]
         return f'本软件　{local}\nFlClash　{external}\n系统代理　{proxy}　·　PAC {pac}'
 
+    @property
+    def can_restore(self):
+        return bool(self.record and self.record != 'invalid' and self.record_kind == 'valid')
+
+    @property
+    def can_keep(self):
+        return bool(not self.pending and self.external.identity and
+                    (self.external.tun is True or self.proxy == 'flclash'))
+
     def public(self):
         stale = not 0 <= time.monotonic()-self.observed <= 60
         takeover = not self.blocker and not stale
         return dict(summary=self.summary, blocker=self.blocker, can_handoff=takeover, can_takeover=takeover,
                     usable=not stale, auth_epoch=self.auth_epoch, can_repair=self.can_repair and not stale,
-                    can_restore=bool(self.record or (not self.review and (self.external.tun or self.proxy == 'flclash'))),
+                    can_restore=self.can_restore, can_keep=self.can_keep and not stale,
                     pending=self.pending, review=bool(self.review), tun=self.tun, external_tun=self.external.tun,
                     proxy=self.proxy, proxy_port=self.proxy_port, pac=self.pac, port=self.port, owned=self.owned,
                     external_ports=self.external.ports, verified_ports=self.external.verified,
@@ -231,6 +240,20 @@ class CaptureReadout:
             return self
         return CaptureReadout(snapshot, True, epoch)
 
+    @property
+    def can_restore(self):
+        """An invalidated snapshot can offer a fresh read, never a stale write."""
+        return bool(self.snapshot and self.snapshot.can_restore)
+
+    def permissions(self):
+        """Separate the legacy keep/return button into its actual operations."""
+        state = self.snapshot.public() if self.snapshot else {}
+        return dict(can_restore=self.can_restore,
+                    can_keep=bool(self.usable and state.get('can_keep')),
+                    can_takeover=bool(self.usable and state.get('can_takeover')),
+                    can_repair=bool(self.usable and state.get('can_repair')))
+
+
     def public(self):
         if not self.snapshot:
             return {}
@@ -239,6 +262,14 @@ class CaptureReadout:
                     pending_refresh=self.pending_refresh)
         if not self.usable:
             data.update(usable=False, stale=True, can_takeover=False, can_handoff=False, can_repair=False)
+            data['can_keep'] = False
+        # The existing desktop uses one button for two distinct commands.
+        # With no journal its label and handler are "继续让 FlClash 管".
+        # Only that live, non-pending command can use can_keep. A return
+        # always requires a valid journal, including after invalidation.
+        data['can_restore_record'] = self.can_restore
+        if not self.snapshot.pending and data['can_keep']:
+            data['can_restore'] = True
         return data
 
 
@@ -454,11 +485,13 @@ def restore_handoff(backend, expected, *, confirmed=False):
             raise CaptureProblem('handoff_pending', '未找到可核对的交接记录，请先点「重新核对」。')
         try:
             packet = checked_bytes(_record(backend), LEASE_LIMIT)
-            if hashlib.sha256(packet).hexdigest() != expected.record:
+            if packet is None or hashlib.sha256(packet).hexdigest() != expected.record:
                 raise CaptureProblem('capture_changed', CHANGED)
             plan = json.loads(seal(packet, decrypt=True))
             _restore(backend, expected, plan)
         except Exception as exc:
+            if isinstance(exc, CaptureProblem) and getattr(exc, 'health_state', None) == 'capture_changed':
+                raise
             hint = str(exc) if isinstance(exc, CaptureProblem) else '请检查原 FlClash 是否仍在运行、端口、权限及 PAC。'
             raise CaptureProblem(failure_state(exc, 'restore_pending'),
                                  '未能安全还原。' + hint + PENDING) from None
@@ -518,7 +551,13 @@ def archive_handoff(backend, expected, *, confirmed=False):
         _require(backend, expected)
         if _journal(path) != (expected.record, expected.record_kind, expected.record_revision):
             raise CaptureProblem('capture_changed', CHANGED)
-        path.rename(target)
+        from .engine import retire_owned_file
+        try:
+            retire_owned_file(path, expected.record_revision, archive=target)
+        except FileExistsError:
+            raise CaptureProblem('archive_unknown', '归档目标已存在，已保留原件。请核对后重试。') from None
+        except OSError:
+            raise CaptureProblem('capture_changed', CHANGED) from None
         if damaged or expected.review:
             return '原件已归档，尚未确认网络归还。请重新核对并确认当前环境。'
         return '旧交接记录已加密归档，未修改网络。'

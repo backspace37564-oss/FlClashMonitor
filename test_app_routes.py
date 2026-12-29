@@ -468,7 +468,7 @@ class LiveRouteTest(unittest.TestCase):
         setup.change_override(self.root, "", restore=True)
         self.assertEqual(setup.read_preferences(self.root)[2].get("find-process-mode"), "strict")
 
-    def test_post_replace_cleanup_error_undoes_published_manifest_too(self):
+    def test_post_replace_cleanup_error_keeps_published_manifest_pending_review(self):
         self.install()
         original = rules.atomic_write
         failed = []
@@ -477,12 +477,16 @@ class LiveRouteTest(unittest.TestCase):
             if path == self.stored and not failed:
                 failed.append(True)
                 raise OSError("post-replace")
+        target = self.saved.change("Browser.exe", "google")
         with (patch.object(rules, "atomic_write", side_effect=late_failure),
-              self.assertRaisesRegex(rules.AppRuleError, "已恢复")):
-            self.apply(self.saved.change("Browser.exe", "google"))
+              patch.object(rules.FileBatch, "undo") as undo,
+              self.assertRaisesRegex(routes.AppliedPendingReview, "已应用")):
+            self.apply(target)
         self.assertTrue(failed)
-        self.assertEqual(routes.read_state(self.root), self.state)
-        routes.inspect_live(self.root, self.api, self.state)
+        undo.assert_not_called()
+        updated = routes.read_state(self.root)
+        self.assertEqual(updated.saved, target)
+        routes.inspect_live(self.root, self.api, updated)
 
     def test_an_unverified_success_from_controller_never_commits(self):
         self.install()

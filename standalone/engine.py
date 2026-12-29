@@ -118,7 +118,7 @@ class LocalController(Controller):
                 groups = getattr(core, 'source_groups', None)
                 token = probe_copies.layout_token(getattr(core, 'source_ids', {}), layout, name)
                 def verify_bank():
-                    if (self.owner is not core or core.pools is not pools or pools.bank != bank
+                    if (self._require_owner() is not core or core.pools is not pools or pools.bank != bank
                             or pools.revision != revision or getattr(pools, 'layouts', {}).get(bank) is not layout):
                         raise ProbeScopeChanged('测速期间订阅已变化，本轮结果已丢弃。')
                 with probe_copies.guard(groups, token):
@@ -470,7 +470,7 @@ def startup_preference(policy, nodes, saved, initial, areas_map=None, *, paused=
 
 
 _OWNER = '.routewatch-owner.bin'
-_FIXED = frozenset(('config.yaml', 'nodes.yaml', 'cache.db', 'mihomo.log'))
+_FIXED = frozenset(('config.yaml', 'nodes.yaml', 'reserve.yaml', 'cache.db', 'mihomo.log'))
 
 
 def _folder_id(path):
@@ -509,6 +509,63 @@ def _runtime_asset(name, names):
     # infer ownership from a generic .routewatch-* prefix.
     staging = re.fullmatch(r'\.(.+)\.[a-z0-9_]{8}\.tmp', name)
     return bool(staging and staging[1] in names)
+
+
+def retire_owned_file(path, revision, *, archive=None):
+    """Retire an identity-checked file without buffering its contents or replacing an archive."""
+    if revision is None or file_revision(path) != revision:
+        raise OSError('文件身份已变化。')
+    if archive is not None and (archive.parent != path.parent or file_revision(archive) is not None):
+        raise FileExistsError('归档目标已存在。')
+    if os.name != 'nt':
+        if archive is None:
+            if file_revision(path) != revision:
+                raise OSError('文件身份已变化。')
+            path.unlink()
+        else:
+            os.link(path, archive, follow_symlinks=False)
+            for leaf in (path, archive):
+                info = leaf.lstat()
+                if (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns) != revision:
+                    raise OSError('归档文件身份已变化。')
+            path.unlink()
+        return
+    import msvcrt
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    create = kernel.CreateFileW
+    create.argtypes = (wt.LPCWSTR, wt.DWORD, wt.DWORD, wt.LPVOID, wt.DWORD, wt.DWORD, wt.HANDLE)
+    create.restype = wt.HANDLE
+    change = kernel.SetFileInformationByHandle
+    change.argtypes = (wt.HANDLE, ctypes.c_int, wt.LPVOID, wt.DWORD)
+    change.restype = wt.BOOL
+    # DELETE | GENERIC_READ, no concurrent writers/renames, open reparse point itself.
+    handle = create(str(path), 0x80010000, 1, None, 3, 0x00200000, None)
+    if handle == wt.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except BaseException:
+        kernel.CloseHandle(wt.HANDLE(handle))
+        raise
+    try:
+        info = os.fstat(fd)
+        if (info.st_nlink != 1 or (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns) != revision
+                or file_revision(path) != revision):
+            raise OSError('运行文件身份已变化。')
+        if archive is None:
+            kind, request = 4, ctypes.c_ubyte(1)  # FileDispositionInfo (Win32 BOOLEAN = 1 byte)
+        else:
+            name = str(archive.absolute()).encode('utf-16-le')
+            class Rename(ctypes.Structure):
+                _fields_ = [('replace', wt.DWORD), ('root', wt.HANDLE), ('size', wt.DWORD),
+                            ('name', ctypes.c_char * (len(name) + 2))]
+            kind, request = 3, Rename(0, None, len(name))  # FileRenameInfo, fail if present
+            ctypes.memmove(ctypes.addressof(request) + Rename.name.offset, name, len(name))
+        if not change(handle, kind, ctypes.byref(request), ctypes.sizeof(request)):
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        os.close(fd)
+
 
 
 def _remove_empty(path, identity):
@@ -1036,6 +1093,8 @@ class Core:
             if revision is None:
                 return not root.exists() or not any(p.name in _FIXED for p in root.iterdir())
             packet = checked_bytes(marker, 4096)
+            if not packet:
+                return False
             if self._runtime_owner is not None and packet != self._runtime_owner:
                 return False
             location, slots, key, nonce = json.loads(seal(packet, decrypt=True))
@@ -1048,10 +1107,18 @@ class Core:
                     continue
                 try:
                     stamp = file_revision(path)
-                    data = checked_bytes(path, 64 * 1024 * 1024)
+                    if stamp is None:
+                        continue
+                    try:
+                        data = checked_bytes(path, 64 * 1024 * 1024) if stamp[2] <= 64 * 1024 * 1024 else None
+                    except OSError:
+                        data = None
                     if location != _location(root) or file_revision(marker) != revision:
                         return False
-                    unlink_verified(path, stamp, data)
+                    if data is not None:
+                        unlink_verified(path, stamp, data)
+                    elif file_revision(path) is not None:
+                        retire_owned_file(path, stamp)
                 except OSError:
                     clean = False  # Keep proof and retry the remaining assets next start.
             if not clean or location != _location(root):

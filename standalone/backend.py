@@ -23,7 +23,8 @@ from .engine import Core, GROUPS, ROUTES, connection_choice, inspect, prepare_re
 from .live import select, selection_scope
 from source_priority import FIELD as SOURCE_PRIORITY, stamp as source_stamp
 from .policy_scope import (compatible, connection_policy, verify_pins, preselection_label,
-                           preselection_policy, selection_paused, target_sources, source_owners, staged_groups)
+                           preselection_policy, selection_paused, target_sources, source_owners, staged_groups,
+                           SelectionOperation, selection_operation, retain_only)
 from .poolset import propose, prepare, remapped_picks, validate_transition
 from exit_regions import target_areas
 import app_routes
@@ -280,7 +281,8 @@ class Backend:
     def delete(self, item, *, settings):
         if item['id'] in self.sources.selected and (self.core or self.sources.mix):
             raise Problem('请先切换订阅或断开，再删除正在使用的订阅。')
-        self.sources.delete(item, settings=settings, check=self._check_selection)
+        self.sources.delete(item, settings=settings, check=self._check_selection,
+                            inspect=lambda raw: inspect(raw, self.root))
 
     @_connection_edit
     def restore_catalog(self, plan, *, empty=False):
@@ -372,6 +374,11 @@ class Backend:
         else:
             target, files = prepare(store, mix)
         retained = target['picks']
+        operation = selection_operation(connected=True, switching=switching, restoring=restoring)
+        if settings is not None and operation is SelectionOperation.INCREMENTAL:
+            for group in store.picks:
+                if not retained.get(group) and retain_only(settings, group, operation):
+                    raise Problem(f'「{group}」已暂停，新的范围无法保留原节点。请先手动选择节点或切换主订阅。')
         changing = bool(switching and self.core and primary != store.data['active'])
         if single or (residents is not None and (primary != store.data['active'] or scope_for(store, primary))):
             # Prefer a surviving physical choice, then the new primary's own saved node.
@@ -380,8 +387,10 @@ class Backend:
             target['picks'] = {**saved, **retained}
         if restoring:
             from .resident import previous_picks
-            # A newer in-scope pick wins. History cannot prove survival for pause or cooldown.
-            target['picks'] = {**target['picks'], **previous_picks(store, mix), **retained}
+            # Only a live, physically remapped pick outranks the frozen plan.
+            # Offline manual confirmations have already updated previous_mix.
+            frozen = previous_picks(store, mix)
+            target['picks'] = {**target['picks'], **frozen, **(retained if self.core else {})}
         manual = ()
         if switching and (approval is not None or (settings and settings.paused)):
             manual = self._review_manual_switch(settings, mix, target, files, retained, revision,
@@ -414,6 +423,9 @@ class Backend:
             # Only a user changing primary can require a new node during cooldown.
             # A retained resident must not rotate merely because its probe failed.
             options = {}
+            # Keep installer adapters source-compatible. This intent belongs
+            # to the staged target only and is never saved to the catalog.
+            target = dict(target, selection_operation=operation)
             if manual:
                 options['manual_initial'] = manual
             if changing:
@@ -587,6 +599,7 @@ class Backend:
             raise Problem('磁盘设置已变化，已停止操作。请重新读取配置后再试。', code='cancelled')
 
     def _install(self, target, raw, commit, settings, *, replacement=None, reselect=(), manual_initial=()):
+        operation = target.get('selection_operation', SelectionOperation.INCREMENTAL)
         core = self.core
         revision = getattr(self.sources, 'revision', None)
         live, pools = core.live, core.pools
@@ -669,7 +682,7 @@ class Backend:
                     continue
                 policy = connection_policy(settings, group, target['picks'].get(group), delays, areas_map,
                                            groups=groups, changing_primary=group in reselect,
-                                           manual_initial=group in manual_initial)
+                                           manual_initial=group in manual_initial, operation=operation)
                 pin = policy.get('pinned_node')
                 areas = _pool_areas(policy)
                 if pin:
@@ -679,7 +692,7 @@ class Backend:
                 else:
                     saved = target['picks'].get(group)
                     paused = selection_paused(settings, group, groups, changing_primary=group in reselect,
-                                              manual_initial=group in manual_initial)
+                                              manual_initial=group in manual_initial, operation=operation)
                     if paused and not saved:
                         raise Problem(group+' 已暂停自动换点，新范围没有可恢复的选点，已保留原订阅。')
                     chosen = connection_choice(names, areas, areas_map, saved,
@@ -842,17 +855,58 @@ class Backend:
                 raise Problem('锁定节点不在当前订阅中，未启动代理。请核对勾选和锁定。')
             from .startup_review import ALTERNATIVES, NoConnection, startup_review
             probe_url = ALTERNATIVES.get(alternate, settings.url)
-            if dedicated and _cooling_probe(settings, probe_url):
-                raise Problem('测速网址指向正在冷却的服务。请更换测速网址，或等冷却结束后再试。',
-                              code='cooldown', retryable=True)
             recheck = ''
-            if locked or individual:
-                self._stage(f'正在逐个验证 {len(locked or core.nodes)} 个节点')
-                delays = measure(core, 'single_check', probe_url, names=locked or core.nodes)
-            elif dedicated:
-                delays, recheck = startup_delays(core, probe_url, saved, pins, self._check_selection, self._stage)
-            else:
-                delays = None
+            delays = None
+            scoped_delays = None
+            if dedicated or individual:
+                cooled = _cooling_probe(settings, probe_url)
+                cached = {n: ms for n, ms in (getattr(core, 'health_delays', {}) or {}).items()
+                          if n in core.nodes and type(ms) is int and ms > 0}
+                if cooled and cached and not individual and set(locked).issubset(cached):
+                    delays = cached
+                elif locked or individual:
+                    if cooled:
+                        raise Problem('测速网址指向正在冷却的服务。请更换测速网址，或等冷却结束后再试。',
+                                      code='cooldown', retryable=True)
+                    self._stage(f'正在逐个验证 {len(locked or core.nodes)} 个节点')
+                    delays = measure(core, 'single_check', probe_url, names=locked or core.nodes)
+                elif not cooled:
+                    delays, recheck = startup_delays(core, probe_url, saved, pins, self._check_selection, self._stage)
+                else:
+                    # A private group URL must never become the global batch
+                    # target. Probe only a node authorized for that group and
+                    # deduplicate identical (target, physical node) requests.
+                    requests = {}
+                    group_urls = {}
+                    for group in GROUPS:
+                        url = settings.group_policies.get(group, {}).get('probe_url')
+                        if not url or _cooling_probe(settings, url):
+                            continue
+                        policy = group_policy(settings, group)
+                        name = policy['pinned_node'] or connection_choice(
+                            core.nodes, _pool_areas(policy), core.exit_map, saved.get(group),
+                            paused=selection_paused(settings, group, core.source_groups,
+                                                    operation=selection_operation(saved=bool(saved.get(group)))),
+                            source_order=policy.get(SOURCE_PRIORITY, ()), sources=core.source_owners)
+                        if name and name in core.nodes:
+                            requests.setdefault(url, {})[name] = None
+                            group_urls[group] = (url, name)
+                    if not requests:
+                        raise Problem('测速网址指向正在冷却的服务。请更换测速网址，或等冷却结束后再试。',
+                                      code='cooldown', retryable=True)
+                    by_url = {}
+                    for url, nodes in requests.items():
+                        self._check_selection()
+                        readings = measure(core, 'single_check', url, names=tuple(nodes))
+                        by_url[url] = {n: ms for n, ms in readings.items()
+                                       if n in nodes and type(ms) is int and ms > 0}
+                    scoped_delays = {
+                        g: ({n: by_url[u][n]} if n in by_url.get(u, {}) else {})
+                        for g, (u, n) in group_urls.items()
+                    }
+                    delays = {n: ms for vals in by_url.values() for n, ms in vals.items()}
+                    # No automatic startup review may retry the blocked default.
+                    recheck = '已避开冷却中的测速服务，按组核对指定节点'
             report = getattr(core, 'health_summary', None) if dedicated else None
             failures = report.text() if report and len(delays) < sum(report.counts.values()) else ''
             if recheck:
@@ -870,7 +924,7 @@ class Backend:
                     self._check_selection()
                     raise NoConnection(failures, unreported=True)
                 review = None
-                if report and not alternate:
+                if report and not alternate and not _cooling_probe(settings, probe_url):
                     try:
                         review = startup_review(core, probe_url, self._check_selection)
                     except (ValueError, OSError, RuntimeError, KeyError, TypeError):
@@ -905,25 +959,28 @@ class Backend:
                         changed.append(group)
                         recovered_pairs.append(group)
                     continue
+                operation = selection_operation(saved=bool(saved.get(group)))
+                group_delays = scoped_delays.get(group) if scoped_delays is not None else delays
                 policy = connection_policy(settings, group, previous,
-                                           core.nodes if delays is None else delays, core.exit_map,
-                                           groups=core.source_groups)
+                                           core.nodes if group_delays is None else group_delays, core.exit_map,
+                                           groups=core.source_groups, operation=operation)
                 pin = policy.get('pinned_node')
                 areas = _pool_areas(policy)
                 if pin:
                     if pin not in core.nodes:
                         raise Problem("订阅没有已锁定的节点，请使用原订阅解除锁定再切换。")
-                    if delays is not None and pin not in delays:
+                    if group_delays is not None and pin not in group_delays:
                         raise Problem(f'{group} 的锁定节点未通过连通性检查，未启用代理。请重试或在设置中解除锁定。')
                     if node != pin:
                         self._check_selection()
                         core.choose(group,pin)
                         expected[group] = pin
-                elif delays is not None:
+                elif group_delays is not None:
                     # Only a saved choice is a preference, not the provisional Core.start pick.
                     chosen = connection_choice(core.nodes, areas, core.exit_map, previous,
-                                               paused=selection_paused(settings, group, core.source_groups),
-                                               delays=delays, stable=policy['mode'] == '稳住 IP',
+                                               paused=selection_paused(settings, group, core.source_groups,
+                                                                       operation=operation),
+                                               delays=group_delays, stable=policy['mode'] == '稳住 IP',
                                                source_order=policy.get(SOURCE_PRIORITY, ()),
                                                sources=core.source_owners)
                     if chosen is None:
@@ -980,21 +1037,55 @@ class Backend:
             pending.close()
             self._closing_core = None
 
+    def _listener_note(self, message=''):
+        previous = getattr(self, '_listener_warning', '')
+        self.recovery_note = (getattr(self, 'recovery_note', '').replace(previous, '').strip()
+                              + ' ' + message).strip()
+        self._listener_warning = message
+
     def _read_listener_claim(self):
-        # Evidence survives a lost lease and a restart. It contains no original
-        # registry values and never grants permission to restore anything.
+        self._damaged_listener = None
+        path = self.root / 'proxy-listener.json'
         try:
-            raw = checked_bytes(self.root / 'proxy-listener.json', 512)
-            if not raw:
+            revision = file_revision(path)
+            if revision is None:
                 return
-            port, tag = json.loads(raw)
-            if type(port) is not int or not 0 < port <= 65535 or not re.fullmatch('[0-9a-f]{64}', tag):
-                raise ValueError
+            try:
+                if revision[2] > 512:
+                    raise ValueError
+                raw = checked_bytes(path, 512)
+                if raw is None or revision != file_revision(path):
+                    raise OSError
+                port, tag = json.loads(raw)
+                if type(port) is not int or not 0 < port <= 65535 or not re.fullmatch('[0-9a-f]{64}', tag):
+                    raise ValueError
+            except (ValueError, TypeError, RecursionError):
+                self._damaged_listener = revision
+                self._listener_note('上次代理归属记录损坏。请核对 Windows 代理和 PAC 后隔离损坏记录。')
+                return
             self._listener_claim = (port, tag)
             self._verify_unused(port)
-        except (OSError, ValueError, KeyError, TypeError, Problem):
-            self.recovery_note = ('上次代理归属待核对。请检查 Windows 手动代理和 PAC，'
-                                  '恢复配置后重新核对，仍可仅启动本机端口。')
+            self._retire_listener(port)
+        except (OSError, Problem):
+            self._listener_note('上次代理归属待核对。请检查 Windows 手动代理和 PAC，恢复配置后重新核对，仍可仅启动本机端口。')
+
+    @_connection_edit
+    def archive_listener_claim(self, *, confirmed=False):
+        """Explicit quarantine does not restore the network or authorize registry writes."""
+        from .engine import retire_owned_file
+        revision = getattr(self, '_damaged_listener', None)
+        if confirmed is not True or not revision or self._listener_claim or self.core or self._lease_tag:
+            raise CaptureProblem('proxy_unknown', '请先断开并明确核对 Windows 代理和 PAC。')
+        path = self.root / 'proxy-listener.json'
+        try:
+            if lease_pending(self.lease.path):
+                raise OSError
+            retire_owned_file(path, revision, archive=path.with_suffix('.' + os.urandom(8).hex() + '.invalid'))
+        except OSError:
+            raise CaptureProblem('proxy_unknown', '记录已变化或仍有租约，请重新核对。') from None
+        self._damaged_listener = None
+        self._listener_note()
+        return '已隔离损坏的端口记录，未修改 Windows 代理或 PAC。'
 
     def _verify_unused(self, port):
         try:
@@ -1008,24 +1099,36 @@ class Backend:
         if referenced:
             raise CaptureProblem('restore_pending', '系统代理或 PAC 仍指向本机端口，已保留内核。'
                                  '请恢复 Windows 代理配置后重新核对，再重试断开。')
+
+    def _retire_listener(self, port):
         claim = getattr(self, '_listener_claim', None)
         if claim and claim[0] == port:
             try:
                 path = self.root / 'proxy-listener.json'
                 revision = file_revision(path)
                 if revision:
-                    unlink_verified(path, revision, json.dumps(claim).encode())
+                    raw = checked_bytes(path, 512)
+                    if not raw or json.loads(raw) != list(claim):
+                        raise OSError
+                    unlink_verified(path, revision, raw)
                 self._listener_claim = None
-            except OSError:
-                self.recovery_note = '端口已解除引用，旧归属记录待核对。'
+                self._listener_note()
+            except (OSError, ValueError, TypeError):
+                self._listener_note('端口已解除引用，旧归属记录待核对。')
 
     def recheck_listener(self):
         core = self.core
         claim = getattr(self, '_listener_claim', None)
+        if claim and (not core or claim[0] != core.port):
+            self._verify_unused(claim[0])
+            self._retire_listener(claim[0])
         if core and (getattr(self, '_verify_listener', None) is core or
                      (claim and claim[0] == core.port)):
             self._verify_listener = core
             self._verify_unused(core.port)
+            self._listener_note()
+        elif not claim and getattr(self, '_listener_warning', '') and not getattr(self, '_damaged_listener', None):
+            self._read_listener_claim()
 
     def take_proxy(self):
         core = self.core
@@ -1122,6 +1225,8 @@ class Backend:
                 core.close()
                 self.core = None
                 self._verify_listener = None
+                if getattr(self, '_listener_claim', None):
+                    self._retire_listener(core.port)
         return note
 
 

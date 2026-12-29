@@ -311,10 +311,7 @@ class Sources:
             # Never infer deletion from a missing, unreadable, or partial index.
             self.recovery_required = True
             return
-        self._mirror(raw)
-        if not self.backup_warning:
-            for key in self.data.get('retired', ()):
-                self._cleanup_blob(dict(blob=key))
+        self._finish_sync(raw)
 
     def _current(self):
         from local_provider import plain_path
@@ -415,6 +412,50 @@ class Sources:
             # The primary is already committed. Do not roll back a published blob.
             self.backup_warning = '订阅已保存，但恢复副本未同步。请检查可用空间和写入权限。'
 
+    @property
+    def sync_status(self):
+        """A failed mirror is a maintenance task, never a failed primary commit."""
+        retired = self.data.get('retired', ())
+        count = sum(os.path.lexists(self.file(dict(blob=k)).with_suffix(ext))
+                    for k in retired for ext in ('.source', '.previous'))
+        age = max(0, int(time.time()) - self.data.get('retired_since', int(time.time())))
+        return dict(pending=bool(self.backup_warning or count), warning=self.backup_warning,
+                    retained_files=count, age_seconds=age, review_required=bool(count and age >= 7 * 86400))
+
+    def retry_recovery_sync(self, *, collect_unreferenced=False):
+        """Explicit retry. Never discard the last usable recovery copy, even after a week."""
+        with _CATALOG_LOCK:
+            if self.recovery_required or self.revision is None:
+                raise Problem('请先核对并恢复订阅目录。')
+            self._finish_sync(self._unchanged(), collect_unreferenced=collect_unreferenced)
+            return self.sync_status
+
+    def _finish_sync(self, raw, *, collect_unreferenced=False):
+        try:
+            if self._unchanged() != raw:
+                raise Problem('主目录已变化。')
+            self._mirror(raw)
+            protected = set()
+            if self.backup_warning:
+                if not collect_unreferenced and not self.sync_status['review_required']:
+                    return
+                # Bound growth during a long outage. Keep every blob still in
+                # the last readable mirror. Unknown ownership forbids collection.
+                backup = self.backup.read_bytes()
+                protected = {row['blob'] for row in self._parse(backup)['items']}
+            else:
+                backup = raw
+            if self.backup.read_bytes() != backup or self._unchanged() != raw:
+                raise Problem('恢复副本已变化。')
+            for key in self.data.get('retired', ()):
+                if key not in protected and not self._cleanup_blob(dict(blob=key)):
+                    self.backup_warning = self.backup_warning or '恢复副本已同步，旧订阅文件被占用，待重试清理。'
+        except Exception:
+            # No exception from a post-commit observer can cause save() to
+            # remove the new blob or make a live installer undo a published bank.
+            self.backup_warning = '订阅已保存，恢复副本待核对。请检查可用空间和写入权限后重试。'
+
+
     def _publish(self, data):
         raw = seal(json.dumps(data, ensure_ascii=False).encode('utf8'))
         self._unchanged()
@@ -427,17 +468,24 @@ class Sources:
             self._unchanged()
             atomic(self.index, raw)
         except OSError:
-            # A rejected primary write must not invalidate a still-current mirror.
+            # replace_staged may already have published the primary when
+            # staging cleanup reports a sharing violation.
             try:
-                if was_synced and self.sync_marker.read_bytes() == marker and self._unchanged() == self.backup.read_bytes():
-                    self.sync_marker.unlink()
+                installed = self._current() == raw
             except (OSError, Problem):
-                pass
-            raise
+                installed = False
+            if not installed:
+                try:
+                    if (was_synced and self.sync_marker.read_bytes() == marker
+                            and self._unchanged() == self.backup.read_bytes()):
+                        self.sync_marker.unlink()
+                except (OSError, Problem):
+                    pass
+                raise
         self._stamp = hashlib.sha256(raw).digest()
         self.data = data
         self.recovery_required = False
-        self._mirror(raw)
+        self._finish_sync(raw)
 
     def recovery_plan(self):
         """Read only. The confirmation is bound to the inspected backup and files."""
@@ -692,11 +740,68 @@ class Sources:
         # Only previously indexed, explicitly retired blobs may be collected.
         active_keys = {p['blob'] for p in items}
         retired = {p['blob'] for p in self.items} - active_keys
-        retired.update(k for k in self.data.get('retired', ())
-                       if k not in active_keys and self.file(dict(blob=k)).exists())
+        retired.update(k for k in self.data.get('retired', ()) if k not in active_keys and any(
+            os.path.lexists(self.file(dict(blob=k)).with_suffix(ext)) for ext in ('.source', '.previous')))
         if retired:
             data['retired'] = sorted(retired)
+            prior = self.data.get('retired_since')
+            data['retired_since'] = (prior if type(prior) is int and retired.intersection(
+                self.data.get('retired', ())) else int(time.time()))
         self._publish(data)
+
+    @staticmethod
+    def _node_index(digest, names):
+        return hashlib.sha256(json.dumps([digest, sorted(names)], ensure_ascii=False).encode()).hexdigest()
+
+    def _validated_candidate(self, row, inspect=None):
+        """Bind a verified payload to the exact index of names used for selection."""
+        from monitor import valid_snapshot_name
+        _, raw, digest = self._read_blob(row)
+        listed = row.get('names')
+        count = row['count']
+        if type(count) is not int or count < 1 or (listed is not None and (
+                len(listed) != count or len(set(listed)) != count
+                or not all(valid_snapshot_name(n) for n in listed))):
+            raise Problem('订阅节点名称、数量或唯一性与目录不符。')
+        if 'blob_sha256' not in row and any(
+                p['id'] != row['id'] and p.get('blob_sha256') == digest for p in self.items):
+            raise Problem('旧订阅文件与其他来源重合，无法确认原来源。')
+        proof = row.get('node_index_sha256')
+        if proof and listed and proof != self._node_index(digest, listed):
+            raise Problem('订阅节点目录与已核验的文件不匹配。')
+        if not proof and listed and 'blob_sha256' in row and b'proxies' in raw:
+            # Older rows have no independent index binding. For plain Clash
+            # providers verify the actual names without starting the kernel.
+            import yaml
+            from .source_groups import UniqueLoader
+            try:
+                parsed = yaml.load(raw, Loader=UniqueLoader)
+                actual = [entry['name'] for entry in parsed['proxies']]
+                if len(actual) != count or set(actual) != set(listed):
+                    raise Problem('订阅节点目录与实际文件不匹配。')
+            except (yaml.YAMLError, ValueError, RecursionError, KeyError, TypeError, AttributeError):
+                if not inspect:
+                    raise Problem('无法核对订阅中的实际节点，请刷新后重试。') from None
+                actual = list(inspect(raw) or ())
+                if len(actual) != count or set(actual) != set(listed):
+                    raise Problem('订阅节点目录与实际文件不匹配。')
+        # A digest and the names persisted by a successful import are
+        # sufficient for an unchanged payload. A partial legacy row is not.
+        names = listed
+        if not listed or 'blob_sha256' not in row:
+            names = list(inspect(raw) or ()) if inspect else []
+            if (len(names) != count or len(set(names)) != count
+                    or not all(valid_snapshot_name(n) for n in names)
+                    or (listed and set(names) != set(listed))):
+                raise Problem('无法核对旧订阅的节点，已保留原选择。请核对文件或重新导入。')
+        if set(row.get('picks', {}).values()) - set(names):
+            raise Problem('订阅保存的选点不在实际节点中。')
+        return dict(row, names=names, blob_sha256=digest, node_index_sha256=self._node_index(digest, names))
+
+    def _recheck_candidate(self, row):
+        if self._read_blob(row)[2] != row['blob_sha256']:
+            raise Problem('订阅文件已变化，请刷新后重选。')
+
 
     def select(self, item, *, inspect=None, settings=None, check=None, temporary=False):
         from copy import copy
@@ -708,13 +813,7 @@ class Sources:
         def checked(row):
             if row != item and (row['id'] not in self.selected or row.get('names')):
                 return row
-            _, raw, digest = self._read_blob(row)
-            if row.get('names') and 'blob_sha256' in row:
-                return row
-            names = list(inspect(raw)) if inspect else []
-            if not names or (row.get('names') and set(names) != set(row['names'])):
-                raise Problem('无法核对旧订阅的节点，已保留原选择。请核对文件或重新导入。')
-            return dict(row, names=names, blob_sha256=digest)
+            return self._validated_candidate(row, inspect)
 
         # Old indexes may need names on both sides. Stage them without publishing.
         rows = [checked(row) for row in self.items]
@@ -728,6 +827,7 @@ class Sources:
         rows = [dict(p, picks=picks) if p['id']==item['id'] else p for p in rows]
         if check:
             check()
+        self._recheck_candidate(next(p for p in rows if p['id'] == item['id']))
         self.commit(rows, item['id'], mix={}, expected=revision, temporary=temporary)
 
     def _cleanup_blob(self, item):
@@ -770,7 +870,7 @@ class Sources:
                 if raw not in remaining and proof == fingerprint(pin, (item['id'], raw)):
                     raise Problem('此订阅包含原先锁定的节点，请先核对来源或解除锁定。')
 
-    def delete(self, item, *, settings=None, check=None):
+    def delete(self, item, *, settings=None, check=None, inspect=None):
         revision = self.revision
         if item not in self.items:
             raise Problem('订阅已变化，请重新选择。')
@@ -791,29 +891,36 @@ class Sources:
         if item == active:
             from .resident import fallback_mix
             active = None
-            for candidate in items:
+            from .pair_policy import verify_catalog
+            from .poolset import outline
+            for index, row in enumerate(items):
                 try:
-                    self.read(candidate)
-                    names = candidate.get('names')
-                    if names is not None:
-                        if not names:
-                            continue
-                        picks = candidate.get('picks') or {}
-                        if any(isinstance(v, str) and v and v not in names for v in picks.values()):
-                            continue
-                    mix = fallback_mix(self, candidate)
+                    candidate = self._validated_candidate(row, inspect)
+                    proposal = fallback_mix(self, candidate)
+                    excluded = proposal.get('excluded', {})
+                    picks = proposal.get('picks', candidate['picks'])
+                    _, origins = outline([candidate], [candidate['id']], excluded)
+                    if not origins or set(picks.values()) - origins.keys():
+                        continue
+                    verify_catalog(settings, self, [candidate], [candidate['id']], excluded, picks)
+                    self._recheck_candidate(candidate)
                 except (Problem, OSError, ValueError, KeyError, TypeError):
                     continue
-                active = candidate
+                items[index] = active = candidate
+                mix = proposal
                 break
             if active and settings is not None and self.picks:
                 from .policy_scope import staged_groups
+                from .policy_scope import SelectionOperation, retain_only
                 from .preflight import verify_mix_resume
+                if any(retain_only(settings, g, SelectionOperation.INCREMENTAL) for g in self.picks):
+                    raise Problem('删除会移除已暂停组的原节点，请先明确切换主订阅或预选节点。')
                 verify_mix_resume(settings, self.picks, {}, groups=staged_groups(self))
         if check:
             check()
+        if item == self.active and active:
+            self._recheck_candidate(active)
         self.commit(items, active and active['id'], mix=mix, expected=revision)
-        self._cleanup_blob(item)
 
     @staticmethod
     def _snapshot_metadata(item, snapshot):
@@ -973,6 +1080,7 @@ class Sources:
             raise Problem('本机已有同名文件，未写入。请重试。')
         encrypted = seal(link.encode('utf8') + b'\0' + raw)
         item['blob_sha256'] = hashlib.sha256(encrypted).hexdigest()
+        item['node_index_sha256'] = self._node_index(item['blob_sha256'], nodes)
         atomic(path, encrypted)
         published = False
         try:
@@ -1005,8 +1113,6 @@ class Sources:
             if not published:
                 self._cleanup_blob(item)
             raise
-        if old is not None:
-            self._cleanup_blob(old)
         return item
 
     def remember(self, picks, *, group=None):

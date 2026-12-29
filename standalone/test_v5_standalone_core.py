@@ -30,6 +30,40 @@ class Isolated(TestCase):
 
 
 class LeaseTests(Isolated):
+    def test_deferred_claim_retired_only_after_successful_close(self):
+        self.b.take_proxy()
+        path = self.root/'proxy-listener.json'
+        self.core.close.side_effect = Problem('busy')
+        with self.assertRaises(Problem):
+            self.b.disconnect()
+        self.assertTrue(path.exists())
+        self.core.close.side_effect = lambda: self.assertTrue(path.exists())
+        self.b.disconnect()
+        self.assertFalse(path.exists())
+
+    def test_recheck_after_restart_without_matching_core_and_damaged_record_quarantine(self):
+        for core in (None, NS(port=16000)):
+            self.b.take_proxy()
+            self.b.lease.path.rename(self.root/('lost-' + str(bool(core))))
+            resumed = backend.Backend(self.root, self.reg)
+            self.assertIn('归属', resumed.recovery_note)
+            resumed.core = core
+            self.reg.values = self.reg.original.copy()
+            resumed.recheck_listener()
+            self.assertIsNone(resumed._listener_claim)
+            self.assertNotIn('归属待核对', resumed.recovery_note)
+            self.assertFalse((self.root/'proxy-listener.json').exists())
+            self.b._lease_tag = self.b._listener_claim = None
+        path = self.root/'proxy-listener.json'
+        path.write_bytes(b'broken')
+        resumed = backend.Backend(self.root, self.reg)
+        with self.assertRaises(Problem):
+            resumed.archive_listener_claim()
+        resumed.archive_listener_claim(confirmed=True)
+        self.assertFalse(path.exists())
+        self.assertEqual(next(self.root.glob('proxy-listener.*.invalid')).read_bytes(), b'broken')
+
+
     def test_missing_lease_keeps_listener_through_manual_pac_and_read_errors(self):
         self.b.take_proxy()
         self.b.lease.path.rename(self.root/'lost.bin')
@@ -148,6 +182,22 @@ class LeaseTests(Isolated):
 
 
 class RuntimeTests(Isolated):
+    def test_large_cache_and_transient_missing_read_do_not_lock_next_start(self):
+        root = self.root/'sessions'/'88'/'engine'
+        core = engine.Core(root)
+        core._claim_runtime(0, '')
+        with (root/'cache.db').open('wb') as stream:
+            stream.truncate(64 * 1024 * 1024 + 1)
+        (root/'reserve.yaml').write_bytes(b'owned')
+        original = engine.checked_bytes
+        with patch.object(engine, 'checked_bytes',
+                          side_effect=lambda p, n: None if p.name == 'reserve.yaml' else original(p, n)):
+            self.assertTrue(core.clear_runtime(prune=False))
+        self.assertEqual(list(root.iterdir()), [])
+        core._claim_runtime(0, '')
+        self.assertTrue(core.clear_runtime())
+
+
     def test_only_bound_assets_removed_and_empty_inspection_directory_pruned(self):
         root = self.root/'sessions'/'120'/'engine'
         core = engine.Core(root)
@@ -275,7 +325,7 @@ class CaptureTests(Isolated):
         app._capture_open, app.ready, app.closing = True, False, False
         app.root, app._current_tun = Mock(), Mock(return_value=True)
         app._home_pac, app._home_proxy, app._handoff_pending = False, False, True
-        old = app._capture_state = replace(center.inspect_capture(self.b), record='pending')
+        old = app._capture_state = replace(center.inspect_capture(self.b), record='pending', record_kind='valid')
         with patch.object(desktop.main.App, 'apply_runtime'):
             app.apply_runtime({}, {})
             app.apply_runtime({}, {})
@@ -315,6 +365,37 @@ class CaptureTests(Isolated):
             app.root.after.call_args.args[1]()
         self.assertEqual(app.root.after.call_count, 2)
 
+    def test_restore_requires_real_valid_record_and_missing_read_is_changed(self):
+        snapshot = center.inspect_capture(self.b)
+        for kind in ('', 'oversized', 'corrupt', 'inaccessible'):
+            self.assertFalse(replace(snapshot, record='digest', record_kind=kind).public()['can_restore'])
+        self.assertFalse(replace(snapshot, record='', record_kind='valid').public()['can_restore'])
+        external = replace(snapshot, proxy='flclash', external=replace(snapshot.external, identity='owned'))
+        access = center.CaptureReadout(external, True).permissions()
+        self.assertTrue(access['can_keep'])
+        self.assertFalse(access['can_restore'])
+        state = replace(snapshot, record='digest', record_kind='valid')
+        self.assertTrue(center.CaptureReadout(state, True).invalidate('代理').public()['can_restore'])
+        with patch.object(center, '_validate'), patch.object(center, 'checked_bytes', return_value=None):
+            with self.assertRaises(center.CaptureProblem) as failed:
+                center.restore_handoff(self.b, state, confirmed=True)
+        self.assertEqual(failed.exception.health_state, 'capture_changed')
+
+    def test_archive_does_not_replace_competing_target(self):
+        path = center._record(self.b)
+        path.write_bytes(b'broken')
+        state = center.inspect_capture(self.b)
+        target = self.root / ('capture-archived-' + state.record[:16] + '.bin')
+        original = engine.retire_owned_file
+        def race(*args, **kwargs):
+            target.write_bytes(b'competitor')
+            original(*args, **kwargs)
+        with patch.object(engine, 'retire_owned_file', side_effect=race), self.assertRaises(Problem):
+            center.archive_handoff(self.b, state, confirmed=True)
+        self.assertEqual(target.read_bytes(), b'competitor')
+        self.assertEqual(path.read_bytes(), b'broken')
+
+
     def test_damaged_archive_requires_explicit_fresh_environment_review_after_restart(self):
         for raw in (b'broken', b'x'*(proxy.LEASE_LIMIT+1)):
             path = center._record(self.b)
@@ -347,6 +428,38 @@ class CaptureTests(Isolated):
 
 
 class SessionTests(Isolated):
+    def test_delay_rechecks_token_even_when_bank_and_endpoint_are_unchanged(self):
+        settings = monitor.Settings(secret='session')
+        core = engine.Core(self.root, settings)
+        core.nodes = ('A',)
+        core.pools = NS(bank='nodes', revision='1', wire=lambda bank, name: (bank, name))
+        with patch.dict(live.CONNECTIONS, {(settings.api, settings.secret): core}):
+            api = engine.LocalController(settings)
+            with patch.object(monitor.Controller, 'request',
+                              side_effect=lambda *args: setattr(core, '_session_token', object())) as send:
+                with self.assertRaises(monitor.ProbeScopeChanged):
+                    api.request('GET', '/proxies/A/delay')
+                send.assert_called_once()
+
+    def test_cooled_shared_probe_can_use_current_health_or_custom_target(self):
+        for cached in (True, False):
+            fixture = lab.ColdStartHealth()
+            fixture.setUp()
+            self.addCleanup(fixture.doCleanups)
+            custom = 'https://independent.invalid/check'
+            options = replace(fixture.settings, route_cooldowns={'claude': time.time()+600},
+                              url='https://api.anthropic.com/check',
+                              group_policies={engine.GROUPS[0]: {'probe_url': custom}})
+            if cached:
+                fixture.core.health_delays = {'B': 12}
+            with patch.object(backend, 'measure', return_value={'B': 12}) as probe:
+                fixture.backend.connect(options)
+                if cached:
+                    probe.assert_not_called()
+                else:
+                    probe.assert_called_once_with(fixture.core, 'single_check', custom, names=('B',))
+
+
     def test_cancel_during_dispatch_returns_without_waiting_for_blocked_io(self):
         core = engine.Core(self.root, monitor.Settings(secret='isolated'))
         core.nodes = tuple('node'+str(i) for i in range(engine.HEALTH_PARALLEL*3))

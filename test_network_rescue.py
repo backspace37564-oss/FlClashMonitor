@@ -439,15 +439,20 @@ class PanelTests(TestCase):
             p.request('google')
             start.assert_called_once()
 
-    def test_expired_evidence_keeps_a_label_but_never_its_action(self):
+    def test_unrelated_revision_keeps_evidence_and_identity_change_preserves_redacted_history(self):
         p = self.p
-        p.present(Advice('当前节点未连通', '敏感的原始详情', '复查本组', 'google', 'current_failed'))
+        p.present(Advice('当前节点未连通', '原始详情 https://example.invalid/?token=hidden', '复查本组',
+                         'google', 'current_failed'))
         self.a.evidence_revision += 1
         p.tick(time.monotonic())
+        self.assertEqual(p.advice.action, 'google')
+        self.a.data['G']['now'] = 'US02'
+        p.tick(time.monotonic())
         self.assertEqual(p.advice.action, 'retry')
-        self.assertIn('已过期', p.advice.detail)
+        self.assertEqual(p.projection().status, 'old_environment')
         self.assertIn('当前节点未连通', p.advice.detail)
-        self.assertNotIn('原始详情', p.advice.detail)
+        self.assertIn('原始详情', p.advice.detail)
+        self.assertNotIn('hidden', p.advice.detail)
 
     def test_controller_wait_stops_dispatch_before_configs(self):
         p = self.p
@@ -535,11 +540,14 @@ class PanelTests(TestCase):
         p.present(Advice('结果', ''), automatic=True)
         a.evidence_revision += 1
         p.tick(time.monotonic())
+        self.assertIsNotNone(p.advice)
+        a.s = replace(a.s, secret='another-controller')
+        p.tick(time.monotonic())
         self.assertIsNone(p.advice)
 
     def test_changed_or_closed_during_confirmation_cannot_issue_request(self):
         p, a = self.p, self.a
-        for change in (p.close, lambda: setattr(a, 'runtime_revision', a.runtime_revision + 1),
+        for change in (p.close, lambda: setattr(a, 'runtime', {'mode': 'global'}),
                        lambda: setattr(self.read, 'return_value', self.other)):
             p.present(Advice('检查', '', '基础网络', 'baseline'))
             with mock.patch('network_rescue.messagebox.askyesno', side_effect=lambda *args, **kw: change() or True), \

@@ -84,9 +84,9 @@ def confirmed_plan(data, picks):
     return dict(plan, picks=saved) if saved != plan.get('picks', {}) else plan
 
 
-def _save_departing_picks(store, data, old):
-    """Remember a departing member's latest physical choices in the same commit."""
-    if not store.mix or not store.picks or not (store.resident_ids or store.mix.get('excluded')):
+def _save_departing_picks(store, data, old, *, temporary=False):
+    """Freeze physical choices before a solo row can reuse the same public labels."""
+    if not store.mix or not store.picks or not (temporary or store.resident_ids or store.mix.get('excluded')):
         return {}
     remaining = data.get('mix', {}).get('ids', ())
     leaving = set(store.selected).difference(remaining)
@@ -122,7 +122,7 @@ def preserve(store, data, ids, residents, *, temporary=False, cleared=(), confir
         original = old.get(row['id'])
         if original and not original.get('names') and row['blob'] == original['blob']:
             old[row['id']] = row
-    departing = _save_departing_picks(store, data, old)
+    departing = _save_departing_picks(store, data, old, temporary=temporary)
     active = set(data.get('mix', {}).get('ids', ()))
     # Only an explicit temporary switch records a return path. Never infer the
     # previous order or membership from the current list of resident flags.
@@ -130,7 +130,8 @@ def preserve(store, data, ids, residents, *, temporary=False, cleared=(), confir
         previous = store.data.get('previous_mix')
         if temporary and store.mix:
             fields = ('ids', 'resident_added', 'resident_single', 'solo_scope')
-            previous = {k: store.mix[k] for k in fields if k in store.mix}
+            from copy import deepcopy
+            previous = {k: deepcopy(store.mix[k]) for k in fields if k in store.mix}
             if departing:
                 previous['picks'] = {g: [i, n] for i, picks in departing.items() for g, n in picks.items()}
         if (previous and set(previous['ids']) <= ids

@@ -1,4 +1,5 @@
 """Pure guards for update downloads and portable upgrade scripts."""
+from contextlib import contextmanager
 
 import hashlib
 import hmac
@@ -27,7 +28,125 @@ GITHUB_DOWNLOAD_HOSTS = {
     "codeload.github.com",
 }
 MAX_UPDATE_BYTES = 256 * 1024 * 1024
-UPGRADE_STATES = frozenset({"waiting", "replaced", "rolled-back", "failed", "unconfirmed", "confirmed"})
+UPGRADE_STATES = frozenset({"waiting", "replacing", "replaced", "rolled-back", "rolling-back",
+                            "failed", "unconfirmed", "confirmed", "quarantined"})
+PENDING_STATES = frozenset({"waiting", "replacing", "replaced", "unconfirmed", "rolling-back"})
+UPGRADE_TIMEOUT = 24 * 3600
+_TRANSITIONS = {
+    "waiting": {"replacing", "replaced", "unconfirmed", "failed", "rolled-back"},
+    "replacing": {"replaced", "unconfirmed", "rolled-back", "failed"},
+    "replaced": {"unconfirmed", "rolled-back", "failed"},
+    "unconfirmed": {"confirmed", "rolling-back", "failed"},
+    "rolling-back": {"rolled-back", "failed"},
+    "rolled-back": {"failed"},
+}
+
+
+class UpgradeConflict(OSError):
+    """The durable generation or state no longer matches this actor."""
+
+
+def upgrade_batch_path(path):
+    # main.py consumes the short-lived notification at path. The rollback
+    # process and the confirmation gate only trust this durable sibling.
+    return Path(str(path) + ".batch")
+
+
+@contextmanager
+def _upgrade_lock(path):
+    """Use the same one-byte range lock as the portable PowerShell worker."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(str(path) + ".lock", "a+b") as stream:
+        stream.seek(0)
+        if os.name == "nt":
+            import msvcrt
+            for attempt in range(100):
+                try:
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if attempt == 99:
+                        raise
+                    time.sleep(.02)
+        else:
+            import fcntl
+            fcntl.lockf(stream, fcntl.LOCK_EX, 1)
+        yield  # Closing the descriptor releases the lock even on failure.
+
+
+def _record_at(path):
+    from file_ops import checked_bytes
+    try:
+        raw = checked_bytes(path, 16384)
+        if raw is None:
+            return None
+        data = json.loads(raw.decode("utf-8-sig"))
+        if (isinstance(data, dict) and data.get("state") in UPGRADE_STATES
+                and data.get("version") == 1 and isinstance(data.get("target"), str)
+                and type(data.get("updated")) is int
+                and re.fullmatch(r"[0-9a-f]{32}", data.get("generation", ""))):
+            return data
+    except (ValueError, TypeError, RecursionError):
+        pass
+    raise UpgradeConflict("更新批次记录损坏，请核对备份。")
+
+
+def _put_record(path, record):
+    from file_ops import atomic_write
+    raw = json.dumps(record, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    if len(raw) > 16384:
+        raise ValueError("更新记录过长。")
+    atomic_write(path, raw)
+
+
+def _retired_generations(isolated):
+    if not isolated:
+        return set()
+    seen = {isolated["generation"]}
+    extra = isolated.get("retired_generations")
+    if isinstance(extra, list):
+        seen.update(g for g in extra if isinstance(g, str) and re.fullmatch(r"[0-9a-f]{32}", g))
+    return seen
+
+
+def _isolate(path, record, reason):
+    # One bounded last-failure slot per installation, retaining a bounded set of
+    # retired generations so an earlier quarantined batch cannot be resurrected.
+    iso_path = Path(str(path) + ".isolated")
+    try:
+        prior = _record_at(iso_path)
+    except UpgradeConflict:
+        prior = None
+    retired = []
+    if prior:
+        for gen in (*(prior.get("retired_generations") or ()), prior["generation"]):
+            if isinstance(gen, str) and re.fullmatch(r"[0-9a-f]{32}", gen) and gen not in retired:
+                retired.append(gen)
+    if record["generation"] not in retired:
+        retired.append(record["generation"])
+    item = dict(record, state="quarantined", previous_state=record["state"],
+                reason=reason, updated=int(time.time()), retired_generations=retired[-64:])
+    _put_record(iso_path, item)
+    return item
+
+
+def _publish_batch(path, record):
+    _put_record(upgrade_batch_path(path), record)
+    try:
+        _put_record(path, record)
+    except OSError:
+        pass  # A notification failure cannot reverse the state transition.
+    return record
+
+
+def quarantine_upgrade_batch(path, generation, state):
+    """Explicitly retire a failed batch using the exact observed generation and state."""
+    path = Path(path)
+    with _upgrade_lock(path):
+        old = _record_at(upgrade_batch_path(path)) or _record_at(path)
+        if (not old or state not in PENDING_STATES or (old["generation"], old["state"]) != (generation, state)):
+            raise UpgradeConflict("更新批次已变化，未隔离。")
+        return _publish_batch(path, _isolate(path, old, "abandoned"))
 
 
 def upgrade_status_path(executable):
@@ -37,8 +156,9 @@ def upgrade_status_path(executable):
     return base / f"upgrade-{key}.json"
 
 
-def write_upgrade_status(path, state, generation, target, *, tag="", detail=""):
-    """Atomically persist a small, URL-free upgrade state record."""
+def write_upgrade_status(path, state, generation, target, *, tag="", detail="",
+                         expected_generation=None, expected_state=None):
+    """Atomically advance a batch. The UI notification is a disposable projection."""
     if state not in UPGRADE_STATES:
         raise ValueError("更新状态无效。")
     if not re.fullmatch(r"[0-9a-f]{32}", str(generation or "")):
@@ -47,41 +167,107 @@ def write_upgrade_status(path, state, generation, target, *, tag="", detail=""):
               "target": str(target), "tag": str(tag or ""), "detail": str(detail or ""),
               "updated": int(time.time())}
     path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".upgrade-status-", delete=False) as fh:
-        tmp = Path(fh.name)
-        try:
-            fh.write(json.dumps(record, ensure_ascii=False, sort_keys=True).encode("utf-8"))
-            fh.flush()
-            os.fsync(fh.fileno())
-        except BaseException:
-            fh.close()
-            tmp.unlink(missing_ok=True)
-            raise
+    with _upgrade_lock(path):
+        ledger = upgrade_batch_path(path)
+        old = _record_at(ledger) or _record_at(path)
+        if ((expected_generation is not None and (not old or old["generation"] != expected_generation))
+                or (expected_state is not None and (not old or old["state"] != expected_state))):
+            raise UpgradeConflict("更新批次或进度已变化，未覆盖。")
+        # Quarantine is a separate, observed transition.
+        if state == "quarantined":
+            raise UpgradeConflict("请核对原批次后隔离。")
+        if old and old["generation"] == generation:
+            if (os.path.normcase(old["target"]) != os.path.normcase(str(target))
+                    or old.get("tag", "") != record["tag"]):
+                raise UpgradeConflict("目标程序或版本已变化。")
+            if old["state"] == state and old.get("detail", "") == record["detail"]:
+                return old
+            if (state not in _TRANSITIONS.get(old["state"], ())
+                    or (state == "confirmed" and old.get("detail", "") != record["detail"])):
+                raise UpgradeConflict("更新批次状态已变化，未覆盖。")
+        elif old:
+            isolated = _record_at(Path(str(path) + ".isolated"))
+            if (state != "waiting" or old["state"] in {"replacing", "rolling-back"}
+                    or generation in _retired_generations(isolated)):
+                raise UpgradeConflict("已有其他批次，未覆盖。")
+            if old["state"] in PENDING_STATES:
+                _isolate(path, old, "superseded")
+        elif state not in {"waiting", "unconfirmed", "failed"}:
+            raise UpgradeConflict("缺少原更新批次，未写入。")
+        else:
+            isolated = _record_at(Path(str(path) + ".isolated"))
+            if generation in _retired_generations(isolated):
+                raise UpgradeConflict("该更新批次已隔离，未重新激活。")
+        return _publish_batch(path, record)
+
+
+class _BatchStatus(dict):
+    """Carry notification visibility outside the durable data and equality contract."""
+    notification_path = None
+
+
+def _consume_notification(status):
+    """A stale reader may acknowledge only the exact durable state it saw."""
+    path = getattr(status, 'notification_path', None)
+    if path is None:
+        return True
     try:
-        os.replace(tmp, path)
-    finally:
-        tmp.unlink(missing_ok=True)
-    return record
+        with _upgrade_lock(path):
+            if _record_at(upgrade_batch_path(path)) != status:
+                return False
+            receipt = Path(str(path) + ".seen")
+            if _record_at(receipt) == status:
+                return False
+            _put_record(receipt, status)
+    except OSError:
+        # Failure to acknowledge is not evidence of a successful update.
+        return True
+    return True
 
 
 def read_upgrade_status(path):
-    """Read only a valid status record; malformed state is treated as unknown."""
+    """Migrate old pending notifications before the UI is allowed to consume them."""
+    path = Path(path)
+    ledger = upgrade_batch_path(path)
     try:
-        data = json.loads(Path(path).read_bytes().decode("utf-8-sig"))
-        if (not isinstance(data, dict) or data.get("state") not in UPGRADE_STATES
-                or data.get("version") != 1 or not isinstance(data.get("generation"), str)):
+        if not ledger.exists() and not path.exists():
             return None
-        return data
-    except (OSError, ValueError, UnicodeError, TypeError):
+        with _upgrade_lock(path):
+            data = _record_at(ledger)
+            if data is None:
+                data = _record_at(path)
+                if data and data["state"] in PENDING_STATES:
+                    _put_record(ledger, data)
+            if data and data["state"] in PENDING_STATES:
+                if time.time() - data["updated"] >= UPGRADE_TIMEOUT:
+                    return _publish_batch(path, _isolate(path, data, "timeout"))
+                result = _BatchStatus(data)
+                result.notification_path = path
+                return result
+            # Terminal state is observable through the ledger after notification
+            # consumption, without displaying the same warning at every launch.
+            return data if path.exists() else None
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def read_upgrade_batch(path):
+    """Durable, read-only projection including consumed terminal results."""
+    try:
+        return _record_at(upgrade_batch_path(path))
+    except OSError:
         return None
 
 
 def upgrade_status_message(status, current_version):
     """Translate a persisted result without claiming success that was not observed."""
-    if not status:
+    if not status or not _consume_notification(status):
         return ""
     state = status["state"]
+    if state == "quarantined":
+        return "上次更新未完成，已隔离该批次。请核对程序版本和原备份，未自动替换程序。"
+    if state in {"replacing", "rolling-back"}:
+        return "上次更新仍在处理程序文件，请核对当前版本和备份。"
     version = str(current_version or "").lstrip("vV")
     tag = str(status.get("tag") or "").lstrip("vV")
     if state in {"waiting", "replaced"} and tag and tag == version:
@@ -276,9 +462,35 @@ $ScriptDigest = $env:FLCLASHMONITOR_SCRIPT_SHA256
 $env:FLCLASHMONITOR_SCRIPT_SHA256 = $null
 $Download = $env:FLCLASHMONITOR_DOWNLOAD
 $env:FLCLASHMONITOR_DOWNLOAD = $null
+$BatchPath = $StatePath + '.batch'
+$script:PriorState = 'waiting'
 function Write-UpgradeState([string]$State, [string]$Detail = '') {
   if (-not $StatePath) { return }
+  $Lock = [IO.File]::Open($StatePath + '.lock', 'OpenOrCreate', 'ReadWrite', 'ReadWrite')
   try {
+    for ($AttemptLock = 0; $AttemptLock -lt 100; $AttemptLock++) {
+      try { $Lock.Lock(0, 1); break } catch {
+        if ($AttemptLock -ge 99) { throw }
+        Start-Sleep -Milliseconds 20
+      }
+    }
+    $PriorPath = if ([IO.File]::Exists($BatchPath)) { $BatchPath } else { $StatePath }
+    if ([IO.File]::Exists($PriorPath)) {
+      $Prior = Get-Content -LiteralPath $PriorPath -Raw -Encoding UTF8 | ConvertFrom-Json
+      if ($Prior.version -ne 1 -or $Prior.generation -cne $Generation -or
+          $Prior.state -cne $script:PriorState -or $Prior.target -ne $Target -or
+          $Prior.tag -cne $Tag) { throw 'Upgrade batch changed' }
+      if ($State -eq 'rolling-back' -and $Prior.detail -cne $Detail) { throw 'Backup changed' }
+    } elseif ($State -ne 'waiting') { throw 'Missing upgrade batch' }
+    $Transitions = @{
+      'waiting' = @('waiting','replacing','replaced','unconfirmed','failed','rolled-back')
+      'replacing' = @('replaced','unconfirmed','rolled-back','failed')
+      'replaced' = @('unconfirmed','rolled-back','failed')
+      'unconfirmed' = @('confirmed','rolling-back','failed')
+      'rolling-back' = @('rolled-back','failed')
+      'rolled-back' = @('failed')
+    }
+    if ($State -cnotin $Transitions[$script:PriorState]) { throw 'Invalid transition' }
     $Record = [ordered]@{
       version = 1
       state = $State
@@ -288,14 +500,22 @@ function Write-UpgradeState([string]$State, [string]$Detail = '') {
       detail = $Detail
       updated = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
     }
-    $Tmp = $StatePath + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
-    try {
-      $Record | ConvertTo-Json -Compress | Set-Content -LiteralPath $Tmp -Encoding UTF8
-      Move-Item -LiteralPath $Tmp -Destination $StatePath -Force
-    } finally {
-      Remove-Item -LiteralPath $Tmp -Force -ErrorAction SilentlyContinue
+    foreach ($Destination in @($BatchPath, $StatePath)) {
+      $Tmp = $Destination + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+      try {
+        $Record | ConvertTo-Json -Compress | Set-Content -LiteralPath $Tmp -Encoding UTF8
+        if ([IO.File]::Exists($Destination)) { [IO.File]::Replace($Tmp, $Destination, [System.Management.Automation.Language.NullString]::Value) }
+        else { [IO.File]::Move($Tmp, $Destination) }
+      } catch {
+        if ($Destination -eq $BatchPath) { throw }
+      } finally {
+        Remove-Item -LiteralPath $Tmp -Force -ErrorAction SilentlyContinue
+      }
     }
-  } catch {}
+    $script:PriorState = $State
+  } finally {
+    $Lock.Dispose()
+  }
 }
 function Test-MonitorBinary([string]$Path, [string]$Expected) {
   if (-not [System.IO.File]::Exists($Path)) { return $false }
@@ -367,6 +587,7 @@ try {
       [System.IO.File]::Replace($Source, $Destination, $Prior, $true)
     }
   }
+  Write-UpgradeState 'replacing'
   # The one-file bootloader can outlive its Python child while cleaning up.
   for ($attempt = 0; $attempt -lt 40; $attempt++) {
     if (-not (Test-MonitorBinary $Target $OriginalSha256)) { throw 'Target changed' }
@@ -404,7 +625,7 @@ try {
     if (-not $LaunchFailed) { exit 5 }
     if ($StatePath) {
       # A later attempt or the new app may already have confirmed this launch.
-      try { $State = Get-Content -LiteralPath $StatePath -Raw -Encoding UTF8 | ConvertFrom-Json }
+      try { $State = Get-Content -LiteralPath $BatchPath -Raw -Encoding UTF8 | ConvertFrom-Json }
       catch { exit 5 }
       if ($State.generation -cne $Generation -or $State.state -cne 'unconfirmed' -or
           $State.target -ne $Target -or $State.detail -cne [System.IO.Path]::GetFileName($Backup)) { exit 5 }
@@ -413,7 +634,10 @@ try {
         -not (Test-MonitorBinary $Target $ExpectedSha256)) {
       exit 5
     }
-    try { Invoke-MonitorReplace $Backup $Target $TempFile $OriginalSha256 $ExpectedSha256 }
+    try {
+      Write-UpgradeState 'rolling-back' ([System.IO.Path]::GetFileName($Backup))
+      Invoke-MonitorReplace $Backup $Target $TempFile $OriginalSha256 $ExpectedSha256
+    }
     catch { exit 5 }
   }
   if (Test-MonitorBinary $Target $OriginalSha256) {
