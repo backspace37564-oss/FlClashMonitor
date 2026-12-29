@@ -189,6 +189,8 @@ class PanelTests(TestCase):
         p.watch = Watch(mock.Mock(read_text=mock.Mock(return_value='[]')), uptime=lambda: 0)
         p.watch.poll(time.monotonic(), self.read)
         p.head, p.bar, p.detail = mock.Mock(), mock.Mock(), mock.Mock()
+        p._history_open = False
+        p.history_button = mock.Mock(content_width=mock.Mock(return_value=68))
         p.head.winfo_reqwidth.return_value = 300
         p.card.body.winfo_width.return_value = 640
         p.act, p.repeat, p.pref, p.hide = (mock.Mock(content_width=mock.Mock(return_value=w))

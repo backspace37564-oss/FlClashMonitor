@@ -677,7 +677,7 @@ class ClassicSources:
         top=card()
         self.title=label(top,'正在读取配置',FONT_HERO,False)
         self.status=label(top,'')
-        actions(top,('全部节点',lambda:app.select_page(app.inventory.index)),
+        _, _, self.refresh_btn = actions(top,('全部节点',lambda:app.select_page(app.inventory.index)),
                 ('连接设置',lambda:app.select_page(2,settings_section='connect')),
                 ('刷新',self.reload))
         self.load_panel = tk.Frame(top, bd=0)
@@ -739,7 +739,7 @@ class ClassicSources:
         area.protect_combobox(self.choice)
         self.choice.bind('<<ComboboxSelected>>',self.pick)
         for widget in (self.strip, self.choice):
-            widget.bind('<Escape>', self._return_to_primary, add='+')
+            widget.bind('<Escape>', getattr(app, '_escape', self._return_to_primary), add='+')
         self.note=label(profiles,'')
         extra=card()
         self.extra=label(extra,'运行来源',FONT_BOLD,False)
@@ -1173,8 +1173,38 @@ class ClassicSources:
                         last = message
                         self.multisub_summary.configure(text=last)
                         self._bar('正在更新覆写', last)
-                    self.multisub_panel.after(300, wait)
-            self.multisub_panel.after(300, wait)
+                    self._schedule_display('override', 300, wait)
+            self._schedule_display('override', 300, wait)
+
+    def _schedule_display(self, channel, delay, callback):
+        jobs = self.__dict__.setdefault('_display_jobs', {})
+        previous = jobs.pop(channel, None)
+        if previous and previous[0] is not None:
+            self.multisub_panel.after_cancel(previous[0])
+
+        def run():
+            if jobs.get(channel, (None,))[0] != token:
+                return
+            jobs.pop(channel, None)
+            callback()
+
+        token = (None if getattr(self.app, '_visual_hidden', False)
+                 else self.multisub_panel.after(delay, run))
+        jobs[channel] = token, callback
+
+    def suspend_display(self):
+        for channel, (token, callback) in tuple(getattr(self, '_display_jobs', {}).items()):
+            if token is not None:
+                self.multisub_panel.after_cancel(token)
+                self._display_jobs[channel] = None, callback
+        if self._preview_job is not None:
+            self.area.after_cancel(self._preview_job)
+            self._preview_job = None
+
+    def resume_display(self):
+        for channel, (_, callback) in tuple(getattr(self, '_display_jobs', {}).items()):
+            self._display_jobs.pop(channel)
+            callback()
 
     def _refresh_multisub(self, summary):
         from queue import SimpleQueue
@@ -1226,7 +1256,7 @@ class ClassicSources:
             if self._scan_key is not key:
                 return
             if result.empty():
-                self.multisub_panel.after(75, finish)
+                self._schedule_display('scan', 75, finish)
                 return
             state, self._node_index = result.get()
             self._scan_pending = False
@@ -1249,7 +1279,7 @@ class ClassicSources:
             self._show_multisub(None)
             self.multisub_summary.configure(text='暂时无法读取，请点「刷新」重试。')
             return
-        self.multisub_panel.after(75, finish)
+        self._schedule_display('scan', 75, finish)
 
     def _replace_editor(self,state):
         focused = str(self.area.tk.call('focus'))
@@ -1270,6 +1300,8 @@ class ClassicSources:
         self._queue_preview()
 
     def _queue_preview(self, retries=3):
+        if getattr(self.app, '_visual_hidden', False):
+            return
         # A newly packed page can still be 1x1 at the first idle. Let the
         # scroll area's deferred width and wrapped labels settle first.
         if self._preview_job is not None:

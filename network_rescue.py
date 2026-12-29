@@ -229,8 +229,17 @@ class _AdviceButton(PillButton):
 
 class RescuePanel:
     """Small in-place panel, shared by the dashboard, diagnostics and the tray."""
+    _history_open = False
+    _record_view = None
+    history_button = None
+    task_id = ''
+    confirming = False
+    slot = ''
+    pref_key = ''
+
     def __init__(self, app, path):
         self.app, self.watch = app, Watch(path)
+        self._history_open = False
         self.slot = ''
         self.history = deque(maxlen=HISTORY_LIMIT)
         self.task_id = ''
@@ -252,12 +261,14 @@ class RescuePanel:
         self.bar = tk.Frame(body, bd=0)
         app._card_frames.append(self.bar)
         self.hide = PillButton(self.bar, text='收起', command=self.close, padx=8, pady=3)
-        self.repeat = _AdviceButton(self.bar, text='复查', command=self.repeat_check, padx=8, pady=3,
+        self.repeat = _AdviceButton(self.bar, text='复查', command=self._repeat_visible, padx=8, pady=3,
                                      target=lambda: (self.task_id, self.stamp))
-        self.act = _AdviceButton(self.bar, text='完整自查', command=self.apply, variant='primary',
+        self.act = _AdviceButton(self.bar, text='完整自查', command=lambda: self.apply(self.task_id), variant='primary',
                                  target=lambda: (self.task_id, self.advice, self.stamp), padx=8, pady=3)
         self.pref = _AdviceButton(self.bar, text='本网络静默', command=self.preference,
                                   target=lambda: (self.pref_key, self.watch.muted), padx=8, pady=3)
+        self.history_button = PillButton(self.bar, text='历史', command=self._toggle_history, padx=8, pady=3)
+        app._themed_widgets.append(self.history_button)
         app._themed_widgets.extend((self.hide, self.repeat, self.act, self.pref))
         self.head = tk.Label(body, font=FONT_BOLD, anchor='w', justify='left')
         self.detail = tk.Label(body, font=FONT_SM, anchor='w', justify='left', wraplength=400)
@@ -269,7 +280,13 @@ class RescuePanel:
     def layout(self, width):
         if not self.advice or width <= 1:
             return
+        # Preserve the compact two-row layout for a single observation.
+        show_history = bool(self.history_button) and (len(getattr(self, 'history', ())) > 1 or self._history_open)
         buttons = (self.act, self.repeat) + ((self.pref,) if self.pref_key else ()) + (self.hide,)
+        if show_history:
+            buttons += (self.history_button,)
+        elif self.history_button is not None:
+            self.history_button.grid_forget()
         widths = [b.content_width() for b in buttons]
         layout = width, tuple(widths), self.advice.title
         if layout == self._layout:
@@ -313,16 +330,32 @@ class RescuePanel:
             return
         a = self.advice
         self.head.configure(text=a.title)
-        self.detail.configure(text=a.detail)
+        detail = a.detail
+        if self._history_open:
+            lines = []
+            for record in reversed(self.history_views()):
+                status = {'old_environment': '旧环境记录', 'expired': '已过期 · 180 秒',
+                          'blocked': '待核对'}.get(record.status, '只读历史')
+                at = time.strftime('%H:%M', time.localtime(record.observed_at))
+                lines.append(f'{at}  {status}  ·  {record.title}')
+            detail += '\n' + ('\n'.join(lines[:3]) or '没有最近的手动检测记录。')
+        self.detail.configure(text=detail)
         self.act.set_text(a.button or '检测中…')
-        self.act.configure(state='normal' if a.action and not self.confirming else 'disabled')
-        self.repeat.configure(state='disabled' if self.pending or self.task or self.confirming else 'normal')
+        view = self.projection()
+        allowed = (view.can_recheck if a.action == 'retry' else view.can_apply) if view else True
+        self.act.configure(state='normal' if a.action and allowed and not self.confirming else 'disabled')
+        self.repeat.configure(state='disabled' if (self.pending or self.task or self.confirming) else 'normal')
         self.pref_key = self.network_key()
         if self.pref_key:
             self.pref.set_text('恢复自动提示' if self.watch.muted else '本网络静默')
         if not self.card.winfo_manager():
             self.card.pack(fill='x', pady=(0, 8), before=self.app.page_host)
         self.layout(self.card.body.winfo_width())
+
+    def _toggle_history(self):
+        self._history_open = not self._history_open
+        self.history_button.set_text('收起历史' if self._history_open else '历史')
+        self.draw()
 
     def close(self):
         self.pending = self.advice = self.task = self.stamp = None
@@ -466,6 +499,15 @@ class RescuePanel:
         if not a.s.api or a.connection_stale:
             return Advice('控制器未连接', '保留原线路，重新核对控制器。', '检查连接', 'connect')
         return None
+
+    def _repeat_visible(self):
+        view = self.projection()
+        if view and not view.can_retry:
+            if view.can_recheck:
+                return self.repeat_check()
+            self.expired()
+            return False
+        return self.repeat_check(self.task_id if view else None)
 
     def repeat_check(self, task_id=None):
         """An old retry requires its exact task. A separate click starts a new read-only check."""
@@ -650,11 +692,14 @@ class RescuePanel:
         elif view.status == 'old_environment':
             reason = '旧环境记录'
         elif view.status == 'expired':
-            reason = '上次结果，需复查后操作'
+            reason = '已过期 · 180 秒前的检测结果（只读）'
         note = view.title + ' · ' + view.detail
         if view.status == 'old_environment':
-            note = '原环境的结论已失效，仅供回顾。' + note
-        self.advice = Advice(reason, note, '重新复查', 'retry')
+            note = '环境已变化，仅供回顾。' + note
+        elif view.status == 'expired':
+            note = '已超过 180 秒，旧建议不可执行。' + note
+        button = '重新检测' if view.can_recheck else '请重新选择原组' if view.reason == 'group_changed' else '等待核对'
+        self.advice = Advice(reason, note, button, 'retry')
         self.draw()
 
     def check_baseline(self):
@@ -833,5 +878,9 @@ class RescuePanel:
             if self.automatic:
                 self.close()
             else:
+                self.expired(now=now)
+        if self.advice and self.advice.action == 'retry' and getattr(self, '_record_view', None):
+            latest = self.projection(now)
+            if latest and latest.status == 'old_environment' and latest != self._record_view:
                 self.expired(now=now)
         self.run_pending()

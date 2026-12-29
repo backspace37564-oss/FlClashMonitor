@@ -399,6 +399,74 @@ def guard_store(root):
         _path(root, relative)
 
 
+def cancel_resident_marker(root, plan, template, *, valid):
+    """Unpin without regenerating the active rules or its providers."""
+    from contextlib import closing
+    import sqlite3
+    import time
+    import flclash_setup as setup
+    import resident_sources as resident
+
+    change = plan.resident
+    if (not change or change.catalog.pending or change.catalog.local_pending
+            or not set(change.pins) < set(change.catalog.pins) or not plan.revision):
+        raise ValueError("请核对常驻与当前组合。")
+    guard_store(root)
+    prefs = _path(root, "shared_preferences.json")
+    original = _read(prefs)
+    _, config, _ = setup._decode_preferences(original)
+    db_path = _path(root, "database.sqlite")
+    with closing(sqlite3.connect(db_path.as_uri() + "?mode=rw", uri=True)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        current = setup.open_profile(db, config)
+        profile, _, sid, _ = current
+        change.check_plan(plan, profile)
+        state = change.verify(root, db, profile)
+        removed = set(change.catalog.pins) - set(change.pins)
+        if (not state.managed or state.current_profile_id != profile or sid is None
+                or set(state.extra_profile_ids) != set(plan.extra_profile_ids)
+                or not removed <= {profile, *change.local}
+                or not set(change.catalog.local) <= set(change.local)
+                or not set(change.local) - set(change.catalog.local) <= removed
+                or (state.private_count and (state.keep_private, state.flatten_private)
+                    != (plan.keep_private, plan.flatten_private))
+                or (state.current, state.selected_profiles(plan.extra_profile_ids), state.script_revision)
+                    != plan.revision or not valid()):
+            raise ValueError("当前组合或来源已变化，请重新核对。")
+        path = _path(root, f"scripts/{sid}.js")
+        old = _read(path)
+        text = old.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
+        _, previous = setup.inspect_profile(db, root, current, restore=False)
+        payload = extract_multisub_marker(text)
+        if (not payload or script_revision(text, previous) != state.script_revision
+                or tuple(payload["profileIds"]) != state.extra_profile_ids
+                or tuple(payload.get("residentIds", ())) != change.catalog.pins):
+            raise ValueError("原覆写无法核对。")
+        validate_mounts(root, payload, profile=profile)
+        for key in ("localIds", "residentIds", "residentOnly", "residentDigests"):
+            payload.pop(key, None)
+        change.mark(payload, change.local, installed=change.keep_automatic(state, plan))
+        updated = resident._replace_marker(text, payload)
+        scripts, providers = resident.Batch(root), ProviderBatch(root)
+        providers.shared = other_mounts(root, db, profile)
+        try:
+            scripts.watch(prefs, original)
+            scripts.apply(db, change, template, providers, sid)
+            if not valid():
+                raise InterruptedError
+            scripts.write(path, old, updated.encode("utf-8"))
+            db.execute("UPDATE scripts SET last_update_time=? WHERE id=?", (int(time.time()), sid))
+            resident.commit_checked(db, scripts, providers)
+        except resident.CommitConflict:
+            raise  # No rollback after a durable or indeterminate commit.
+        except Exception as exc:
+            rolled_back = scripts.undo()
+            if not providers.undo() or not rolled_back:
+                raise resident.CommitConflict(None) from exc
+            raise
+    scripts.finish()
+
+
 def inspect_classic_sources(root, current_profile_id):
     """Use FlClash's local cache only. Never read subscription URL columns."""
     from subscription_summary import _profile_reader

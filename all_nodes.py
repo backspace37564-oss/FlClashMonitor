@@ -259,7 +259,7 @@ class AllNodes:
             app._themed_widgets.append(self.priority_btn)
         self.query = tk.StringVar(master=page)
         self.entry = ttk.Entry(search,textvariable=self.query,width=8)
-        self.entry.bind('<Escape>', lambda e:self.clear_filters())
+        self.entry.bind('<Escape>', getattr(app, '_escape', lambda e:self.clear_filters()))
         app._watch_value(self.query,self.queue)
         label(search,'搜索').pack(side='left',padx=(2,5))
         button(search,'清空',self.clear_filters)
@@ -347,11 +347,12 @@ class AllNodes:
             # A focused Entry or button resolves <Return> before toplevel bindings.
             # Route Ctrl+Enter first so it cannot overwrite a plan, toggle a node or switch a group.
             def bind_apply(widget):
-                widget.bind('<Control-Return>', self.apply_key)
+                widget.bind('<Control-Return>', getattr(app, '_primary_shortcut', self.apply_key))
                 for child in widget.winfo_children():
                     bind_apply(child)
             bind_apply(body)
-            page.winfo_toplevel().bind('<Control-Return>', self.apply_key,add='+')
+            if not hasattr(app, '_primary_shortcut'):
+                page.winfo_toplevel().bind('<Control-Return>', self.apply_key, add='+')
         head.bind('<Configure>',self.fit)
         self._set_view()
 
@@ -363,7 +364,9 @@ class AllNodes:
         self.table.tag_configure('inactive',foreground=palette['muted'])
 
     def apply_key(self,event):
-        if self.app.active_page == self.index:
+        if (self.app.active_page == self.index and getattr(self, 'local', True)
+                and not getattr(getattr(self, 'apply_btn', None), '_disabled', False)
+                and not getattr(self.app, 'closing', False)):
             self.apply()
             return 'break'
 
@@ -1235,6 +1238,8 @@ class AllNodes:
         elif not seen and self.scope=='fav' and not self.app.views.stars:
             empty = '点节点旁的星标即可收藏。'
         self._present_rows(sections, empty, filters)
+        if hasattr(app, '_switch_views'):
+            app._bind_inventory_targets(self)
         if reveal is not None:
             self._position_token(reveal, focus=False)
         self._stats = (f'已选 {len({view.owner(k) for k in self.ids})} 个来源 · {chosen} 个节点 · 目录共 {total} 个节点'
@@ -1251,7 +1256,12 @@ class AllNodes:
             ready = self.dirty and not app.local_task
             applicable = ready and not getattr(self, '_catalog_unavailable', False) and bool(
                 self._selection_edits.keys() & self._known_nodes)
-            self.apply_btn.configure(state='normal' if applicable and chosen and (not app.backend.core or app._live()) else 'disabled')
+            can_apply = bool(applicable and chosen and (not app.backend.core or app._live()))
+            if hasattr(app, '_action_state'):
+                self.action_state = app._action_state('apply', target='inventory', blocked=not can_apply,
+                                                      reason='请核对来源并保留至少一个节点。', recovery='review')
+                can_apply = self.action_state.enabled
+            self.apply_btn.configure(state='normal' if can_apply else 'disabled')
             self.undo_btn.configure(state='normal' if ready else 'disabled')
             self.all_btn.configure(state='normal' if seen and not app.local_task else 'disabled')
             self.none_btn.configure(state='normal' if seen and not app.local_task else 'disabled')
@@ -1588,6 +1598,12 @@ class AllNodes:
 
     def apply(self):
         app = self.app
+        if getattr(app, 'closing', False) or not self.local or app.active_page != self.index:
+            return
+        if getattr(self, 'action_state', None) and (not self.action_state.enabled
+                or self.action_state.revision != app._session_revision()):
+            self.refresh(message='会话已变化，请核对后重新应用。')
+            return
         if not self.dirty or not self.ids or app.local_task or (app.backend.core and not app._live()):
             return
         if getattr(self, '_catalog_unavailable', False) or not (self._selection_edits.keys() & self._known_nodes):

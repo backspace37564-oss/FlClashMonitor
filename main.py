@@ -14,6 +14,7 @@ import winreg
 from collections import deque
 from datetime import datetime
 from functools import lru_cache, partial
+from itertools import count
 import sys
 import time
 import threading
@@ -66,7 +67,7 @@ from monitor import (
 from observations import RouteWatch, current_sample, matching_trail, path_identity, recent_series
 from recovery import StartupRegions, can_offer, choose_offer, offer_current, target_for
 from overview import HomePage
-from overview_state import NAMES as HOME_NAMES, Signals
+from overview_state import ActionState, NAMES as HOME_NAMES, Signals
 from service_evidence import merge_service_reports, merged_checks
 from switching import SwitchingState
 from subscription_summary import StartupProfile, Subscription, Subscriptions, read_startup_profile, read_subscriptions
@@ -80,6 +81,7 @@ from quality import (
 )
 from ui_kit import (
     CardFrame, FONT, FONT_BOLD, FONT_FAMILY, FONT_HERO, FONT_METRIC, FONT_SM, FONT_TITLE,
+    MotionClock, NavRail, ToastManager, SwitchTarget, InternalSwitchReceipt, SwitchFeedbackStore,
     FilterChip, NavRailItem, NodeCardGrid, PillButton, RouteStatusCard, ScrollArea, SegmentedControl,
     THEMES, ToggleSwitch, apply_win_titlebar, configure_ttk_style, render_app_icon,
     fit_text, system_animations_enabled, LogTableLayout, NodeTableLayout,
@@ -92,6 +94,7 @@ from egress_probe import compare_egress, run_verified_check
 from leakguard import fingerprint_config, resolve_terminal
 
 
+_OPERATION_IDS = count(1)
 ROOT = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
 CONFIG_DIR = Path(
     os.environ.get("FLCLASHMONITOR_CONFIG_DIR")
@@ -422,7 +425,7 @@ class _ProbeRefresh:
     confirmed: bool = False
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, repr=False)
 class _ProbeTicket:
     session: tuple
     startup: object = None
@@ -531,6 +534,9 @@ class _JobEvent(tuple):
         event.job = job
         return event
 
+    def __repr__(self):
+        return "<_JobEvent redacted>"
+
 
 class _QualityGuard:
     """Worker snapshot. No filenames, credentials or controller details in event repr."""
@@ -625,6 +631,195 @@ def _begin_client_change(app):
     app.runtime_loading = False
     app.runtime_next_due = app.next_node_sync = 0
     return cancel
+
+
+@dataclass(frozen=True, slots=True)
+class _Action:
+    """Only opaque handles travel with Tk callbacks and worker completions."""
+    mode: str
+    revision: int
+    operation_id: int
+    launch_kind: str
+
+
+class _SwitchViews:
+    """Join runtime identities on the UI thread. Views only receive opaque projections."""
+    captions = {
+        "switching": "正在切换节点",
+        "confirmed": "已确认目标节点",
+        "pending_verify": "切换待核对",
+        "failed": "未能切换到目标节点",
+        "partial_saved": "节点已切换，锁定未保存",
+    }
+
+    def __init__(self, app):
+        self.app = app
+        self.store = SwitchFeedbackStore()
+        self.groups, self.nodes, self.receipts = {}, {}, {}
+        self.serial = 0
+        self.store.subscribe(self._home)
+        self.store.subscribe(self._routes)
+        self.store.subscribe(self._grid)
+        self.store.subscribe(self._inventory)
+        self.store.subscribe(self._detail)
+        if getattr(app, "independent", False):
+            self.store.subscribe(self._local)
+
+    def reset(self):
+        for op_id in tuple(self.receipts):
+            self.store.clear(op_id)
+        self.receipts.clear()
+        self.groups.clear()
+        self.nodes.clear()
+
+    def target(self, group, alias, data):
+        # A new provider may reuse both the runtime alias and the display name.
+        identity = runtime_node_identity(data.get(alias, {}))
+        prior = self.nodes.get((group, alias))
+        if not prior or prior[0] != identity:
+            self.serial += 1
+            group_id = self.groups.setdefault(group, len(self.groups) + 1)
+            target = SwitchTarget(self.app._ui_mode(), self.app._ui_revision, group_id, self.serial)
+            self.nodes[group, alias] = identity, target
+        return self.nodes[group, alias][1]
+
+    def begin(self, op, group, alias, session, generation):
+        target = self.target(group, alias, self.app.data)
+        receipt = InternalSwitchReceipt(
+            op.operation_id, target, source_token=runtime_node_identity(self.app.data.get(alias, {})),
+            generation=generation, session=session, launch_kind=op.launch_kind)
+        self.receipts[op.operation_id] = (receipt, group, alias)
+        self.store.begin(receipt)
+        for previous in tuple(self.receipts):
+            if self.store.view(previous) is None:
+                self.receipts.pop(previous)
+
+    def resolve(self, op, data, *, read_at, confirmed=False, failed=False, saved=True):
+        entry = self.receipts.get(op.operation_id)
+        if not entry or not self.app._action_current(op):
+            return None
+        receipt, group, alias = entry
+        if receipt.launch_kind != op.launch_kind:
+            return None
+        source = runtime_node_identity(data.get(alias, {})) if data is not None else receipt.source_token
+        selected = (nested_node(data, group, self.app.s) or data.get(group, {}).get("now")) if data else None
+        if source != receipt.source_token:
+            # This answer belongs to another source. Never certify the reused name.
+            self.store.clear(op.operation_id)
+            self.receipts.pop(op.operation_id, None)
+            self.app._toast("switch", "节点来源已变化，请重新核对", "warn", op)
+            return None
+        observed = self.target(group, selected, data) if confirmed and selected == alias else None
+        view = self.store.resolve(
+            receipt, source_token=source, generation=self.app.generation, session=self.app._quality_session(),
+            version=self.app._next_operation_id(), read_at=read_at, observed=observed,
+            failed=failed or (confirmed and observed is None), saved=saved)
+        if view:
+            tone = {"confirmed": "success", "failed": "error"}.get(view.phase, "warn")
+            self.app._toast("switch", self.captions[view.phase], tone, op)
+        return view
+
+    def reconcile(self, data):
+        """Retire old halos when a verified snapshot reports a different exit."""
+        for op_id, (_, group, alias) in tuple(self.receipts.items()):
+            view = self.store.view(op_id)
+            if not view or view.phase not in ("confirmed", "partial_saved"):
+                continue
+            observed = nested_node(data, group, self.app.s) or data.get(group, {}).get("now")
+            if (observed != alias or alias not in data
+                    or self.target(group, alias, data) != view.target):
+                self.store.clear(op_id)
+                self.receipts.pop(op_id, None)
+
+    def pending_read(self, data, read_at):
+        """A later GET can settle an uncertain write. It must never issue another PUT."""
+        for op_id, (receipt, group, alias) in tuple(self.receipts.items()):
+            view = self.store.view(op_id)
+            if not view or view.phase != "pending_verify" or read_at < receipt.started_at:
+                continue
+            target = receipt.target
+            op = _Action(target.mode, target.session_id, op_id, receipt.launch_kind)
+            if group not in data or not data[group].get("now") or not self.app._action_current(op):
+                continue
+            if (not self.app._valid_probe_session(receipt.session)
+                    or data[group].get("type", "").lower() != "selector"
+                    or alias not in members(data, group) and
+                    alias not in nested_leaf_owners(data, group, self.app.s)):
+                continue
+            policy = group_policy(self.app.s, group)
+            saved = not policy["pinned_node"] or policy["pinned_node"] == alias
+            self.resolve(op, data, read_at=read_at, confirmed=True, saved=saved)
+
+    def replay(self, *subscribers):
+        for op_id in tuple(self.receipts):
+            view = self.store.view(op_id)
+            if view:
+                for subscriber in subscribers:
+                    subscriber(op_id, view)
+
+    def _matches(self, group, view):
+        return self.groups.get(group) == view.target.group_id
+
+    @staticmethod
+    def _send(widget, op_id, view, *, bind=False):
+        if widget is None or not hasattr(widget, "set_switch_feedback"):
+            return
+        if view is None:
+            widget.clear_switch_feedback(op_id)
+        else:
+            if bind:
+                widget.bind_switch_target(view.target)
+            widget.set_switch_feedback(view)
+
+    def _home(self, op_id, view):
+        surface = getattr(getattr(self.app, "home", None), "surface", None)
+        if not view or (surface and getattr(surface, "model", None) and self._matches(surface.model.line(surface.slot).group, view)):
+            self._send(surface, op_id, view, bind=True)
+
+    def _routes(self, op_id, view):
+        for slot, card in getattr(self.app, "route_cards", {}).items():
+            group = self.app.s.route_bindings.get(slot, ROUTE_SPECS[slot]["default_group"])
+            if not view or self._matches(group, view):
+                self._send(card, op_id, view, bind=True)
+
+    def _grid(self, op_id, view):
+        self._send(getattr(self.app, "card_grid", None), op_id, view)
+        # The list and card layouts share the same source-checked runtime alias.
+        entry = self.receipts.get(op_id)
+        if not entry or getattr(self.app.s, "view_mode", "") != "table":
+            return
+        receipt, group, alias = entry
+        row = getattr(self.app, "_table_rows", {}).get(alias)
+        if not row or self.app.s.group != group:
+            return
+        if view and self.target(group, alias, self.app.data) != receipt.target:
+            return
+        labels = {"switching": "切换中", "confirmed": "已确认", "pending_verify": "待核对",
+                  "failed": "未切换", "partial_saved": "锁定未保存"}
+        self.app.table.set(alias, "#5", labels[view.phase] if view else row[3])
+
+    def _inventory(self, op_id, view):
+        self._send(getattr(self.app, "inventory", None), op_id, view)
+
+    def _caption(self, label, op_id, view):
+        if label is None:
+            return
+        if view:
+            label.operation_id = op_id
+            label.configure(text=self.captions[view.phase])
+        elif getattr(label, "operation_id", None) == op_id:
+            label.configure(text="")
+            label.operation_id = None
+
+    def _detail(self, op_id, view):
+        label = getattr(self.app, "_detail_feedback", None)
+        slot = getattr(getattr(self.app, "observation", None), "slot", "")
+        group = self.app.s.route_bindings.get(slot)
+        if view is None or self._matches(group, view):
+            self._caption(label, op_id, view)
+
+    def _local(self, op_id, view):
+        self._caption(getattr(self.app, "_local_feedback", None), op_id, view)
 
 
 class App:
@@ -803,6 +998,25 @@ class App:
         self.proxy_bar = ProxyBar(self)
         from network_rescue import RescuePanel
         self.rescue = RescuePanel(self, CONFIG.parent / 'quiet-networks.json')
+        self._switch_views = _SwitchViews(self)
+        self._session_revision()
+        self.nav_rail = NavRail(self.rail, self.nav_items)
+        self.toasts = ToastManager(root, self.palette)
+        # NavRail owns theme and animation changes for each of its items.
+        self._themed_widgets[:] = [w for w in self._themed_widgets if w not in self.nav_items]
+        self._themed_widgets.extend((self.nav_rail, self.toasts))
+        self._detail_feedback = tk.Label(self.observation.head, bd=0, font=FONT_SM, anchor="e")
+        self._detail_feedback.pack(side="right")
+        self._bg_muted_labels.append(self._detail_feedback)
+        self._motion_clock = MotionClock.for_widget(root)
+        self._visual_hidden = not root.winfo_viewable()
+        if self._visual_hidden:
+            self._motion_clock.suspend()
+        root.bind("<Map>", self._map_visuals, add="+")
+        root.bind("<Unmap>", self._unmap_visuals, add="+")
+        root.bind("<Escape>", self._escape, add="+")
+        root.bind("<Control-Return>", self._primary_shortcut)
+        self._restore_mode_drafts()
         root.bind("<Control-F8>", lambda _: self.open_rescue())
         self._arrange_navigation()
         self.apply_theme(self.effective_theme)
@@ -817,7 +1031,9 @@ class App:
 
         def action(key):
             def callback(icon, menu_item):
-                self.events.put(("action", key))
+                # The tray callback must never query Tk on its worker thread.
+                origin = _Action(self._ui_mode(), self._ui_revision, next(_OPERATION_IDS), key)
+                self.events.put(_JobEvent(origin, "action", key))
             return callback
 
         self.tray = pystray.Icon(
@@ -848,8 +1064,102 @@ class App:
             self._startup_regions = StartupRegions(self.s, time.monotonic(), require_profile=True)
             self._startup_runtime_job = root.after_idle(self.refresh_runtime)
             self._startup_read_job = root.after_idle(lambda: self.launch("refresh"))
-        self._theme_job = root.after(4000, self.sync_system_theme)
+        self._theme_job = None
+        if not self._visual_hidden:
+            self._theme_job = root.after(4000, self.sync_system_theme)
         self._tick_job = root.after(100, self.tick)
+
+    def _ui_mode(self):
+        return "independent" if getattr(self, "independent", False) else "classic"
+
+    @staticmethod
+    def _next_operation_id():
+        return next(_OPERATION_IDS)
+
+    def _session_revision(self):
+        backend = getattr(self, "backend", None)
+        source = getattr(backend, "sources", None)
+        stamp = (self._ui_mode(), getattr(self, "generation", 0), getattr(self, "_probe_epoch", 0),
+                 getattr(self, "_subscription_identity", None), id(getattr(backend, "core", None)),
+                 getattr(source, "revision", None))
+        if stamp != getattr(self, "_ui_stamp", None):
+            self._ui_stamp = stamp
+            self._ui_revision = getattr(self, "_ui_revision", 0) + 1
+            if hasattr(self, "_switch_views"):
+                self._switch_views.reset()
+        return self._ui_revision
+
+    def _action_state(self, kind, *, target=None, blocked=False, reason="", recovery=""):
+        """Read-only UI eligibility. Commands recheck their own authority at dispatch."""
+        closing = getattr(self, "closing", False)
+        blocked = bool(blocked or closing)
+        state = ActionState((self._ui_mode(), kind, target), not blocked,
+                            "正在退出。" if closing else reason if blocked else "",
+                            "closing" if closing else "blocked" if blocked else "",
+                            getattr(self, "local_kind", "") if blocked else "",
+                            self._session_revision(), recovery if blocked else "")
+        self.__dict__.setdefault("action_states", {})[kind] = state
+        return state
+
+    def _new_action(self, kind):
+        return _Action(self._ui_mode(), self._session_revision(), self._next_operation_id(), kind)
+
+    def _action_current(self, op):
+        return (not getattr(self, "closing", False) and op.mode == self._ui_mode()
+                and op.revision == self._session_revision())
+
+    def _toast(self, key, text, tone="info", op=None, *, detail=""):
+        manager = getattr(self, "toasts", None)
+        if manager is not None:
+            manager.show(key, text, tone=tone, detail=detail,
+                         op_id=op.operation_id if op else self._next_operation_id())
+
+    def _start_feedback(self, op, *buttons):
+        if not hasattr(self, "_feedback_buttons"):
+            self._feedback_buttons = {}
+        self._feedback_buttons[op.operation_id] = tuple(b for b in buttons if b is not None)
+        for button in self._feedback_buttons[op.operation_id]:
+            button.set_busy(op.operation_id)
+
+    def _end_feedback(self, op, caption="", *, error=False):
+        if op is None:
+            return
+        for button in getattr(self, "_feedback_buttons", {}).pop(op.operation_id, ()):
+            if not caption:
+                button.clear_feedback(op.operation_id)
+            elif error:
+                button.flash_error(op.operation_id, caption)
+            else:
+                button.flash_confirm(op.operation_id, caption)
+
+    def _begin_probe_action(self, kind, group, node, session):
+        self._end_feedback(getattr(self, "_probe_action", None))
+        op = self._probe_action = self._new_action(kind)
+        if kind == "manual":
+            if not hasattr(self, "_switch_views"):
+                self._switch_views = _SwitchViews(self)
+            self._switch_views.begin(op, group, node, session, self.generation)
+            self._start_feedback(op, getattr(self, "manual_pick_action", None))
+        elif kind == "measure":
+            self._start_feedback(op, getattr(self, "probe_btn", None))
+        elif kind == "refresh":
+            self._start_feedback(op, getattr(self, "refresh_button", None),
+                                 getattr(getattr(self, "source_hub", None), "refresh_btn", None))
+        elif kind == "auto_bind":
+            self._start_feedback(op, getattr(self, "bind_button", None), getattr(self, "quick_button", None))
+        return op
+
+    def _bind_inventory_targets(self, inventory):
+        self._session_revision()
+        # An ambiguous alias cannot authorize an association with either source.
+        from collections import Counter
+        aliases = Counter(inventory.live.values())
+        group = inventory._route()
+        targets = {token: self._switch_views.target(group, alias, self.data)
+                   for token, alias in inventory.live.items()
+                   if aliases[alias] == 1 and alias in self.data and token in inventory.tokens}
+        inventory.bind_switch_targets(targets)
+        self._switch_views.replay(self._switch_views._inventory)
 
     def _watch_value(self, variable, callback):
         token = variable.trace_add("write", callback)
@@ -884,6 +1194,121 @@ class App:
                 variable.trace_remove("write", token)
             except tk.TclError:
                 pass
+
+    def _unmap_visuals(self, event):
+        if event.widget is not self.root or self._visual_hidden:
+            return
+        self._visual_hidden = True
+        self._motion_clock.suspend()
+        self.toasts.pause("hidden")
+        for name in ("_theme_job", "import_job", "_hero_labels_job", "_status_wrap_job",
+                     "_controls_size_job", "_region_wrap_job", "_route_layout_job"):
+            token = getattr(self, name, None)
+            if token is not None:
+                self.root.after_cancel(token)
+                setattr(self, name, None)
+        if getattr(self, "_quality_expiry_job", None) is not None:
+            self._cancel_quality_expiry()
+        if hasattr(self, "traffic"):
+            self.traffic.stop(self)
+        if hasattr(self, "source_hub"):
+            self.source_hub.suspend_display()
+
+    def _map_visuals(self, event):
+        if event.widget is not self.root or not self._visual_hidden or self.closing:
+            return
+        self._visual_hidden = False
+        self._motion_clock.resume()
+        self.toasts.resume("hidden")
+        self.nav_rail.select(self.active_page, animate=False)
+        if getattr(self, "_theme_job", None) is None:
+            self.sync_system_theme()
+        self._last_clock_second = -1
+        self._schedule_route_grid_layout()
+        self._apply_wrap_regions()
+        self._apply_status_wrap()
+        self.render()
+        self._queue_hero()
+        self._queue_controls_size()
+        if hasattr(self, "source_hub"):
+            self.source_hub.resume_display()
+        if self.independent and getattr(self, "ready", False):
+            self._local_view()
+            if self.local_kind in ("add", "cached", "cache_list") and self.import_job is None:
+                self._import_progress(self._import_started)
+        self._refresh_home()
+        self._refresh_observation()
+
+    def _primary_shortcut(self, event):
+        if self.closing or self.root.grab_current() is not None:
+            return "break"
+        if self.active_page == self.inventory.index and self.independent:
+            return self.inventory.apply_key(event)
+        return "break"
+
+    def _escape(self, event=None):
+        """Tk gives a modal grab and widget-local editors first refusal."""
+        if self.root.grab_current() is not None:
+            return "break"
+        page = self.active_page
+        if page == 6 and self.independent:
+            if self._switch_offer is not None:
+                return self._cancel_switch()
+            if self.editing_id is not None:
+                self._close_more()
+                return "break"
+            if not self.local_task and (self.cache_options or self.show_import and self.backend.sources.items):
+                return self._escape_import()
+            if self._capture_open:
+                self._toggle_capture_center()
+                return "break"
+            if self._return_to_primary():
+                return "break"
+        elif page == 6 and hasattr(self, "source_hub"):
+            hub = self.source_hub
+            if hub._return_to_primary():
+                return "break"
+            if hub._details_open:
+                hub._toggle_details()
+                return "break"
+        elif page == self.inventory.index:
+            inv = self.inventory
+            if inv.query.get() or inv.scope != "all" or inv._source_key is not None:
+                return inv.clear_filters()
+        elif page == 0:
+            if self.app_routes.expanded:
+                self.app_routes.close()
+                return "break"
+            if self.search.get():
+                return self._clear_node_search()
+            if self._toolbar_open:
+                self._toggle_toolbar()
+                return "break"
+        elif page == 1 and getattr(self, "_pinned_log", False):
+            return self._follow_log()
+        elif page == 2:
+            if self._settings_key == "connect" and self._connection_form.winfo_manager():
+                self._show_connection_form(False)
+                return "break"
+            if self._settings_key == "routes" and self._domain_form.winfo_manager():
+                self._show_domains(False)
+                return "break"
+        elif page == 3 and self._diagnostic_expanded:
+            self._toggle_diagnostic_details()
+            return "break"
+        elif page == 4:
+            self._back_to_routes()
+            return "break"
+        elif page == 5 and self.home.surface.dismiss_details():
+            return "break"
+        if getattr(getattr(self, "rescue", None), "advice", None):
+            if getattr(self.rescue, "_history_open", False):
+                self.rescue._toggle_history()
+                return "break"
+            self.rescue.close()
+            return "break"
+        if self.toasts.dismiss_if_unconsumed():
+            return "break"
 
     def _build_layout(self, warning):
         self.outer = tk.Frame(self.root, bd=0)
@@ -1315,7 +1740,7 @@ class App:
         resizing = len(args) == 1
         if not resizing:
             self._hero_ink_pending = True
-        if self._hero_labels_job is None:
+        if self._hero_labels_job is None and not getattr(self, "_visual_hidden", False):
             self._hero_labels_job = (self.root.after(24, self._fit_hero) if resizing
                                      else self.root.after_idle(self._fit_hero))
 
@@ -1358,7 +1783,7 @@ class App:
 
     def _schedule_status_wrap(self, event):
         self._pending_status_width = int(event.width)
-        if self._status_wrap_job is None:
+        if self._status_wrap_job is None and not getattr(self, "_visual_hidden", False):
             self._status_wrap_job = self.root.after(38, self._apply_status_wrap)
 
     def _apply_status_wrap(self):
@@ -1703,7 +2128,7 @@ class App:
         self._bg_muted_labels.append(search_label)
         self.search_entry = ttk.Entry(self.search_box, textvariable=self.search, width=6)
         self.search_entry.pack(side="left", fill="x", expand=True)
-        self.search_entry.bind("<Escape>", self._clear_node_search)
+        self.search_entry.bind("<Escape>", self._escape)
         self._search_job = None
         self._watch_value(self.search, self._queue_search)
 
@@ -1880,7 +2305,7 @@ class App:
         )
         self.log_table.bind("<<TreeviewSelect>>", self._show_log_entry, add="+")
         for widget in (self.log_table, self.log_detail, self.latest_log_btn, self.copy_log_btn):
-            widget.bind("<Escape>", self._follow_log, add="+")
+            widget.bind("<Escape>", self._escape, add="+")
         for col, title, width in zip(
             self.log_table["columns"], LOG_HEADERS,
             (140, 115, 139, 122, 220), strict=True,
@@ -2131,7 +2556,7 @@ class App:
             if self._controls_sizes.get(event.widget) == size:
                 return
             self._controls_sizes[event.widget] = size
-        if self._controls_size_job is None:
+        if self._controls_size_job is None and not getattr(self, "_visual_hidden", False):
             self._controls_size_job = self.root.after(38, self._fit_controls)
 
     def _fit_controls(self):
@@ -2206,7 +2631,7 @@ class App:
     def _schedule_route_grid_layout(self, event=None):
         if event is not None and self._route_columns(event.width) == self._route_layout_columns:
             return
-        if self._route_layout_job is None:
+        if self._route_layout_job is None and not getattr(self, "_visual_hidden", False):
             # Resolve the breakpoint before the cards' pending resize paints.
             self._route_layout_job = self.root.after_idle(self._apply_route_grid_layout)
 
@@ -2330,9 +2755,11 @@ class App:
             actions.pack(fill="x", pady=(8, 0))
             self._card_frames.append(actions)
         bind_btn = PillButton(actions, text="一键连接", command=self.bind_flclash, variant="primary", padx=12, pady=6)
+        self.bind_button = bind_btn
         bind_btn.pack(side="left", padx=(0, 8))
         self._themed_widgets.append(bind_btn)
         ref_btn = PillButton(actions, text="测试连接", command=self.refresh, variant="tonal", padx=10, pady=6)
+        self.refresh_button = ref_btn
         ref_btn.pack(side="left")
         self._connection_toggle = PillButton(
             actions, text="手动设置", padx=9, pady=6,
@@ -2598,6 +3025,7 @@ class App:
         )
         self._themed_widgets.append(self.restore_button)
         cp_btn = PillButton(s_btns, text="复制分流脚本", command=self.copy_override_script, variant="tonal", padx=14, pady=6)
+        self.copy_script_button = cp_btn
         if self.independent:
             self._button_row(s_btns, self.setup_button)
             self.setup_button.configure(text="立即应用分流", command=self.configure_override)
@@ -3904,13 +4332,19 @@ class App:
         view.configure(state="disabled")
         view.yview_moveto(0)
 
-    def _copy_text(self, text):
+    def _copy_text(self, text, button=None):
+        op = self._new_action("copy")
+        self._start_feedback(op, button)
         try:
             self.root.clipboard_clear()
             self.root.clipboard_append(text)
         except tk.TclError:
+            self._end_feedback(op, "复制失败", error=True)
+            self._toast("copy", "剪贴板暂时不可用", "error", op)
             self.display("剪贴板暂时不可用，请稍后重试。", "#deab22")
             return False
+        self._end_feedback(op, "已复制")
+        self._toast("copy", "已复制到剪贴板", "success", op)
         return True
 
     def _diagnostic_history(self):
@@ -3927,7 +4361,7 @@ class App:
         return not hasattr(self, "_diagnostic_endpoint") or self._diagnostic_endpoint == (self.s.api, self.s.secret)
 
     def copy_diagnostics(self):
-        if self._shareable_diagnostics() and self._copy_text(diagnostic_share_summary(self.diagnostic_report, self.s)):
+        if self._shareable_diagnostics() and self._copy_text(diagnostic_share_summary(self.diagnostic_report, self.s), getattr(self, "diagnostic_copy_btn", None)):
             self.display("已复制脱敏摘要，分享前请核对内容。", "#219b67")
 
     def export_diagnostics(self):
@@ -4121,6 +4555,10 @@ class App:
             self.egress_last.update({slot: value for slot, value in results.items() if value})
         if retry:
             detail += f" 回显服务要求等待 {retry} 秒。"
+        if status in ("ok", "baseline") and results and all(results.values()):
+            self._toast("egress", "出口已确认", "success")
+        elif status != "skipped":
+            self._toast("egress", "出口仍需核对", "warn")
         self.egress_note.set(detail)
         self._home_exit_note = detail
         self._refresh_home()
@@ -4269,6 +4707,8 @@ class App:
         # Profile IDs and runtime proxy IDs are deliberately absent from the
         # on-disk quality signature. They still scope in-flight measurements.
         self._probe_epoch = getattr(self, '_probe_epoch', 0) + 1
+        if hasattr(self, "_ui_stamp"):
+            self._session_revision()
         self._probe_refresh = None
         self._pending_quota = self._profile_upgrade = None
         self._last_file_scope = None
@@ -4485,7 +4925,12 @@ class App:
             if getattr(self.home.surface, "service_checks", {}) != checks:
                 self.home.surface.service_checks = checks
                 self.home.surface._schedule_paint()
-        self.home.surface.present(snapshot)
+        surface = self.home.surface
+        if hasattr(surface, "set_session_revision"):
+            surface.set_session_revision(self._session_revision())
+        surface.present(snapshot)
+        if hasattr(self, "_switch_views"):
+            self._switch_views.replay(self._switch_views._home)
 
     def _classic_home_controls(self, snapshot):
         """The overview counts direct selectors. Add only validated manual submenus."""
@@ -4508,6 +4953,14 @@ class App:
         return replace(snapshot, lines=tuple(lines), automatic=automatic, startup_groups=startup)
 
     def _home_action(self, key, slot):
+        if (getattr(self, "active_page", 5) != 5 or getattr(self, "closing", False)
+                or (key.startswith("desk-") and not self.independent)):
+            return
+        model = getattr(getattr(self, "home", None), "surface", None)
+        model = getattr(model, "model", None)
+        if model is not None and model.independent != self.independent:
+            self._refresh_home()
+            return
         if key == 'desk-sources':
             self.select_page(6)
         elif key in ('traffic-toggle','traffic-graph'):
@@ -4639,6 +5092,9 @@ class App:
             self.s, self.data, self.quality_signature, self.watch, self.quality_store,
             self.route_cards[slot], stale=self.connection_stale, unavailable=reason,
         )
+        if hasattr(self, "_detail_feedback"):
+            self._detail_feedback.configure(text="")
+            self._switch_views.replay(self._switch_views._detail)
 
     def select_page(self, idx, *, settings_section=None):
         if idx != 2:
@@ -4660,7 +5116,7 @@ class App:
                 page.pack(fill="both", expand=True)
             else:
                 page.pack_forget()
-            self.nav_items[i].set_selected(i == idx)
+        self.nav_rail.select(idx, animate=not self._visual_hidden)
         if idx == getattr(getattr(self, 'inventory', None), 'index', -1):
             self.inventory.refresh()
             self._subscription_due = 0.
@@ -4745,7 +5201,9 @@ class App:
         if enabled is None:
             enabled = not self.s.reduce_motion and system_animations_enabled()
         self.animations_enabled = enabled
-        for widget in (*self.nav_items, *self._themed_widgets, *self.region_chips.values()):
+        if hasattr(self, "_motion_clock"):
+            self._motion_clock.set_animation_enabled(enabled)
+        for widget in (*self._themed_widgets, *self.region_chips.values()):
             setter = getattr(widget, "set_animation_enabled", None)
             if setter:
                 setter(enabled)
@@ -4835,6 +5293,9 @@ class App:
         self._refresh_log_table()
 
     def sync_system_theme(self):
+        self._theme_job = None
+        if getattr(self, "_visual_hidden", False) or self.closing:
+            return
         if self.s.theme_mode == "system":
             actual = detect_system_theme()
             if actual != self.effective_theme:
@@ -5199,6 +5660,145 @@ class App:
         self.refresh_route_settings()
         self.render()
 
+    def _mode_draft_pages(self):
+        pages = []
+        for name, caption in (("source_hub", "多订阅"), ("strip", "常驻订阅"), ("app_routes", "应用分流")):
+            if getattr(getattr(self, name, None), "has_draft", False) is True:
+                pages.append(caption)
+        if self._has_inventory_draft():
+            pages.append("全部节点")
+        if self._has_domain_draft():
+            pages.append("分流域名")
+        return tuple(pages)
+
+    def _choose_mode_drafts(self, pages):
+        dialog = tk.Toplevel(self.root)
+        dialog.withdraw()
+        dialog.transient(self.root)
+        dialog.title("切换运行模式")
+        dialog.resizable(False, False)
+        p = self.palette
+        dialog.configure(bg=p["card"])
+        text = ("、".join(pages) + "还有未提交的更改。\n"
+                "保留后，切回当前模式时可继续编辑。切换只重启节点监控，不会应用草稿。")
+        tk.Label(dialog, text=text, font=FONT, bg=p["card"], fg=p["text"],
+                 justify="left", wraplength=round(440*self.scale)).pack(padx=20, pady=(20, 14))
+        row = tk.Frame(dialog, bg=p["card"])
+        row.pack(padx=16, pady=(0, 16))
+        choice = "return"
+
+        def finish(value):
+            nonlocal choice
+            choice = value
+            dialog.destroy()
+
+        buttons = []
+        for caption, key in (("保留草稿并切换", "keep"), ("返回处理", "return"), ("放弃草稿并切换", "discard")):
+            button = PillButton(row, caption, partial(finish, key),
+                                variant="primary" if key == "keep" else "tonal", padx=10, pady=6)
+            button.apply_theme(p)
+            button.set_animation_enabled(self.animations_enabled)
+            button.pack(side="left", padx=4)
+            buttons.append(button)
+        dialog.protocol("WM_DELETE_WINDOW", lambda: finish("return"))
+        dialog.bind("<Escape>", lambda _: finish("return"))
+        dialog.update_idletasks()
+        x = self.root.winfo_rootx() + (self.root.winfo_width() - dialog.winfo_reqwidth()) // 2
+        y = self.root.winfo_rooty() + (self.root.winfo_height() - dialog.winfo_reqheight()) // 2
+        dialog.geometry(f"+{max(0,x)}+{max(0,y)}")
+        dialog.deiconify()
+        dialog.grab_set()
+        buttons[0].focus_set()
+        self.root.wait_window(dialog)
+        return choice
+
+    def _mode_draft_path(self):
+        return CONFIG.with_name("pending-" + self._ui_mode() + ".bin")
+
+    def _mode_draft_data(self):
+        """Store explicit edits only. Do not persist runtime handles or launch authorizations."""
+        payload = {"mode": self._ui_mode(), "version": 1}
+        hub = getattr(self, "source_hub", None)
+        if hub and hub.has_draft:
+            edits = hub._drafts.copy()
+            current = hub._draft_edits()
+            if current:
+                edits[current[0]] = current
+            payload["profiles"] = list(edits.values())
+        if self._has_inventory_draft():
+            payload["nodes"] = [(key, name, enabled)
+                                for (key, name), enabled in self.inventory._selection_edits.items()]
+            payload["order"] = list(self.inventory.ids)
+        if self.independent and self.strip.has_draft:
+            payload["residents"] = [(key, enabled)
+                                    for key, (enabled, _) in self.strip.action_bar.pending.items()]
+        routes = getattr(self, "app_routes", None)
+        if routes and routes.has_draft:
+            routes._remember_edit()
+            if routes.edited and routes._scope not in routes._drafts:
+                raise ValueError("规则所属配置尚未确认")
+            for key, edits in (("rules", routes._drafts), ("conflicts", routes._conflicts)):
+                payload[key] = [(scope, edit.name, edit.baseline, edit.changes) for scope, edit in edits.items()]
+        if self._has_domain_draft():
+            payload["domains"] = {key: getattr(self, key + "_var").get()
+                                  for key in ("domestic_domains", "codex_domains", "claude_domains", "muse_domains")
+                                  if hasattr(self, key + "_var") and
+                                  parse_domain_text(getattr(self, key + "_var").get()) != getattr(self.s, key)}
+        return payload
+
+    def _store_mode_drafts(self):
+        from standalone.sources import atomic, seal
+        path = self._mode_draft_path()
+        if path.exists() and path.read_bytes():
+            raise OSError("已有尚未恢复的草稿")
+        payload = json.dumps(self._mode_draft_data(), ensure_ascii=False).encode("utf-8")
+        encrypted = seal(payload)
+        atomic(path, encrypted)
+        return encrypted
+
+    def _restore_mode_drafts(self):
+        from standalone.sources import Problem, atomic, seal
+        from app_routes_ui import _RuleEdit
+        path = self._mode_draft_path()
+        try:
+            if not path.exists():
+                return
+            encrypted = path.read_bytes()
+            if not encrypted:
+                return
+            data = json.loads(seal(encrypted, decrypt=True))
+            if data.get("mode") != self._ui_mode() or data.get("version") != 1:
+                raise ValueError
+            if self.independent:
+                edits = {(tuple(source), name): enabled for source, name, enabled in data.get("nodes", ())}
+                if edits:
+                    self.inventory._selection_edits = edits
+                    self.inventory.ids = data.get("order", [])
+                    self.inventory.dirty = True
+                if data.get("residents"):
+                    bar = self.strip.action_bar or self.strip.attach_standalone(self)
+                    # A restored proposal is intentionally unconfirmed until reviewed.
+                    bar.pending.update((key, (enabled, None)) for key, enabled in data["residents"])
+            else:
+                for identity, local, pins, keep in data.get("profiles", ()):
+                    self.source_hub._drafts[identity] = (
+                        identity, {int(k): v for k, v in local.items()},
+                        {int(k): v for k, v in pins.items()}, keep)
+            for key, target in (("rules", self.app_routes._drafts), ("conflicts", self.app_routes._conflicts)):
+                for scope, name, baseline, changes in data.get(key, ()):
+                    if scope[0] == self.independent:
+                        target[tuple(scope)] = _RuleEdit(name, tuple(baseline), tuple(map(tuple, changes)))
+            for key, value in data.get("domains", {}).items():
+                if key in ("domestic_domains", "codex_domains", "claude_domains", "muse_domains"):
+                    getattr(self, key + "_var").set(value)
+            if path.read_bytes() != encrypted:
+                raise OSError
+            atomic(path, b"")
+        except (OSError, Problem, ValueError, TypeError, KeyError, IndexError, AttributeError):
+            self._toast("draft", "草稿未能完整恢复，已保留原记录", "warn")
+            return
+        self._toast("draft", "已恢复上次切换前的草稿", detail="请核对后再应用。")
+
     def _has_domain_draft(self):
         return any(parse_domain_text(getattr(self, key + "_var").get()) != getattr(self.s, key)
                    for key in ("domestic_domains", "codex_domains", "claude_domains", "muse_domains")
@@ -5207,12 +5807,12 @@ class App:
     def _has_inventory_draft(self):
         return getattr(getattr(self, "inventory", None), "dirty", False) is True
 
-    def _change_blocked(self):
+    def _change_blocked(self, *, mode_switch=False):
         if getattr(self, "runtime_busy", False):
             return "运行设置正在写入或回读，请完成后再更新或切换模式。"
         if isinstance(getattr(getattr(getattr(self,'inventory',None),'geo',None),'stop',None),threading.Event):
             return '正在识别地区，请等待完成或点击「停止识别」。'
-        if self._has_inventory_draft():
+        if self._has_inventory_draft() and not mode_switch:
             return "「全部节点」有未应用的勾选，请先应用或撤销。"
         if self.override_cancel is not None or getattr(getattr(self, "app_routes", None), "writing", False):
             return "正在应用分流，请完成后重试。"
@@ -5266,25 +5866,32 @@ class App:
     def switch_client_mode(self):
         if self.closing:
             return
-        problem = "正在下载更新，请稍后再切换。" if self.downloading_update else self._change_blocked()
-        if problem:
-            self.display(problem, "#deab22")
+        if self.downloading_update:
+            self.display("正在下载更新，请稍后再切换。", "#deab22")
+            return
+        drafts = self._mode_draft_pages()
+        choice = self._choose_mode_drafts(drafts) if drafts else None
+        if drafts and choice not in ("keep", "discard"):
             if self._has_inventory_draft():
                 self.select_page(self.inventory.index)
-                self.inventory.tell(problem)
-            elif self.independent and self.backend.core is not None:
-                self.select_page(6)
-                self._local_view(problem)
             return
-        if self._has_domain_draft():
-            self.display("切换前请先保存或还原分流域名的修改。", "#deab22")
-            return
-        prompt = ("切回后将按原有设置监控 FlClash，独立订阅仍保留在本机。" if self.independent else
-                  "切换到独立代理后，可直接导入订阅链接、本地文件或 FlClash 副本，"
-                  "无需再启动 FlClash。不会关闭 FlClash 或自动接管系统代理；请避免两个客户端同时接管网络。")
-        if messagebox.askyesno("切换运行模式", prompt + "\n\n只重启节点监控，两种模式的设置分别保留。继续吗？",
-                               parent=self.root, default="no"):
-            self.exit_app(change_mode=True)
+        self._mode_draft_choice = choice
+        try:
+            problem = self._change_blocked(mode_switch=bool(choice))
+            if problem:
+                self.display(problem, "#deab22")
+                if self.independent and self.backend.core is not None:
+                    self.select_page(6)
+                    self._local_view(problem)
+                return
+            prompt = ("切回后将按原有设置监控 FlClash，独立订阅仍保留在本机。" if self.independent else
+                      "切换到独立代理后，可直接导入订阅链接、本地文件或 FlClash 副本，"
+                      "无需再启动 FlClash。不会关闭 FlClash 或自动接管系统代理，请避免两个客户端同时接管网络。")
+            if choice or messagebox.askyesno("切换运行模式", prompt + "\n\n只重启节点监控，两种模式的设置分别保留。继续吗？",
+                                             parent=self.root, default="no"):
+                self.exit_app(change_mode=True)
+        finally:
+            self._mode_draft_choice = None
 
     def _remember_node_choices(self, data):
         if (not getattr(self, '_selection_memory_ready', False) or self.independent or self.config_read_failed
@@ -5355,7 +5962,8 @@ class App:
         if getattr(self, "downloading_update", False):
             self.display("正在下载更新，请完成后再退出。", "#deab22")
             return False
-        if self._has_inventory_draft():
+        decided = change_mode and getattr(self, "_mode_draft_choice", None) in ("keep", "discard")
+        if self._has_inventory_draft() and not decided:
             note = "「全部节点」有未应用的勾选。退出会放弃这些更改，"
             note += ("断开本机代理并还原接管的系统代理。" if self.independent and self.backend.core
                      else "监控和自动切换也会停止。")
@@ -5378,14 +5986,14 @@ class App:
         else:
             unsaved = not self._commit_before_leaving()
         if (change_mode or getattr(self, "_pending_upgrade", None) is not None) and (
-                unsaved or self._has_domain_draft()):
+                unsaved or (not decided and self._has_domain_draft())):
             self.display("设置未保存，请先检查当前输入再更新或切换模式。", "#deab22")
             return False
         if unsaved and not messagebox.askyesno(
                 "退出", "设置未能保存。退出后将丢失未保存的更改，仍要退出吗？",
                 parent=self.root, default="no"):
             return False
-        if self._has_domain_draft() and not messagebox.askyesno(
+        if not decided and self._has_domain_draft() and not messagebox.askyesno(
                 "退出", "分流域名有未保存的修改。放弃这些输入并退出吗？", parent=self.root, default="no"):
             self.select_page(2, settings_section="routes")
             self.display("已保留分流域名输入，确认后可点击「保存分流域名」。", "#deab22")
@@ -5399,7 +6007,7 @@ class App:
             self.display("安装器的等待时间已过，请重新运行安装包。", "#deab22")
             return False
         if installer_deadline is not None or change_mode or getattr(self, "_pending_upgrade", None) is not None:
-            problem = self._change_blocked()
+            problem = self._change_blocked(mode_switch=decided)
             if problem:
                 self.display(problem, "#deab22")
                 return False
@@ -5410,13 +6018,27 @@ class App:
         self._remember_node_choices(getattr(self, "data", None))
         if change_mode:
             from standalone.mode import select_independent
-            problem = self._change_blocked()
+            staged = None
+            problem = self._change_blocked(mode_switch=decided)
             if self.downloading_update or problem:
                 self.display(problem or "更新进行中，请稍后再切换。", "#deab22")
                 return False
             try:
+                if decided and self._mode_draft_choice == "keep":
+                    from standalone.sources import Problem
+                    try:
+                        staged = self._store_mode_drafts()
+                    except (OSError, ValueError, TypeError, Problem):
+                        self.display("草稿未能安全保存，已取消切换，当前输入仍保留。", "#db4444")
+                        return False
                 select_independent(not self.independent)
             except OSError:
+                if staged is not None:
+                    from standalone.sources import atomic
+                    path = self._mode_draft_path()
+                    with suppress(OSError):
+                        if path.read_bytes() == staged:
+                            atomic(path, b"")
                 self.display("无法保存运行模式。请检查本机存储空间和文件权限，当前模式已保留。", "#db4444")
                 return False
             self.restart_in_other_mode = True
@@ -5496,6 +6118,8 @@ class App:
             self.display(WORKER_UNAVAILABLE, "#deab22")
 
     def _set_update_notice(self, tag=""):
+        if hasattr(self, "nav_rail"):
+            self.nav_rail.set_notice(2, "chart" if tag else None)
         label = f"检查更新 · {tag} 可用" if tag else "检查更新"
         if label != self.update_label:
             self.update_label = label
@@ -6042,7 +6666,11 @@ class App:
 
     def save_route_domains(self):
         updates = self._route_domain_updates()
+        op = self._new_action("domains")
+        self._start_feedback(op, getattr(self, "save_domains_button", None))
         if self.save(**updates):
+            self._end_feedback(op, "已保存")
+            self._toast("domains", "分流域名已保存", "success", op)
             self.domestic_next_due = 0
             self._refresh_domestic_probe_vars()
             self.update_domain_status()
@@ -6051,6 +6679,8 @@ class App:
                 f"Claude {len(self.s.claude_domains)} · Muse {len(self.s.muse_domains)}。请查看运行规则核验结果。", "#219b67",
             )
             return True
+        self._end_feedback(op, "未保存", error=True)
+        self._toast("domains", "域名未保存，输入已保留", "error", op)
         self.update_domain_status()
         return False
 
@@ -6481,6 +7111,8 @@ class App:
 
     def _schedule_quality_expiry(self, deadline):
         """Redraw at the first expiry even when polling is paused. Never request a probe."""
+        if getattr(self, "_visual_hidden", False):
+            return
         if not hasattr(self, '_quality_expiry_job'):
             if deadline is None:
                 return
@@ -6710,6 +7342,9 @@ class App:
                 node=display_node or target, delay=delay,
                 badges=badges, selected=self.s.group == target,
             )
+        if hasattr(self, "_switch_views"):
+            self._session_revision()
+            self._switch_views.replay(self._switch_views._routes)
         if not hasattr(self, "quality_card"):
             return
         self._schedule_quality_expiry(expiry)
@@ -6999,6 +7634,86 @@ class App:
             self.events.put(("runtime_changed", generation, revision, None, "", WORKER_UNAVAILABLE,
                              None, change, "unknown"))
 
+    def apply_classic_resident_marker(self, plan):
+        """Cancel residency without changing the running combination or stopping FlClash."""
+        if self.independent or not plan.resident:
+            return
+
+        def eligible():
+            return self._action_state("resident", blocked=(
+                self.config_read_failed or self.override_cancel is not None or self.runtime_busy
+                or self.updating or self.app_routes.writing or self._binding_in_progress()
+                or self.busy and self.last_launch_kind == "manual"),
+                reason="请等待其他操作完成，再核对常驻设置。", recovery="sources")
+
+        state = eligible()
+        if not state.enabled:
+            self.display(state.reason, "#deab22")
+            return
+        intent = self._new_action("resident")
+        if not messagebox.askyesno("取消常驻并保留当前组合",
+                                   "当前主配置的节点组合不变，无需重启 FlClash。\n\n" + plan.resident.note,
+                                   parent=self.root, default="no"):
+            return
+        if not self._action_current(intent) or not eligible().enabled:
+            self.display("确认期间状态已变化，请重新核对。", "#deab22")
+            return
+        cancel = _begin_client_change(self)
+        op = self._override_action = self._new_action("resident")
+        self._start_feedback(op, self.source_hub.multisub_apply)
+        self._client_progress = "正在核对常驻标记与当前组合…"
+        settings = self.s
+
+        def worker():
+            from resident_sources import CommitConflict
+            from classic_multisub import cancel_resident_marker
+            try:
+                with self.switch_lock:
+                    cancel_resident_marker(find_root(), plan, override_script_text(settings),
+                                           valid=lambda: not cancel.is_set() and self._selection_authorized())
+            except CommitConflict:
+                result = "review"
+            except Exception:
+                result = "error"
+            else:
+                result = "confirmed"
+            self.events.put(_JobEvent(op, "resident_result", result))
+
+        if not start_worker(worker):
+            self._handle_event(_JobEvent(op, "resident_result", "error"))
+
+    def _override_receipt(self, op, event):
+        if event[0] == "override_stage":
+            self._override_stages.append(event[1])
+            self._toast("override", " · ".join(self._override_stages), "info", op)
+            return
+        if event[0] == "resident_result":
+            ok = event[1] == "confirmed"
+            text = ("已取消常驻，当前组合保持不变" if ok else
+                    "提交结果待核对，已保留现场" if event[1] == "review" else "常驻设置未确认，请刷新后核对")
+            self._end_feedback(op, "已取消常驻" if ok else "待核对", error=not ok)
+            self._toast("resident", text, "success" if ok else "warn", op)
+            self.display(text, "#219b67" if ok else "#deab22")
+            self._end_client_change()
+            self._subscription_due = 0.
+            self.source_hub._scan_key = None
+            self.source_hub.refresh()
+        else:
+            stages = self._override_stages
+            complete = event[0] == "client_ready" or event[0] == "override_done" and event[1] is not None
+            pending = isinstance(event[-1], _OverrideState) and bool(event[-1].warning)
+            if complete and not pending:
+                self._end_feedback(op, "已核对")
+                self.setup_button.flash_confirm(op.operation_id, "已核对")
+                self._toast("override", " · ".join(stages) or "控制器已连接", "success", op)
+            else:
+                self._end_feedback(op, "待核对", error=True)
+                self.setup_button.flash_error(op.operation_id, "待核对")
+                self._toast("override", " · ".join(stages) or "覆写未确认",
+                            "warn" if stages else "error", op,
+                            detail="提供器仍需核对" if pending else "请核对当前配置和连接状态。")
+        self._override_action = None
+
     def apply_classic_multisub(self, plan):
         self.configure_override(multisub=plan)
 
@@ -7134,7 +7849,9 @@ class App:
                 return
             self.override_cancel.set()
             return
-        if self.config_read_failed:
+        decision = self._action_state("routing", target="restore" if restore else "apply",
+                                      blocked=self.config_read_failed, reason="设置未能读取。", recovery="settings")
+        if not decision.enabled:
             self.display("监控设置读取失败，请先点「重新读取配置」。", "#db4444")
             return
         if (self.updating or self.runtime_busy or self.egress_busy or self.diagnostic_busy
@@ -7261,6 +7978,11 @@ class App:
         if self._startup_regions:
             seed_groups.difference_update(self._startup_regions.memory_blocked)
         cancel = _begin_client_change(self)
+        op = self._override_action = self._new_action("restore" if restore else "routing")
+        self._override_stages = []
+        # Keep the setup button available for cancellation during the wait.
+        source_button = getattr(getattr(self, "source_hub", None), "multisub_apply", None)
+        self._start_feedback(op, self.restore_button if restore else source_button if multisub else None)
         self.setup_button.configure(text="取消等待")
         self.restore_button.configure(state="disabled")
         if hasattr(self, "restart_client_btn"):
@@ -7269,7 +7991,7 @@ class App:
         self.display(self._client_progress, "gray")
 
         def progress(message):
-            self.events.put(("override_progress", message))
+            self.events.put(_JobEvent(op, "override_progress", message))
 
         def worker():
             exe = client = None
@@ -7325,6 +8047,7 @@ class App:
                         **({"multisub": multisub} if multisub is not None else {}),
                     )
                     written = True
+                    self.events.put(_JobEvent(op, "override_stage", "原覆写已恢复" if restore else "覆写已保存"))
                 if exe:
                     progress("配置已保存，正在重新启动 FlClash…")
                     client = start_flclash(exe)
@@ -7393,6 +8116,9 @@ class App:
                     client.confirm(root, controller, profile[0], cancel, progress)
                 require_other_group(settings, latest)
                 warning = mount_warning(requested, hydration, latest)
+                if requested and not warning and hydration is not None:
+                    self.events.put(_JobEvent(op, "override_stage", "提供器已载入"))
+                self.events.put(_JobEvent(op, "override_stage", "控制器已连接"))
                 summary = selection_feedback(settings, selections, latest)
                 note = "\n".join(part for part in (
                     selection_note, summary, hydration.summary() if hydration else "") if part)
@@ -7423,16 +8149,16 @@ class App:
                         cause = outcome[1] if outcome[0] == "override_error" else ""
                         outcome = ("override_error", cause + note)
                 if written and expected:
-                    self.events.put(("override_written", expected))
+                    self.events.put(_JobEvent(op, "override_written", expected))
                 if outcome[0] == "override_error" and (stopped or written):
                     prefix = ("原规则已恢复，但" if restore else "配置已写入，但") if written else ""
                     outcome = ("override_error", prefix + outcome[1], _OverrideState(True, written and restore))
                 elif outcome[0] == "override_done" and outcome[1] is None:
                     outcome += (_OverrideState(stopped or written, written and restore),)
-                self.events.put(outcome)
+                self.events.put(_JobEvent(op, *outcome))
 
         if not start_worker(worker):
-            self._handle_event(("override_error", WORKER_UNAVAILABLE))
+            self._handle_event(_JobEvent(op, "override_error", WORKER_UNAVAILABLE))
 
     def copy_override_script(self):
         try:
@@ -7440,7 +8166,7 @@ class App:
         except (OSError, ValueError):
             messagebox.showerror("脚本读取失败", "请检查分流模板与设置后重试。", parent=self.root)
             return
-        if not self._copy_text(text):
+        if not self._copy_text(text, getattr(self, "copy_script_button", None)):
             return
         self.display("已复制脚本。请在 FlClash 新建脚本，并在当前订阅的覆写设置中选中它。", "#219b67")
 
@@ -7541,7 +8267,7 @@ class App:
         return "break"
 
     def _copy_log_entry(self):
-        if self._log_text and self._copy_text(self._log_text):
+        if self._log_text and self._copy_text(self._log_text, self.copy_log_btn):
             self.status.set("已复制这条记录。")
             self._status_ink("#219b67")
 
@@ -7680,6 +8406,9 @@ class App:
         # A new operation never waits on a probe belonging to a cancelled generation.
         self.probe_coordinator = ProbeCoordinator()
         self.generation += 1
+        if hasattr(self, "_ui_stamp"):
+            self._session_revision()
+        self._end_feedback(getattr(self, "_probe_action", None))
         self._retire_quality_limits()
         self._retire_pending()
         self._pending_quota = self._profile_upgrade = None
@@ -8064,7 +8793,11 @@ class App:
                 return False
         policies = dict(self.s.group_policies)
         policies[group] = {**policy, **values}
+        op = self._new_action("timing") if not quiet else None
+        if op:
+            self._start_feedback(op, getattr(self, "group_timing_button", None))
         if not self.save(group_policies=policies):
+            self._end_feedback(op, "未保存", error=True)
             self.group_timing_state.set("保存失败 · 输入已保留，原巡检设置未改变")
             return False
         self.route_next_due[group] = time.monotonic() + values["interval"]
@@ -8077,6 +8810,8 @@ class App:
         )
         self.group_timing_state.set(message)
         if not quiet:
+            self._end_feedback(op, "已保存")
+            self._toast("timing", "巡检设置已保存", "success", op)
             self.display(message, "#219b67")
         return True
 
@@ -8448,7 +9183,13 @@ class App:
         if self.s.view_mode == "cards":
             from all_nodes import node_source_titles
             self.card_grid.sources = owners or node_source_titles(self, shown)
-            self.card_grid.set_items(card_items, context=context)
+            if hasattr(self, "_switch_views"):
+                revision = self._session_revision()
+                targets = [self._switch_views.target(self.s.group, item[0], self.data) for item in card_items]
+                self.card_grid.set_items(card_items, context=(revision, context), targets=targets)
+                self._switch_views.replay(self._switch_views._grid)
+            else:
+                self.card_grid.set_items(card_items, context=context)
         else:
             self.update_node_table(card_items)
         self.update_route_cards(references=references)
@@ -8488,6 +9229,9 @@ class App:
         if tuple(old_rows) != tuple(new_rows):
             self.table.set_children("", *new_rows)
         self._table_rows = new_rows
+        if hasattr(self, "_switch_views"):
+            self._session_revision()
+            self._switch_views.replay(self._switch_views._grid)
 
     def wrap_regions(self, width=None):
         widgets = [self.region_chips[k] for k in self.region_keys if k in self.region_chips]
@@ -8515,7 +9259,7 @@ class App:
 
     def _schedule_wrap_regions(self, event):
         self._pending_region_width = int(event.width)
-        if self._region_wrap_job is None:
+        if self._region_wrap_job is None and not getattr(self, "_visual_hidden", False):
             self._region_wrap_job = self.root.after(38, self._apply_wrap_regions)
 
     def _apply_wrap_regions(self):
@@ -8586,7 +9330,10 @@ class App:
         if self._binding_in_progress():
             self.display("正在连接 FlClash，完成后请在新列表选择节点。", "gray")
             return
-        if self.override_cancel is not None or self.runtime_busy:
+        decision = self._action_state("switch", target=self.s.group,
+                                      blocked=self.override_cancel is not None or self.runtime_busy,
+                                      reason="正在应用设置，完成后即可切换节点。", recovery="refresh")
+        if not decision.enabled:
             self.display("FlClash 正在应用设置，完成后即可切换节点。", "gray")
             return
         policy = group_policy(self.s, self.s.group)
@@ -8705,7 +9452,7 @@ class App:
             self._probe_refresh = replace(task, groups=remaining) if remaining else None
         return True
 
-    def _probe_emitter(self, generation, session, *, startup_token=None):
+    def _probe_emitter(self, generation, session, *, startup_token=None, operation=None):
         # Keep the whole worker on one epoch, not just the final latency rows.
         # A late error must not mark the new controller offline.
         ticket = _ProbeTicket(session)
@@ -8717,7 +9464,9 @@ class App:
                 args = (startup_token, source)
             if kind != "multi_result" and (kind != "done" or args):
                 args = (*args, ticket)
-            self.events.put((kind, generation, *args))
+            event = _JobEvent(operation, kind, generation, *args)
+            event.read_at = time.monotonic()
+            self.events.put(event)
             if (kind == "startup_profile" and startup_token is not None
                     and len(session) == 4 and session[3] is None):
                 # The first receipt for this exact GET installs the verified
@@ -8794,6 +9543,7 @@ class App:
         token = self.cancel
         coordinator = self.probe_coordinator if allow_switch else ProbeCoordinator()
         session = self._quality_session()
+        op = self._begin_probe_action("multi" if allow_switch else "measure", s.group, None, session)
         switching = None
         if allow_switch and not startup and not probe_all and only_slot is None:
             if not hasattr(self, "switching"):
@@ -8829,7 +9579,7 @@ class App:
         def worker():
             offer = None
 
-            emit = self._probe_emitter(generation, session, startup_token=startup_window)
+            emit = self._probe_emitter(generation, session, startup_token=startup_window, operation=op)
             try:
                 api = Controller(s)
                 # A domestic-only tick has no group result. Do not replace the
@@ -8966,7 +9716,7 @@ class App:
 
         if not start_worker(worker):
             self.display("暂时无法启动测速，请稍后重试。", "#deab22")
-            self.events.put(("done", generation))
+            self.events.put(_JobEvent(op, "done", generation))
             return ()
         return tuple(g for g in (requested_groups or ()) if g not in blocked) if repeat else True
 
@@ -9053,6 +9803,7 @@ class App:
             known_id = shown[1]
 
         session = self._quality_session()
+        op = self._begin_probe_action(mode, s.group, node, session)
 
         def valid():
             return not token.is_set() and self._valid_probe_session(session)
@@ -9091,7 +9842,7 @@ class App:
         def worker():
             confirmed_repair = False
 
-            emit = self._probe_emitter(generation, session, startup_token=startup)
+            emit = self._probe_emitter(generation, session, startup_token=startup, operation=op)
             try:
                 if mode == "auto_bind":
                     try:
@@ -9204,7 +9955,7 @@ class App:
                                                 previous_delays.get(node), "确认修复" if confirmed_repair else "手动切换")
                         else:
                             emit("audit", s.group, "切换后未能确认目标节点", None)
-                            emit("result", data, None, "切换请求已发送，暂未确认，正在重新读取。", False, s.group)
+                            emit("result", data, None, "切换请求已发送，暂未确认，正在重新读取。", False, s.group, node)
                             return
                     else:
                         note = f"FlClash 当前已使用 {node}"
@@ -9231,8 +9982,8 @@ class App:
                     emit("done")
 
         if not start_worker(worker):
-            self.events.put(("worker_unavailable", generation, mode))
-            self.events.put(("done", generation))
+            self.events.put(_JobEvent(op, "worker_unavailable", generation, mode))
+            self.events.put(_JobEvent(op, "done", generation))
 
     def display(self, text, color, *, tray_suffix=""):
         self.status.set(text)
@@ -9271,6 +10022,8 @@ class App:
     def apply_node_snapshot(self, data, results=None, *, quiet=False, manual=False, degraded=False,
                             current_only=False):
         old = self.data
+        if not degraded and hasattr(self, "_switch_views"):
+            self._switch_views.reconcile(data)
         # A sync specifically requested by the retry can be the first read
         # with the replacement File's actual IDs. Carry only the read request
         # across this snapshot, never the previous results or a write.
@@ -9482,6 +10235,24 @@ class App:
 
     def accept(self, event):
         kind, generation, *args = event
+        op = getattr(event, "job", None)
+        if not isinstance(op, _Action):
+            op = None
+        read_at = getattr(event, "read_at", time.monotonic())
+        if op is not None:
+            if op is not getattr(self, "_probe_action", None):
+                return
+            # A startup ticket may upgrade an initially unknown profile once.
+            # Only the existing versioned ticket can authorize that transition.
+            upgraded = (args and isinstance(args[-1], _ProbeTicket) and args[-1].version == 1
+                        and args[-1].startup is getattr(self, "_startup_regions", None)
+                        and generation == self.generation and op.mode == self._ui_mode()
+                        and self._valid_probe_session(args[-1].session))
+            if not self._action_current(op) and not upgraded:
+                self._end_feedback(op)
+                if kind != "done":
+                    return
+                args.clear()
         if args and isinstance(args[-1], _ProbeTicket):
             ticket = args.pop()
             if (not self._valid_probe_session(ticket.session)
@@ -9489,9 +10260,18 @@ class App:
                 if kind != "done":
                     return
                 args.clear()  # Release the worker, without replaying an old offer.
+        if op and kind in ("selection_stale", "worker_unavailable", "error", "snapshot_limited", "auto_bind_failed"):
+            self._end_feedback(op, "未完成", error=True)
+            if op.launch_kind == "manual":
+                self._switch_views.resolve(op, None, read_at=read_at, failed=True)
+            elif op.launch_kind in ("refresh", "measure", "auto_bind"):
+                self._toast("probe", "操作未完成，请核对连接", "error", op)
         if kind == "done":
             if getattr(self, "active_worker_generation", None) != generation:
                 return
+            if op:
+                self._end_feedback(op)
+                self._probe_action = None
             self.active_worker_generation = None
             self.busy = False
             startup = getattr(self, "_startup_regions", None)
@@ -9640,6 +10420,8 @@ class App:
             self.domestic_next_due = time.monotonic() + 300
             self.update_route_cards()
         elif kind == "node_snapshot":
+            if op and op.launch_kind == "sync" and hasattr(self, "_switch_views"):
+                self._switch_views.pending_read(args[0], read_at)
             if (getattr(self, "_waiting_first_bind", False) and not self.s.group
                     and route_group_options(args[0], "google", settings=self.s)):
                 self.accept(("bind_result", self.generation, args[0]))
@@ -9793,6 +10575,9 @@ class App:
                     summary, color = "策略组暂不可测，请核对最新绑定和运行状态。", "#deab22"
             elif not scheduled and any(self.s.route_bindings.get(slot) in results for slot in RELIABILITY_ROUTES):
                 summary += " · Claude/Muse 仅测当前节点"
+            if op and op.launch_kind == "measure":
+                incomplete = bool(snapshot_error or failures or not results)
+                self._end_feedback(op, "待核对" if incomplete else "测速完成", error=incomplete)
             self.display(
                 summary
                 + (f" · {len(retry_groups)} 组刷新后自动复测" if retry_groups else "")
@@ -9825,6 +10610,8 @@ class App:
                 return
             fields = {k: v.get().strip() for k, v in self.fields.items() if k not in ("api", "secret")}
             if self.save(api=address, secret=secret, **fields):
+                self._end_feedback(op, "已连接")
+                self._toast("connect", "控制器已连接", "success", op)
                 self._loading_form = True
                 try:
                     self._conceal_secret()
@@ -9962,7 +10749,18 @@ class App:
             selected = nested_node(data, origin, self.s) or branch
             pin_failed = False
             requested = context[1] if len(context) > 1 else (switch.new if switch else None)
-            manual = confirmed and selected and requested == selected and self.last_launch_kind == "manual"
+            manual_launch = (op.launch_kind == "manual" if op else
+                             bool(getattr(data, "manual", False) or (requested and switch)))
+            if op and manual_launch and confirmed:
+                pending = self._switch_views.receipts.get(op.operation_id)
+                if (not pending or pending[1:] != (origin, requested) or selected != requested
+                        or runtime_node_identity(data.get(requested, {})) != pending[0].source_token):
+                    self._switch_views.resolve(op, None, read_at=read_at, failed=True)
+                    self._end_feedback(op, "待核对", error=True)
+                    self.next_node_sync = 0
+                    self.display("来源或目标已变化，请刷新后核对当前节点。", "#deab22")
+                    return
+            manual = confirmed and selected and requested == selected and manual_launch
             prior = self.route_results.get(origin)
             if manual and getattr(prior, "pending", None):
                 # A confirmed user choice supersedes a previously unconfirmed automatic switch.
@@ -9981,6 +10779,16 @@ class App:
                     self.update_route_cards()
                     if self.active_page == 2:
                         self.refresh_route_settings()
+            if op and manual_launch:
+                resolved = self._switch_views.resolve(op, data, read_at=read_at, confirmed=confirmed,
+                                           failed=not confirmed and not requested, saved=not pin_failed)
+                ok = resolved is not None and resolved.phase == "confirmed"
+                self._end_feedback(op, "已切换" if ok else "待核对",
+                                   error=not ok)
+            elif op and op.launch_kind == "refresh":
+                self._end_feedback(op, "已刷新")
+                if hasattr(self, "_switch_views"):
+                    self._switch_views.pending_read(data, read_at)
             if not confirmed:
                 retry = controller_backoff(self.s, 'snapshot')
                 self.next_node_sync = time.monotonic() + (retry or 0.8)
@@ -10247,7 +11055,7 @@ class App:
             if hasattr(self, 'rescue'):
                 self.rescue.tick(time.monotonic())
             self._schedule_background()
-            if hasattr(self, 'traffic'):
+            if hasattr(self, 'traffic') and not getattr(self, '_visual_hidden', False):
                 self.traffic.poll(self)
             if hasattr(self, 'inventory'):
                 now = time.monotonic()
@@ -10267,6 +11075,19 @@ class App:
                 self._tick_job = self.root.after(180, self.tick)
 
     def _handle_event(self, event):
+        job = getattr(event, "job", None)
+        if isinstance(job, _Action) and event[0] == "action":
+            if event[1] not in ("show", "exit") and not self._action_current(job):
+                return
+        if isinstance(job, _Action) and event[0] in (
+                "override_stage", "override_written", "override_progress", "override_done",
+                "override_error", "client_ready", "resident_result"):
+            if job is not getattr(self, "_override_action", None) or job.mode != self._ui_mode():
+                return
+            if event[0] not in ("override_progress", "override_written"):
+                self._override_receipt(job, event)
+                if event[0] in ("override_stage", "resident_result"):
+                    return
         if event[0] == 'rescue_result':
             self.rescue.finish(*event[1:])
             return
@@ -10744,6 +11565,9 @@ class App:
             elif now >= self.next_node_sync:
                 self.launch("sync")
         second = int(now)
+        if getattr(self, "_visual_hidden", False):
+            self.next_run = self.earliest_due()
+            return
         if second != self._last_clock_second:
             self._last_clock_second = second
             remaining = tuple(math.ceil(route_cooldown_remaining(self.s, slot)) for slot in RELIABILITY_ROUTES)

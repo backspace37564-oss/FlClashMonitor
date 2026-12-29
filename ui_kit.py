@@ -1431,6 +1431,7 @@ class _ButtonCaption(tk.Label):
 class PillButton(Motion, RoundPanel):
     """The business label owns geometry. A transient never changes its request."""
     _live_panel = True
+    _feedback = ""
 
     def __init__(self, master, text="", command=None, variant="tonal", font=FONT_SM, padx=14, pady=6):
         super().__init__(master, radius=11, cursor="hand2")
@@ -1468,6 +1469,8 @@ class PillButton(Motion, RoundPanel):
         super().configure(width=self.content_width(), height=self.label.winfo_reqheight()+2*self._pady)
 
     def _layout_caption(self, event=None):
+        if getattr(self, "tk", None) is None:
+            return
         w = event.width if event else self.winfo_width()
         h = event.height if event else self.winfo_height()
         x, y = round(w/2), round(h/2) + int(self._pressed)

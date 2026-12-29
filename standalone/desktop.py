@@ -440,6 +440,8 @@ class Desktop(main.App):
         self.capture_box = tk.Frame(top.body, bd=0)
         self._card_frames.append(self.capture_box)
         self.capture_detail = self._label(self.capture_box, '', FONT_SM)
+        self.capture_diff = self._label(self.capture_box, '', FONT_SM, muted=True)
+        self.capture_diff.pack_forget()
         self.capture_hint = self._label(self.capture_box, '', FONT_SM, muted=True)
         self.center_port_btn, self.keep_btn, self.handoff_btn, self.capture_refresh_btn = self._row(self.capture_box,
             ('仅本机端口', lambda: self._port_only() if self.backend.core else self._toggle(system=False), 'tonal'),
@@ -449,12 +451,17 @@ class Desktop(main.App):
         self.archive_btn, = self._row(self.capture_box,
             ('归档旧交接记录', lambda: self._capture_action('archive'), 'tonal'))
         self.archive_btn.master.pack_forget()
+        self._local_feedback = tk.Label(capture_head, bd=0, anchor='e', font=FONT_SM)
+        self._local_feedback.pack(side='right')
+        self._muted_labels.append(self._local_feedback)
         self.connect_btn,self.proxy_btn,self.tun_btn,self.routes_btn=self._row(top.body,
              ('连接',self._toggle,'primary'),('启用系统代理',self._proxy,'tonal'),
              ('TUN 接管',self._tun_button,'tonal'),('策略组',lambda:self.select_page(0),'tonal'))
         self.port_btn,self.advanced_btn,self.retry_lease_btn=self._row(top.body,
              ('仅本机端口',self._port_only,'tonal'),('高级模式',self._advanced,'tonal'),
              ('重新检测',self._recheck_capture,'tonal'))
+        self.sync_recovery_btn, = self._row(top.body, ('重试同步恢复副本', self._sync_recovery_copy, 'tonal'))
+        self.sync_recovery_btn.master.pack_forget()
         self.restore_btn,self.empty_btn=self._row(top.body,
             ('恢复订阅目录',self._restore_catalog,'primary'),
             ('另建空目录',lambda:self._restore_catalog(empty=True),'tonal'))
@@ -475,7 +482,7 @@ class Desktop(main.App):
         self.source_title=self._label(header,'已选订阅',FONT_TITLE)
         self.strip=SubscriptionStrip(source.body,self._review_source)
         for widget in (self.strip, self.profiles):
-            widget.bind('<Escape>', self._return_to_primary, add='+')
+            widget.bind('<Escape>', self._escape, add='+')
         self.strip.pack(fill='x',pady=(0,4))
         self._themed_widgets.append(self.strip)
         self.usage_label=self._label(source.body,'',FONT_SM,muted=True)
@@ -493,7 +500,7 @@ class Desktop(main.App):
         self.switch_once, self.switch_cancel = self._row(prompt,
             ('仅本次切换', self._accept_switch, 'primary'), ('取消', self._cancel_switch, 'tonal'))
         for button in (self.switch_once, self.switch_cancel):
-            button.bind('<Escape>', self._cancel_switch, add='+')
+            button.bind('<Escape>', self._escape, add='+')
         self.use_btn,self.resident_btn,self.solo_btn = self._row(actions,
             ('使用此订阅',self._use_selected,'primary'), ('设为常驻',self._toggle_resident,'tonal'),
             ('临时单独使用',lambda:self._use_selected(keep_residents=False),'tonal'))
@@ -507,7 +514,7 @@ class Desktop(main.App):
         self.rename_entry=ttk.Entry(self.more_area,font=FONT)
         self.rename_entry.pack(fill='x',pady=(12,0))
         self.rename_entry.bind('<Return>',lambda _:self._rename())
-        self.rename_entry.bind('<Escape>',lambda _:self._close_more())
+        self.rename_entry.bind('<Escape>',self._escape)
         self.rename_btn,self.replace_file_btn,self.rollback_btn,self.delete_btn=self._row(self.more_area,
             ('保存名称',self._rename,'primary'), ('从文件更新',self._update_file,'tonal'),
             ('回退上一版',self._rollback_subscription,'tonal'),
@@ -536,7 +543,7 @@ class Desktop(main.App):
             setattr(self,key,entry)
         for entry in (self.link_entry,self.name_entry):
             entry.bind('<Return>',lambda _: self._import_link())
-            entry.bind('<Escape>',self._escape_import)
+            entry.bind('<Escape>',self._escape)
         self.link_value=tk.StringVar(master=fields)
         self.link_entry.configure(textvariable=self.link_value)
         self._watch_value(self.link_value,self._clear_link_warning)
@@ -547,7 +554,7 @@ class Desktop(main.App):
         self.cache_choice.pack(fill='x',pady=4)
         area.protect_combobox(self.cache_choice)
         self.cache_choice.bind('<<ComboboxSelected>>',self._cache_choice_changed)
-        self.cache_choice.bind('<Escape>',self._escape_import)
+        self.cache_choice.bind('<Escape>',self._escape)
         self._label(self.cache_area,'可选已保存的配置或当前配置的本地提供器。订阅地址和节点密钥仅加密保存在本机。',FONT_SM,muted=True)
         self.import_note=self._label(add.body,'',FONT_SM,muted=True)
         self.import_note.bind('<Configure>',self._wrap_import_message)
@@ -572,6 +579,10 @@ class Desktop(main.App):
         self.import_note.configure(text=text,fg=self.palette[color])
 
     def _import_progress(self, started):
+        self._import_started = started
+        self.import_job = None
+        if getattr(self, '_visual_hidden', False):
+            return
         elapsed=int(time.monotonic()-started)
         self._import_message(f'{self.local_task}…  {elapsed} 秒' if elapsed else self.local_task+'…','text')
         self.import_job=self.root.after(1000,self._import_progress,started)
@@ -755,6 +766,12 @@ class Desktop(main.App):
         self._local_view()
 
     def _local_view(self, message=None):
+        if hasattr(self, 'sync_recovery_btn'):
+            if self.backend.sources.backup_warning and not self.backend.sources.recovery_required:
+                self.sync_recovery_btn.master.pack(fill='x', pady=(8, 0))
+                self.sync_recovery_btn.configure(state='disabled' if self.local_task else 'normal')
+            else:
+                self.sync_recovery_btn.master.pack_forget()
         if not self.ready:
             return
         source=self.backend.sources
@@ -1021,6 +1038,48 @@ class Desktop(main.App):
         if gate.sealed:
             self.cancel_start_btn.pack_forget()
 
+    def _local_action_buttons(self, kind):
+        bar = getattr(getattr(self, 'strip', None), 'action_bar', None)
+        buttons = {
+            'start': ('connect_btn',), 'stop': ('connect_btn',), 'refresh': ('refresh_btn',),
+            'select': ('use_btn',), 'switch': ('use_btn',), 'resident': ('resident_btn',),
+            'capture_check': ('capture_refresh_btn',), 'handoff': ('handoff_btn',),
+            'keep': ('keep_btn',), 'archive': ('archive_btn',), 'rules': ('setup_button',),
+            'recovery_sync': ('sync_recovery_btn',),
+        }
+        result = [getattr(self, name, None) for name in buttons.get(kind, ())]
+        if kind == 'mix':
+            result.append(getattr(getattr(self, 'inventory', None), 'apply_btn', None))
+        if bar and kind in ('resident', 'select', 'switch', 'mix'):
+            result.append(bar.use)
+        return result
+
+    def _local_receipt(self, op, kind, *, error=False, partial=False):
+        labels = {'start': '控制器已连接', 'stop': '已断开', 'select': '已保存订阅选择',
+                  'switch': '已切换订阅', 'mix': '已保存勾选', 'resident': '常驻设置已保存',
+                  'refresh': '订阅已更新', 'metadata': '订阅已核对', 'rules': '分流已核对',
+                  'handoff': '接管已核对', 'keep': '已核对归还状态', 'archive': '交接记录已核对',
+                  'recovery_sync': '恢复副本已同步'}
+        if op is None:
+            return
+        if error:
+            self._end_feedback(op, '未完成', error=True)
+            if kind in labels:
+                self._toast('local/' + kind, '操作未完成，请查看本页提示', 'error', op)
+            return
+        if partial:
+            self._end_feedback(op, '待核对', error=True)
+            self._toast('local/' + kind, '已提交，仍需核对', 'warn', op)
+            return
+        label = labels.get(kind)
+        self._end_feedback(op, label or ('已核对' if kind == 'capture_check' else ''))
+        if label:
+            self._toast('local/' + kind, label, 'success', op)
+
+    def _sync_recovery_copy(self):
+        if not self.local_task and not self.backend.sources.recovery_required:
+            self._work('recovery_sync', '正在同步恢复副本', self.backend.sources.retry_recovery_sync)
+
     def _work(self,kind,title,action,*,auto_recovery=False,refresh_target=None):
         self._dismiss_switch()
         scan = getattr(getattr(getattr(self, 'inventory', None), 'geo', None), 'stop', None)
@@ -1074,6 +1133,10 @@ class Desktop(main.App):
             original_revision = getattr(self, '_config_revision', None)
             self.backend.selection_valid = lambda: (
                 self._selection_authorized() and original_revision == getattr(self, '_config_revision', None))
+        op = self._local_action = self._new_action(kind)
+        self._local_generation = getattr(self, 'generation', 0)
+        self._local_revision = op.revision
+        self._start_feedback(op, *self._local_action_buttons(kind))
         self.local_kind=kind
         self.local_task=title
         if kind == 'start':
@@ -1095,7 +1158,7 @@ class Desktop(main.App):
                         previous_bank = getattr(getattr(self.backend.core, 'pools', None), 'bank', None)
                         result = action()
                         if active_update and result.get('blob') == active_blob:
-                            self.events.put(('independent','metadata',None,''))
+                            self.events.put(main._JobEvent(op, 'independent', 'metadata', None, ''))
                             return
                         if kind in ('switch','refresh','mix'):
                             # Commit is complete; a transient read error must not report a rollback.
@@ -1118,11 +1181,11 @@ class Desktop(main.App):
                     info = _operation_error(kind, exc)
                     actionable = isinstance(exc, Problem) and exc.code in ('cancelled', 'standby', 'manual_switch')
                     result = exc if isinstance(exc, NoConnection) or actionable else None
-                self.events.put(('independent',kind,result,info))
+                self.events.put(main._JobEvent(op, 'independent', kind, result, info))
             else:
-                self.events.put(('independent',kind,result,''))
+                self.events.put(main._JobEvent(op, 'independent', kind, result, ''))
         if not main.start_worker(run, name='independent-'+kind):
-            self.events.put(('independent', kind, None, main.WORKER_UNAVAILABLE))
+            self.events.put(main._JobEvent(op, 'independent', kind, None, main.WORKER_UNAVAILABLE))
 
     def _import_link(self):
         if not self._can_import():
@@ -1608,6 +1671,7 @@ class Desktop(main.App):
 
     def _invalidate_capture(self, *fields):
         readout = getattr(self, '_capture_readout', takeover.CaptureReadout())
+        self._capture_unknown = ()
         self._capture_readout = readout.invalidate(*fields)
         self.backend._capture_auth_epoch = self._capture_readout.auth_epoch
         self._capture_attempts = 0
@@ -1635,14 +1699,27 @@ class Desktop(main.App):
 
         self.root.after(250 * self._capture_attempts, retry)
 
+    @staticmethod
+    def _capture_differences(fields, unknown=()):
+        """Only field labels and coarse results may leave the readout."""
+        labels = {'TUN', 'PAC', '手动代理', '代理地址', '端口归属', 'FlClash TUN', '连接或接管状态',
+                  '网络环境', '核对结果', '当前会话'}
+        return tuple((name, '读取失败 / 未知' if name in unknown or name == '核对结果' else '已变化')
+                     for name in dict.fromkeys(fields) if name in labels)
+
     def capture_status(self):
         """Cached, redacted view for the rescue panel. Never do I/O on the UI thread."""
         snapshot = getattr(self, '_capture_state', None)
         core = self.backend.core
         if snapshot:
             result = self._capture_readout.public()
+            result.update(self._capture_readout.permissions())
+            unknown = getattr(self, '_capture_unknown', ())
+            fields = result['changed_fields']
             if snapshot.session != (id(core) if core else 0):
-                result.update(stale=True, usable=False, can_takeover=False, can_repair=False, can_handoff=False)
+                fields = (*fields, '当前会话')
+                result.update(stale=True, usable=False, can_takeover=False, can_keep=False,
+                              can_repair=False, can_handoff=False)
             if (getattr(self, '_handoff_pending', False) and not result.get('review')
                     and getattr(snapshot, 'record_kind', '') not in ('corrupt', 'oversized', 'inaccessible')):
                 hint = _RETURN_TUN if snapshot.tun else takeover.HANDOFF_PENDING
@@ -1651,13 +1728,14 @@ class Desktop(main.App):
                             '核对原接管状态后再点「TUN 接管」。')
                 result.update(pending=True, can_restore=True, can_takeover=False, can_handoff=False, blocker=hint)
             if self.local_task or self.runtime_busy or result['stale'] or (core and self._port_misses):
-                result.update(stale=True, usable=False, can_takeover=False, can_handoff=False, can_repair=False)
+                result.update(stale=True, usable=False, can_takeover=False, can_keep=False,
+                              can_handoff=False, can_repair=False)
+            result['differences'] = self._capture_differences(fields, unknown)
             if result['stale']:
-                changed = '、'.join(result['changed_fields'])
-                result['summary'] = '上次核对（只读）' + (' · ' + changed + '已变化' if changed else '') + '\n' + result['summary']
+                result['summary'] = '上次核对（只读）\n' + result['summary']
             return result
         return dict(summary='接管状态尚未核对', blocker='请打开接管中心重新核对。', stale=True,
-                    usable=False, can_takeover=False, can_restore=bool(getattr(self, '_handoff_pending', False)),
+                    usable=False, differences=(), can_keep=False, can_takeover=False, can_restore=bool(getattr(self, '_handoff_pending', False)),
                     can_repair=False, auth_epoch=getattr(self.backend, '_capture_auth_epoch', 0),
                     can_handoff=False, pending=getattr(self, '_handoff_pending', None), proxy='unknown', pac=None, owned=False,
                     tun=None, external_tun=None, port=0, proxy_port=0, external_ports=(),
@@ -1694,6 +1772,14 @@ class Desktop(main.App):
         if not getattr(self, '_capture_open', False):
             return
         status = self.capture_status()
+        if hasattr(self, 'capture_diff'):
+            rows = status.get('differences', ())
+            if rows:
+                self.capture_diff.configure(text='核对项目　　　　最新状态\n' +
+                                            '\n'.join(name + '　·　' + state for name, state in rows))
+                self.capture_diff.pack(fill='x', before=self.capture_hint, pady=3)
+            else:
+                self.capture_diff.pack_forget()
         self.capture_detail.configure(text=status['summary'])
         hint = ('正在核对接管状态…' if self.local_kind == 'capture_check' else
                 '请重新核对后再操作。' if status['stale'] else status['blocker'] or
@@ -1704,7 +1790,8 @@ class Desktop(main.App):
         self.center_port_btn.configure(state='normal' if idle and active else 'disabled')
         self.keep_btn.set_text('还给 FlClash' if status['pending'] else '继续让 FlClash 管')
         # A stale return opens a fresh check and cannot execute an old plan.
-        can_return = status['can_restore'] and (status['stale'] or not status['pending'] or status['tun'] is not True)
+        can_return = ((status['can_restore'] and (status['stale'] or status['tun'] is not True))
+                      if status['pending'] else status['can_keep'])
         self.keep_btn.configure(state='normal' if idle and can_return else 'disabled')
         self.handoff_btn.configure(state='normal' if idle and status['can_takeover'] else 'disabled')
         self.capture_refresh_btn.configure(state='normal' if idle else 'disabled')
@@ -1748,11 +1835,15 @@ class Desktop(main.App):
             self._local_view('本机连接状态待核对，请先检查连接。')
             return
         status = self.capture_status()
-        permission = {'handoff': 'can_takeover', 'keep': 'can_restore', 'archive': 'can_repair'}.get(kind)
-        if not permission or not status[permission]:
+        permission = {'handoff': 'can_takeover', 'keep': 'can_restore' if status['pending'] else 'can_keep',
+                      'archive': 'can_repair'}.get(kind)
+        decision = self._action_state("capture", target=kind, blocked=not permission or not status[permission],
+                                      reason=status['blocker'] or '请重新核对接管状态。', recovery="capture_check")
+        if not decision.enabled:
             self._local_view(status['blocker'] or '请重新核对接管状态。')
             return
         epoch = status['auth_epoch']
+        intent = self._new_action("capture")
         options = {}
         revision = getattr(self, 'runtime_revision', None)
         if kind == 'handoff':
@@ -1798,12 +1889,12 @@ class Desktop(main.App):
             return
         if not messagebox.askyesno(title, state.summary+'\n\n'+detail+'继续吗？',parent=self.root,default='no'):
             return
-        if (self._capture_state is not state or self._restore_blocked() or self.closing
+        if (not self._action_current(intent) or self._capture_state is not state or self._restore_blocked() or self.closing
                 or self._capture_readout.auth_epoch != epoch
                 or (tun and (self._strict_route != options['strict_before'] or self._current_tun() is not False
                              or getattr(self, 'runtime_revision', None) != revision
                              or getattr(self, 'connection_stale', False) or getattr(self, '_home_failed_runtime', False)))
-                or self.capture_status()['stale'] or (self.backend.core and not self._live())):
+                or not self.capture_status()[permission] or self.capture_status()['stale'] or (self.backend.core and not self._live())):
             self._local_view('确认期间状态已变化，请重新核对。')
             return
 
@@ -1879,20 +1970,29 @@ class Desktop(main.App):
         super().apply_runtime(data,proxy,strict=strict)
         state = getattr(self, '_capture_state', None)
         if state:
-            fields = []
-            if state.tun != self._current_tun() or (state.session and self._current_tun() is None):
-                fields.append('TUN')
-            if state.pac != self._home_pac or self._home_pac is None:
-                fields.append('PAC')
-            if self._home_proxy != (state.proxy not in ('off', 'unknown')) or state.proxy == 'unknown':
-                fields.append('手动代理')
+            fields, unknown = [], []
+            for name, before, after in (('TUN', state.tun, self._current_tun()),
+                                        ('PAC', state.pac, self._home_pac),
+                                        ('手动代理', None if state.proxy == 'unknown' else state.proxy != 'off',
+                                         self._home_proxy)):
+                if name == 'TUN' and not state.session and before is after is None:
+                    continue
+                if before is None or after is None:
+                    unknown.append(name)
+                    fields.append(name)
+                elif before != after:
+                    fields.append(name)
             if state.proxy_port and (proxy.get('server') or '').lower() not in (
                     f'127.0.0.1:{state.proxy_port}', f'localhost:{state.proxy_port}'):
                 fields.append('代理地址')
-            if fields and (self._capture_readout.usable or self._capture_readout.changed_fields != tuple(fields)):
+                if not proxy.get('server') and self._home_proxy is not False:
+                    unknown.append('代理地址')
+            if fields and (self._capture_readout.usable or self._capture_readout.changed_fields != tuple(fields)
+                           or getattr(self, '_capture_unknown', ()) != tuple(unknown)):
                 self._invalidate_capture(*fields)
+                self._capture_unknown = tuple(unknown)
                 self._schedule_capture_check()
-        if self.ready and self.active_page==6 and not self.local_task:
+        if not getattr(self, "_visual_hidden", False) and self.ready and self.active_page==6 and not self.local_task:
             self._local_view()
 
     def _proxy(self):
@@ -1933,7 +2033,10 @@ class Desktop(main.App):
                 self._work('take','正在切换系统代理',lambda:core.capture.proxy(expected_tun=before))
 
     def _toggle(self, system=True, *, alternate='', individual=False):
-        if self.local_task or (self.config_read_failed and not self.backend.core):
+        decision = self._action_state("connect", target="stop" if self.backend.core else "start",
+                                      blocked=self.local_task or (self.config_read_failed and not self.backend.core),
+                                      reason="请先完成当前任务或恢复配置。", recovery="settings")
+        if not decision.enabled:
             self.display('请先完成当前任务或在设置中恢复配置。','#deab22')
             self._local_view('请先完成当前任务或在设置中恢复配置。')
             return
@@ -1947,6 +2050,7 @@ class Desktop(main.App):
         elif system and self._capture_blocked():
             return
         elif self.backend.sources.active and self._commit_before_leaving():
+            intent = self._new_action("start")
             if system and not messagebox.askyesno('连接并启用系统代理',
                     '连接后将当前 Windows 账户的系统代理设为本机代理端口，断开或退出时还原。'
                     '如果已有系统代理或 PAC，将仅启动本机端口。确认连接吗？',
@@ -1955,6 +2059,9 @@ class Desktop(main.App):
                     note = '已取消连接，未恢复系统代理，也未开启 TUN。应用可能直连。'
                     self._local_view(note)
                     self.display(note,'#deab22')
+                return
+            if not self._action_current(intent) or self.backend.core or self.local_task:
+                self._local_view('确认期间订阅或连接已变化，请重新选择。')
                 return
             options=self.s
             requested_port_only = not system and not getattr(self, '_resume_tun', False)
@@ -1994,6 +2101,17 @@ class Desktop(main.App):
         if event[0]!='independent':
             return super()._handle_event(event)
         _,kind,result,error=event
+        op = getattr(event, 'job', None)
+        if op is not None:
+            if (op is not getattr(self, '_local_action', None) or op.mode != self._ui_mode()
+                    or op.revision != self._local_revision
+                    or kind not in (op.launch_kind, 'metadata' if op.launch_kind == 'refresh' else op.launch_kind)):
+                return
+            if (getattr(self, 'generation', 0) != self._local_generation
+                    and kind not in ('start', 'stop', 'release', 'keep', 'handoff', 'archive')):
+                # A completed ownership transfer still needs reconciliation even
+                # when a concurrent policy change retired the probe generation.
+                result, error = None, '会话已变化，请重新核对本机状态。'
         if kind == 'capture_check':
             if isinstance(result, tuple) and len(result) == 3:
                 ticket, epoch, result = result
@@ -2004,6 +2122,8 @@ class Desktop(main.App):
             self._capture_flight = None
             if hasattr(self, '_capture_readout'):
                 self._capture_readout = replace(self._capture_readout, pending_refresh=False)
+        if op is not None:
+            self._local_action = None
         if kind=='start':
             # The request belongs to this start only, including failed saves or cancelled starts.
             offer_tun = getattr(self,'_resume_tun',False)
@@ -2029,6 +2149,7 @@ class Desktop(main.App):
                     self._health_event(action, batch.state, batch)
             if (gate and gate.cancelled and self.backend.core is None
                     and getattr(result, 'code', None) == 'cancelled'):
+                self._end_feedback(op)
                 self._offline_controls()
                 self._local_view(str(error))
                 self.display(str(error), 'gray')
@@ -2042,6 +2163,7 @@ class Desktop(main.App):
             self.import_job=None
         err_text=str(error) if error else ''
         if kind in ('select','switch') and getattr(result, 'code', '') == 'manual_switch':
+            self._end_feedback(op)
             self._offer_manual_switch(result.proposal)
             return
         if isinstance(result, _CaptureFailure):
@@ -2100,23 +2222,28 @@ class Desktop(main.App):
             incomplete = (kind == 'capture_check' and snapshot and
                           (snapshot.external.tun is None or snapshot.proxy == 'unknown'
                            or (core and (not snapshot.owned or snapshot.tun is None))))
-            if incomplete and previous and previous.session == snapshot.session:
-                # A failed automatic read must not replace good historical
-                # evidence or re-arm the retry budget indefinitely.
-                if self._capture_readout.usable:
-                    self._invalidate_capture('核对结果')
+            if incomplete and previous:
+                unknown = tuple(name for name, unread in (
+                    ('FlClash TUN', snapshot.external.tun is None),
+                    ('手动代理', snapshot.proxy == 'unknown'), ('PAC', snapshot.pac is None),
+                    ('端口归属', core and not snapshot.owned), ('TUN', core and snapshot.tun is None)) if unread)
+                if self._capture_readout.usable or self._capture_readout.changed_fields != unknown:
+                    self._invalidate_capture(*unknown)
+                self._capture_unknown = unknown
                 self._handoff_pending = bool(snapshot.pending or getattr(self, '_handoff_pending', False))
                 self._schedule_capture_check()
                 snapshot = None
                 err_text = err_text or '本次核对未完成，已保留上次结果。请重新核对。'
             elif snapshot:
                 self._capture_state = snapshot
+                self._capture_unknown = ()
                 self._handoff_pending = bool(snapshot.record or getattr(snapshot, 'review', ''))
                 self._capture_attempts = 0
             else:
                 if not hasattr(self, '_capture_readout') or self._capture_readout.usable:
                     self._invalidate_capture('核对结果')
                 self._schedule_capture_check()
+            self._local_receipt(op, kind, error=bool(err_text or not snapshot or incomplete))
             if core and snapshot:
                 core.external_tun = self._external_tun = snapshot.external.tun
             self._local_view(err_text or note)
@@ -2128,6 +2255,21 @@ class Desktop(main.App):
             return
         if kind in ('stop','take','release','port') or (kind == 'start' and err_text):
             self._invalidate_capture('连接或接管状态')
+        if kind == 'recovery_sync':
+            pending = bool(err_text or not result or result.get('pending'))
+            self._local_receipt(op, kind, error=bool(err_text), partial=pending)
+            self._local_view('恢复副本仍待核对。' if pending else '恢复副本已同步。')
+            return
+        if err_text and kind=='stop' and self.backend.core is None:
+            # A cleanup error can occur after the backend has already detached.
+            # Do not keep the old controller active in the dashboard.
+            result='连接已断开，清理未完成。'+err_text
+            err_text=''
+        if err_text:
+            self._local_receipt(op, kind, error=True)
+        elif kind not in ('start', 'stop', 'switch', 'mix', 'resident', 'select', 'rules',
+                          'refresh', 'metadata'):
+            self._end_feedback(op)
         if kind == 'preflight':
             self._local_view()
             self.offline_check.finish(result or (), err_text)
@@ -2143,11 +2285,6 @@ class Desktop(main.App):
             self.inventory.refresh(reset=True, message=note)
             self.status.set(note)
             return
-        if err_text and kind=='stop' and self.backend.core is None:
-            # A cleanup error can occur after the backend has already detached.
-            # Do not keep the old controller active in the dashboard.
-            result='连接已断开，清理未完成。'+err_text
-            err_text=''
         if err_text:
             if kind in ('resident','mix','select','switch') and self.active_page == 6:
                 self.status.set(err_text)
@@ -2288,6 +2425,7 @@ class Desktop(main.App):
             finally:
                 self._loading_form=False
             if not self.save(api=settings.api,secret=settings.secret,group=settings.group):
+                self._local_receipt(op, kind, error=True)
                 self._work('stop','正在还原',self.backend.disconnect)
                 return
             destination = self.active_page if destination is None else destination
@@ -2355,6 +2493,12 @@ class Desktop(main.App):
             text = result.title + ('。新选择在连接后生效。' if kind in ('select','mix') else '。')
         if hasattr(self, 'inventory') and (kind in ('index','mix') or self.active_page==self.inventory.index):
             self.inventory.refresh(reset=kind in ('index','mix','select','switch'),message=text)
+        if not err_text and kind in ('start', 'stop', 'switch', 'mix', 'resident', 'select', 'rules', 'refresh', 'metadata'):
+            pending = (bool(self.backend.sources.backup_warning)
+                       or kind == 'start' and (not data or self.backend.core is None)
+                       or kind == 'stop' and bool(self.backend.core or result)
+                       or isinstance(result, _AppliedCatalog) and not result.snapshot)
+            self._local_receipt(op, kind, partial=pending)
         if self.backend.sources.backup_warning:
             text = '\n'.join(filter(None,(text,self.backend.sources.backup_warning)))
         # Normal start/stop already has one global receipt. Preserve a recovery
@@ -2457,7 +2601,7 @@ class Desktop(main.App):
                 self._work('stop','正在还原代理',self.backend.disconnect)
                 self.status.set(self.connection_loss+' 正在核对系统代理。')
                 return
-            if self.active_page==6 and not self.local_task:
+            if not getattr(self, '_visual_hidden', False) and self.active_page==6 and not self.local_task:
                 self._local_view()
         if self._live():
             super()._schedule_background()
@@ -2474,12 +2618,24 @@ class Desktop(main.App):
                         self.display(self.backend.sources.backup_warning,'#deab22')
 
     def _refresh_home(self):
+        super()._refresh_home()
         if self.ready and self.active_page == 5:
             from landing import snapshot
-            self.home.surface.set_launch(snapshot(self))
-        super()._refresh_home()
+            revision = self._session_revision()
+            self.home.surface.set_session_revision(revision)
+            self.home.surface.set_launch(snapshot(self), revision=revision)
 
     def _home_action(self, key, slot):
+        if (not self.independent or getattr(self, 'active_page', 5) != 5 or getattr(self, 'closing', False)):
+            return
+        model = getattr(getattr(self, 'home', None), 'surface', None)
+        model = getattr(model, 'model', None)
+        if (model is not None and not model.independent) or (
+                key in ('desk-connect', 'desk-port', 'desk-stop')
+                and hasattr(self, '_ui_stamp')
+                and self.home.surface._session_revision != self._session_revision()):
+            self._refresh_home()
+            return
         if not key.startswith('desk-'):
             return super()._home_action(key, slot)
         if key.startswith('desk-region/'):

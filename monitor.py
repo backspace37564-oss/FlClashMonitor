@@ -29,7 +29,7 @@ from update_guard import (MAX_UPDATE_BYTES, normalize_digest, release_kind, rele
                           validate_download_url, validate_release_asset, verify_file_digest)
 
 
-APP_VERSION = "4.6.2"
+APP_VERSION = "5.0.0"
 DEFAULT_UPDATE_REPO = "backspace37564-oss/FlClashMonitor"
 CORE_MODES = ("rule", "global", "direct")
 CORE_MODE_LABELS = {"rule": "规则", "global": "全局", "direct": "直连"}
@@ -2062,7 +2062,13 @@ def switch_nested_leaf(api, live, child, node, *, valid=None, write_valid=None, 
                 raise ProbeUnavailable("共用子组的路线已变化，请重新确认。")
         if not authorized():
             return live, False
-        (controller or Controller)(replace(settings, group=child)).switch(node)
+        child_api = (controller or Controller)(replace(settings, group=child))
+        try:
+            child_api.switch(node)
+        except Exception:
+            # A lost PUT response is uncertain. Only a fresh GET can authorize
+            # continuing to the parent, and the same write is never repeated.
+            pass
         # A rejected child write must never activate its previous, unrelated exit.
         live, ok = confirm_manual_selection(api, child, node, live, valid=valid)
         if (not ok or live.get(group, {}).get("now") != parent
@@ -2074,7 +2080,10 @@ def switch_nested_leaf(api, live, child, node, *, valid=None, write_valid=None, 
     if parent != child:
         if not authorized():
             return live, False
-        api.switch(child)
+        try:
+            api.switch(child)
+        except Exception:
+            pass  # The parent may already have committed the request.
     return confirm_manual_selection(api, group, child, live, valid=valid, submenu=stamp)
 
 

@@ -697,10 +697,11 @@ class DesktopBehavior(unittest.TestCase):
         app.closing = app.downloading_update = False
         app.inventory.dirty,app.inventory.index=True,7
         self.assertIn('勾选',app._change_blocked())
-        with patch('main.messagebox') as box:
+        with patch('main.messagebox') as box, patch.object(app, '_choose_mode_drafts', return_value='return') as choose:
             box.askyesno.return_value = False
             app.request_installer_exit()
             app.switch_client_mode()
+            choose.assert_called_once_with(('全部节点',))
             box.askyesno.assert_not_called()
             self.assertFalse(app.exit_app())
             box.askyesno.assert_called_once()

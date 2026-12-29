@@ -181,15 +181,18 @@ class Dashboard(PaintSurface):
 
     def set_session_revision(self, revision):
         if self._session_revision != revision:
+            had_previous = self._session_revision is not None
             self._session_revision = revision
-            self.launch = None
-            self._invalidate_actions()
-            self._schedule_paint()
+            if had_previous:
+                self.launch = None
+                self._invalidate_actions()
+                self._schedule_paint()
 
     def _invalidate_actions(self):
-        self._shown_actions.clear()
-        self.hits.clear()
-        self.region_links.clear()
+        if hasattr(self, "_shown_actions"):
+            self._shown_actions.clear()
+        if hasattr(self, "region_links"):
+            self.region_links.clear()
         self._reading_layout = self._pressed_view = self._hero_bounds = None
         self.pressed = self.hover = ""
         self.bind_switch_target(None)
@@ -447,17 +450,8 @@ class Dashboard(PaintSurface):
                 return
             self._move_focus(keys[nxt % len(keys)])
         elif key == "Escape":
-            if not (self._profiles_open or self.expanded or self.tools or self._reveal):
+            if not self.dismiss_details():
                 return
-            self._stop_reveal()
-            if self._profiles_open:
-                self._profiles_open = False
-                self._profile_page = 0
-                self._move_focus("subscriptions")
-            else:
-                self.expanded = self.tools = False
-                self._move_focus(self._initial_focus())
-            self._schedule_paint()
         elif self.focus_key in self.hits:
             key = self.focus_key
             if event.state & 12:
@@ -474,10 +468,24 @@ class Dashboard(PaintSurface):
                 self.activate(key)
         return "break"
 
+    def dismiss_details(self):
+        if not (self._profiles_open or self.expanded or self.tools or self._reveal):
+            return False
+        self._stop_reveal()
+        if self._profiles_open:
+            self._profiles_open = False
+            self._profile_page = 0
+            self._move_focus("subscriptions")
+        else:
+            self.expanded = self.tools = False
+            self._move_focus(self._initial_focus())
+        self._schedule_paint()
+        return True
+
     def activate(self, key):
         if not self.model:
             return
-        if key.startswith("desk-") and (not self._effective_launch() or key not in self.hits):
+        if key.startswith("desk-") and (not self._effective_launch() or (self.hits and key not in self.hits)):
             return
         if key == "rescue":
             if self.open_rescue:
