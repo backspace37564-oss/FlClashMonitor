@@ -16,7 +16,7 @@
 | 全仓逻辑与双模式回归 | 已通过（隔离环境 122 模块 2,496 项 + `verify.py` 840 项） | 含新增 8 套 v5.0 专项测试（并发状态机、租约/清理/CAS、Motion 2.0、渲染零膨胀、操作回执、切换反馈与 UX 契约） |
 | 命令行离线自检 | 已通过（`--offline-check`、`--independent-check` 均返回 0） | 隔离临时 `APPDATA`/`LOCALAPPDATA`，不触碰本机用户配置与运行中进程 |
 | 双主题配色与短窗版式 | 已通过离屏高分预览板审计（96 组配色最低对比度 6.09:1） | 覆盖浅/深双主题 × 4 强调色、节点卡片与 `1024×720@125%` 短窗布局 |
-| 打包模块契约 | `installer/test_bundle_contract.py` 6/6 通过 | 79 个产品模块与版本号（`5.0.0`）对齐；本机无 `ISCC.exe`，未执行 Inno Setup 安装包编译与 `test_upgrade_wait.py` |
+| 打包契约与双成品验证 | 4 套安装器与急救测试 22/22 通过 + `verify_bundle.py --release-version 5.0.0` 通过 | 含真实 `ISCC.exe` 升级等待测试、79 个编译产品模块比对、Setup/Portable PE 版本与 `SHA256SUMS` 校验及便携版 EXE `--offline-check`/`--independent-check` 均返回 `0` |
 | 真实 Windows 桌面与权限实测 | 待隔离虚拟机复核 | 需实机复核：60fps 真实窗口动效流畅度、FlClash 关闭到托盘后的重启恢复、真实 UAC 管理员 TUN 交接与还原 |
 
 ### 实机复核重点（隔离 Windows 虚拟机）

@@ -11,10 +11,10 @@
   - 统一 `ActionState` 资格校验，落地订阅与全部节点底栏固定确认条、差异草稿预览、紧凑持久化编号（`#后缀` 冲突展开）、双模式 `Esc` 分层收起栈与 `1024×720@125%` 短窗口布局适配。
 - **逐阶段独立检验与全量自动化证据**：
   - 全部 4 路审计/蓝图、6 轮代码落地阶段（Phase 1/2A/2B/3/4A/4B）与 Phase 5A 回归补强均经过跨家族独立对抗式审查（DeepSeek / Doubao）并闭合全部确认 P0/P1。
-  - 全仓 122 个测试模块逐模块隔离实跑 100% 通过（根目录 89 模块 1,990 项 + `standalone/` 32 模块 500 项 + `installer.test_bundle_contract` 6 项 = 共 2,496 项，含 8 套新增 v5.0 专项回归）；独立隔离 `verify.py` 840/840 通过；隔离环境下 `--offline-check` 与 `--independent-check` 均返回退出码 `0`。
-- **尚未覆盖与实机复核清单**：
-  - 本机未安装 Inno Setup 6（`ISCC.exe`），因此 `installer/test_upgrade_wait.py` 及 Setup/Portable 成品安装包编译尚未执行；需在具备 PyInstaller + Node.js + Inno Setup 6 的构建机执行 `installer/build_installer.ps1` 与 `installer/verify_bundle.py`。
-  - 真实桌面 60fps 视觉主观观感、FlClash 托盘退出/重启闭环及真实 UAC 管理员 TUN 交接仍需在隔离 Windows 虚拟机中实测复核，具体核验步骤见 `WINDOWS_RELIABILITY.md`。
+  - 全仓 122 个测试模块逐模块隔离实跑 100% 通过（根目录 89 模块 1,990 项 + `standalone/` 32 模块 500 项 + `installer.test_bundle_contract` 6 项 = 共 2,496 项，含 8 套新增 v5.0 专项回归）；独立隔离 `verify.py` 840/840 通过；4 套安装器与急救契约测试（`test_network_rescue`、`test_upgrade_wait`、`test_bundle_contract`、`test_setup_flow`，含真实 Inno Setup 6 `ISCC.exe` 占用等待测试）22/22 全部通过。
+  - 正式打包产物验证：PyInstaller 6.22.3 + Inno Setup 6 构建 `FlClashMonitor-Setup-v5.0.0.exe`（SHA-256 `10adcc06d15c3d3aadc19d268b49b1d11ee3ae4f00cd29d05eba50aae7e8ab39`）与 `FlClashMonitor-Portable-v5.0.0.exe`（SHA-256 `e1acde1a1d6f982200ec8b9feb84d2adfc0448e70668a8723f450abda98d78f3`），经 `installer/verify_bundle.py --release-version 5.0.0` 核验全部 79 个编译产品模块、脚本、服务图标、固定版本 Mihomo 内核、PE 版本号与 `SHA256SUMS` 一致且无用户数据文件；便携版 EXE 在隔离临时目录运行 `--offline-check` 与 `--independent-check` 均返回退出码 `0`。
+- **未覆盖边界与实机复核清单**：
+  - 安装版与便携版为未做 Authenticode 签名的 Windows x64 成品；真实桌面 60fps 视觉主观观感、FlClash 托盘退出/重启闭环及真实 UAC 管理员 TUN 交接仍建议在隔离 Windows 环境实测复核，具体核验步骤见 `WINDOWS_RELIABILITY.md`。
 
 # Windows v4.6.2 本地候选版 · 2026-12-28 UTC
 
