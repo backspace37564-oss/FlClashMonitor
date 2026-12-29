@@ -8,12 +8,14 @@ from monitor import ROUTE_ORDER
 from service_evidence import Check
 from ui_kit import (
     FONT_FAMILY,
+    MotionClock,
+    _vector_panel,
     PaintSurface,
     ScrollArea,
     accent_for,
     draw_dot,
     draw_rounded_rect,
-    ease,
+
     mix_color,
     service_icon_ink,
     stroke_icon,
@@ -133,20 +135,23 @@ class Dashboard(PaintSurface):
 
     def _stop_switch(self):
         if self._animation is not None:
-            self.after_cancel(self._animation)
+            MotionClock.for_widget(self).cancel(self, "switch")
             self._animation = None
         if self.model:
             self._knob = float(not self.model.paused and self.model.switch_enabled)
             self._schedule_paint()
 
-    def _move_knob(self, start, origin):
-        self._animation = None
-        elapsed = min(1., (time.monotonic() - start) / .19)
+    def _move_knob(self, origin):
         target = float(not self.model.paused and self.model.switch_enabled)
-        self._knob = origin + (target - origin)*ease(elapsed)
+        self._knob = origin
+        self._animation = MotionClock.for_widget(self).tween(
+            self, "switch", origin, target, duration=.19, frame=self._paint_knob)
+
+    def _paint_knob(self, value):
+        self._knob = value
+        if value == float(not self.model.paused and self.model.switch_enabled):
+            self._animation = None
         self._switch_frame()
-        if elapsed < 1 and self.winfo_ismapped():
-            self._animation = self.after(16, self._move_knob, start, origin)
 
     def set_launch(self, launch):
         if launch != self.launch:
@@ -167,7 +172,7 @@ class Dashboard(PaintSurface):
             origin = self._knob
             self._stop_switch()
             if old and self._animate and self.winfo_ismapped():
-                self._move_knob(time.monotonic(), origin)
+                self._move_knob(origin)
         self._schedule_paint()
 
     def _stop_reveal(self):
@@ -477,7 +482,8 @@ class Dashboard(PaintSurface):
         self._hot(key, x, y, right, bottom)
         s = self.scale
         self.face(key, (x*s, y*s, right*s, bottom*s), radius*s,
-                  (normal, hover, mix_color(hover, self._palette["text"], .08)),
+                  (normal, hover, self._palette["primary_pressed"] if normal == self._palette["primary"]
+                   else mix_color(hover, self._palette["text"], .04)),
                   outlines=(outline,), state=self._state(key))
 
     def _button(self, key, x, y, width, label, *, dark=False):
@@ -496,10 +502,10 @@ class Dashboard(PaintSurface):
             color = mix_color(color, p["text"], .075)
         track, thumb, mark = self._switch_parts
         w, h = round(70*s), round(38*s)
-        track = self.stamp(cx*s-w/2, cy*s-h/2, art.round_rect, w, h, h//2, color, "", 0, item=track)
+        track = _vector_panel(self, track, (cx*s-w/2, cy*s-h/2, cx*s+w/2, cy*s+h/2), h//2, color)
         x = (cx - 16 + 32*self._knob)*s
         thumb = draw_dot(self, x, cy*s, 16*s, p["switch_thumb"], item=thumb)
-        ink = "#166957" if self._knob >= .5 else "#5b6782"
+        ink = p["success" if self._knob >= .5 else "muted"]
         mark = stroke_icon(self, "automatic" if self._knob >= .5 else "paused",
                            x-8*s, (cy-8)*s, 16*s, ink, item=mark)
         self._switch_parts = (track, thumb, mark)
@@ -563,24 +569,37 @@ class Dashboard(PaintSurface):
 
     def _stop_slide(self):
         if self._slide_job is not None:
-            self.after_cancel(self._slide_job)
+            MotionClock.for_widget(self).cancel(self, "service-slide")
             self._slide_job = None
         self._slide_from = None
 
     def _step_slide(self):
-        self._slide_job = None
         if not self._tab_item or not self._slide_from:
             return
         left, top = self._tab_target
+        if not self._animate or not self.winfo_ismapped():
+            self._stop_slide()
+            self.coords(self._tab_item, left, top)
+            return
         start, origin = self._slide_from
-        t = (time.monotonic()-start)/.195
-        if t >= 1 or not self.winfo_ismapped() or not self._animate:
-            self._slide_from = None
-            x = left
-        else:
-            x = origin+(left-origin)*ease(t)
-            self._slide_job = self.after(15, self._step_slide)
-        self.coords(self._tab_item, round(x), top)
+        elapsed = time.monotonic() - start
+        remaining = max(0., .195 - elapsed)
+        if remaining <= 0.:
+            self._stop_slide()
+            self.coords(self._tab_item, left, top)
+            return
+        self.coords(self._tab_item, round(origin), top)
+        self._slide_job = MotionClock.for_widget(self).tween(
+            self, "service-slide", origin, left, duration=remaining, frame=self._slide_frame)
+
+    def _slide_frame(self, x):
+        left, top = self._tab_target
+        if x == left:
+            self._slide_job = self._slide_from = None
+        elif self._slide_from:
+            self._slide_from = (self._slide_from[0], x)
+        if self._tab_item:
+            self.coords(self._tab_item, round(x), top)
 
     def _service_strip(self, w, pad, top, cols):
         p, d, s = self._palette, self.model, self.scale
@@ -603,8 +622,6 @@ class Dashboard(PaintSurface):
         self._tab_item = self.stamp(*target, art.round_rect, max(1, round(width*s)), round(38*s),
                                     round(13*s), p["primary_container"], "", 0)
         if self._slide_from:
-            if self._slide_job is not None:
-                self.after_cancel(self._slide_job)
             self._step_slide()
         for item, x, y in tabs:
             current = item.slot == self.slot
@@ -648,7 +665,7 @@ class Dashboard(PaintSurface):
                                                 (float("inf"), 996)) if w < limit)
             art_width = max(1, round(min(band, w-2-22)*s))
             self.stamp(round((w-1)*s)-art_width, s, art.header, art_width, round((162+extra)*s),
-                       round(22*s), p["name"] == "dark")
+                       round(22*s), p["name"] == "dark", p["silk"], static=True)
         link = p["success" if d.connected else ("danger" if row.tone == "danger" else "muted")]
         pill = min(end-pad-91, 112 if d.connected else max(78, min(135, self.measure(d.connection, FONT_BADGE)/s+37)))
         self._box(pad, 20, pad+pill, 46, 13, mix_color(p["card"], link, .11))

@@ -9,6 +9,7 @@ from pathlib import Path
 
 from file_ops import atomic_write as atomic
 from standalone.sources import Problem, seal
+from ui_kit import ACCENTS, palette_for  # Re-export the shared palette API.
 
 
 SERVICES = ('claude', 'google', 'codex', 'muse', 'domestic', 'other')
@@ -25,30 +26,9 @@ CHOICES = {
     'sort': ('source', 'delay', 'region', 'name'),
 }
 DEFAULTS = {k: v[0] for k, v in CHOICES.items()}
-ACCENTS = {
-    'blue': ('#225BCE', '#154AB9', '#2864D7', '#92B8FF'),
-    'jade': ('#027767', '#035F55', '#067568', '#6EDECA'),
-    'iris': ('#6945BA', '#5735A6', '#6951BB', '#C0ABFF'),
-    'amber': ('#A94B18', '#90370F', '#A74B1A', '#FFB88D'),
-}
+
 MAX_FILE = 4 * 1024 * 1024
 LIMIT = 40
-
-
-def palette_for(base, accent):
-    """Derive both contrast pairs together, leaving semantic colors alone."""
-    from ui_kit import mix_color
-    p = base.copy()
-    normal, hover, night, bright = ACCENTS.get(accent, ACCENTS['blue'])
-    dark = p['name'] == 'dark'
-    primary, ink = (night, bright) if dark else (normal, normal)
-    tint = mix_color(p['card'], ink, .18 if dark else .115)
-    p.update(primary=primary, primary_hover=mix_color(night, '#ffffff', .08) if dark else hover,
-             primary_container=tint, on_primary_container=ink, active_badge_bg=tint, active_badge_fg=ink,
-             active_card=mix_color(p['card'], ink, .12 if dark else .06),
-             active_border=mix_color(p['card'], ink, .79), chart=ink, tree_sel=tint,
-             card_hover=mix_color(p['card'], ink, .10 if dark else .075))
-    return p
 
 
 def star_key(source, node):

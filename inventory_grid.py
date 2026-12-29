@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from math import ceil
 from tkinter import ttk
 
-from ui_kit import PaintSurface, FONT_BOLD, FONT_SM, draw_rounded_rect, stroke_icon, mix_color, service_icon_ink
+from ui_kit import PaintSurface, WheelMotion, FONT_BOLD, FONT_SM, stroke_icon, service_icon_ink
 
 
 @dataclass(frozen=True)
@@ -121,6 +121,9 @@ class CardBrowser(PaintSurface):
         super().__init__(parent, 160, takefocus=True)
         self.bar = ttk.Scrollbar(parent, orient='vertical', command=self._scroll)
         self.configure(yscrollcommand=self.bar.set, yscrollincrement=1)
+        self._wheel_motion = WheelMotion(self, invalidate=self._invalidate_hits,
+                                         changed=self._schedule_paint, step_pixels=round(64*self.scale))
+        self._wheel_motion.watch_scrollbar(self.bar)
         self.local, self.command = local, command
         self.sections, self.rows, self.targets = (), [], {}
         self._positions = {}
@@ -147,13 +150,24 @@ class CardBrowser(PaintSurface):
             self.bar.pack(side='right',fill='y')
             self.pack(fill='both',expand=True)
 
+    def set_animation_enabled(self, enabled):
+        self._wheel_motion.set_animation_enabled(enabled)
+
+    def _invalidate_hits(self):
+        self._over(None)
+        self.down = self._last_click = None
+
     def hide(self):
+        self._wheel_motion.takeover()
         self.pack_forget()
         self.bar.pack_forget()
         self.down = self._last_click = None
 
     def present(self, sections, compact, context, empty):
         if context != self._context:
+            if hasattr(self, '_wheel_motion'):
+                self._wheel_motion.takeover()
+                self._invalidate_hits()
             self._last_click = self.down = None
         self._context = context
         if (self.sections, self._compact, self.empty) == (sections, compact, empty):
@@ -163,6 +177,7 @@ class CardBrowser(PaintSurface):
         self._schedule_paint()
 
     def _scroll(self, *args):
+        self._wheel_motion.takeover()
         if args[0]=='scroll' and args[-1]=='units':
             self.yview_scroll(int(args[1])*round(36*self.scale),'units')
         else:
@@ -172,12 +187,7 @@ class CardBrowser(PaintSurface):
         self._schedule_paint()
 
     def _wheel(self, event):
-        if event.delta:
-            step = max(1, round(abs(event.delta)/120*64*self.scale))
-            self.yview_scroll(-step if event.delta>0 else step,'units')
-            self._over(None)
-            self.down = self._last_click = None
-            self._schedule_paint()
+        self._wheel_motion.push(event.delta)
         return 'break'
 
     def _hit(self, event):
@@ -265,11 +275,16 @@ class CardBrowser(PaintSurface):
         return 'break'
 
     def locate(self, token):
+        self._wheel_motion.takeover()
+        self._invalidate_hits()
         self._locate = token
         self.focus_set()
         self._schedule_paint()
 
     def _key(self,event):
+        if hasattr(self, '_wheel_motion'):
+            self._wheel_motion.takeover()
+            self._invalidate_hits()
         if not self.rows:
             return
         key, token = event.keysym, self.cursor_token
@@ -359,12 +374,32 @@ class CardBrowser(PaintSurface):
                 self.cursor_token if self._keyboard else None)
         if self._painted_band == band:
             return
-        old = self.find_all()
-        self.targets, self._tags, self._faces = {}, {}, {}
+        previous = self._painted_band
+        reuse = (previous is not None and previous[:2] == band[:2] and previous[4:] == band[4:])
+        # Keep one extra row on either side. Paint the visible rows first so
+        # keyboard navigation and hit order continue to follow the viewport.
+        rows = list(self.rows[first:stop])
+        if first > 0:
+            rows.append(self.rows[first-1])
+        if stop < len(self.rows):
+            rows.append(self.rows[stop])
+        if reuse:
+            visible = {node.token for _, _, row in rows for node, _, _ in row}
+            for token in self.targets.keys() - visible:
+                tag = self._tags.pop(token)
+                self.delete(f"face/{tag}", f"tile/{tag}")
+                self._faces.pop(tag, None)
+                del self.targets[token]
+            old = ()
+        else:
+            old = self.find_all()
+            self.targets, self._tags, self._faces = {}, {}, {}
         if not self.rows:
             self.label(width/2,min(height/2,73*s),self.empty,width-30,FONT_BOLD,p['muted'],anchor='center')
-        for top,bottom,row in self.rows[first:stop]:
+        for top,bottom,row in rows:
             for j,(node,_,_) in enumerate(row):
+                if node.token in self.targets:
+                    continue
                 left, right = (columns[0][0], columns[-1][1]) if node.header else columns[j]
                 self._tile(node,left,top,right,bottom)
         if old:
@@ -375,7 +410,8 @@ class CardBrowser(PaintSurface):
 
     def _tile(self,e,x,y,r,b):
         s,p = self.scale,self._palette
-        tag = len(self.targets)
+        tag = self._tile_serial = getattr(self, '_tile_serial', 0) + 1
+        content = f"tile/{tag}"
         self.targets[e.token] = x,y,r,b
         self._tags[e.token] = tag
         focus = self._keyboard and self.cursor_token==e.token
@@ -388,10 +424,10 @@ class CardBrowser(PaintSurface):
         self.face(tag,(x*s,y*s,r*s,b*s),round(s*14),(bg,p['active_card'] if e.current else p['card_hover']),
                   outlines=(border,),state=int(self.hover==e.token))
         def icon(kind, left, center, ink, size=18):
-            stroke_icon(self,kind,(left)*s,(center-size/2)*s,size*s,ink)
+            stroke_icon(self,kind,(left)*s,(center-size/2)*s,size*s,ink,tags=content)
         def label(left,center,value,room,ink='text',font=FONT_SM,side='w',*,tail=False):
             width = self.label(left*s, center*s, value, max(0, room*s), font, p[ink],
-                               anchor=side, tail=tail)
+                               anchor=side, tail=tail, tags=content)
             return width / s
         a = x+12
         place = (e.region if e.region not in e.name else '实测'+e.region if e.verified else '')
@@ -399,7 +435,7 @@ class CardBrowser(PaintSurface):
         center = (y+b)/2 if plain else y+18 if e.plan is not None else y+19
         if self.local:
             state = 'partial' if e.partial else 'checked' if e.active else 'box'
-            icon(state,a,center,p['primary' if e.active or e.partial else 'border_strong'])
+            icon(state,a,center,p['on_primary_container' if e.active or e.partial else 'border_strong'])
             a += 27
         if e.header:
             icon('next' if e.state=='folded' else 'down',a,y+19,p['muted'],15)
@@ -413,7 +449,7 @@ class CardBrowser(PaintSurface):
             return
         ink = 'on_primary_container' if e.current else 'text' if e.active else 'muted'
         if e.badge:
-            a += label(a, center, e.badge, min(78,r-a-78), 'primary', FONT_SM) + 5
+            a += label(a, center, e.badge, min(78,r-a-78), 'on_primary_container', FONT_SM) + 5
         label(a, center, e.name, r-a-38, ink, FONT_BOLD, tail=True)
         icon('starred' if e.star else 'star',r-28,center,p['warn' if e.star else 'subtle'])
         if e.inline_source:

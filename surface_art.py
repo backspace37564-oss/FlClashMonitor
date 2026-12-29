@@ -11,9 +11,9 @@ LANCZOS = Image.Resampling.LANCZOS
 
 
 @lru_cache(maxsize=192)
-def _corner(radius, border, fill, outline):
+def _cached_corner(radius, border, fill, outline, top_highlight, inner_outline):
     # Sample the perimeter only. A 2000px-wide panel costs the same as a button.
-    if not fill and not outline:
+    if not (fill or outline or top_highlight or inner_outline):
         return (Image.new('RGBA', (radius, radius)),) * 4
     size = (radius + 1) * 2
     image = Image.new("RGBA", (size * AA, size * AA))
@@ -21,22 +21,51 @@ def _corner(radius, border, fill, outline):
     draw.rounded_rectangle((0, 0, size * AA - 1, size * AA - 1), radius * AA,
                            fill=fill or None, outline=outline or None, width=border * AA)
     quarter = image.resize((size, size), LANCZOS).crop((0, 0, radius, radius))
-    return (quarter, ImageOps.mirror(quarter), ImageOps.flip(quarter),
-            quarter.transpose(Image.Transpose.ROTATE_180))
+    if inner_outline or top_highlight:
+        inset = (border if outline else 0) * AA
+        for color, top in ((inner_outline, False), (top_highlight, True)):
+            if not color or 2*inset >= size*AA:
+                continue
+            edge = Image.new("RGBA", image.size)
+            ImageDraw.Draw(edge).rounded_rectangle(
+                (inset, inset, size*AA-1-inset, size*AA-1-inset),
+                max(0, radius*AA-inset), outline=color, width=AA)
+            if top:
+                fade = Image.linear_gradient("L").resize(image.size).point(lambda v: max(0, 255-2*v))
+                edge.putalpha(ImageChops.multiply(edge.getchannel("A"), fade))
+            image.alpha_composite(edge)
+            inset += AA
+        image = image.resize((size, size), LANCZOS)
+        quarter = image.crop((0, 0, radius, radius))
+        lower = image.crop((0, size-radius, radius, size))
+    else:
+        lower = ImageOps.flip(quarter)
+    return quarter, ImageOps.mirror(quarter), lower, ImageOps.mirror(lower)
 
 
-def corner(radius, stroke, fill, outline, index):
-    return _corner(radius, stroke, fill, outline)[index]
+def _corner(radius, border, fill, outline, top_highlight="", inner_outline=""):
+    render = _cached_corner if radius <= 40 else _cached_corner.__wrapped__
+    return render(radius, border, fill, outline, top_highlight, inner_outline)
 
 
-def round_rect(width, height, radius, fill, outline="", border=1):
+def corner(radius, stroke, fill, outline, index, top_highlight="", inner_outline=""):
+    return _corner(radius, stroke, fill, outline, top_highlight, inner_outline)[index]
+
+
+def round_rect(width, height, radius, fill, outline="", border=1, top_highlight="", inner_outline=""):
     """Rasterize at final device resolution and preserve a crisp one-pixel baseline."""
     radius = max(0, min(radius, width // 2, height // 2))
     image = Image.new("RGBA", (width, height), fill or (0, 0, 0, 0))
     if outline and border:
         ImageDraw.Draw(image).rectangle((0, 0, width - 1, height - 1), outline=outline, width=border)
+    inset = border if outline else 0
+    if inner_outline and 2*inset < min(width, height):
+        ImageDraw.Draw(image).rectangle((inset, inset, width-1-inset, height-1-inset), outline=inner_outline)
+        inset += 1
+    if top_highlight and inset < height and 2*radius < width:
+        ImageDraw.Draw(image).line((radius, inset, width-1-radius, inset), fill=top_highlight)
     if radius:
-        corners = _corner(radius, border, fill, outline)
+        corners = _corner(radius, border, fill, outline, top_highlight, inner_outline)
         for tile, (x, y) in zip(corners, ((0, 0), (width-radius, 0),
                                          (0, height-radius), (width-radius, height-radius)), strict=True):
             image.paste(tile, (x, y))
@@ -129,11 +158,19 @@ def icon(style, size, ink):
         path(16.2, 2.6, 16.2, 6.1)
         ring(8, 15, .8, ink)
         ring(12, 15, .8, ink)
+    elif style == "warn":
+        path(2, 19, 11.1, 3.4, 12.9, 3.4, 22, 19, 21, 20.5, 3, 20.5, 2, 19)
+        path(12, 9.2, 12, 13.7, thick=round(2.2*k))
+        ring(12, 17, 1.1, ink)
+    elif style == "danger":
+        ring(12, 12, 10.3)
+        path(8.4, 8.4, 15.6, 15.6)
+        path(8.4, 15.6, 15.6, 8.4)
     elif style in ("info", "check", "history"):
         ring(12, 12, 10.3)
         if style == "info":
-            path(12, 7, 12, 12.3, thick=round(2.2*k))
-            ring(12, 16.5, 1.2, ink)
+            ring(12, 7.2, 1.2, ink)
+            path(12, 11, 12, 16.9, thick=round(2.2*k))
         elif style == "check":
             path(7.2, 12, 10.5, 15.3, 17.1, 8.9, thick=round(2.1*k))
         else:
@@ -196,13 +233,14 @@ def _glow(layer, color, x, y, sx, sy, strength):
 
 
 @lru_cache(maxsize=2)
-def _silk(dark):
+def _silk(dark, material=None):
     """A static, wide tonal field. The left third stays quiet for status text."""
     w, h = 1120, 210
-    base = "#1c202a" if dark else "#ffffff"
+    if material is None:
+        from ui_kit import THEMES
+        material = THEMES["dark" if dark else "light"]["silk"]
+    base, blue, lilac, blush, foam, rim = material
     layer = Image.new("RGB", (w, h), base)
-    blue, lilac, blush, foam = (("#22447b", "#67489b", "#895571", "#317778") if dark else
-                                ("#93c6ff", "#b6acff", "#ffbbaf", "#90eddc"))
     _glow(layer, foam, .96, .03, .43, 1.18, .9)
     _glow(layer, lilac, .72, .18, .38, 1.48, .9)
     _glow(layer, blue, .61, .88, .37, 1.37, .86)
@@ -221,21 +259,22 @@ def _silk(dark):
         side = ImageChops.subtract(broad, mask).point(lambda i: min(255, int(i*alpha*2.8)))
         layer.paste(tint, (0, 0, w, h), side)
         inside = ImageChops.subtract(mask, broad).point(lambda i: int(i*(.45 if dark else 1.25)))
-        layer.paste("#c1deff" if dark else "#ffffff", (0, 0, w, h), inside)
+        layer.paste(rim, (0, 0, w, h), inside)
         edge = Image.new("L", (w, h))
         ImageDraw.Draw(edge).line(curve, fill=87 if dark else 192, width=1)
-        layer.paste("#d6ecff" if dark else "#ffffff", (0, 0, w, h), edge.filter(ImageFilter.GaussianBlur(.55)))
+        layer.paste(rim, (0, 0, w, h), edge.filter(ImageFilter.GaussianBlur(.55)))
     ramp = Image.linear_gradient("L")
     right = ramp.transpose(Image.Transpose.ROTATE_90).point(
         lambda x: round(255 * min(1, max(0, (x/255-.25)*3.15)) ** 1.7)).resize((w, h))
     bottom = ramp.point(lambda y: round(255 * min(1, (1-y/255)*4.4))).resize((w, h))
-    return Image.composite(layer, Image.new("RGB", (w, h), base), ImageChops.multiply(right, bottom))
+    mask = ImageChops.multiply(right, bottom).point(lambda v: round(v * (.125 if dark else .075)))
+    return Image.composite(layer, Image.new("RGB", (w, h), base), mask)
 
 
-def header(width, height, radius, dark):
+def header(width, height, radius, dark, material=None):
     # Keep the quiet quarter transparent to layout: the card supplies that
     # solid fill. Only the right illustration and its top corner are rasterized.
-    base = _silk(dark)
+    base = _silk(dark, material)
     area = (base.width//4-2, 0, base.width, base.height)
     image = base.resize((width, height), Image.Resampling.BILINEAR, box=area).convert("RGBA")
     radius = min(radius, height//2, width//2)

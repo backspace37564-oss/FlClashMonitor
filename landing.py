@@ -270,7 +270,7 @@ def distribution(surface, w, pad, y, d):
         text(pad, bar+21, note, room, 10, 'muted')
         return bar+60
     left, cell = pad, room/len(cells)
-    colors = (p['chart'], p['success'], p['warn'], '#9472D8', '#308CA9', p['muted'])
+    colors = p['region_inks']
     for i, (name, amount, places) in enumerate(cells):
         ink = colors[i]
         length = room*amount/max(d.selected, 1)
