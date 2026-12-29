@@ -1,3 +1,15 @@
+# Windows v5.0.1 全站 5× 抗锯齿渲染、运行日志版式与高质感丝滑动效 · 2026-12-30
+
+- **隔离开发与红线**：基于 `v5.0.0`（`1d860979c`）在独立工作树 `work/v5-overhaul`（分支 `feat/v5-overhaul`）完成全量设计、落盘、视觉复审与发布打包。受保护资产 `FlClashMonitor.spec`、`installer/ChineseSimplified.isl`、`requirements.txt` 保持零改动。
+- **核心改进（MiniMax M4 审美共研 + GPT-6.3-Astra 工程审计/落地 + DeepSeek V4.1 1214 跨家族审查）**：
+  - **5× 抗锯齿统一管线**：彻底删除生产代码中的 1-bit 锯齿 `_vector_panel` / `_rounded_path`（Tk `create_polygon`），将全站 14 处圆角与原生圆头绘制全面迁至 5× Lanczos `surface_art.round_rect`；建立 `_ImagePool` + 控件私有单槽 `_live_slots`（原地 `PhotoImage.paste()`）+ 非缓存动态角块路径，严守不透明预合成 hex 规则，保持 200 帧零逐帧 `PhotoImage` 构造与 1,000 帧零 `_ImagePool` 膨胀。
+  - **运行日志页无缝贯通分割线与纤细隐身滚动条**：为全站纵向/横向滚动条同时设置 `arrowsize=8, width=8`（48 组样式实测请求宽度全为 8px），禁用态映射为与轨道同色彻底隐身且零列宽跳动，活跃/悬停/拖拽态全部 ≥ 3.0:1 对比度；为 `CardFrame` 增加 `table_inset` 圆角安全内缩并新增无框 `Card.Treeview` / `Tight.Card.Treeview`，重构运行日志页使 1px 分割线左右 `0px` 缺口贯通卡片内边框、右上与右下按钮 `0px` 右缘对齐，并同步推广到策略组节点表、全部节点、应用分流与自查详情页。
+  - **高质感可感知交互动效与生命周期加固**：升级 `MotionClock` 为单调时钟绝对帧截止时间调度（真 60fps）；修复初始化期首次 `<Map>` 重入竞态、Toast 恢复丢进度条、`ToastManager._scale` 初始化（DeepSeek P1）、`NavRail.apply_theme` 指示条刷新（DeepSeek P2）、Windows `<Map>` `event.width == '??'` 与 `PillButton` 销毁期竞态；升级侧栏 5× AA 弹性胶囊、`PageGlint` 3px 360ms 切页流光、`SegmentedControl` 浅色凹槽与双插值弹性滑移、`PillButton` 1px 按压微沉与 245ms 5× AA 确认勾选“一笔画出”、`ToggleSwitch` 按压轴向弹性拉伸、`ActionToast` 圆角弹簧上浮与 60fps 悬停暂停倒计时、以及 280ms 圆角内 5× AA 节点确认光扫。
+- **全量自动化与正式成品验证**：
+  - 真实 Windows 本机预览试跑获用户确认；离屏 3× 放大像素特写与 5 帧动效连拍人工目检通过。
+  - 18 套 UI/动效/桌面/独立模式专项套件 323/323 通过，`verify.py` 840/840 通过，`agent-harness.cmd verify` 返回 `overall: PASS`，4 套安装器与急救契约测试（含真实 Inno Setup 6 `ISCC.exe`）22/22 全部通过。
+  - 正式打包产物验证：PyInstaller 6.22.3 + Inno Setup 6 构建 `FlClashMonitor-Setup-v5.0.1.exe`（59,194,599 B，SHA-256 `4c3ffd96e9c8fdf13423ba71a15da701304eea2dc51abe0db8f75025ce594be1`）与 `FlClashMonitor-Portable-v5.0.1.exe`（57,477,442 B，SHA-256 `df6d5cd1df03928ed9010f6ab1db5ba72f567114f75dc219037e48e4089f6cb4`），经 `installer/verify_bundle.py --release-version 5.0.1` 核验 79 个编译模块、PE 版本号 `5.0.1.0` 与 `SHA256SUMS` 一致，便携版隔离运行 `--offline-check` 与 `--independent-check` 均返回 `0`。
+
 # Windows v5.0.0 深度架构加固、Motion 2.0 动效与操作流重构 · 2026-12-29
 
 - **隔离开发与红线**：基于 v4.6.2（`f0c477cc4`）在独立工作树 `work/v5-overhaul`（分支 `feat/v5-overhaul`）完成全量设计与分阶段落地。未触碰根目录运行态 `dist/`、本机运行中进程、真实 `%APPDATA%\FlClashMonitor` / `%LOCALAPPDATA%\RouteWatch`、Windows 系统代理/TUN 或 GitHub 远端。受保护资产 `FlClashMonitor.spec`、`installer/ChineseSimplified.isl`、`requirements.txt` 保持零改动。

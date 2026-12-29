@@ -2,7 +2,7 @@
 from collections import OrderedDict
 import ctypes
 from dataclasses import dataclass, field, replace
-from math import cos, pi, sin
+from math import ceil, cos, pi, sin, sqrt
 import threading
 import time
 import sys
@@ -177,7 +177,12 @@ def palette_for(base, accent="blue"):
              active_card=mix_color(p["card"], ink, .085 if dark else .055),
              active_badge_bg=tint, active_badge_fg=ink, active_border=ink,
              chart=ink, tree_sel=tint, focus_ring=ink, idle=p["muted"],
-             tree_head=p["card_alt"], scroll_thumb=p["border_strong"],
+             tree_head=p["card_alt"], scroll_thumb="#758399" if dark else "#757f91",
+             scroll_thumb_hover="#929eb0" if dark else "#59677b",
+             scroll_thumb_pressed="#b3bdcd" if dark else "#425572",
+             tonal=mix_color(p["card"], ink, .14 if dark else .09),
+             tonal_hover=mix_color(p["card"], ink, .20 if dark else .16),
+             tonal_ink=mix_color(ink, p["text"], .32),
              switch_off="#6e798d" if dark else p["border_strong"], switch_on=p["success"],
              switch_thumb=p["primary_fg"])
     # These keys also identify tray states. Never replace them with accent IDs.
@@ -212,7 +217,9 @@ THEMES = {
 def apply_win_titlebar(root, dark: bool):
     """在 Windows 10/11 上同步窗口标题栏深浅色。"""
     try:
-        root.update_idletasks()
+        # Never spin a nested event loop while the first Map is in progress.
+        if not root.winfo_viewable():
+            return
         hwnd = ctypes.windll.user32.GetParent(root.winfo_id()) or root.winfo_id()
         value = ctypes.c_int(1 if dark else 0)
         for attr in (20, 19):
@@ -226,7 +233,7 @@ def apply_win_titlebar(root, dark: bool):
 
 
 def _make_dot_check(size, palette, *, checked=False, hover=False, disabled=False):
-    scale = 4
+    scale = art.AA
     px = max(14, size) * scale
     img = Image.new("RGBA", (px, px), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
@@ -370,49 +377,41 @@ def configure_ttk_style(root, theme_name="dark"):
     )
     style.map("Treeview.Heading", background=[("active", palette["card_hover"])])
 
-    # Keep a fixed gutter when content fits, so toggling a scroll thumb
-    # cannot change the number of node columns during an interactive resize.
-    for scroll_style in ("Vertical.TScrollbar", "Card.Vertical.TScrollbar"):
-        style.layout(scroll_style, [("Vertical.Scrollbar.trough", {
-            "sticky":"nswe", "children":[("Vertical.Scrollbar.thumb", {
-                "expand":True, "sticky":"nswe"
-            })],
-        })])
-    style.configure(
-        "Vertical.TScrollbar",
-        background=palette["scroll_thumb"],
-        troughcolor=palette["bg"],
-        bordercolor=palette["bg"],
-        lightcolor=palette["scroll_thumb"],
-        darkcolor=palette["scroll_thumb"],
-        arrowcolor=palette["bg"],
-        gripcount=0,
-        relief="flat",
-        width=10,
-    )
-    style.map("Vertical.TScrollbar",
-              **{key:[("disabled",palette["subtle"]),("pressed",palette["chart"]),("active",palette["muted"])]
-                 for key in ("background","lightcolor","darkcolor")})
-    style.configure(
-        "Card.Vertical.TScrollbar",
-        background=palette["scroll_thumb"],
-        troughcolor=palette["card"],
-        bordercolor=palette["card"],
-        lightcolor=palette["scroll_thumb"],
-        darkcolor=palette["scroll_thumb"],
-        arrowcolor=palette["card"],
-        gripcount=0,
-        relief="flat",
-        width=10,
-    )
-    style.map("Card.Vertical.TScrollbar",
-              **{key:[("disabled",palette["subtle"]),("pressed",palette["chart"]),("active",palette["muted"])]
-                 for key in ("background","lightcolor","darkcolor")})
-    style.configure("Horizontal.TScrollbar", background=palette["scroll_thumb"],
-                    troughcolor=palette["card"], arrowcolor=palette["primary_fg"])
-    style.map("Horizontal.TScrollbar", background=[("disabled", palette["subtle"]),
-              ("pressed", palette["chart"]), ("active", palette["muted"])],
-              arrowcolor=[("disabled", palette["primary_fg"]), ("!disabled", palette["primary_fg"])])
+    # Let the surrounding card own the outline. Preserve the default item
+    # layout (including its keyboard focus indicator) and heading hit targets.
+    heading = [
+        ("Treeheading.cell", {"sticky": "nswe"}),
+        ("Treeheading.padding", {"sticky": "nswe", "children": [
+            ("Treeheading.image", {"side": "right", "sticky": ""}),
+            ("Treeheading.text", {"sticky": "we"}),
+        ]}),
+    ]
+    for name, tight in (("Card.Treeview", False), ("Tight.Card.Treeview", True)):
+        style.layout(name, [("Treeview.treearea", {"sticky": "nswe"})])
+        style.configure(name, background=palette["card"], fieldbackground=palette["card"],
+                        relief="flat", borderwidth=0, rowheight=max(19, row_h-7) if tight else row_h,
+                        font=FONT_SM if tight else FONT)
+        style.layout(name+".Heading", heading)
+        style.configure(name+".Heading", relief="flat", borderwidth=0, background=palette["tree_head"],
+                        foreground=palette["muted"], padding=(8, 7), font=FONT_SM)
+
+    # Keep the physical gutter fixed. Clam derives the requested thickness
+    # from arrowsize even when the arrow elements are absent.
+    for prefix, surface in (("", "bg"), ("Card.", "card"), ("Inset.", "card_alt")):
+        for axis in ("Vertical", "Horizontal"):
+            name = prefix + axis + ".TScrollbar"
+            trough, thumb = palette[surface], palette["scroll_thumb"]
+            style.layout(name, [(axis+".Scrollbar.trough", {
+                "sticky": "nswe", "children": [(axis+".Scrollbar.thumb", {
+                    "expand": True, "sticky": "nswe",
+                })],
+            })])
+            style.configure(name, width=8, arrowsize=8, gripcount=0, relief="flat",
+                            background=thumb, lightcolor=thumb, darkcolor=thumb,
+                            bordercolor=trough, troughcolor=trough, arrowcolor=trough)
+            states = [("disabled", trough), ("pressed", palette["scroll_thumb_pressed"]),
+                      ("active", palette["scroll_thumb_hover"]), ("!disabled", thumb)]
+            style.map(name, **{key: states for key in ("background", "lightcolor", "darkcolor")})
     style.configure(
         "Update.Horizontal.TProgressbar",
         background=palette["primary"],
@@ -427,7 +426,7 @@ def configure_ttk_style(root, theme_name="dark"):
 
 class LogTableLayout:
     """Only shorten visible cells. Details, copying and exports use the original row."""
-    def __init__(self, table, rows, scroll, detail):
+    def __init__(self, table, rows, scroll, detail, *, container=None):
         self.table, self.rows = table, rows
         self._job = None
         self.font = tkfont.Font(root=table, font=FONT)
@@ -445,10 +444,12 @@ class LogTableLayout:
             scroll.set(first, last)
             self.schedule()
 
-        table.master.bind('<Configure>', height, add='+')
+        self.container = container if container is not None else table.master
+        self.container.bind('<Configure>', height, add='+')
         table.configure(yscrollcommand=moved)
         for key in ('<Configure>', '<Map>', '<ButtonRelease-1>'):
             table.bind(key, self.schedule, add='+')
+        table.bind('<Unmap>', self._cancel, add='+')
         table.bind('<Destroy>', self._cancel, add='+')
 
     def _cancel(self, _event=None):
@@ -457,7 +458,7 @@ class LogTableLayout:
             self._job = None
 
     def schedule(self, _event=None):
-        if self._job is None and self.table.winfo_ismapped():
+        if self._job is None and self.table.winfo_viewable():
             self._job = self.table.after(48, self._fit)
 
     def _fit(self):
@@ -508,7 +509,16 @@ class NodeTableLayout:
         tree.bind("<Motion>", self._motion, add="+")
         for seq in ("<Leave>", "<Unmap>", "<KeyPress>", "<ButtonPress>", "<MouseWheel>"):
             tree.bind(seq, self.clear, add="+")
+        tree.bind("<Map>", self.fit_labels, add="+")
+        tree.bind("<Unmap>", self._cancel_caption, add="+")
+        tree.bind("<Destroy>", self._cancel_caption, add="+")
         self.fit()
+
+    def _cancel_caption(self, _event=None):
+        self.clear()
+        if self._caption_job is not None:
+            self.tree.after_cancel(self._caption_job)
+            self._caption_job = None
 
     def _configure(self, event):
         self.clear()
@@ -524,7 +534,7 @@ class NodeTableLayout:
             self.fit_labels()
 
     def fit_labels(self, _event=None):
-        if self._caption_job is None and self._caption:
+        if self._caption_job is None and self._caption and self.tree.winfo_viewable():
             self._caption_job = self.tree.after(48, self._fit_visible)
 
     def _fit_visible(self):
@@ -536,7 +546,7 @@ class NodeTableLayout:
             return
         cell = "node" if self.inventory else "name"
         width = t.column(cell, "width") - 9
-        font = self.small if t.cget("style") == "Tight.Treeview" else self.text
+        font = self.small if t.cget("style") in ("Tight.Treeview", "Tight.Card.Treeview") else self.text
         step = max(8, font.metrics("linespace")//2)
         seen = set()
         for y in range(2, t.winfo_height(), step):
@@ -733,9 +743,36 @@ class SoftCanvas(tk.Canvas):
         self._dpi_key = round(self.winfo_fpixels("1i"), 3)
         self._pixels = {}
         self._faces = {}
+        self._face_tweens = OrderedDict()
+        self._hover_enabled = system_animations_enabled()
+        self.bind("<Unmap>", self._stop_faces, add="+")
+        self._live_slots = {}
+        self._live_keys = {}
+        self._live_items = {}
 
-    def stamp(self, x, y, painter, *args, tags=(), item=None, static=None):
-        handle = self._art.get(self, painter, args, static=static)
+    def prepare_live(self, slot, width, height):
+        """Reserve a private, mutable Tk image during construction or layout only."""
+        if not hasattr(self, "tk"):
+            return
+        width, height = max(1, round(width)), max(1, round(height))
+        photo = self._live_slots.get(slot)
+        if photo is None or (photo.width(), photo.height()) != (width, height):
+            self.release_live(slot)
+            photo = ImageTk.PhotoImage(Image.new("RGBA", (width, height)), master=self)
+            self._live_slots[slot] = photo
+        return photo
+
+    def release_live(self, slot=None):
+        if slot is None:
+            self._live_slots.clear()
+            self._live_items.clear()
+            self._live_keys.clear()
+        else:
+            self._live_slots.pop(slot, None)
+            self._live_items.pop(slot, None)
+            self._live_keys.pop(slot, None)
+
+    def _put_image(self, item, x, y, handle, tags):
         x, y = round(x), round(y)
         if item is None:
             item = self.create_image(x, y, anchor="nw", image=handle, tags=tags)
@@ -745,6 +782,41 @@ class SoftCanvas(tk.Canvas):
             self.coords(item, x, y)
         self._pixels[item] = handle
         return item
+
+    def live_stamp(self, slot, item, x, y, key, render, *, tags=()):
+        photo = self._live_slots[slot]
+        if self._live_keys.get(slot) != key:
+            frame = render()
+            size = photo.width(), photo.height()
+            if frame.size != size:
+                if frame.width > size[0] or frame.height > size[1]:
+                    raise ValueError(f"Frame {frame.size} exceeds {slot!r} capacity {size}")
+                # Erase the previous trailing pixels when the thumb contracts.
+                backing = Image.new("RGBA", size)
+                backing.paste(frame, (0, 0))
+                frame = backing
+            photo.paste(frame)
+            self._live_keys[slot] = key
+        item = self._put_image(item, x, y, photo, tags)
+        self._live_items[slot] = item
+        return item
+
+    def surface(self, item, bounds, radius, fill, edge="", width=1, *, slot=None, live=False,
+                top_highlight="", inner_outline="", tags=()):
+        x, y, right, bottom = map(round, bounds)
+        w, h = max(1, right-x), max(1, bottom-y)
+        radius = max(0, min(round(radius), w//2, h//2))
+        args = (w, h, radius, fill, edge, max(1, round(width)) if edge else 0)
+        if top_highlight or inner_outline:
+            args += (top_highlight if w > 2*radius else "", inner_outline)
+        if live and hasattr(self, "tk"):
+            return self.live_stamp(slot, item, x, y, args,
+                                   lambda: art.round_rect(*args, cache=False), tags=tags)
+        return self.stamp(x, y, art.round_rect, *args, item=item, tags=tags)
+
+    def stamp(self, x, y, painter, *args, tags=(), item=None, static=None):
+        handle = self._art.get(self, painter, args, static=static)
+        return self._put_image(item, x, y, handle, tags)
 
     def face(self, key, bounds, radius, colors, *, outlines=(), state=0):
         """Keep one surface per visible hit target. Pointer changes leave text and geometry intact."""
@@ -785,21 +857,100 @@ class SoftCanvas(tk.Canvas):
                    fill, outline, int(bool(outline)), item=item)
         return True
 
+    def set_hover_enabled(self, enabled):
+        self._hover_enabled = bool(enabled)
+        if not enabled:
+            self._stop_faces()
+
+    def _stop_faces(self, _event=None):
+        for key in tuple(self._face_tweens):
+            self._finish_face(key)
+
+    def _finish_face(self, key, *, settle=True):
+        transition = self._face_tweens.pop(key, None)
+        if transition is None:
+            return
+        channel = ("face", key)
+        MotionClock.for_widget(self).cancel(self, channel)
+        face, state, _, valid = transition
+        if settle and self._faces.get(key) is face and valid():
+            self.restyle(key, state)
+        self.release_live(channel)
+
+    def hover_face(self, key, state, valid):
+        """Retarget a retained face. Never deliver a frame to a recycled row."""
+        face = self._faces.get(key)
+        if not face or face[0] is None or not self._hover_enabled or not self.winfo_viewable():
+            self._finish_face(key, settle=False)
+            return self.restyle(key, state)
+        item, bounds, radius, colors, outlines = face
+        clock = MotionClock.for_widget(self)
+        if clock.reduce_motion or not clock._visible(self):
+            self._finish_face(key, settle=False)
+            return self.restyle(key, state)
+        def tones(index):
+            fill = colors[min(index, len(colors)-1)]
+            edge = outlines[min(index, len(outlines)-1)] if outlines else ""
+            return fill, edge or fill
+
+        previous = self._face_tweens.pop(key, None)
+        start = previous[2] if previous and previous[0] is face else tones(1-state)
+        goal = tones(state)
+        if start == goal:
+            if previous:
+                self._face_tweens[key] = previous
+                self._finish_face(key, settle=False)
+            return self.restyle(key, state)
+        if len(self._face_tweens) >= 2:
+            self._finish_face(next(iter(self._face_tweens)))
+        channel = ("face", key)
+        x, y, r, b = map(round, bounds)
+        self.prepare_live(channel, r-x, b-y)
+        entry = [face, state, start, valid]
+        self._face_tweens[key] = entry
+
+        def paint(value):
+            if self._face_tweens.get(key) is not entry:
+                return
+            if self._faces.get(key) is not face or item not in self._pixels or not valid():
+                self._finish_face(key, settle=False)
+            elif value == goal:
+                self._finish_face(key)
+            else:
+                entry[2] = value
+                self.surface(item, bounds, radius, *value, slot=channel, live=True)
+
+        clock.tween(self, channel, start, goal, duration=.165, frame=paint,
+                    interpolate=interpolate_fields(mix_color, mix_color))
+        return True
+
     def delete(self, *tags):
         if "all" in tags:
+            for key in tuple(self._face_tweens):
+                self._finish_face(key, settle=False)
             super().delete(*tags)
             self._pixels.clear()
             self._faces.clear()
+            self.release_live()
         elif self._pixels:
             removed = (tags if all(isinstance(tag, int) for tag in tags) else
                        [index for tag in tags for index in self.find_withtag(tag)])
+            for key, entry in tuple(self._face_tweens.items()):
+                if entry[0][0] in removed:
+                    self._finish_face(key, settle=False)
             super().delete(*tags)
+            for slot, item in tuple(self._live_items.items()):
+                if item in removed:
+                    self.release_live(slot)
             for index in removed:
                 self._pixels.pop(index, None)
         else:
             super().delete(*tags)
 
     def destroy(self):
+        for key in tuple(self._face_tweens):
+            self._finish_face(key, settle=False)
+        self.release_live()
         super().destroy()
         self._pixels.clear()
         self._faces.clear()
@@ -951,17 +1102,18 @@ class RoundPanel(SoftCanvas):
         self._panel_focus = False
         self._redraw_panel()
 
-    def panel(self, fill, border="", *, outside=None, focus=""):
+    def panel(self, fill, border="", *, outside=None, focus="", live=False):
         if not outside:
             try:
                 outside = self.master.cget("bg")
             except tk.TclError:
                 outside = fill
         style = fill, border, outside, focus
-        if self._panel_style == style:
+        if self._panel_style == style and self._panel_live == live:
             return
         if not self._panel_style or outside != self._panel_style[2]:
             self.configure(bg=outside)
+        self._panel_live = live
         self._panel_style = style
         self._redraw_panel()
 
@@ -973,13 +1125,15 @@ class RoundPanel(SoftCanvas):
         focused = bool(self._panel_focus and focus)
         outline = focus if focused else edge
         radius = min(w//2, h//2, round(self._radius*self._panel_scale))
-        key = w, h, fill, outline, focused, radius
+        key = w, h, fill, outline, focused, radius, getattr(self, "_panel_live", False)
         if self._panel_key == key or w < 3 or h < 3:
             return
         previous, self._panel_key = self._panel_key, key
         border = 2 if focused else int(bool(outline))
         if getattr(self, "_live_panel", False):
-            self._panel_id = _vector_panel(self, self._panel_id, (1, 1, w-1, h-1), radius, fill, outline, border)
+            self.prepare_live("panel", w-2, h-2)
+            self._panel_id = self.surface(self._panel_id, (1, 1, w-1, h-1), radius, fill, outline,
+                                          border, slot="panel", live=self._panel_live)
             self.tag_lower(self._panel_id)
             return
         # Wide, shallow form cards resize on every drag. Keep only their
@@ -1079,6 +1233,7 @@ class MotionClock:
         self._waiting = WeakSet()
         self._dispatching = False
         self._timer = self._host = None
+        self._next_due = None
         self._epoch = self._serial = 0
         self._suspended = self._closed = self._reduce = False
         self._watch(root)
@@ -1175,14 +1330,25 @@ class MotionClock:
             return
         if self._timer is not None and not any(owner is self._host for owner, _ in self._jobs):
             self._disarm()
-        if self._timer is not None or not self._jobs or self._closed or self._suspended or self._reduce:
+        if not self._jobs or self._closed or self._suspended or self._reduce:
+            self._next_due = None
+            return
+        if self._timer is not None:
             return
         # The first live owner hosts the single Tcl command. Transfer it when
         # that owner goes away, before Tk deletes the widget's Tcl commands.
         self._host = next(iter(self._jobs))[0]
         self._epoch += 1
         epoch = self._epoch
-        self._timer = self._host.after(16, lambda: self._tick(epoch))
+        # Count rendering time against this frame, never against the next.
+        now = _clock()
+        period = 1 / 60
+        if self._next_due is None:
+            self._next_due = now + period
+        elif self._next_due <= now:
+            self._next_due += (1 + int((now - self._next_due) / period)) * period
+        delay = max(1, round((self._next_due - now) * 1000))
+        self._timer = self._host.after(delay, lambda: self._tick(epoch))
 
     def _deliver(self, key, job, value):
         try:
@@ -1198,6 +1364,8 @@ class MotionClock:
             return
         self._timer = self._host = None
         self._epoch += 1
+        if self._next_due is not None:
+            self._next_due += 1 / 60
         self._dispatching = True
         try:
             now = _clock()
@@ -1397,27 +1565,12 @@ class Motion:
         super().destroy()
 
 
-def _rounded_path(bounds, radius):
-    """Quadratic corner splines, with integral tangents in physical pixels."""
-    x, y, r, b = map(round, bounds)
-    d = max(0, min(round(radius), (r-x)//2, (b-y)//2))
-    return (x, y+d, x, y, x+d, y, r-d, y, r, y, r, y+d,
-            r, b-d, r, b, r-d, b, x+d, b, x, b, x, b-d, x, y+d)
-
-
-def _vector_panel(canvas, item, bounds, radius, fill, edge="", width=1, *, tags=()):
-    """A retained overlay. No sampled animation color is a raster cache key."""
-    if not hasattr(canvas, "tk") and hasattr(canvas, "stamp"):
-        x, y, r, b = map(round, bounds)
-        return canvas.stamp(x, y, art.round_rect, max(1, r-x), max(1, b-y), max(0, round(radius)),
-                            fill, edge, max(1, round(width)) if edge else 0, tags=tags, item=item)
-    path = _rounded_path(bounds, radius)
-    if item is None:
-        return canvas.create_polygon(*path, smooth=True, splinesteps=12, fill=fill, outline=edge,
-                                     width=width, state="disabled", tags=tags)
-    canvas.coords(item, *path)
-    canvas.itemconfigure(item, fill=fill, outline=edge, width=width)
-    return item
+def raised_colors(palette):
+    """Opaque edge and top light keep straight runs aligned with AA corners."""
+    dark = palette["name"] == "dark"
+    face = mix_color(palette["card_elevated"], "#ffffff", .045 if dark else .40)
+    edge = mix_color(palette["border"], palette["chart"], .19 if dark else .12)
+    return face, edge, mix_color(face, "#ffffff", .10 if dark else .84), palette["shade"]
 
 
 class _ButtonCaption(tk.Label):
@@ -1446,13 +1599,17 @@ class PillButton(Motion, RoundPanel):
         self._op_id = self._deadline = None
         self._sequence = self._last_number = 0
         self._used_ids = set()
-        self._shift = 0
+        self._shift = self._sink = self._stroke = 0
+        self._mark_size = round(13*self._panel_scale)
+        self._mark_xy = self._lamp_xy = (0, 0)
+        self.prepare_live("confirm", self._mark_size, self._mark_size)
+        self.prepare_live("busy", self._mark_size, self._mark_size)
         self._button_inset, self._pady = padx + 2, pady + 2
         self.label = _ButtonCaption(self, text=text, font=font, bd=0, padx=0, pady=0, cursor="hand2")
         self._caption = self.create_window(0, 0, window=self.label)
         self._message = self.create_text(0, 0, font=font, state="hidden")
-        self._mark = self.create_line(0, 0, 1, 1, width=2, capstyle="round", joinstyle="round", state="hidden")
-        self._lamp = self.create_oval(0, 0, 1, 1, width=0, state="hidden")
+        self._mark = self.create_image(0, 0, anchor="nw", state="hidden", tags="confirm-stroke")
+        self._lamp = self.create_image(0, 0, anchor="nw", state="hidden", tags="busy-dot")
         self._init_motion()
         self._request_size()
         for widget in (self, self.label):
@@ -1477,7 +1634,7 @@ class PillButton(Motion, RoundPanel):
             return
         w = event.width if event else self.winfo_width()
         h = event.height if event else self.winfo_height()
-        x, y = round(w/2), round(h/2) + int(self._pressed)
+        x, y = round(w/2), round(h/2) + round(self._sink)
         self.coords(self._caption, x, y)
         self.itemconfigure(self._caption, state="hidden" if self._feedback else "normal",
                            width=min(self.label.winfo_reqwidth(), max(1, w-6)))
@@ -1487,7 +1644,7 @@ class PillButton(Motion, RoundPanel):
             self.itemconfigure(self._message, state="hidden")
             return
         font = self.label.cget("font")
-        span = min(round(13*self._panel_scale), max(5, h-8), max(5, w-6))
+        span = self._mark_size
         gap = span+4 if self._feedback != "error" else 0
         measure = lambda t: int(self.tk.call("font", "measure", font, t))
         title = fit_text(measure, self._feedback_text, w-gap-10)
@@ -1495,20 +1652,38 @@ class PillButton(Motion, RoundPanel):
         self.coords(self._message, x+gap//2+self._shift, y)
         left = round(x-(measure(title)+gap)/2) if title else x-span//2
         if self._feedback == "confirm":
-            self.coords(self._mark, left, y, left+round(.36*span), y+round(.31*span),
-                        left+span, y-round(.37*span))
-            self.itemconfigure(self._mark, state="disabled", width=max(2, round(span*.16)))
+            self._mark_xy = left, y-span//2
+            self.coords(self._mark, *self._mark_xy)
+            self.itemconfigure(self._mark, state="disabled")
         elif self._feedback == "busy":
-            cx, r = left+span//2, max(2, span//4)
-            self.coords(self._lamp, cx-r, y-r, cx+r, y+r)
+            self._lamp_xy = left+span//2, y
+            self._pulse(1.)
             self.itemconfigure(self._lamp, state="disabled")
+
+    def _sink_frame(self, value):
+        self._sink = value
+        self._layout_caption()
+
+    def _press_depth(self):
+        if hasattr(self, "_motion"):
+            self._to(float(self._pressed), True, .075 if self._pressed else .165,
+                     channel="press", start=self._sink, frame=self._sink_frame,
+                     easing=ease_out_cubic if self._pressed else ease_out_back_soft)
+
+    def _draw_check(self, fraction):
+        self._stroke = clamp01(fraction)
+        args = self._mark_size, self._current[1], self._stroke
+        if self._stroke == 1:
+            self.stamp(*self._mark_xy, art.check_stroke, *args, item=self._mark)
+        elif "confirm" in self._live_slots:
+            self.live_stamp("confirm", self._mark, *self._mark_xy, args,
+                            lambda: art.check_stroke(*args))
 
     def _on_press(self, _=None):
         if not self._disabled and getattr(self, "_feedback", "") != "busy":
             self._pressed = True
-            if hasattr(self, "_layout_caption"):
-                self._layout_caption()
-            self._refresh(False)
+            self._press_depth()
+            self._refresh(True)
 
     def _on_enter(self, _=None):
         if not self._disabled:
@@ -1519,16 +1694,14 @@ class PillButton(Motion, RoundPanel):
         if event is not None and _inside_parent(self, event):
             return
         self._hovered = self._pressed = False
-        if hasattr(self, "_layout_caption"):
-            self._layout_caption()
+        self._press_depth()
         self._refresh(True)
 
     def _on_click(self, _=None):
         if getattr(_, "num", None) == 1 and not self._pressed:
             return
         self._pressed = False
-        if hasattr(self, "_layout_caption"):
-            self._layout_caption()
+        self._press_depth()
         self._refresh(True)
         if not self._disabled and getattr(self, "_feedback", "") != "busy" and self._command and _release_inside(self, _):
             self._command()
@@ -1554,6 +1727,8 @@ class PillButton(Motion, RoundPanel):
             self._disabled = kw.pop("state") == "disabled"
             if self._disabled:
                 self._hovered = self._pressed = False
+                self.cancel_motion("press")
+                self._sink = 0
             self._sync_cursor()
             self._layout_caption()
             self._refresh(False)
@@ -1573,6 +1748,8 @@ class PillButton(Motion, RoundPanel):
     def apply_theme(self, palette):
         self._palette = palette
         self._refresh(False)
+        if self._feedback == "confirm":
+            self._draw_check(self._stroke)
 
     def _refresh(self, animate):
         p = self._palette
@@ -1593,22 +1770,27 @@ class PillButton(Motion, RoundPanel):
             bg, fg = p["danger_bg"], p["danger"]
         elif self._variant == "ghost":
             bg, fg = p["card_hover" if self._hovered else "card"], p["text" if self._hovered else "muted"]
+        elif self._variant == "tonal":
+            bg, fg = p["tonal_hover" if self._hovered else "tonal"], p["tonal_ink"]
         else:
             bg, fg = p["card_hover" if self._hovered else "card_alt"], p["text"]
         if self._pressed and not self._disabled and not self._feedback and self._variant != "primary":
             bg = mix_color(bg, fg, .04)
         if self._current and (self._current[1] == p["primary_fg"]) != (fg == p["primary_fg"]):
             animate = False
-        self._to((bg, fg), animate, .11 if self._hovered else .14)
+        self._to((bg, fg), animate, .075 if self._pressed else .15 if self._hovered else .165)
 
     def _frame(self, colors):
         bg, fg = colors
         p = self._palette
         edge = p["danger"] if self._feedback == "error" else p["border_strong"] if self._variant == "outline" else ""
-        self.panel(bg, edge, focus=p["focus_ring"])
+        if self._variant == "tonal" and not self._disabled and not self._feedback:
+            edge = mix_color(bg, fg, .31 if self._hovered else .16)
+        self.panel(bg, edge, focus=p["focus_ring"], live=colors != self._goal)
         self.label.configure(bg=bg, fg=fg)
-        for item in (self._message, self._mark, self._lamp):
-            self.itemconfigure(item, fill=fg)
+        self.itemconfigure(self._message, fill=fg)
+        if self._feedback == "busy":
+            self._pulse(1.)
 
     def _claim(self, op_id):
         if op_id is None or isinstance(op_id, bool):
@@ -1631,13 +1813,17 @@ class PillButton(Motion, RoundPanel):
             self._deadline = None
         self.cancel_motion()
         self._feedback, self._feedback_text = phase, text
-        self._shift = 0
+        self._shift = self._sink = self._stroke = 0
         self._pressed = False
         self._sync_cursor()
         if not phase:
             self._request_size()
-        self._layout_caption()
         self._refresh(phase == "confirm")
+        self._layout_caption()
+        if phase == "confirm":
+            self._art.get(self, art.check_stroke, (self._mark_size, self._current[1], 1.))
+            self._draw_check(0.)
+            self._to(1., True, .245, channel="confirm-stroke", start=0., frame=self._draw_check)
 
     def set_busy(self, op_id, label=None):
         """Begin a new operation. Pass the same ID to finish or flash a result."""
@@ -1648,18 +1834,27 @@ class PillButton(Motion, RoundPanel):
         return True
 
     def _pulse(self, value):
+        if "busy" not in self._live_slots:
+            return
         bg, fg = self._current
-        self.itemconfigure(self._lamp, fill=mix_color(bg, fg, .64+.36*value))
+        x, y = self._lamp_xy
+        radius = max(2, self._mark_size//4)
+        self.surface(self._lamp, (x-radius, y-radius, x+radius, y+radius), radius,
+                     mix_color(bg, fg, .64+.36*value), slot="busy", live=True)
 
     def _resume_feedback(self, _=None):
         if self._feedback == "busy" and self._animation_enabled and self.winfo_viewable():
             self._motion.pulse(self, "busy", self._pulse)
 
     def _hide_feedback(self, _):
+        self._hovered = self._pressed = False
+        self.cancel_motion("press")
+        self._sink = 0
         if self._feedback in ("confirm", "error"):
             self.clear_feedback(self._op_id)
-        elif self._pressed or self._hovered:
-            self._on_leave()
+        else:
+            self._layout_caption()
+            self._refresh(False)
 
     def _shake(self, t):
         self._shift = round(2*sin(4*pi*t)*(1-t))
@@ -1704,6 +1899,7 @@ class PillButton(Motion, RoundPanel):
         return self._flash(op_id, "error", text, hold_ms)
 
     def destroy(self):
+        self._feedback = ""
         if self._deadline is not None:
             self.after_cancel(self._deadline)
             self._deadline = None
@@ -1732,6 +1928,11 @@ class ToggleSwitch(Motion, SoftCanvas):
         self._enabled = True
         self._editing = self._focused = False
         self._track = self._thumb = None
+        self._tint = float(variable.get())
+        self._stretch_px = 0.
+        self._travel = max(3, round(4*scale))
+        self.prepare_live("track", w-2, h-2)
+        self.prepare_live("thumb", h+self._travel, h)
         self._init_motion(float(variable.get()))
         self._hot = self._pressed = False
         self._frame(self._current)
@@ -1739,6 +1940,7 @@ class ToggleSwitch(Motion, SoftCanvas):
         self.bind("<Enter>", lambda _: self._pointer(True, False))
         self.bind("<Leave>", lambda _: self._pointer(False, False))
         self.bind("<ButtonRelease-1>", self._toggle)
+        self.bind("<Unmap>", lambda _: self._pointer(False, False), add="+")
         self.bind("<FocusIn>", self._focus_in)
         self.bind("<FocusOut>", self._focus_out)
         _activation_keys(self, self._toggle)
@@ -1754,7 +1956,7 @@ class ToggleSwitch(Motion, SoftCanvas):
 
     def _on_variable(self, *_):
         if not self._editing:
-            self._to(float(self._var.get()), False)
+            self._sync_switch(False)
 
     def destroy(self):
         if self._trace_token is not None:
@@ -1775,14 +1977,38 @@ class ToggleSwitch(Motion, SoftCanvas):
         if enabled != self._enabled:
             self._enabled = enabled
             self.configure(cursor="hand2" if enabled else "arrow", takefocus=enabled)
-            self._to(float(self._var.get()), False)
+            self._pointer(False, False)
+            self._sync_switch(False)
 
     def _pointer(self, hot, pressed):
-        self._hot, self._pressed = hot, pressed
+        self._hot, self._pressed = hot, pressed and self._enabled
+        stretch = self._travel if self._pressed and self._animation_enabled and not self._motion.reduce_motion else 0.
+        self._to(stretch, True, .095 if pressed else .24, channel="stretch", frame=self._stretch_frame,
+                 start=self._stretch_px, easing=ease_out_cubic if pressed else ease_out_back_soft)
         self._frame(self._current)
 
+    def _stretch_frame(self, size):
+        self._stretch_px = max(0., size) if self._animation_enabled and not self._motion.reduce_motion else 0.
+        self._frame(self._current)
+
+    def _tint_frame(self, fraction):
+        self._tint = clamp01(fraction)
+        self._frame(self._current)
+
+    def _sync_switch(self, animate):
+        target = float(self._var.get())
+        if hasattr(self, "_tint"):
+            self._to(target, animate, .18, channel="track", frame=self._tint_frame, start=self._tint)
+        self._to(target, animate, .24, easing=ease_out_back_soft)
+
+    def set_animation_enabled(self, enabled):
+        super().set_animation_enabled(enabled)
+        if not enabled:
+            self._stretch_frame(0.)
+
     def _toggle(self, _=None):
-        self._pressed = False
+        if hasattr(self, "_hot"):
+            self._pointer(self._hot, False)
         if not self._enabled or not _release_inside(self, _):
             return
         old = bool(self._var.get())
@@ -1796,26 +2022,32 @@ class ToggleSwitch(Motion, SoftCanvas):
             self._editing = False
             if self._var is not None:
                 target = bool(self._var.get())
-                self._to(float(target), self._enabled and target != old, .19, easing=ease_out_back_soft)
+                self._sync_switch(self._enabled and target != old)
 
     def apply_theme(self, palette):
         self._palette = palette
         self.configure(bg=palette.get(self._bg_key, palette["card"]))
-        self._to(float(self._var.get()), False)
+        self._sync_switch(False)
 
     def _frame(self, value):
         p = self._palette
         w, h = self._sw_w, self._sw_h
-        tone = mix_color(p["switch_off"], p["switch_on"], value) if self._enabled else p["border"]
+        tone = mix_color(p["switch_off"], p["switch_on"], self._tint) if self._enabled else p["border"]
         if self._hot and self._enabled:
             tone = mix_color(tone, p["text"], .08)
         edge = p["focus_ring"] if self._focused else ""
-        self._track = _vector_panel(self, self._track, (1, 1, w-1, h-1), (h-2)//2, tone, edge, 2)
+        self._track = self.surface(self._track, (1, 1, w-1, h-1), (h-2)//2, tone, edge, 2,
+                                   slot="track", live=0 < self._tint < 1)
         pad = max(3, round(h * .13))
-        x = round((w-h)*value)
-        extra = int(self._pressed and self._enabled)
-        self._thumb = _vector_panel(self, self._thumb, (x+pad-extra, pad, x+h-pad+extra, h-pad),
-                                    h//2, p["switch_thumb"] if self._enabled else p["muted"])
+        extra = round(self._stretch_px)
+        x = round((w-h-extra)*value) + pad
+        fill = p["switch_thumb"] if self._enabled else p["muted"]
+        if self._thumb is not None and not extra and self._thumb_face == (fill, 0):
+            self.coords(self._thumb, x, pad)
+        else:
+            self._thumb = self.surface(self._thumb, (x, pad, x+h-2*pad+extra, h-pad),
+                                       h//2, fill, slot="thumb", live=bool(extra))
+        self._thumb_face = fill, extra
 
 
 class SegmentedControl(Motion, SoftCanvas):
@@ -1836,12 +2068,14 @@ class SegmentedControl(Motion, SoftCanvas):
         self._palette = THEMES["dark"]
         self._metrics = []
         self._labels = []
-        self._tray = self._slider = None
+        self._tray = self._slider = self._slide = self._geometry_now = None
         self._dpi = max(1., self.winfo_fpixels("1i") / 96)
         self._inset = round(4*self._dpi)
         self._init_motion(self._index())
         self._layout()
         self.bind("<Configure>", self._queue_layout)
+        self.bind("<Unmap>", self._cancel_layout, add="+")
+        self.bind("<Map>", self._queue_layout, add="+")
         self.bind("<Left>", lambda _: self._move(-1))
         self.bind("<Right>", lambda _: self._move(1))
         self.bind("<Return>", lambda _: self._select(self._value))
@@ -1856,9 +2090,17 @@ class SegmentedControl(Motion, SoftCanvas):
     def _index(self):
         return float(self._keys.index(self._value)) if self._value in self._keys else -1.
 
-    def _queue_layout(self, event):
-        width = int(event.width)
-        if width == self._pending_width or (width == self._actual and self._layout_job is None):
+    def _cancel_layout(self, _event=None):
+        if self._layout_job is not None:
+            self.after_cancel(self._layout_job)
+        self._layout_job = self._pending_width = None
+
+    def _queue_layout(self, event=None):
+        if not self.winfo_viewable():
+            return
+        raw = getattr(event, "width", None)
+        width = raw if isinstance(raw, int) else self.winfo_width()
+        if width <= 1 or width == self._pending_width or (width == self._actual and self._layout_job is None):
             return
         self._pending_width = width
         if self._layout_job is None:
@@ -1889,7 +2131,13 @@ class SegmentedControl(Motion, SoftCanvas):
             self._metrics.append((round(x), max(1, round(x+cell)-round(x))))
             x += cell
         self._actual = width
+        self._slide = None
+        self._reserve_slider()
         self._draw()
+
+    def _reserve_slider(self):
+        width = max((w for _, w in self._metrics), default=1)
+        self.prepare_live("slider", round(width*1.04)+2, self._height)
 
     def _draw(self):
         p = self._palette
@@ -1900,9 +2148,11 @@ class SegmentedControl(Motion, SoftCanvas):
         if self.cget("bg") != bg:
             self.configure(bg=bg)
         radius = min(round(11*self._dpi), self._height//2)
-        edge = p["active_border"] if self._focused else ""
-        self._tray = self.stamp(0, 0, art.round_rect, self._actual, self._height, radius, p["card_alt"],
-                                edge, int(bool(edge)), item=self._tray)
+        dark = p["name"] == "dark"
+        tray_bg = p["card_alt"] if dark else mix_color(p["card_alt"], p["text"], .04)
+        edge = p["active_border"] if self._focused else (p["border_subtle"] if dark else p["border"])
+        self._tray = self.stamp(0, 0, art.round_rect, self._actual, self._height, radius, tray_bg,
+                                edge, 1, item=self._tray)
         self._frame(self._current)
         for i, (key, (left, width)) in enumerate(zip(self._keys, self._metrics, strict=True)):
             font = (FONT_FAMILY, 9, "bold") if key == self._value else FONT_SM
@@ -1918,21 +2168,37 @@ class SegmentedControl(Motion, SoftCanvas):
     def _ink(self, key):
         return self._palette["text" if key in (self._value, self._hover) else "muted"]
 
+    def _geometry_at(self, position):
+        index = max(0, min(int(position), len(self._metrics)-1))
+        start, end = self._metrics[index], self._metrics[min(index+1, len(self._metrics)-1)]
+        t = clamp01(position-index)
+        left, width = (interpolate_number(a, b, t) for a, b in zip(start, end, strict=True))
+        return left + width/2, width
+
     def _frame(self, position):
-        if not self._metrics or position < 0:
+        if not self._metrics or self._value not in self._keys:
             if self._slider is not None:
                 self.delete(self._slider)
-                self._slider = None
+            self._slider = self._geometry_now = None
             return
-        index = min(int(position), len(self._metrics)-1)
-        start, end = self._metrics[index], self._metrics[min(index+1, len(self._metrics)-1)]
-        left, w = (round(a+(b-a)*(position-index)) for a, b in zip(start, end, strict=True))
-        p = self._palette
-        face = p["card_elevated"]
-        first = self._slider is None
+        if self._slide and position != self._goal:
+            start, goal, origin, target = self._slide
+            t = (position-start)/(goal-start)
+            center, span = (interpolate_number(a, b, t) for a, b in zip(origin, target, strict=True))
+        else:
+            center, span = self._geometry_at(position)
+        w = max(1, min(self._actual-2, round(span)))
+        left = min(self._actual-w-1, max(1, round(center-w/2)))
+        self._geometry_now = left+w/2, w
         dy = round(3*self._dpi)
-        self._slider = _vector_panel(self, self._slider, (left, dy, left+w, self._height-dy),
-                                     8*self._dpi, face, mix_color(p["border"], p["chart"], .28))
+        args = (w, self._height-2*dy+2, round(8*self._dpi), *raised_colors(self._palette))
+        first = self._slider is None
+        if position == self._goal:
+            self._slide = None
+            self._slider = self.stamp(left, dy, art.raised_pill, *args, item=self._slider)
+        else:
+            self._slider = self.live_stamp("slider", self._slider, left, dy, args,
+                                           lambda: art.raised_pill(*args, cache=False))
         if first and self._labels:
             self.tag_lower(self._slider, self._labels[0])
 
@@ -1998,7 +2264,11 @@ class SegmentedControl(Motion, SoftCanvas):
             return
         self._value = val
         target = self._index()
-        self._to(target, target >= 0 and self._current >= 0, .175, easing=ease_out_quint)
+        self._reserve_slider()
+        self._slide = None
+        if target >= 0 and self._geometry_now and self._current != target:
+            self._slide = self._current, target, self._geometry_now, self._geometry_at(target)
+        self._to(target, self._slide is not None, .24, easing=ease_out_back_soft)
         self._draw()
 
     def apply_theme(self, palette):
@@ -2022,7 +2292,8 @@ class FilterChip(Motion, RoundPanel):
     def __init__(self, master, key, command=None):
         super().__init__(master, radius=24, cursor="hand2")
         self.key = key
-        self._selected = self._hovered = False
+        self._selected = self._hovered = self._pressed = False
+        self._sink = 0.
         self._command = command
         self._palette = THEMES["dark"]
         self._enabled = True
@@ -2034,7 +2305,9 @@ class FilterChip(Motion, RoundPanel):
         for w in (self, self.label):
             w.bind("<Enter>", self._on_enter)
             w.bind("<Leave>", self._on_leave)
+            w.bind("<ButtonPress-1>", self._press_chip)
             w.bind("<ButtonRelease-1>", self._on_click)
+        self.bind("<Unmap>", self._reset_chip, add="+")
         _activation_keys(self, self._on_click)
         self._refresh(False)
 
@@ -2052,12 +2325,36 @@ class FilterChip(Motion, RoundPanel):
         diff = max(self._widths) - self._widths[self._selected]
         self.label.configure(text="✓ "+self.key if self._selected else self.key,
                              font=self._strong if self._selected else FONT_SM)
-        self.label.pack(padx=(9+diff//2, 9+diff-diff//2), pady=6)
+        shift = round(self._sink)
+        self.label.pack(padx=(9+diff//2, 9+diff-diff//2), pady=(6+shift, 6-shift))
+
+    def _press_chip(self, _):
+        if self._enabled:
+            self._depth(True)
+            self._refresh(True)
+
+    def _reset_chip(self, _):
+        self._hovered = False
+        self._depth(False)
+        self._refresh(False)
+
+    def _depth(self, pressed):
+        self._pressed = pressed
+        self._to(float(pressed), True, .075 if pressed else .165,
+                 start=self._sink, channel="press", frame=self._move_label,
+                 easing=ease_out_cubic if pressed else ease_out_back_soft)
+
+    def _move_label(self, value):
+        shift = round(value)
+        self._sink = value
+        self.label.pack_configure(pady=(6+shift, 6-shift))
 
     def set_enabled(self, enabled):
         self._enabled = bool(enabled)
         if not self._enabled:
-            self._hovered = False
+            self._hovered = self._pressed = False
+            self.cancel_motion("press")
+            self._move_label(0.)
         cursor = "hand2" if self._enabled else "arrow"
         self.configure(cursor=cursor, takefocus=self._enabled)
         self.label.configure(cursor=cursor)
@@ -2076,9 +2373,12 @@ class FilterChip(Motion, RoundPanel):
     def _on_leave(self, event=None):
         if event is None or not _inside_parent(self, event):
             self._hovered = False
+            self._depth(False)
             self._refresh(True)
 
     def _on_click(self, _=None):
+        self._depth(False)
+        self._refresh(True)
         if self._enabled and self._command and _release_inside(self, _):
             self._command(self.key)
 
@@ -2100,13 +2400,15 @@ class FilterChip(Motion, RoundPanel):
             bg = mix_color(p["primary_container"], p["chart"], .025 if self._hovered else 0)
         else:
             bg = p["card_hover"] if self._hovered else p["card_alt"]
-        self._to((bg,), animate, .11 if self._hovered else .14)
+        if self._pressed:
+            bg = mix_color(bg, p["text"], .035)
+        self._to((bg,), animate, .075 if self._pressed else .15 if self._hovered else .165)
 
     def _frame(self, colors):
         p, bg = self._palette, colors[0]
         fg = p["on_primary_container" if self._selected else "text" if self._hovered else "muted"]
-        self.panel(bg, p["active_border"] if self._selected and self._enabled else "",
-                   focus=p["active_border"])
+        edge = p["active_border"] if self._selected and self._enabled else p["border"] if self._hovered else ""
+        self.panel(bg, edge, focus=p["active_border"], live=colors != self._goal)
         self.label.configure(bg=bg, fg=fg if self._enabled else p["subtle"])
 
 
@@ -2182,18 +2484,53 @@ class NavRailItem(Motion, tk.Frame):
         self.text_lbl.configure(fg=fg, font=FONT_BOLD if self._selected else FONT)
         self._icon = stroke_icon(self.icon_lbl, self._glyph, 0, 0, self._edge,
                                  p["chart"] if self._selected else fg, item=self._icon)
-        self._to((bg,), animate, .16)
+        self._to((bg,), animate, .18)
 
     def _frame(self, colors):
         bg, p = colors[0], self._palette
         self.pill.panel(bg if bg != p["rail"] or self._focused else "",
-                        p["active_border"] if self._focused else "", outside=p["rail"])
+                        p["active_border"] if self._focused else "", outside=p["rail"], live=colors != self._goal)
         self.icon_lbl.configure(bg=bg)
         self.text_lbl.configure(bg=bg)
 
 
+class PageGlint(SoftCanvas):
+    """A non-layout top edge shared by all pages in a single host."""
+    def __init__(self, host):
+        super().__init__(host, bd=0, highlightthickness=0, takefocus=False)
+        self.clock = MotionClock.for_widget(host)
+        self._stripe = None
+        host.bind("<Unmap>", self.stop, add="+")
+
+    def stop(self, _event=None):
+        self.clock.cancel(self.master, "page-glint")
+        self.place_forget()
+
+    def play(self, palette):
+        host = self.master
+        if not self.clock._visible(host) or self.clock.reduce_motion:
+            self.stop()
+            return
+        self._width = max(1, host.winfo_width())
+        self._span = max(24, round(.48*self._width))
+        height = min(4, max(3, round(3*host.winfo_fpixels("1i")/96)))
+        self.configure(bg=palette["bg"])
+        self._stripe = self.stamp(-self._span, 0, art.page_glint, self._span, height,
+                                  palette["chart"], item=self._stripe)
+        self.place(x=0, y=0, relwidth=1, height=height)
+        self.tk.call("raise", self._w)
+        self.clock.tween(host, "page-glint", 0., 1., duration=.36,
+                         easing=ease_out_cubic, frame=self._frame)
+
+    def _frame(self, t):
+        if t >= 1:
+            self.place_forget()
+        else:
+            self.coords(self._stripe, round((self._width+self._span)*t)-self._span, 0)
+
+
 class NavRail:
-    """A three-physical-pixel track placed over the existing left padding."""
+    """A movable AA capsule within the rail's existing leading gutter."""
     def __init__(self, rail, items):
         self.rail = rail
         self.items = dict(items) if hasattr(items, "items") else dict(enumerate(items))
@@ -2202,9 +2539,9 @@ class NavRail:
         self._enabled = system_animations_enabled()
         self._closed = False
         self._palette = THEMES["dark"]
-        self.track = tk.Canvas(rail, width=3, bd=0, highlightthickness=0, takefocus=False)
-        self._bar = self.track.create_line(1, 0, 1, 1, width=3, capstyle="round", state="disabled")
-        self._light = self.track.create_line(1, 0, 1, 1, width=1, capstyle="round", state="disabled")
+        self.track = SoftCanvas(rail, width=5, bd=0, highlightthickness=0, takefocus=False)
+        self._bar = None
+        self._destination = None
         self._bindings = []
         self._notices = {}
         for widget in (rail, *self.items.values()):
@@ -2258,22 +2595,28 @@ class NavRail:
             self.track.place_forget()
             self._position = None
             return
-        self.track.place(x=1, y=0, width=3, relheight=1)
+        scale = max(1., self.rail.winfo_fpixels("1i")/96)
+        gutter = self.rail.winfo_pixels(item.pill.pack_info().get("padx", 5))
+        self._thickness = max(3, min(round(5*scale), gutter-1))
+        self._length = max(4, min(item.winfo_height()-4, round(27*scale)))
+        self.track.place(x=max(2, gutter-self._thickness), y=0, width=self._thickness, relheight=1)
         self.track.tk.call("raise", self.track._w)
-        self._length = min(item.winfo_height()-4, round(22*self.rail.winfo_fpixels("1i")/96))
+        self._bar = self.track.surface(self._bar, (0, 0, self._thickness, self._length),
+                                       self._thickness//2, self._palette["chart"])
+        if self._position is not None:
+            self._draw(self._position)
         y = item.winfo_rooty()-self.rail.winfo_rooty()+item.winfo_height()/2
         if self._position is None or not self._enabled or self._instant:
             self.clock.cancel(self.rail, "rail")
             self._draw(y)
-        else:
-            self.clock.tween(self.rail, "rail", self._position, y, duration=.19,
-                             easing=ease_out_quint, frame=self._draw)
+        elif self._destination != y or self.clock._lookup((self.rail, "rail")) is None:
+            self.clock.tween(self.rail, "rail", self._position, y, duration=.26,
+                             easing=ease_out_back_soft, frame=self._draw)
+        self._destination = y
 
     def _draw(self, y):
         self._position = y
-        half = max(2, self._length//2-1)
-        self.track.coords(self._bar, 1, round(y)-half, 1, round(y)+half)
-        self.track.coords(self._light, 1, round(y)-half+1, 1, round(y))
+        self.track.coords(self._bar, 0, round(y-self._length/2))
 
     def set_notice(self, page_id, tone=None):
         item = self.items[page_id]
@@ -2283,14 +2626,18 @@ class NavRail:
         if tone:
             self._notices[page_id] = tone
             x = item._edge-3
-            item.icon_lbl.create_oval(x-3, 0, x+3, 6, fill=self._palette[tone], width=0,
-                                      tags="rail-notice", state="disabled")
+            dot = draw_dot(item.icon_lbl, x, 3, 3, self._palette[tone], tags="rail-notice")
+            item.icon_lbl.itemconfigure(dot, state="disabled")
 
     def apply_theme(self, palette):
         self._palette = palette
         self.track.configure(bg=palette["rail"])
-        self.track.itemconfigure(self._bar, fill=palette["chart"])
-        self.track.itemconfigure(self._light, fill=mix_color(palette["chart"], palette["text"], .38))
+        self.track._palette = palette
+        if self._bar is not None and getattr(self, "_thickness", 0) and getattr(self, "_length", 0):
+            self._bar = self.track.surface(self._bar, (0, 0, self._thickness, self._length),
+                                           self._thickness//2, palette["chart"])
+            if self._position is not None:
+                self._draw(self._position)
         for item in self.items.values():
             item.apply_theme(palette)
         for key, tone in tuple(self._notices.items()):
@@ -2326,10 +2673,16 @@ class CardFrame(RoundPanel):
 
     _stretch = True
 
-    def __init__(self, master, padx=14, pady=12):
+    def __init__(self, master, padx=14, pady=12, *, table_inset=False):
         super().__init__(master, radius=17)
         self.body = tk.Frame(self, bd=0)
-        self.body.pack(fill="both", expand=True, padx=padx+1, pady=pady+1)
+        self.inset_x, self.inset_y = padx+1, pady+1
+        if table_inset:
+            radius = round(self._radius*self._panel_scale)
+            safe = ceil(radius*(1-1/sqrt(2)))+1
+            self.inset_x = max(safe, round(7*self._panel_scale), self.inset_x)
+            self.inset_y = max(safe, round(8*self._panel_scale), self.inset_y)
+        self.body.pack(fill="both", expand=True, padx=self.inset_x, pady=self.inset_y)
         self._palette = THEMES["dark"]
 
     def apply_theme(self, palette):
@@ -2402,10 +2755,14 @@ class ActionToast(SoftCanvas):
         bg = p["card_elevated"]
         line = max(px(21), int(self.tk.call("font", "metrics", FONT_BOLD, "-linespace")))
         height = 2*px(13) + line*(2 if notice.detail else 1)
-        self.configure(width=width, height=height, bg=bg)
-        self.create_rectangle(0, 0, width-1, height-1, fill=bg, outline=mix_color(p["border"], fg, .42))
-        self.create_line(1, 1, width-1, 1, fill=p["rim"], state="disabled")
-        self.create_rectangle(1, 1, 4, height-1, width=0, fill=fg, state="disabled")
+        self.configure(width=width, height=height, bg=p["bg"])
+        self._bounds = (0, 0, width, height)
+        self._radius = min(px(13), width//2, height//2)
+        self._accent = fg
+        self.prepare_live("toast", width, height)
+        self._panel = None
+        self._light(self.manager._brightness)
+        self.surface(None, (px(4), self._radius, px(7), height-self._radius), px(2), fg)
         icon = {"success": "check", "error": "danger"}.get(notice.tone, notice.tone)
         stroke_icon(self, icon, px(13), px(13)+(line-px(19))/2, px(19), fg)
         left, end = px(41), width-px(13)
@@ -2416,7 +2773,8 @@ class ActionToast(SoftCanvas):
             button_w = measure(label)+px(16)
             cy = height//2
             self._action_box = end-button_w, cy-px(15), end, cy+px(15)
-            _vector_panel(self, None, self._action_box, px(9), p["primary_container"])
+            self.surface(None, self._action_box, px(13), p["primary_container"],
+                         mix_color(p["primary_container"], p["active_border"], .25))
             self.create_text(end-button_w/2, cy, text=label, font=FONT_SM, fill=p["on_primary_container"])
             end -= button_w+px(9)
         for i, (value, font, color) in enumerate(((notice.message, FONT_BOLD, p["text"]),
@@ -2424,18 +2782,31 @@ class ActionToast(SoftCanvas):
             if value:
                 title = fit_text(lambda t: int(self.tk.call("font", "measure", font, t)), value, end-left)
                 self.create_text(left, px(13)+line*(i+.5), anchor="w", text=title, fill=color, font=font)
-        self._length, self._bottom = width-6, height-3
-        self._progress = self.create_rectangle(4, height-3, width-2, height-1, width=0,
+        self._left = self._radius+1
+        self._length, self._bottom = max(0, width-2*self._left), height-4
+        self._progress = self.create_rectangle(self._left, height-4, width-self._left, height-2, width=0,
                                                fill=fg, state="hidden")
 
+    def _light(self, fraction):
+        self.manager._brightness = fraction
+        p = self._palette
+        base = p["card_elevated"]
+        tint = "#ffffff" if p["name"] == "dark" else p["chart"]
+        fill = mix_color(base, tint, fraction*.038)
+        edge = mix_color(p["border"], self._accent, .42+.3*fraction)
+        self._panel = self.surface(self._panel, self._bounds, self._radius, fill, edge,
+                                   slot="toast", live=0 < fraction < 1,
+                                   top_highlight=mix_color(fill, "#ffffff", .12))
+
     def progress(self, fraction):
-        self.coords(self._progress, 4, self._bottom, 4+round(self._length*fraction), self._bottom+2)
+        self.coords(self._progress, self._left, self._bottom,
+                    self._left+round(self._length*clamp01(fraction)), self._bottom+2)
         self.itemconfigure(self._progress, state="disabled" if fraction > 0 else "hidden")
 
 
 class ToastManager:
     """Last Esc consumer. action=(caption, callback). A zero timeout is sticky."""
-    def __init__(self, master, palette=None):
+    def __init__(self, master, palette=None, *, managed=False):
         self.master = master
         self.palette = palette or getattr(master._root(), "_art_theme", THEMES["dark"])
         self.clock = MotionClock.for_widget(master)
@@ -2446,11 +2817,15 @@ class ToastManager:
         self._queue = OrderedDict()
         self._enabled = system_animations_enabled()
         self._closed = False
+        self._offset = self._brightness = 0.
+        self._scale = max(1., master.winfo_fpixels("1i")/96)
+        self._enter_pending = False
         self.toast = ActionToast(master, self)
         self._width = None
-        self._bindings = [(seq, master.bind(seq, fn, add="+")) for seq, fn in
-                          (("<Map>", self._map), ("<Unmap>", self._unmap),
-                           ("<Configure>", self._resize), ("<Destroy>", self._destroyed))]
+        events = [("<Configure>", self._resize), ("<Destroy>", self._destroyed)]
+        if not managed:
+            events.extend((("<Map>", self._map), ("<Unmap>", self._unmap)))
+        self._bindings = [(seq, master.bind(seq, fn, add="+")) for seq, fn in events]
 
     def _map(self, event):
         if event.widget is self.master:
@@ -2478,8 +2853,45 @@ class ToastManager:
             self._width = width
             self.toast.draw(self.current, self.palette, width)
             self._progress()
-        self.toast.place(relx=1, rely=1, x=-round(16*s), y=-round(16*s), anchor="se")
+        self._scale = s
+        self.toast.place(relx=1, rely=1, x=-round(16*s), y=round((self._offset-16)*s), anchor="se")
         self.toast.tk.call("raise", self.toast._w)
+
+    def _move(self, offset):
+        self._offset = offset
+        if not self._closed:
+            self.toast.place_configure(y=round((offset-16)*self._scale))
+
+    def _enter(self):
+        if self._enter_pending and self.current and "hidden" not in self._paused:
+            self._enter_pending = False
+            if self._enabled and not self.clock.reduce_motion:
+                self.clock.tween(self.master, "toast-enter", self._offset, 0., duration=.30,
+                                 easing=ease_out_back_soft, frame=self._move)
+            else:
+                self._move(0.)
+
+    def _exit(self, value):
+        if value >= 1:
+            self.toast.place_forget()
+            self._offset = 0.
+        else:
+            self._move(self._exit_from + (self._exit_to-self._exit_from)*value**3)
+
+    def _cancel_visuals(self):
+        for channel in ("toast-enter", "toast-exit", "toast-hover"):
+            self.clock.cancel(self.master, channel)
+        if self.current and not self._closed:
+            self._move(0.)
+        elif not self._closed:
+            self.toast.place_forget()
+
+    def _illuminate(self):
+        if not self.current or "hidden" in self._paused:
+            return
+        target = float("hover" in self._paused)
+        self.clock.tween(self.master, "toast-hover", self._brightness, target,
+                         duration=.12 if self._enabled else 0., frame=self.toast._light)
 
     def _progress(self):
         if self._duration and self._enabled and not self.clock.reduce_motion:
@@ -2519,7 +2931,11 @@ class ToastManager:
                 self._queue[current.key] = current
         self._queue.pop(key, None)
         self._stop()
+        self._cancel_visuals()
         self.current = notice
+        self._brightness = float("hover" in self._paused)
+        self._enter_pending = True
+        self._offset = 22. if self._enabled and not self.clock.reduce_motion else 0.
         if timeout_ms is None:
             timeout_ms = 0 if action else {"info": 3500, "success": 2600, "warn": 5500, "error": 0}[tone]
         self._duration = self._remaining = max(0, timeout_ms)/1000
@@ -2549,19 +2965,23 @@ class ToastManager:
         if not self.master.winfo_viewable():
             self._paused.add("hidden")
             return
-        if self._paused or not self.current or not self._duration or self._timer is not None:
+        self._enter()
+        if self._paused or not self.current or not self._duration:
             return
-        self._started = _clock()
-        serial = self._serial
-        self._timer = self.master.after(max(1, round(self._remaining*1000)), lambda: self._expire(serial))
-        self._animate()
+        if self._timer is None:
+            self._started = _clock()
+            serial = self._serial
+            self._timer = self.master.after(max(1, round(self._remaining*1000)), lambda: self._expire(serial))
+        # A Map arriving before the interpreter resumes can restore just the timer.
+        if self.clock._lookup((self.master, self)) is None:
+            self._animate()
 
     def _animate(self):
         self.clock.cancel(self.master, self)
         if self._enabled and self._timer and not self.clock.reduce_motion:
             seconds = self.remaining_ms/1000
             self.clock.tween(self.master, self, seconds/self._duration, 0., duration=seconds,
-                             easing=clamp01, frame=self.toast.progress, restore=False)
+                             easing=clamp01, frame=self.toast.progress)
         else:
             self._progress()
 
@@ -2573,11 +2993,24 @@ class ToastManager:
     def pause(self, reason="manual"):
         if not self._paused:
             self._stop()
+            if self.current:
+                self._progress()
         self._paused.add(reason)
+        if reason == "hidden":
+            self._cancel_visuals()
+            self._paused.discard("hover")
+            if self.current:
+                self.toast._light(0.)
+        elif reason == "hover":
+            self._illuminate()
 
     def resume(self, reason="manual"):
         self._paused.discard(reason)
         if not self._closed:
+            if reason == "hidden" and self.current and self.master.winfo_width() > 1:
+                self._render()
+            elif reason == "hover":
+                self._illuminate()
             self._start()
 
     def dismiss(self, *, key=None, immediate=False):
@@ -2588,6 +3021,9 @@ class ToastManager:
         was_hovered = "hover" in self._paused
         self._stop()
         self.current = None
+        self._enter_pending = False
+        self.clock.cancel(self.master, "toast-enter")
+        self.clock.cancel(self.master, "toast-hover")
         if self._queue:
             n = max(self._queue.values(), key=lambda item: item.priority)
             if not was_hovered:
@@ -2596,7 +3032,13 @@ class ToastManager:
                       op_id=n.op_id, timeout_ms=n.timeout_ms)
         else:
             self._paused.discard("hover")
-            self.toast.place_forget()
+            if immediate or not self._enabled or self.clock.reduce_motion or not self.clock._visible(self.master):
+                self.toast.place_forget()
+            else:
+                self._exit_from = self._offset
+                self._exit_to = self.toast.winfo_reqheight()/self._scale+18
+                self.clock.tween(self.master, "toast-exit", 0., 1., duration=.20,
+                                 easing=clamp01, frame=self._exit)
         return True
 
     def dismiss_if_unconsumed(self, consumed=False):
@@ -2604,6 +3046,10 @@ class ToastManager:
 
     def set_animation_enabled(self, enabled):
         self._enabled = bool(enabled)
+        if not enabled:
+            self._cancel_visuals()
+            if self.current:
+                self.toast._light(float("hover" in self._paused))
         if self.current:
             self._animate()
 
@@ -2616,6 +3062,7 @@ class ToastManager:
             return
         self._closed = True
         self._stop()
+        self._cancel_visuals()
         self.current = None
         self._queue.clear()
         if self.master.winfo_exists():
@@ -2844,12 +3291,12 @@ class PaintSurface(SoftCanvas):
         self._queue_paint(0)
 
     def _queue_paint(self, delay):
-        if self._scheduled is None and self.winfo_ismapped():
+        if self._scheduled is None and self.winfo_viewable():
             self._scheduled = self.after(delay, self._flush_paint) if delay else self.after_idle(self._flush_paint)
 
     def _flush_paint(self):
         self._scheduled = None
-        if self.winfo_ismapped():
+        if self.winfo_viewable():
             width, height = self.winfo_width(), self.winfo_height()
             size = self._size_key(width, height)
             if self._paint_dirty or size != self._painted_size:
@@ -2937,6 +3384,9 @@ class _SwitchLayer:
         self.clock.cancel(self.canvas, "switch-effect")
         if self.bounds:
             self.canvas.delete("switch-effect")
+        self._mask = self._band = None
+        self.canvas.release_live("switch-ring")
+        self.canvas.release_live("switch-glint")
         self.bounds = self.path = self._style = self._inner = self._sweep = None
 
     def set_animation_enabled(self, enabled):
@@ -2963,14 +3413,21 @@ class _SwitchLayer:
         radius = max(3, min(round(14*scale), (r-x)//2-2, (b-y)//2-2))
         c = self.canvas
         tag = "switch-effect"
-        _vector_panel(c, None, (x+2, y+2, r-2, b-2), radius, "", self._dim, 2, tags=tag)
-        self._inner = _vector_panel(c, None, (x+4, y+4, r-4, b-4), radius-2, "", self._ink, tags=tag)
-        # Motion stays on the top tangent between the two inner corner arcs.
-        # Caps and line width are included in both insets, even at 200% DPI.
-        left, right = x+radius+2, r-radius-2
-        self.path = (left, right, y+3, min(max(4, round(40*scale)), max(1, (right-left)//3)))
-        self._sweep = c.create_line(left, y+3, left, y+3, width=2, capstyle="round",
-                                    fill=mix_color(self._ink, palette["text"], .65), state="hidden", tags=tag)
+        c.surface(None, (x+2, y+2, r-2, b-2), radius, "", self._dim, 2, tags=tag)
+        self._inner_bounds = x+4, y+4, r-4, b-4
+        self._radius = radius-2
+        w, h = r-x-8, b-y-8
+        self._inner = c.surface(None, self._inner_bounds, self._radius, "", self._ink, tags=tag)
+        if self.view.phase == "switching":
+            c.prepare_live("switch-ring", w, h)
+        if fresh and self.view.phase == "confirmed" and self.enabled and self.clock._visible(c) and not self.clock.reduce_motion:
+            self.path = self._inner_bounds
+            self._light = mix_color(self._ink, "#ffffff", .60 if palette["name"] == "dark" else .11)
+            self._mask, self._band = art.sheen_band(w, h, self._radius, self._light, None)
+            photo = c.prepare_live("switch-glint", w, h)
+            self._sweep = c._put_image(None, x+4, y+4, photo, tag)
+            c._live_items["switch-glint"] = self._sweep
+            c.itemconfigure(self._sweep, state="hidden")
         self._start(fresh)
 
     def _start(self, fresh):
@@ -2979,23 +3436,25 @@ class _SwitchLayer:
             return
         if self.view.phase == "switching":
             self.clock.pulse(self.canvas, "switch-effect", self._breath)
-        elif fresh and self.view.phase == "confirmed" and self.path[1] > self.path[0]:
-            self.clock.tween(self.canvas, "switch-effect", 0., 1., duration=.26,
+        elif fresh and self.view.phase == "confirmed" and self.path:
+            self.clock.tween(self.canvas, "switch-effect", 0., 1., duration=.28,
                              easing=clamp01, frame=self._shine)
 
     def _breath(self, fraction):
-        if self._inner:
-            self.canvas.itemconfigure(self._inner, outline=mix_color(self._dim, self._ink, .55+.45*fraction))
+        if self._inner and self.view.phase == "switching":
+            color = mix_color(self._dim, self._ink, .55+.45*fraction)
+            self.canvas.surface(self._inner, self._inner_bounds, self._radius, "", color,
+                                live=fraction != 1., slot="switch-ring")
 
     def _shine(self, t):
         if not self.path:
             return
-        left, right, y, span = self.path
+        x, y, right, bottom = self.path
         if t >= 1:
             self.canvas.itemconfigure(self._sweep, state="hidden")
             return
-        head = left+round((right-left+span)*t)
-        self.canvas.coords(self._sweep, max(left, head-span), y, min(right, head), y)
+        self.canvas.live_stamp("switch-glint", self._sweep, x, y, t, lambda: art.sheen_band(
+            right-x, bottom-y, self._radius, self._light, t, mask=self._mask, band=self._band))
         self.canvas.itemconfigure(self._sweep, state="disabled")
 
 
@@ -3089,9 +3548,14 @@ class RouteStatusCard(Motion, PaintSurface):
     def _frame(self, tones):
         if self._surface:
             fill, outline = tones
-            self.itemconfigure(self._surface, fill=fill, outline=outline, width=self._line_width())
-            self.itemconfigure(self._selection, outline=mix_color(fill, outline, .54),
-                               state="disabled" if self._selected or self._focused else "hidden")
+            live = tones != self._goal
+            self.surface(self._surface, self._face_bounds, 15*self.scale, fill, outline,
+                         self._line_width(), slot="route", live=live)
+            selected = self._selected or self._focused
+            if selected:
+                self.surface(self._selection, self._selection_bounds, 14*self.scale, "",
+                             mix_color(fill, outline, .54), 2, slot="selection", live=live)
+            self.itemconfigure(self._selection, state="disabled" if selected else "hidden")
 
     def _focus(self, _=None):
         self._focused = True
@@ -3103,11 +3567,11 @@ class RouteStatusCard(Motion, PaintSurface):
 
     def _enter(self, _=None):
         self._hover = True
-        self._to(self._tones(), True, .125)
+        self._to(self._tones(), True, .165)
 
     def _leave(self, _=None):
         self._hover = False
-        self._to(self._tones(), True, .14)
+        self._to(self._tones(), True, .165)
 
     def set_compact(self, compact, *, dense=False):
         if (self._compact, self._dense) == (compact, dense):
@@ -3150,9 +3614,12 @@ class RouteStatusCard(Motion, PaintSurface):
         self._card_bounds = (1, 1, width-1, height-1)
         draw_rounded_rect(self, 1, 1, width-1, height-1, 16*s, fill=p["input_bg"],
                           outline=p["border"], stretch=True, top_highlight=p["rim"])
-        self._surface = _vector_panel(self, None, (3, 3, width-3, height-3), 15*s,
-                                      *self._current, self._line_width())
-        self._selection = _vector_panel(self, None, (5, 5, width-5, height-5), 14*s, "")
+        self._face_bounds = 3, 3, width-3, height-3
+        self._selection_bounds = 5, 5, width-5, height-5
+        self.prepare_live("route", width-6, height-6)
+        self.prepare_live("selection", width-10, height-10)
+        self._surface = self.surface(None, self._face_bounds, 15*s, *self._goal, self._line_width())
+        self._selection = self.surface(None, self._selection_bounds, 14*s, "")
         self._frame(self._current)
         self._feedback_layer.place(self._card_bounds, p, s)
         accent = self.ACCENTS.get(self.route_key, self.ACCENTS["other"])[p["name"] == "dark"]
@@ -3453,7 +3920,8 @@ class ScrollArea(tk.Frame, WheelMotion):
         self._width_job = None
         self.canvas.bind("<Configure>", self._schedule_width)
         self._focus_job = None
-        self.bind("<Unmap>", self._cancel_wheel, add="+")
+        self.bind("<Unmap>", self._pause_layout, add="+")
+        self.canvas.bind("<Map>", self._resume_layout, add="+")
         root = self.winfo_toplevel()
         if not getattr(root, "_scroll_wheel_bound", False):
             root._scroll_wheel_bound = True
@@ -3468,7 +3936,13 @@ class ScrollArea(tk.Frame, WheelMotion):
             return "break"
         combo.bind("<MouseWheel>", on_wheel)
 
+    def _resume_layout(self, event):
+        self._schedule_width(event)
+        self._sync_scrollregion()
+
     def _sync_scrollregion(self, event=None):
+        if not self.winfo_viewable():
+            return
         # Scrolling moves the embedded window and also fires Configure.
         if event is not None:
             size = event.width, event.height
@@ -3485,14 +3959,17 @@ class ScrollArea(tk.Frame, WheelMotion):
             self._last_scrollregion = bbox
             self.canvas.configure(scrollregion=bbox)
 
-    def _schedule_width(self, event):
-        width = int(event.width)
+    def _schedule_width(self, event=None):
+        raw = getattr(event, "width", None)
+        width = raw if isinstance(raw, int) else self.canvas.winfo_width()
         if width == self._applied_width and self._width_job is None:
             return
         if width <= 1:
             return
         self._pending_width = width
         if self._applied_width is None:
+            if self._width_job is not None:
+                self.after_cancel(self._width_job)
             self._apply_width()
         elif self._width_job is None:
             self._width_job = self.after(24, self._apply_width)
@@ -3506,12 +3983,16 @@ class ScrollArea(tk.Frame, WheelMotion):
         self.canvas.itemconfigure(self._win_id, width=width)
         self._on_canvas_width(width)
 
-    def destroy(self):
+    def _pause_layout(self, _event=None):
         self._cancel_wheel()
         for handle in (self._width_job, self._scrollregion_job, self._focus_job):
             if handle is not None:
                 self.after_cancel(handle)
         self._width_job = self._scrollregion_job = self._focus_job = None
+        self._inner_size = self._pending_width = None
+
+    def destroy(self):
+        self._pause_layout()
         super().destroy()
 
     def _on_canvas_width(self, width):
@@ -3552,7 +4033,7 @@ class ScrollArea(tk.Frame, WheelMotion):
         self.canvas.yview_moveto(self.canvas.yview()[0]+delta/(bbox[3]-bbox[1]))
 
     def scroll_delta(self, delta):
-        if not self.winfo_ismapped():
+        if not self.winfo_viewable():
             return
         bbox = self.canvas.bbox("all")
         if not bbox or (bbox[3] - bbox[1]) <= self.canvas.winfo_height():
@@ -3585,7 +4066,7 @@ def _interrupt_scroll(event):
 def _follow_scroll_focus(event):
     widget = event.widget
     area = _scroll_owner(widget)
-    if area is None or widget in (area, area.inner, area.canvas, area.scrollbar):
+    if area is None or not area.winfo_viewable() or widget in (area, area.inner, area.canvas, area.scrollbar):
         return
     if area._focus_job is not None:
         area.after_cancel(area._focus_job)
@@ -3661,6 +4142,8 @@ class NodeCardGrid(tk.Frame):
         self.scrollbar.pack(side="right", fill="y")
         self.canvas.pack(side="left", fill="both", expand=True)
         self.canvas.bind("<Configure>", self._schedule_resize)
+        self.canvas.bind("<Unmap>", self._pause_grid, add="+")
+        self.canvas.bind("<Map>", self._schedule_resize, add="+")
         self.canvas.bind("<Motion>", self._on_motion)
         self.canvas.bind("<Leave>", self._on_leave)
         self.canvas.bind("<Button-1>", self._on_press)
@@ -3676,6 +4159,7 @@ class NodeCardGrid(tk.Frame):
             root.bind_all("<MouseWheel>", _dispatch_mousewheel)
 
     def set_animation_enabled(self, enabled):
+        self.canvas.set_hover_enabled(enabled)
         self._feedback_layer.set_animation_enabled(enabled)
         self._wheel_motion.set_animation_enabled(enabled)
 
@@ -3698,13 +4182,17 @@ class NodeCardGrid(tk.Frame):
         face = self.canvas._faces.get(index) if self._drawn_items is self._items else None
         layer.place(face[1] if face else None, self._palette, max(1, self._scale), fresh=fresh)
 
-    def destroy(self):
-        self._feedback_layer.drop()
+    def _pause_grid(self, _event=None):
         self._wheel_motion.cancel()
+        self._canvas_size = None
         for token in (self._redraw_job, self._resize_job):
             if token is not None:
                 self.after_cancel(token)
         self._redraw_job = self._resize_job = None
+
+    def destroy(self):
+        self._pause_grid()
+        self._feedback_layer.drop()
         self._on_switch = self._on_copy = self._on_stale = None
         super().destroy()
 
@@ -3730,8 +4218,12 @@ class NodeCardGrid(tk.Frame):
         if self.winfo_ismapped():
             self._wheel_motion.push(delta)
 
-    def _schedule_resize(self, event):
-        size = (event.width, event.height)
+    def _schedule_resize(self, event=None):
+        if not self.canvas.winfo_viewable():
+            return
+        w, h = getattr(event, "width", None), getattr(event, "height", None)
+        size = (w, h) if isinstance(w, int) and isinstance(h, int) else (
+            self.canvas.winfo_width(), self.canvas.winfo_height())
         if size == self._canvas_size:
             return
         self._canvas_size = size
@@ -3896,7 +4388,14 @@ class NodeCardGrid(tk.Frame):
             return
         previous, self._hover = self._hover, index
         self.canvas.configure(cursor="hand2" if index >= 0 else "")
-        if not self.canvas.restyle(previous, 0) or not self.canvas.restyle(index, 1):
+        def update(i, state):
+            if i < 0 or i >= len(self._drawn_items):
+                return True
+            context, node = self._item_context, self._drawn_items[i][0]
+            return self.canvas.hover_face(i, state, lambda: (
+                self._item_context == context and i < len(self._items) and self._items[i][0] == node))
+
+        if not update(previous, 0) or not update(index, 1):
             self._drawn_items = ()
             self._schedule_redraw()
 
@@ -4003,16 +4502,17 @@ class NodeCardGrid(tk.Frame):
                 y1 = margin + row * stride
                 x2 = x1 + card_w
                 y2 = y1 + card_h
-                colors = (p["active_card"],) if is_active else (p["card"], p["card_hover"])
+                colors = ((p["active_card"], mix_color(p["active_card"], p["chart"], .04))
+                          if is_active else (p["card"], p["card_hover"]))
                 borders = (p["active_border"],) if is_active else (p["border"], p["focus_ring"])
                 self.canvas.face(index, (x1, y1, x2, y2), 14*scale, colors,
                                  outlines=borders, state=int(index == self._hover))
 
                 if is_active:
-                    _vector_panel(self.canvas, None, (x1+2, y1+2, x2-2, y2-2), 13*scale,
-                                  "", mix_color(p["active_card"], p["active_border"], .48), tags=tag)
-                    self.canvas.create_line(round(x1+5), round(y1+17*scale), round(x1+5), round(y2-17*scale),
-                                            width=3, fill=p["chart"], capstyle="round", tags=tag, state="disabled")
+                    self.canvas.surface(None, (x1+2, y1+2, x2-2, y2-2), 13*scale, "",
+                                        mix_color(p["active_card"], p["active_border"], .56), 2, tags=tag)
+                    self.canvas.surface(None, (x1+5*scale, y1+17*scale, x1+8*scale, y2-17*scale),
+                                        2*scale, p["chart"], tags=tag)
                 pad = 12 * scale
                 state_w = self._measure_state(state_text) + pad if state_text else 0
                 source = getattr(self, 'sources', {}).get(name)

@@ -82,7 +82,7 @@ from quality import (
 )
 from ui_kit import (
     CardFrame, FONT, FONT_BOLD, FONT_FAMILY, FONT_HERO, FONT_METRIC, FONT_SM, FONT_TITLE,
-    MotionClock, NavRail, ToastManager, SwitchTarget, InternalSwitchReceipt, SwitchFeedbackStore,
+    MotionClock, NavRail, PageGlint, ToastManager, SwitchTarget, InternalSwitchReceipt, SwitchFeedbackStore,
     FilterChip, NavRailItem, NodeCardGrid, PillButton, RouteStatusCard, ScrollArea, SegmentedControl,
     THEMES, ToggleSwitch, apply_win_titlebar, configure_ttk_style, render_app_icon,
     fit_text, system_animations_enabled, LogTableLayout, NodeTableLayout,
@@ -1012,7 +1012,7 @@ class App:
         self._switch_views = _SwitchViews(self)
         self._session_revision()
         self.nav_rail = NavRail(self.rail, self.nav_items)
-        self.toasts = ToastManager(root, self.palette)
+        self.toasts = ToastManager(root, self.palette, managed=True)
         # NavRail owns theme and animation changes for each of its items.
         self._themed_widgets[:] = [w for w in self._themed_widgets if w not in self.nav_items]
         self._themed_widgets.extend((self.nav_rail, self.toasts))
@@ -1020,6 +1020,8 @@ class App:
         self._detail_feedback.pack(side="right")
         self._bg_muted_labels.append(self._detail_feedback)
         self._motion_clock = MotionClock.for_widget(root)
+        self._theme_job = None
+        self.animations_enabled = not self.s.reduce_motion and system_animations_enabled()
         self._visual_hidden = not root.winfo_viewable()
         if self._visual_hidden:
             self._motion_clock.suspend()
@@ -1033,6 +1035,8 @@ class App:
         self.apply_theme(self.effective_theme)
         self.select_page(5 if self.independent else self._first_page())
         self._initializing = False
+        if not self._visual_hidden:
+            apply_win_titlebar(root, self.effective_theme == "dark")
 
         root.bind("<Control-f>", self._shortcut_search)
         root.bind("<F5>", lambda _: self.launch_multi(allow_switch=False))
@@ -1075,9 +1079,7 @@ class App:
             self._startup_regions = StartupRegions(self.s, time.monotonic(), require_profile=True)
             self._startup_runtime_job = root.after_idle(self.refresh_runtime)
             self._startup_read_job = root.after_idle(lambda: self.launch("refresh"))
-        self._theme_job = None
-        if not self._visual_hidden:
-            self._theme_job = root.after(4000, self.sync_system_theme)
+        self._schedule_theme_poll()
         self._tick_job = root.after(100, self.tick)
 
     def _ui_mode(self):
@@ -1215,6 +1217,8 @@ class App:
         if event.widget is not self.root or self._visual_hidden:
             return
         self._visual_hidden = True
+        if hasattr(self, "_page_glint"):
+            self._page_glint.stop()
         self._motion_clock.suspend()
         self.toasts.pause("hidden")
         for name in ("_theme_job", "import_job", "_hero_labels_job", "_status_wrap_job",
@@ -1231,11 +1235,14 @@ class App:
             self.source_hub.suspend_display()
 
     def _map_visuals(self, event):
-        if event.widget is not self.root or not self._visual_hidden or self.closing:
+        if (event is not None and event.widget is not self.root) or not self._visual_hidden or self.closing:
             return
         self._visual_hidden = False
         self._motion_clock.resume()
         self.toasts.resume("hidden")
+        if self._initializing:
+            return
+        apply_win_titlebar(self.root, self.effective_theme == "dark")
         self.nav_rail.select(self.active_page, animate=False)
         if getattr(self, "_theme_job", None) is None:
             self.sync_system_theme()
@@ -1476,6 +1483,7 @@ class App:
         self.page_host = tk.Frame(self.main_area, bd=0)
         self.page_host.pack(fill="both", expand=True)
         self._bg_frames.append(self.page_host)
+        self._page_glint = PageGlint(self.page_host)
 
         self.pages = [tk.Frame(self.page_host, bd=0) for _ in range(6)]
         for pg in self.pages:
@@ -1742,6 +1750,8 @@ class App:
         if self.root._desktop_accent != options['accent']:
             self.root._desktop_accent = options['accent']
             self.apply_theme(self.effective_theme)
+            if ok and key == "accent" and not self._initializing:
+                self._toast("appearance", "已更换强调色", "success", self._new_action("accent"))
         self.inventory.options_changed()
         self.home.surface._schedule_paint()
         if ok and self.active_page == 2:
@@ -2230,10 +2240,10 @@ class App:
         )
         self._themed_widgets.append(self.card_grid)
 
-        self.table_card = CardFrame(self.node_host, padx=1, pady=1)
+        self.table_card = CardFrame(self.node_host, padx=1, pady=1, table_inset=True)
         self._themed_widgets.append(self.table_card)
         self.table = ttk.Treeview(
-            self.table_card.body, columns=("name", "region", "quality", "delay", "active"), show="headings"
+            self.table_card.body, columns=("name", "region", "quality", "delay", "active"), show="headings", style="Card.Treeview"
         )
         self._table_rows = {}
         for col, title, width in zip(
@@ -2284,22 +2294,30 @@ class App:
         lc.pack(side="left", padx=(12, 0))
         self._bg_muted_labels.append(lc)
 
-        exp_btn = PillButton(bar, text="导出文本", command=self.export_log, variant="primary", padx=12, pady=5)
-        exp_btn.pack(side="right")
-        self._themed_widgets.append(exp_btn)
-        clr_btn = PillButton(bar, text="清空日志", command=self.clear_log, variant="tonal", padx=12, pady=5)
-        clr_btn.pack(side="right", padx=(0, 8))
-        self._themed_widgets.append(clr_btn)
-
-        log_card = CardFrame(page, padx=1, pady=1)
+        self.log_card = log_card = CardFrame(page, padx=1, pady=1, table_inset=True)
         log_card.pack(fill="both", expand=True)
-        self._themed_widgets.append(log_card)
+        self.exp_btn = PillButton(bar, text="导出文本", command=self.export_log,
+                                  variant="primary", padx=12, pady=5)
+        self.exp_btn.pack(side="right", padx=(0, log_card.inset_x))
+        self.clr_btn = PillButton(bar, text="清空日志", command=self.clear_log,
+                                  variant="tonal", padx=12, pady=5)
+        self.clr_btn.pack(side="right", padx=(0, 8))
+        self._themed_widgets.extend((self.exp_btn, self.clr_btn, log_card))
 
         self._log_rows = {}
         self._log_text = ""
         detail = tk.Frame(log_card.body, bd=0)
-        detail.pack(side="bottom", fill="x", padx=12, pady=(6, 10))
-        self._card_frames.append(detail)
+        detail.pack(side="bottom", fill="x", pady=(round(7*self.scale), 0))
+        # The 1px row reserves space inside the body. Its overlay is a sibling
+        # of the body so Tk cannot clip the two ends at the corner insets.
+        divider_row = tk.Frame(log_card.body, height=1, bd=0)
+        divider_row.pack(side="bottom", fill="x")
+        self.log_divider = tk.Frame(log_card, height=1, bd=0, bg=self.palette["border"])
+        extension = log_card.inset_x-1
+        self.log_divider.place(in_=divider_row, x=-extension, relwidth=1, width=2*extension, height=1)
+        upper = tk.Frame(log_card.body, bd=0)
+        upper.pack(fill="both", expand=True)
+        self._card_frames.extend((upper, detail, divider_row))
         tools = tk.Frame(detail, bd=0)
         tools.pack(side="right", anchor="n", padx=(10, 0))
         self._card_frames.append(tools)
@@ -2309,14 +2327,14 @@ class App:
         self.latest_log_btn = PillButton(tools, text="跟随最新", command=self._follow_log,
                                          variant="tonal", padx=10, pady=4)
         self._themed_widgets.extend((self.copy_log_btn, self.latest_log_btn))
-        self.log_detail = tk.Text(detail, height=5, width=1, wrap="char", relief="flat", bd=0,
+        self.log_detail = tk.Text(detail, height=5, width=1, wrap="char", relief="flat", bd=0, highlightthickness=0,
                                   padx=6, pady=4, font=FONT_SM, state="disabled", takefocus=True)
         scroll_detail = ttk.Scrollbar(detail, command=self.log_detail.yview, style="Card.Vertical.TScrollbar")
         scroll_detail.pack(side="right", fill="y")
         self.log_detail.configure(yscrollcommand=scroll_detail.set)
         self.log_detail.pack(fill="both", expand=True)
         self.log_table = ttk.Treeview(
-            log_card.body, columns=("time", "group", "nodes", "latency", "reason"), show="headings",
+            upper, style="Card.Treeview", columns=("time", "group", "nodes", "latency", "reason"), show="headings",
             selectmode="browse", height=5,
         )
         self.log_table.bind("<<TreeviewSelect>>", self._show_log_entry, add="+")
@@ -2329,10 +2347,11 @@ class App:
             self.log_table.heading(col, text=title)
             self.log_table.column(col, width=width, minwidth=70)
         scroll = ttk.Scrollbar(
-            log_card.body, command=self.log_table.yview, style="Card.Vertical.TScrollbar"
+            upper, command=self.log_table.yview, style="Card.Vertical.TScrollbar"
         )
         scroll.pack(side="right", fill="y")
-        self._log_layout = LogTableLayout(self.log_table, self._log_rows, scroll, self.log_detail)
+        self._log_layout = LogTableLayout(self.log_table, self._log_rows, scroll, self.log_detail,
+                                          container=log_card.body)
         self.log_table.pack(fill="both", expand=True)
 
     def _clear_node_search(self, _event=None):
@@ -3344,7 +3363,8 @@ class App:
         self._card_frames.append(body)
         self.diagnostic_text = tk.Text(body, height=1, width=1, wrap="word", relief="flat", bd=0, padx=10,
                                        pady=8, font=FONT, state="disabled", takefocus=True)
-        scrollbar = ttk.Scrollbar(body, orient="vertical", command=self.diagnostic_text.yview)
+        scrollbar = ttk.Scrollbar(body, orient="vertical", command=self.diagnostic_text.yview,
+                                  style="Inset.Vertical.TScrollbar")
         scrollbar.pack(side="right", fill="y")
         self.diagnostic_text.configure(yscrollcommand=scrollbar.set)
         self.diagnostic_text.pack(side="left", fill="both", expand=True)
@@ -5113,6 +5133,7 @@ class App:
             self._switch_views.replay(self._switch_views._detail)
 
     def select_page(self, idx, *, settings_section=None):
+        previous = getattr(self, "active_page", None)
         if idx != 2:
             self._conceal_secret()
         if idx != 0 and hasattr(self, "app_routes"):
@@ -5132,7 +5153,10 @@ class App:
                 page.pack(fill="both", expand=True)
             else:
                 page.pack_forget()
-        self.nav_rail.select(idx, animate=not self._visual_hidden)
+        animate = not self._visual_hidden and not self._initializing
+        self.nav_rail.select(idx, animate=animate)
+        if animate and self.animations_enabled and previous is not None and previous != idx:
+            self._page_glint.play(self.palette)
         if idx == getattr(getattr(self, 'inventory', None), 'index', -1):
             self.inventory.refresh()
             self._subscription_due = 0.
@@ -5192,6 +5216,8 @@ class App:
         if self.save(**updates):
             self.effective_theme = resolved_theme(self.s)
             self.apply_theme(self.effective_theme)
+            if not self._initializing:
+                self._toast("appearance", "已切换界面主题", "success", self._new_action("theme"))
         else:
             self.theme_seg.set(self.s.theme_mode)
 
@@ -5229,7 +5255,8 @@ class App:
         p = configure_ttk_style(self.root, theme_name)
         self.palette = p
         self.root.configure(bg=p["bg"])
-        apply_win_titlebar(self.root, theme_name == "dark")
+        if not self._initializing and not self._visual_hidden:
+            apply_win_titlebar(self.root, theme_name == "dark")
 
         for f in self._bg_frames:
             f.configure(bg=p["bg"])
@@ -5281,6 +5308,7 @@ class App:
         for tag, ink in p["status_inks"].items():
             self.table.tag_configure(tag, foreground=ink)
         self.table.tag_configure("active", background=p["active_card"])
+        self.log_divider.configure(bg=p["border"])
         self.log_table.tag_configure("switch", foreground=p["success"])
         self.log_table.tag_configure("error", foreground=p["danger"])
         self.log_table.tag_configure("normal", foreground=p["text"])
@@ -5308,9 +5336,16 @@ class App:
         self.render()
         self._refresh_log_table()
 
-    def sync_system_theme(self):
+    def _schedule_theme_poll(self):
+        if not (self.closing or self._initializing or self._visual_hidden) and self._theme_job is None:
+            self._theme_job = self.root.after(4000, self._poll_theme)
+
+    def _poll_theme(self):
         self._theme_job = None
-        if self.closing:
+        self.sync_system_theme()
+
+    def sync_system_theme(self):
+        if self.closing or self._initializing:
             return
         if self.s.theme_mode == "system":
             actual = detect_system_theme()
@@ -5319,8 +5354,7 @@ class App:
         enabled = not self.s.reduce_motion and system_animations_enabled()
         if enabled != self.animations_enabled:
             self._apply_animation_preferences(enabled)
-        if not getattr(self, "_visual_hidden", False):
-            self._theme_job = self.root.after(4000, self.sync_system_theme)
+        self._schedule_theme_poll()
 
     def _set_latency_ink(self):
         # A successful save, scan or import says nothing about the selected node's delay.
@@ -8314,13 +8348,26 @@ class App:
             self._refresh_log_table()
 
     def clear_log(self):
+        op = self._new_action("clear-log")
+        self._start_feedback(op, getattr(self, "clr_btn", None))
         history = getattr(self, "_health_history", None)
+        partial = False
         if history is not None:
-            history.clear()
-            if not history.saved:
-                self.display("本次日志已清空，本地摘要未能删除，请重试。", "#db4444")
+            try:
+                history.clear()
+                partial = not history.saved
+            except OSError:
+                partial = True
         self.logs.clear()
         self._refresh_log_table()
+        if partial:
+            note = "本次日志已清空，本地摘要未能删除，请重试。"
+            self.display(note, "#db4444")
+            self._end_feedback(op, "部分清空", error=True)
+            self._toast("clear-log", note, "warn", op)
+        else:
+            self._end_feedback(op, "已清空")
+            self._toast("clear-log", "运行日志已清空", "success", op)
 
     def export_log(self):
         path = filedialog.asksaveasfilename(
@@ -8328,6 +8375,8 @@ class App:
             filetypes=[("文本日志", "*.txt")], initialfile="节点运行日志.txt",
         )
         if path:
+            op = self._new_action("export-log")
+            self._start_feedback(op, getattr(self, "exp_btn", None))
             try:
                 rows = [LOG_HEADERS, *(r for r, _ in self.logs)]
                 def field(value):
@@ -8336,7 +8385,12 @@ class App:
                 content = "\n".join("\t".join(map(field, row)) for row in rows)
                 write_user_export(path, CONFIG, content.encode("utf-8-sig"))
                 self.display(f"已导出 {len(rows) - 1} 条日志。网址和凭据已遮盖，仍包含节点及组名。", "#219b67")
+                self._end_feedback(op, "已导出")
+                self._toast("export-log", f"已导出 {len(rows)-1} 条日志", "success", op,
+                            detail="网址和凭据已遮盖，仍包含节点及组名。")
             except (OSError, ValueError) as exc:
+                self._end_feedback(op, "导出失败", error=True)
+                self._toast("export-log", "日志导出失败，请检查目标路径和写入权限。", "error", op)
                 self.display(f"日志导出失败：{exc}", "#db4444")
 
     def _policy_summary(self):
@@ -11056,6 +11110,9 @@ class App:
     def tick(self):
         """Keep the pump alive even if one event fails or an upgrade is declined."""
         try:
+            # A native restore can coalesce the root Map notification.
+            if getattr(self, "_visual_hidden", False) and self.root.winfo_viewable():
+                self._map_visuals(None)
             self._check_disk_policy(time.monotonic())
             for _ in range(64):
                 try:

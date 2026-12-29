@@ -1,5 +1,18 @@
 # 修改日志
 
+## 2026-12-30 v5.0.1 · 全站 5× 抗锯齿渲染、运行日志版式与滚动条精修、高质感丝滑动效
+
+- **全站 5× 超采样抗锯齿统一管线（零像素锯齿、零缓存膨胀）**：
+  - 彻底移除生产代码中的 1-bit 锯齿 `_vector_panel` / `_rounded_path`（Tk `create_polygon(smooth=True)`），将 `PillButton`、`FilterChip`、`SegmentedControl`、`ToggleSwitch`、首页总开关、`NavRail` 胶囊指示器与通知圆点、`RouteStatusCard`、`NodeCardGrid`、`ActionToast` 圆角外框、`_SwitchLayer` 与 Checkbutton 全部迁至 5× Lanczos 抗锯齿渲染。
+  - 引入控件私有预分配 `_live_slots`（单槽原地 `ImageTk.PhotoImage.paste()`）+ 非缓存动态角块路径，严格守住动画期零逐帧 `PhotoImage()` 构造与零 `_ImagePool` 膨胀预算；所有 `round_rect` 顶光与内描边统一传不透明预合成 hex，彻底消除直边与圆角交界处的断点。
+- **运行日志页无缝贯通分割线与纤细隐身滚动条（全站表格卡片同步升级）**：
+  - 修复 clam 主题滚动条宽度与禁用态配色：同时设置 `arrowsize=8, width=8` 真正收敛至纤细 **8px**；禁用态（内容未溢出）映射为与轨道背景同色，彻底消除运行日志页与详情区右侧的两根深藏青实心粗柱，同时保留固定槽宽防止内容增减导致列宽跳动；活跃/悬停/拖拽态全部满足 WCAG 2.1 SC 1.4.11 ≥ 3.0:1 对比度，文本继续严格 ≥ 4.67:1。
+  - 为 `CardFrame` 增加 DPI 感知的 `table_inset` 圆角安全内缩并新增无独立方框的 `Card.Treeview` / `Tight.Card.Treeview`；重构运行日志页，使 1px 横向分割线左右 `0px` 缺口贯通卡片内边框，右上「导出文本」与右下「复制这条」右缘 `0px` 严格对齐；同步升级策略组节点表、全部节点、应用分流与自查详情页。
+- **高质感可感知交互动效与生命周期加固**：
+  - 升级 `MotionClock` 为基于 `time.monotonic()` 的绝对帧截止时间调度（真 60fps 节拍）；修复初始化期首次 `<Map>` 重入竞态、Toast 隐藏恢复后丢失进度条动画、`ToastManager._scale` 构造期初始化、`NavRail.apply_theme` 指示条即时重绘、Windows `<Map>` 事件 `event.width == '??'` 与 `PillButton` 销毁期竞态，补全隐藏窗口零后台视觉定时器清理。
+  - 全面强化丝滑交互反馈：`NavRail` 5× AA 强调色胶囊 260ms 弹性滑移 + 切页顶部 3px 360ms `PageGlint` 强调流光掠过条；`SegmentedControl` 增强浅色凹槽层次并以 240ms `ease_out_back_soft` 做位置与宽度双插值弹性滑移；`PillButton` 新增 150ms 清晰悬停、75ms 按下 1px 物理微沉、165ms 弹性回弹及 245ms 5× AA 确认勾选“一笔画出”动效（接通日志复制/清空/导出与主题强调色切换）；`ToggleSwitch` 与首页主开关支持按压轴向弹性拉伸与回弹；`ActionToast` 升级 5× AA 圆角卡片、300ms 右下角弹簧上浮滑入与 60fps 悬停可暂停倒计时条；节点切换确认呈现 280ms 裁切在圆角内的 5× AA 斜向光扫。
+- **版本与实测验收**：应用内版本与安装器脚本统一更新至 `5.0.1`；通过真实 Windows 桌面预览试跑、离屏 3× 放大像素与动效连拍复审、18 套 UI/动效/桌面/独立模式专项回归（323/323）、`verify.py`（840/840）、4 套安装器与急救测试（22/22，含真实 `ISCC.exe` 校验）、跨家族独立代码审查与 `verify_bundle.py --release-version 5.0.1` 双成品自检。
+
 ## 2026-12-29 v5.0.0 · 双模式逻辑架构全面加固、Motion 2.0 强确认动效与操作流重构
 
 - **经典模式与核心状态机全面加固**：

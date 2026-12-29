@@ -60,7 +60,7 @@ class ResizeTests(unittest.TestCase):
         view._scheduled = None
         view._painted_size = None
         view._paint_dirty = True
-        view.winfo_ismapped = Mock(return_value=True)
+        view.winfo_viewable = Mock(return_value=True)
         view.winfo_width = Mock(return_value=860)
         view.winfo_height = Mock(return_value=640)
         view.after = Mock(return_value="timer")
@@ -108,6 +108,7 @@ class ResizeTests(unittest.TestCase):
     def test_moving_inner_window_does_not_relayout_controls(self):
         area = ScrollArea.__new__(ScrollArea)
         area._inner_size = area._scrollregion_job = None
+        area.winfo_viewable = Mock(return_value=True)
         area.after_idle = Mock()
         app = App.__new__(App)
         app._controls_sizes, app.root = {}, Mock()

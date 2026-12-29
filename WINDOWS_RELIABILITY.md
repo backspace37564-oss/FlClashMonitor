@@ -1,5 +1,10 @@
 # Windows 双模式改进与验收
 
+## Windows v5.0.1 · 5× 抗锯齿渲染、日志页无缝版式与高质感丝滑动效复核
+
+- **核心升级与真机体验**：全站撤下 `create_polygon` 矢量锯齿路径并统一迁至 5× Lanczos 抗锯齿（`_ImagePool` + 控件私有单槽 `_live_slots` 零逐帧分配）；滚动条通过 `arrowsize=8, width=8` 实测收敛至 8px 且禁用态隐身；运行日志页及同类表格卡片启用 `table_inset` 圆角安全内缩、无框 `Card.Treeview` 与左右 `0px` 缺口贯通 1px 分割线；升级 `MotionClock` 绝对帧截止时间调度并落地侧栏弹性胶囊、`PageGlint` 3px 切页流光、分段胶囊双插值弹性滑移、按钮按下微沉与 5× AA 确认勾“一笔画出”、开关轴向弹性拉伸、圆角弹簧 Toast 与节点圆角内光扫。
+- **验收记录**：经本机真实 Windows 预览运行复核、离屏 3× 放大抗锯齿像素与 5 帧动效连拍审计、18 套专项测试（323/323）、`verify.py`（840/840）、4 套安装器与急救测试（22/22）、跨家族 DeepSeek 审查（闭合 P1/P2）及 `verify_bundle.py --release-version 5.0.1` 双成品校验与便携版 `--offline-check` / `--independent-check`（均返回 `0`）。
+
 ## Windows v5.0.0 · 逻辑架构加固、Motion 2.0 强确认动效与短窗交互复核
 
 ### 日常使用与新增交互契约

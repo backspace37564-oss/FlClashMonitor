@@ -75,10 +75,23 @@ class RenderBudgetTests(HiddenTk):
                     for state in (("focus",), ("disabled",), ("readonly",)):
                         self.assertGreaterEqual(contrast(style.lookup(widget, "selectforeground", state),
                                                          style.lookup(widget, "selectbackground", state)), 4.67)
-            for widget in ("Vertical.TScrollbar", "Card.Vertical.TScrollbar"):
-                for state in (("disabled",), ("active",), ("pressed",)):
-                    self.assertGreaterEqual(contrast(style.lookup(widget, "background", state),
-                                                     style.lookup(widget, "troughcolor", state)), 4.67)
+            for prefix, surface in (("", "bg"), ("Card.", "card"), ("Inset.", "card_alt")):
+                for direction in ("Vertical", "Horizontal"):
+                    widget = prefix+direction+".TScrollbar"
+                    bar = ttk.Scrollbar(self.root, style=widget, orient=direction.lower())
+                    self.root.update_idletasks()
+                    thickness = bar.winfo_reqwidth() if direction == "Vertical" else bar.winfo_reqheight()
+                    self.assertEqual(thickness, 8, (theme, widget))
+                    bar.set(0., 1.)
+                    self.assertTrue(bar.instate(("disabled",)))
+                    for prop in ("background", "lightcolor", "darkcolor"):
+                        self.assertEqual(style.lookup(widget, prop, ("disabled",)), p[surface])
+                        for state in (("!disabled",), ("active",), ("pressed",)):
+                            self.assertGreaterEqual(contrast(style.lookup(widget, prop, state),
+                                                             style.lookup(widget, "troughcolor", state)), 3.)
+                    bar.set(.1, .6)
+                    self.assertFalse(bar.instate(("disabled",)))
+                    bar.destroy()
             self.assertEqual(p["accent"], accent)
 
     def test_interpreters_cache_and_teardown(self):
@@ -178,3 +191,64 @@ class RenderBudgetTests(HiddenTk):
                 control._frame(i/100)
             self.assertEqual((control.find_all(), tuple(control._art.images)), (ids, keys))
         self.assertEqual(controls[0].coords(controls[0]._thumb)[0], round(18*.99)+3)
+
+    def test_no_create_polygon_and_true_5x_aa_edges(self):
+        with patch.object(tk.Canvas, "create_polygon", side_effect=AssertionError("jagged polygon")):
+            p = palette_for(ui.THEMES["light"], "indigo")
+            seg = ui.SegmentedControl(self.root, (("a", "全部"), ("b", "节点切换"), ("c", "仅异常")), value="a")
+            seg.apply_theme(p)
+            seg._layout(seg.winfo_reqwidth())
+            seg._frame(0.5)
+            btn = ui.PillButton(self.root, text="导出文本", variant="primary")
+            btn.apply_theme(p)
+            btn._redraw_panel(type("E", (), {"width": int(btn.cget("width")), "height": int(btn.cget("height"))})())
+            btn._draw_check(0.5)
+            chip = ui.FilterChip(self.root, "DeepSeek")
+            chip.apply_theme(p)
+            chip.set_selected(True)
+            sw = ui.ToggleSwitch(self.root, tk.BooleanVar(self.root))
+            sw.apply_theme(p)
+            sw._stretch_px = 3.
+            sw._frame(0.5)
+            card = ui.RouteStatusCard(self.root, "claude", "Claude")
+            card.paint(320, 120)
+            tm = ui.ToastManager(self.root, p)
+            tm.toast.draw(ui._Notice("k", "已复制", "success", "", ("撤销", lambda: None), 1, 2000), p, 340)
+            for w in (seg, btn, chip, sw, card):
+                w.destroy()
+            tm.destroy()
+        for sample in (
+            art.round_rect(96, 32, 11, "#2f57c6", "#1d41a8", 1),
+            art.raised_pill(84, 30, 8, "#fdfdfc", "#d0d7e3", "#ffffff", "#101828"),
+            art.check_stroke(14, "#ffffff", 0.6),
+        ):
+            semi = sum(1 for a in sample.getchannel("A").tobytes() if 0 < a < 255)
+            self.assertGreater(semi, 20)
+
+    def test_thousand_live_frames_never_bloat_pool_or_allocate(self):
+        p = palette_for(ui.THEMES["light"], "indigo")
+        sw = ui.ToggleSwitch(self.root, tk.BooleanVar(self.root))
+        sw.apply_theme(p)
+        seg = ui.SegmentedControl(self.root, (("a", "全部"), ("b", "节点切换"), ("c", "仅异常")), value="a")
+        seg.apply_theme(p)
+        seg._layout(seg.winfo_reqwidth())
+        seg._slide = (0., 2., seg._geometry_at(0.), seg._geometry_at(2.))
+        btn = ui.PillButton(self.root, text="导出文本", variant="primary")
+        btn.apply_theme(p)
+        btn._feedback, btn._feedback_text = "confirm", "已导出"
+        btn._refresh(False)
+        btn._layout_caption(type("E", (), {"width": 120, "height": 34})())
+        btn._art.get(btn, art.check_stroke, (btn._mark_size, btn._current[1], 1.))
+        pool = sw._art
+        before = (len(pool.images), pool.pixels)
+        with patch.object(ui.ImageTk, "PhotoImage", side_effect=AssertionError("per-frame PhotoImage")):
+            for i in range(1, 350):
+                t = i / 350
+                sw._tint = t
+                sw._stretch_px = 3. * (1. - abs(2 * t - 1.))
+                sw._frame(t)
+                seg._frame(2. * t)
+                btn._draw_check(t)
+        self.assertEqual((len(pool.images), pool.pixels), before)
+        for w in (sw, seg, btn):
+            w.destroy()

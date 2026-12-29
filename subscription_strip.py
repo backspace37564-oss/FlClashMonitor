@@ -212,6 +212,8 @@ class StandaloneActions:
                 token = app.switch_prompt.bind(event, lambda _: self.queue(), add='+')
                 self._bindings.append((app.switch_prompt, event, token))
         strip.bind('<Destroy>', self._destroy, add='+')
+        for event, callback in (('<Map>', lambda _: self.queue()), ('<Unmap>', self._pause)):
+            self._bindings.append((page, event, page.bind(event, callback, add='+')))
         self._density(page.winfo_height())
 
     def _destroy(self, _):
@@ -222,9 +224,7 @@ class StandaloneActions:
             if token and widget.winfo_exists():
                 widget.unbind(event, token)
         self._bindings.clear()
-        if self._job is not None:
-            self.strip.after_cancel(self._job)
-            self._job = None
+        self._pause()
         app = self.app
         if getattr(self, '_old_resident_cmd', None) is not None and app.resident_btn.winfo_exists():
             app.resident_btn.configure(command=self._old_resident_cmd)
@@ -254,10 +254,15 @@ class StandaloneActions:
             self.strip.set_compact(compact)
             self.queue()
 
+    def _pause(self, _event=None):
+        if self._job is not None:
+            self.strip.after_cancel(self._job)
+            self._job = None
+
     def queue(self):
         # Desktop updates the selection, button eligibility and prompt after
         # presenting the tiles. Coalesce them into a single projection.
-        if not self._closed and self._job is None:
+        if not self._closed and self._job is None and self.footer.master.winfo_viewable():
             self._job = self.strip.after_idle(self.sync)
 
     def _identity(self):
@@ -424,6 +429,13 @@ class SubscriptionStrip(PaintSurface):
         for key in ('Left','Right','Home','End'):
             self.bind('<'+key+'>',self._move)
 
+    def set_animation_enabled(self, enabled):
+        self.set_hover_enabled(enabled)
+
+    def _animate_hover(self, key, state):
+        snapshot = self.rows
+        self.hover_face(key, state, lambda: self.rows is snapshot and (key in self.hits or key in self._edges))
+
     def set_compact(self, compact):
         if bool(compact) != self.compact:
             self.compact = bool(compact)
@@ -471,10 +483,10 @@ class SubscriptionStrip(PaintSurface):
         if key == self.hover:
             return
         if self.hover is not None:
-            self.restyle(self.hover,0)
+            self._animate_hover(self.hover, 0)
         self.hover = key
         if key is not None:
-            self.restyle(key,1)
+            self._animate_hover(key, 1)
         self.configure(cursor='hand2' if key is not None and len(self.rows)>1 else '')
 
     def _press(self,event):
@@ -540,6 +552,8 @@ class SubscriptionStrip(PaintSurface):
             hover = mix_color(bg,p['chart'],.06) if chosen else p['card_hover']
             self.face(k,(x,1,right,height-1),14*s,(bg,hover),
                       outlines=(border,p['active_border']),state=int(self.hover==k))
+            if chosen:
+                self.surface(None, (x+2, 3, right-2, height-3), 12*s, "", border, 2)
             left,end = x+padding,right-padding
             status = row.relationship or row.badge or ('已选' if row.checked else '未选')
             tone = 'chart' if row.checked else 'muted'

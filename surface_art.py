@@ -1,7 +1,7 @@
 """DPI-sized artwork for Tk. No network, font glyphs or platform-specific icon files."""
 
 from functools import lru_cache
-from math import cos, pi, sin
+from math import cos, hypot, pi, sin
 from pathlib import Path
 
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageOps
@@ -43,8 +43,8 @@ def _cached_corner(radius, border, fill, outline, top_highlight, inner_outline):
     return quarter, ImageOps.mirror(quarter), lower, ImageOps.mirror(lower)
 
 
-def _corner(radius, border, fill, outline, top_highlight="", inner_outline=""):
-    render = _cached_corner if radius <= 40 else _cached_corner.__wrapped__
+def _corner(radius, border, fill, outline, top_highlight="", inner_outline="", *, cache=True):
+    render = _cached_corner if cache and radius <= 40 else _cached_corner.__wrapped__
     return render(radius, border, fill, outline, top_highlight, inner_outline)
 
 
@@ -52,7 +52,8 @@ def corner(radius, stroke, fill, outline, index, top_highlight="", inner_outline
     return _corner(radius, stroke, fill, outline, top_highlight, inner_outline)[index]
 
 
-def round_rect(width, height, radius, fill, outline="", border=1, top_highlight="", inner_outline=""):
+def round_rect(width, height, radius, fill, outline="", border=1, top_highlight="", inner_outline="", *,
+               cache=True):
     """Rasterize at final device resolution and preserve a crisp one-pixel baseline."""
     radius = max(0, min(radius, width // 2, height // 2))
     image = Image.new("RGBA", (width, height), fill or (0, 0, 0, 0))
@@ -65,10 +66,81 @@ def round_rect(width, height, radius, fill, outline="", border=1, top_highlight=
     if top_highlight and inset < height and 2*radius < width:
         ImageDraw.Draw(image).line((radius, inset, width-1-radius, inset), fill=top_highlight)
     if radius:
-        corners = _corner(radius, border, fill, outline, top_highlight, inner_outline)
+        corners = _corner(radius, border, fill, outline, top_highlight, inner_outline, cache=cache)
         for tile, (x, y) in zip(corners, ((0, 0), (width-radius, 0),
                                          (0, height-radius), (width-radius, height-radius)), strict=True):
             image.paste(tile, (x, y))
+    return image
+
+
+def check_stroke(size, color, progress=1., stroke_width=None):
+    """Trace a round-capped check at constant speed along both segments."""
+    side = size * AA
+    image = Image.new("RGBA", (side, side))
+    if progress <= 0:
+        return Image.new("RGBA", (size, size))
+    draw = ImageDraw.Draw(image)
+    weight = max(1, round((stroke_width or max(1.6, size * .155)) * AA))
+    radius = (weight - 1) / 2
+    points = [(x * (side-1), y * (side-1)) for x, y in ((.12, .52), (.39, .79), (.88, .23))]
+    lengths = [hypot(c-a, d-b) for (a, b), (c, d) in zip(points, points[1:])]
+    remaining = min(progress, 1.) * sum(lengths)
+    for (x, y), (u, v), length in zip(points, points[1:], lengths):
+        fraction = min(1., remaining / length)
+        end = x + (u-x)*fraction, y + (v-y)*fraction
+        draw.line(((x, y), end), fill=color, width=weight)
+        for a, b in ((x, y), end):
+            draw.ellipse((a-radius, b-radius, a+radius, b+radius), fill=color)
+        remaining -= length
+        if remaining <= 0:
+            break
+    return image.resize((size, size), LANCZOS)
+
+
+def raised_pill(width, height, radius, fill, outline, highlight, shade, *, cache=True):
+    """Two light contact shadows within a fixed inset. No per-frame blur."""
+    depth = min(2, max(0, height//6))
+    body = height - depth
+    image = Image.new("RGBA", (width, height))
+    for dy, opacity in ((depth, 22), (1, 43)):
+        shadow = round_rect(width, body, radius, shade, cache=cache)
+        shadow.putalpha(shadow.getchannel("A").point(lambda v: v * opacity / 255))
+        image.alpha_composite(shadow, (0, dy))
+    face = round_rect(width, body, radius, fill, outline, 1,
+                      highlight if width > 2*radius else "", cache=cache)
+    image.alpha_composite(face)
+    return image
+
+
+def sheen_band(width, height, radius, color, progress, *, mask=None, band=None):
+    """Clip a diagonal glint to an inset rounded mask, supersampling only the glint."""
+    if mask is None:
+        mask = round_rect(width, height, radius, "#ffffff", cache=False).getchannel("A")
+    if band is None:
+        span = min(width, max(10, min(110, width//3)))
+        skew = min(height//3, span//2)
+        ramp = Image.new("L", ((span+skew)*AA, height*AA))
+        pen = ImageDraw.Draw(ramp)
+        for index in range(span*AA):
+            strength = max(0., 1-abs(2*index/(span*AA)-1))
+            pen.line((index+skew*AA, 0, index, height*AA), fill=round(72*strength**1.5),
+                     width=2)
+        band = ramp.resize((span+skew, height), LANCZOS)
+    if progress is None:
+        return mask, band
+    alpha = Image.new("L", (width, height))
+    offset = round((width+band.width)*max(0., min(1., progress))) - band.width
+    alpha.paste(band, (offset, 0))
+    image = Image.new("RGBA", (width, height), color)
+    image.putalpha(ImageChops.multiply(mask, alpha))
+    return image
+
+
+def page_glint(width, height, color):
+    image = Image.new("RGBA", (width, height), color)
+    ramp = Image.new("L", (width, 1))
+    ramp.putdata([round(255*sin(pi*x/max(1, width-1))**2) for x in range(width)])
+    image.putalpha(ramp.resize((width, height)))
     return image
 
 

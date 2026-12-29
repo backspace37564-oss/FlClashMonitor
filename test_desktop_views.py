@@ -234,6 +234,8 @@ class LocalViews(unittest.TestCase):
         class Page(NS):
             def review(self, _key):
                 pass
+        # Use the mapped layout path while the native window stays withdrawn.
+        root.winfo_viewable = lambda: True
         area = ScrollArea(root)
         area.pack(fill='both', expand=True)
         store = self.catalog
@@ -277,6 +279,12 @@ class LocalViews(unittest.TestCase):
         self.assertFalse(strip.has_draft)
         self.assertEqual(app._toggle_resident.call_count, 2)
         bar.queue()
+        self.assertIsNotNone(bar._job)
+        bar._pause()
+        self.assertIsNone(bar._job)
+        root.winfo_viewable = lambda: False
+        bar.queue()
+        self.assertIsNone(bar._job)
         strip.destroy()
         root.update_idletasks()
         self.assertTrue(bar._closed)

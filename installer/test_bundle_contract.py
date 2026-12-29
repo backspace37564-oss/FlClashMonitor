@@ -10,10 +10,10 @@ from installer.verify_bundle import MODULES, application_version, check_versions
 class BundleContract(unittest.TestCase):
     def test_release_sources_match(self):
         root = Path(__file__).resolve().parents[1]
-        self.assertEqual(application_version(), '5.0.0')
+        self.assertEqual(application_version(), '5.0.1')
         setup = (root / 'installer' / 'FlClashMonitor.iss').read_text('utf-8-sig')
         self.assertEqual([line for line in setup.splitlines() if line.startswith('#define MyAppVersion ')],
-                         ['#define MyAppVersion "5.0.0"'])
+                         ['#define MyAppVersion "5.0.1"'])
 
     def test_desktop_modules_are_checked(self):
         required = {'standalone.group_plan', 'standalone.policy_scope', 'standalone.takeover',
@@ -29,15 +29,15 @@ class BundleContract(unittest.TestCase):
 
     def test_version_must_match_both_product_and_setup_before_writing_hashes(self):
         with TemporaryDirectory() as folder, patch('installer.verify_bundle.ROOT', Path(folder)):
-            (Path(folder) / 'monitor.py').write_text('APP_VERSION = "5.0.0"\n', 'utf-8')
+            (Path(folder) / 'monitor.py').write_text('APP_VERSION = "5.0.1"\n', 'utf-8')
             with patch('installer.verify_bundle.setup_version', return_value=(4, 3, 2, 0)) as read:
                 with self.assertRaisesRegex(ValueError, 'APP_VERSION'):
                     check_versions('4.3.2', 'setup.exe')
                 read.assert_not_called()
                 with self.assertRaisesRegex(ValueError, 'Setup EXE'):
-                    check_versions('5.0.0', 'setup.exe')
-                read.return_value = (5, 0, 0, 0)
-                check_versions('5.0.0', 'setup.exe')
+                    check_versions('5.0.1', 'setup.exe')
+                read.return_value = (5, 0, 1, 0)
+                check_versions('5.0.1', 'setup.exe')
 
     def test_invalid_windows_version_stops_the_build(self):
         with TemporaryDirectory() as folder, patch('installer.verify_bundle.ROOT', Path(folder)):
@@ -54,14 +54,14 @@ class BundleContract(unittest.TestCase):
     def test_portable_metadata_must_agree_before_writing_hashes(self):
         with TemporaryDirectory() as folder, patch('installer.verify_bundle.ROOT', Path(folder)):
             root = Path(folder)
-            (root / 'monitor.py').write_text('APP_VERSION = "5.0.0"\n', 'utf-8')
+            (root / 'monitor.py').write_text('APP_VERSION = "5.0.1"\n', 'utf-8')
             (root / 'release').mkdir()
             with patch('installer.verify_bundle.setup_version', side_effect=[
-                    (5, 0, 0, 0), (4, 6, 0, 0)]) as read:
+                    (5, 0, 1, 0), (4, 6, 0, 0)]) as read:
                 with self.assertRaisesRegex(ValueError, 'Portable EXE'):
-                    verify_release(root / 'FlClashMonitor.exe', '5.0.0')
+                    verify_release(root / 'FlClashMonitor.exe', '5.0.1')
                 self.assertEqual([c.args[0].name for c in read.call_args_list],
-                                 ['FlClashMonitor-Setup-v5.0.0.exe', 'FlClashMonitor-Portable-v5.0.0.exe'])
+                                 ['FlClashMonitor-Setup-v5.0.1.exe', 'FlClashMonitor-Portable-v5.0.1.exe'])
             self.assertFalse(list((root / 'release').glob('*SHA256*')))
 
     def test_lab_stamp_tracks_resources_and_signed_target(self):

@@ -2733,7 +2733,8 @@ class Desktop(main.App):
             self.group_plan.pack_forget()
         if idx != 3:
             self.offline_check.pack_forget()
-        super().select_page(idx,settings_section=settings_section)
+        # Only the resolved destination can start the shared navigation animation.
+        super().select_page(idx, settings_section=settings_section)
         if idx == 0 and self.ready:
             self._present_groups()
         elif idx == 3 and self.ready:

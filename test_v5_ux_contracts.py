@@ -306,3 +306,61 @@ class WithdrawnLayout(unittest.TestCase):
 
     def test_independent_1024_720_125_percent(self):
         self._layout(True)
+
+    def test_log_page_seamless_divider_and_toast_restore_progress(self):
+        from tkinter import ttk
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        for name, value in (("CONFIG_DIR", folder), ("CONFIG", folder / "monitor.json")):
+            self.enterContext(patch.object(main, name, value))
+        for target in ("main.apply_win_titlebar", "main.pystray.Icon", "main.App._start_tray",
+                       "main.App.refresh_runtime", "main.App.launch", "main.App.launch_multi",
+                       "main.messagebox", "main.startup_enabled", "system_proxy.ProxyBar.refresh"):
+            self.enterContext(patch(target, return_value=False))
+        self.enterContext(patch("main.system_animations_enabled", return_value=True))
+        self.enterContext(patch("main.resolved_theme", return_value="light"))
+        self.enterContext(patch("main.detect_system_theme", return_value="light"))
+        self.enterContext(patch("monitor.detect_system_theme", return_value="light"))
+        app = main.App(self.root)
+        def _cleanup():
+            app.closing = True
+            for job_attr in ("_tick_job", "_theme_job", "import_job", "_hero_labels_job",
+                             "_status_wrap_job", "_controls_size_job", "_region_wrap_job", "_route_layout_job"):
+                tok = getattr(app, job_attr, None)
+                if tok:
+                    try:
+                        self.root.after_cancel(tok)
+                    except tk.TclError:
+                        pass
+            app.toasts.destroy()
+        self.addCleanup(_cleanup)
+        # Verify CardFrame table_inset and seamless full-width divider geometry
+        self.assertGreaterEqual(app.log_card.inset_x, 7)
+        self.assertGreaterEqual(app.log_card.inset_y, 8)
+        pi = app.log_divider.place_info()
+        ext = app.log_card.inset_x - 1
+        self.assertEqual(int(float(pi["x"])), -ext)
+        self.assertEqual(int(float(pi["width"])), 2 * ext)
+        self.assertEqual(ttk.Style(self.root).layout("Card.Treeview"), [("Treeview.treearea", {"sticky": "nswe"})])
+        # Verify repeated Map/Unmap keeps at most one _theme_job and restores toast progress animation
+        self.root.winfo_viewable = lambda: True
+        app._map_visuals(NS(widget=self.root))
+        first_job = app._theme_job
+        self.assertIsNotNone(first_job)
+        app._map_visuals(NS(widget=self.root))
+        self.assertEqual(app._theme_job, first_job)
+        app.toasts.show("restore", "已复制日志", tone="success", timeout_ms=2600)
+        app._unmap_visuals(NS(widget=self.root))
+        self.assertIsNone(app._motion_clock._lookup((self.root, app.toasts)))
+        app._map_visuals(NS(widget=self.root))
+        self.assertIsNotNone(app.toasts._timer)
+        self.assertIsNotNone(app._motion_clock._lookup((self.root, app.toasts)))
+        # DeepSeek P1/P2 regressions: ToastManager._scale initialized before first _render & NavRail._bar refreshes on theme change
+        fresh_tm = ui.ToastManager(self.root, managed=True)
+        self.assertGreaterEqual(fresh_tm._scale, 1.0)
+        fresh_tm._cancel_visuals()
+        fresh_tm.destroy()
+        app.nav_rail._thickness, app.nav_rail._length = 5, 26
+        app.nav_rail._bar = app.nav_rail.track.surface(None, (0, 0, 5, 26), 2, app.palette["chart"])
+        old_handle = app.nav_rail.track._pixels[app.nav_rail._bar]
+        app.nav_rail.apply_theme(ui.THEMES["dark"])
+        self.assertIsNot(app.nav_rail.track._pixels[app.nav_rail._bar], old_handle)

@@ -27,7 +27,16 @@ class ButtonTests(HiddenTk):
         b._layout_caption(Event(width=120, height=40))
         self.assertEqual(b.itemcget(b._message, "text"), "已保存")
         self.assertEqual(b.itemcget(b._mark, "state"), "disabled")
-        self.assertEqual(sum(b.type(i) == "line" for i in b.find_all()), 1)
+        self.assertEqual(b.find_withtag("confirm-stroke"), (b._mark,))
+        self.assertEqual(b.type(b._mark), "image")
+        self.assertEqual(b._stroke, 0.)
+        self.step(.07)
+        progress = b._stroke
+        self.assertTrue(0 < progress < 1)
+        b._layout_caption(Event(width=130, height=38))
+        self.assertEqual(b._stroke, progress)
+        self.step(.20)
+        self.assertEqual(b._stroke, 1.)
         serial = b._sequence
         b.configure(state="disabled", text="重新核对并保存")
         self.assertEqual((b.cget("width"), b.cget("height")), size)
@@ -280,9 +289,10 @@ class VirtualFeedbackTests(HiddenTk):
         x, y, r, b = layer.bounds
         for _ in range(12):
             self.step(.02)
-            x1, y1, x2, y2 = card.coords(layer._sweep)
-            self.assertTrue(x < x1 <= x2 < r and y < y1 == y2 < b)
-        self.step(.021)
+            x1, y1, x2, y2 = card.bbox(layer._sweep)
+            self.assertTrue(x < x1 < x2 < r and y < y1 < y2 < b)
+            self.assertEqual(card.type(layer._sweep), "image")
+        self.step(.041)
         self.assertIsNone(self.clock._timer)
         self.assertEqual(card.itemcget(layer._sweep, "state"), "hidden")
         self.assertEqual(layer.view.phase, "confirmed")

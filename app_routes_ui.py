@@ -151,12 +151,13 @@ class AppRoutesPane:
         self.box = self._frame(self.panel)
         self.row_by_app = {}
         self.table = ttk.Treeview(self.box, columns=("exe", "channel", "priority"), show="headings",
-                                  height=1, selectmode="browse")
+                                  style="Card.Treeview", height=1, selectmode="browse")
         for col, title, width in (("exe", "已保存的应用", 185), ("channel", "通道", 130),
                                   ("priority", "优先级", 114)):
             self.table.heading(col, text=title, anchor="w")
             self.table.column(col, anchor="w", width=width, minwidth=54)
-        self.bar = ttk.Scrollbar(self.box, orient="vertical", command=self.table.yview)
+        self.bar = ttk.Scrollbar(self.box, orient="vertical", command=self.table.yview,
+                                 style="Card.Vertical.TScrollbar")
         self.table.configure(yscrollcommand=self.bar.set)
         self.table.pack(side="left", fill="x", expand=True)
         self.table.bind("<<TreeviewSelect>>", self._choose)
@@ -472,7 +473,7 @@ class AppRoutesPane:
             self.box.pack(fill="x", pady=(2, 4))
         else:
             self.box.pack_forget()
-        if len(rows) > 4:
+        if rows:
             self.bar.pack(side="right", fill="y")
         else:
             self.bar.pack_forget()

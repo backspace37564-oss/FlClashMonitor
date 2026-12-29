@@ -13,7 +13,9 @@ from ui_kit import (
     _SwitchLayer,
     FONT_FAMILY,
     MotionClock,
-    _vector_panel,
+    ease_out_back_soft,
+    ease_out_cubic,
+    raised_colors,
     PaintSurface,
     ScrollArea,
     accent_for,
@@ -119,7 +121,7 @@ class Dashboard(PaintSurface):
         self.hover = self.pressed = self.focus_key = ""
         self._animation = None
         self._animate = system_animations_enabled()
-        self._knob = 0.
+        self._knob = self._track_mix = self._knob_stretch = 0.
         self._switch_position = self._tab_item = self._tab_target = None
         self._slide_job = self._slide_from = None
         self.bind("<Motion>", self._motion)
@@ -150,18 +152,40 @@ class Dashboard(PaintSurface):
             self._stop_switch()
 
     def _stop_switch(self):
-        if self._animation is not None:
-            MotionClock.for_widget(self).cancel(self, "switch")
-            self._animation = None
+        if hasattr(self, "tk"):
+            clock = MotionClock.for_widget(self)
+            for channel in ("switch", "switch-track", "switch-stretch"):
+                clock.cancel(self, channel)
+        self._animation = None
+        self._knob_stretch = 0.
         if self.model:
-            self._knob = float(not self.model.paused and self.model.switch_enabled)
-            self._schedule_paint()
+            self._track_mix = self._knob = float(not self.model.paused and self.model.switch_enabled)
+            if self._switch_position and hasattr(self, "tk"):
+                self._switch_frame()
 
     def _move_knob(self, origin):
         target = float(not self.model.paused and self.model.switch_enabled)
         self._knob = origin
-        self._animation = MotionClock.for_widget(self).tween(
-            self, "switch", origin, target, duration=.19, frame=self._paint_knob)
+        clock = MotionClock.for_widget(self)
+        clock.tween(self, "switch-track", self._track_mix, target, duration=.18, frame=self._paint_track)
+        self._animation = clock.tween(self, "switch", origin, target, duration=.24,
+                                      easing=ease_out_back_soft, frame=self._paint_knob)
+
+    def _paint_track(self, value):
+        self._track_mix = value
+        self._switch_frame()
+
+    def _press_knob(self, pressed):
+        if not hasattr(self, "tk") or not self._animate:
+            return
+        clock = MotionClock.for_widget(self)
+        clock.tween(self, "switch-stretch", self._knob_stretch, 4. if pressed else 0.,
+                    duration=.095 if pressed else .24, easing=ease_out_cubic if pressed else ease_out_back_soft,
+                    frame=self._stretch_knob)
+
+    def _stretch_knob(self, value):
+        self._knob_stretch = 0. if MotionClock.for_widget(self).reduce_motion else max(0., value)
+        self._switch_frame()
 
     def _paint_knob(self, value):
         self._knob = value
@@ -264,9 +288,10 @@ class Dashboard(PaintSurface):
         self._profile_page = min(self._profile_page, max(0, (len(model.profiles)-2)//PROFILE_PAGE_SIZE))
         if not old or model.paused != old.paused or model.switch_enabled != old.switch_enabled:
             origin = self._knob
-            self._stop_switch()
-            if old and self._animate and self.winfo_ismapped():
+            if old and self._animate and self.winfo_viewable():
                 self._move_knob(origin)
+            else:
+                self._stop_switch()
         self._schedule_paint()
 
     def _stop_reveal(self):
@@ -308,6 +333,7 @@ class Dashboard(PaintSurface):
         if key == "pause" and self._switch_position:
             cx, cy, _ = self._switch_position
             self._switch_position = (cx, cy, bool(state))
+            self._press_knob(state == 2)
             self._switch_frame()
             self.itemconfigure("switch-label", text=self._switch_labels[bool(state)])
         elif key in ("attention", "details"):
@@ -612,14 +638,21 @@ class Dashboard(PaintSurface):
             return
         cx, cy, hot = self._switch_position
         p, s = self._palette, self.scale
-        color = mix_color(p["switch_off"], p["switch_on"], self._knob)
+        tint = getattr(self, "_track_mix", self._knob)
+        color = mix_color(p["switch_off"], p["switch_on"], tint)
         if hot:
             color = mix_color(color, p["text"], .075)
         track, thumb, mark = self._switch_parts
         w, h = round(70*s), round(38*s)
-        track = _vector_panel(self, track, (cx*s-w/2, cy*s-h/2, cx*s+w/2, cy*s+h/2), h//2, color)
-        x = (cx - 16 + 32*self._knob)*s
-        thumb = draw_dot(self, x, cy*s, 16*s, p["switch_thumb"], item=thumb)
+        left, top = round(cx*s-w/2), round(cy*s-h/2)
+        track = self.surface(track, (left, top, left+w, top+h), h//2, color,
+                             slot="switch-track", live=0 < tint < 1)
+        stretch = round(getattr(self, "_knob_stretch", 0.)*s)
+        diameter = round(32*s)
+        x = (cx-16+32*self._knob)*s + stretch*(.5-self._knob)
+        l, t = round(x-(diameter+stretch)/2), round(cy*s-diameter/2)
+        thumb = self.surface(thumb, (l, t, l+diameter+stretch, t+diameter),
+                             diameter//2, p["switch_thumb"], slot="switch-thumb", live=bool(stretch))
         ink = p["success" if self._knob >= .5 else "muted"]
         mark = stroke_icon(self, "automatic" if self._knob >= .5 else "paused",
                            x-8*s, (cy-8)*s, 16*s, ink, item=mark)
@@ -651,6 +684,11 @@ class Dashboard(PaintSurface):
             self._text(cx, 115-trim, action, 78, 9, "on_primary_container", True, "center")
             return
         self._switch_position = (cx, 83-trim*.65, hot)
+        if hasattr(self, "tk"):
+            self.prepare_live("switch-track", 70*self.scale, 38*self.scale)
+            self.prepare_live("switch-thumb", round(32*self.scale)+round(4*self.scale), 32*self.scale)
+            for icon, tone in (("automatic", "success"), ("paused", "muted")):
+                self._art.get(self, art.icon, (icon, round(16*self.scale), p[tone]))
         self._switch_frame()
         state = ("本次已暂停" if d.temporary else "已暂停") if d.paused else (
             f"日常开 {d.automatic} 组" if d.automatic else "仅启动时选点")
@@ -699,14 +737,15 @@ class Dashboard(PaintSurface):
             return
         start, origin = self._slide_from
         elapsed = time.monotonic() - start
-        remaining = max(0., .195 - elapsed)
+        remaining = max(0., .240 - elapsed)
         if remaining <= 0.:
             self._stop_slide()
             self.coords(self._tab_item, left, top)
             return
         self.coords(self._tab_item, round(origin), top)
         self._slide_job = MotionClock.for_widget(self).tween(
-            self, "service-slide", origin, left, duration=remaining, frame=self._slide_frame)
+            self, "service-slide", origin, left, duration=remaining, easing=ease_out_back_soft,
+            frame=self._slide_frame)
 
     def _slide_frame(self, x):
         left, top = self._tab_target
@@ -735,8 +774,8 @@ class Dashboard(PaintSurface):
         if self._tab_target and self._tab_target[1] != target[1]:
             self._stop_slide()
         self._tab_target = target
-        self._tab_item = self.stamp(*target, art.round_rect, max(1, round(width*s)), round(38*s),
-                                    round(13*s), p["primary_container"], "", 0)
+        self._tab_item = self.stamp(*target, art.raised_pill, max(1, round(width*s)), round(38*s),
+                                    round(13*s), *raised_colors(p))
         if self._slide_from:
             self._step_slide()
         for item, x, y in tabs:

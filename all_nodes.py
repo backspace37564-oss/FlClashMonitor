@@ -305,7 +305,7 @@ class AllNodes:
         app._themed_widgets.append(self.cards)
         self.table_host = tk.Frame(host,bd=0)
         app._card_frames.append(self.table_host)
-        self.table = t = ttk.Treeview(self.table_host,show='tree headings',selectmode='browse',
+        self.table = t = ttk.Treeview(self.table_host,style='Card.Treeview',show='tree headings',selectmode='browse',
                                     columns=('node','source','region','delay','state','star'),height=4)
         for key,title,width,small in (
             ('#0','勾选' if self.local else '',70 if self.local else 38,36),
@@ -318,9 +318,9 @@ class AllNodes:
         t.heading('star',anchor='center')
         for column, sort in (('node','name'),('source','source'),('delay','delay'),('region','region')):
             t.heading(column, command=lambda key=sort:app.set_view_option('sort',key))
-        bar = ttk.Scrollbar(self.table_host,orient='vertical',command=t.yview)
+        bar = ttk.Scrollbar(self.table_host,orient='vertical',style='Card.Vertical.TScrollbar',command=t.yview)
         bar.pack(side='right',fill='y')
-        horizontal = ttk.Scrollbar(self.table_host,orient='horizontal',command=t.xview)
+        horizontal = ttk.Scrollbar(self.table_host,orient='horizontal',style='Card.Horizontal.TScrollbar',command=t.xview)
         def scroll_x(first,last):
             horizontal.set(first,last)
             if float(first) <= 0 and float(last) >= 1:
@@ -482,7 +482,7 @@ class AllNodes:
         self.cards.single = options['gesture'] == 'single'
         self._pending_click = None
         self.order.current(CHOICES['sort'].index(options['sort']))
-        self.table.configure(style='Tight.Treeview' if options['density']=='compact' else 'Treeview')
+        self.table.configure(style='Tight.Card.Treeview' if options['density']=='compact' else 'Card.Treeview')
         if options['view']=='cards':
             self.table_host.pack_forget()
             self.cards.show()

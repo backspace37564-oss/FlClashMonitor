@@ -2687,7 +2687,7 @@ class PanelIntegrationTest(unittest.TestCase):
         now = [10.]
         callbacks = {}
         def schedule(ms, fn):
-            self.assertIn(ms, range(1, 17))
+            self.assertIn(ms, range(1, 18))
             token = object()
             callbacks[token] = fn
             return token
@@ -2761,9 +2761,12 @@ class PanelIntegrationTest(unittest.TestCase):
         grid.set_items(self._card_rows(5000), context="hover-5000")
         with patch.object(grid.canvas, "winfo_width", return_value=1080), \
                 patch.object(grid.canvas, "winfo_height", return_value=510), \
+                patch.object(grid.canvas, "winfo_viewable", return_value=True), \
                 patch.object(grid, "_scale", 1.):
             grid._apply_resize()
             self.root.update_idletasks()
+            grid.set_animation_enabled(False)
+            self.addCleanup(grid.set_animation_enabled, self.app.animations_enabled)
             first = grid.canvas.find_all()
             images = dict(grid.canvas._pixels)
             with patch.object(grid, "_schedule_redraw") as redraw:
@@ -2834,7 +2837,8 @@ class PanelIntegrationTest(unittest.TestCase):
         control = ui_kit.SegmentedControl(self.root, (("a", "手动"), ("b", "自动切换")), value="a")
         self.addCleanup(control.destroy)
         old = control.find_all()
-        with patch.object(control, "_draw", wraps=control._draw) as draw:
+        with patch.object(control, "winfo_viewable", return_value=True), \
+                patch.object(control, "_draw", wraps=control._draw) as draw:
             for w in range(454, 554):
                 control._queue_layout(SimpleNamespace(width=w))
             self.root.update_idletasks()
@@ -4171,9 +4175,9 @@ class PanelIntegrationTest(unittest.TestCase):
                     now[0] += delay/1000
                     callback(*args)
                     count += 1
-                    self.assertLess(count, 16)
+                    self.assertLess(count, 20)
                 self.assertGreaterEqual(count, 8)
-                self.assertLessEqual(now[0], .20)
+                self.assertLessEqual(now[0], .28)
                 self.assertEqual(control._current, control._goal)
                 self.assertIsNone(control._animation_job)
             if control is controls[0]:

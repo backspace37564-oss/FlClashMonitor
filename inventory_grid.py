@@ -120,7 +120,8 @@ def positions(sections, width, compact):
 class CardBrowser(PaintSurface):
     def __init__(self, parent, local, command):
         super().__init__(parent, 160, takefocus=True)
-        self.bar = ttk.Scrollbar(parent, orient='vertical', command=self._scroll)
+        self.bar = ttk.Scrollbar(parent, orient='vertical', command=self._scroll,
+                                 style='Card.Vertical.TScrollbar')
         self._feedback_layer = _SwitchLayer(self)
         self._switch_tokens = {}
         self.configure(yscrollcommand=self._report_scroll, yscrollincrement=1)
@@ -213,6 +214,7 @@ class CardBrowser(PaintSurface):
             self.pack(fill='both',expand=True)
 
     def set_animation_enabled(self, enabled):
+        self.set_hover_enabled(enabled)
         self._wheel_motion.set_animation_enabled(enabled)
         self._feedback_layer.set_animation_enabled(enabled)
 
@@ -290,7 +292,9 @@ class CardBrowser(PaintSurface):
         self.configure(cursor='hand2' if token else '')
         for t in (prev, token):
             if t in self.targets:
-                self.restyle(self._tags[t],int(t==token))
+                tag, context = self._tags[t], self._context
+                self.hover_face(tag, int(t == token), lambda t=t, tag=tag: (
+                    self._context == context and self._tags.get(t) == tag))
 
     def _move(self,event):
         hit = self._hit(event)
@@ -502,8 +506,11 @@ class CardBrowser(PaintSurface):
             bg = p['card']
         if not e.active and not e.header and not border:
             border = p['border']
-        self.face(tag,(x*s,y*s,r*s,b*s),round(s*14),(bg,p['active_card'] if e.current else p['card_hover']),
-                  outlines=(border,),state=int(self.hover==e.token))
+        hover = p['primary_container'] if e.current else p['card_hover']
+        self.face(tag, (x*s,y*s,r*s,b*s), round(s*14), (bg, hover),
+                  outlines=(border, p['active_border']), state=int(self.hover == e.token))
+        if (e.current or focus) and hasattr(self, "surface"):
+            self.surface(None, (x*s+2, y*s+2, r*s-2, b*s-2), 12*s, "", border, 2, tags=content)
         def icon(kind, left, center, ink, size=18):
             stroke_icon(self,kind,(left)*s,(center-size/2)*s,size*s,ink,tags=content)
         def label(left,center,value,room,ink='text',font=FONT_SM,side='w',*,tail=False):
