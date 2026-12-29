@@ -397,7 +397,8 @@ class Cases(unittest.TestCase):
             def __init__(self,status,payload):
                 self.status_code=status;self.payload=payload
             def json(self):return self.payload
-        api=LocalController(Settings(api='http://127.0.0.1:9',secret=''))
+        from monitor import Controller
+        api=Controller(Settings(api='http://127.0.0.1:9',secret=''))
         calls=[]
         def request(method,path,**kwargs):
             calls.append(path)
@@ -413,7 +414,7 @@ class Cases(unittest.TestCase):
         self.assertNotIn('COMPATIBLE',once)
         self.assertEqual(members(once,'选择'),['真实节点'])
 
-        missing=LocalController(Settings(api='http://127.0.0.1:9',secret=''))
+        missing=Controller(Settings(api='http://127.0.0.1:9',secret=''))
         calls=[]
         def absent(method,path,**kwargs):
             calls.append(path)
@@ -589,7 +590,8 @@ class Cases(unittest.TestCase):
             (f/'.routewatch-test').write_bytes(b'temp')
             (f/'unrelated.txt').write_bytes(b'keep')
         Backend(self.home,self.reg)
-        self.assertFalse(list(self.home.rglob('.routewatch-test')))
+        # A filename alone is no longer enough to establish ownership.
+        self.assertEqual(len(list(self.home.rglob('.routewatch-test'))), 2)
         self.assertEqual(len(list(self.home.rglob('unrelated.txt'))),2)
 
     def _start_with_fake_kernel(self, message):
@@ -607,6 +609,7 @@ class Cases(unittest.TestCase):
             def poll(self):
                 return 1
         class Apps:
+            key = 'b' * 24
             def paths(self):
                 return {}
         ports = iter(range(21001, 21013))

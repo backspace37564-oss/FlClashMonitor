@@ -32,6 +32,10 @@ class FlClash:
     service_owned: bool = False
     check_state: str = field(default='', compare=False)
 
+    @property
+    def can_modify(self):
+        return not self.service_owned or (self.born > 0 and not self.check_state)
+
 
 _CORE_NAMES = ('flclashcore.exe', 'flclash-core.exe')
 
@@ -118,13 +122,14 @@ def _runtime():
                              or not path.is_relative_to(exe.resolve().parent)):
         raise CaptureProblem('external_owner', UNKNOWN)
     service = not born or path is None
+    helper = False
     if service:
-        companion = any(type(other) is int and 0 < other < 2**32 and other != pid
-                        for name in ('flclashhelperservice.exe', 'flclash.exe')
-                        for other in tasks.get(name, ()))
-        if (not denied and elevated()) or not exe.is_file() or not companion:
+        def companion(name):
+            return any(type(other) is int and 0 < other < 2**32 and other != pid
+                       for other in tasks.get(name, ()))
+        helper = companion('flclashhelperservice.exe')
+        if not exe.is_file() or not (helper or companion('flclash.exe')):
             raise CaptureProblem('external_owner', UNKNOWN)
-        born = 0
     root = flclash_setup.find_client_root()
     _, config, patch = flclash_setup.read_preferences(root)
     address = patch.get('external-controller') or ('' if service else flclash_setup.CONTROLLER)
@@ -140,9 +145,11 @@ def _runtime():
     if owners.get(port) != pid:
         raise CaptureProblem('external_owner', UNKNOWN)
     if service:
-        if not ports or _core_pid(flclash_setup._tasklist_pids()) != pid:
+        again = flclash_setup._tasklist_pids()
+        if (not ports or _core_pid(again) != pid or (born and _created(pid) != born)
+                or tasks.get('flclashhelperservice.exe') != again.get('flclashhelperservice.exe')):
             raise CaptureProblem('external_owner', UNKNOWN)
-        process = ('service', pid)
+        process = ('service', pid, born)
     else:
         if _created(pid) != born:
             raise CaptureProblem('external_owner', UNKNOWN)
@@ -150,7 +157,9 @@ def _runtime():
     stamp = (*process, port, str(root), config.get('currentProfileId'), secret, ports)
     identity = hashlib.sha256(json.dumps(stamp).encode()).hexdigest()
     verified = tuple(p for p in ports if owners.get(p) == pid)
-    return FlClash(pid, port, enabled, ports, verified, identity, born, service_owned=service), api
+    state = ('capture_denied' if denied else 'external_owner') if service and (not born or not helper) else ''
+    return FlClash(pid, port, enabled, ports, verified, identity, born, service_owned=service,
+                   check_state=state), api
 
 
 def inspect_flclash():
@@ -173,10 +182,13 @@ def verify_listeners(peer):
         owners = _loopback_owners(ports)
         if not peer.pid or not owners or any(owners.get(p) != peer.pid for p in ports):
             raise ValueError
-        if peer.service_owned and not peer.born:
-            if _core_pid(flclash_setup._tasklist_pids()) != peer.pid:
+        if peer.service_owned:
+            tasks = flclash_setup._tasklist_pids()
+            if (_core_pid(tasks) != peer.pid or not peer.can_modify
+                    or not any(type(p) is int and p > 0 and p != peer.pid
+                               for p in tasks.get('flclashhelperservice.exe', ()))):
                 raise ValueError
-        elif not peer.born or _created(peer.pid) != peer.born:
+        if not peer.born or _created(peer.pid) != peer.born:
             raise ValueError
     except (OSError, TypeError, ValueError, flclash_setup.SetupError):
         raise CaptureProblem('external_owner', 'FlClash 进程或端口已变化，请重新核对。') from None
@@ -187,7 +199,7 @@ def _switch_external(expected, enabled, check):
     try:
         current, api = _runtime()
         if (not api or not current.identity or current != expected or current.ports != current.verified
-                or not (current.service_owned or elevated())
+                or not current.can_modify or not (current.service_owned or elevated())
                 or type(enabled) is not bool or current.tun is None or current.tun == enabled):
             raise CaptureProblem('capture_changed', 'FlClash 状态已变化，请重新核对。')
         check()

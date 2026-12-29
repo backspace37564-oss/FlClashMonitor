@@ -5,6 +5,10 @@ from ctypes import wintypes as wt
 from dataclasses import replace
 import hashlib
 import json
+import os
+import re
+import stat
+from file_ops import atomic_write, checked_bytes, file_revision, unlink_verified
 from pathlib import Path
 import secrets
 import socket
@@ -20,13 +24,14 @@ from egress_probe import _loopback_owners
 from monitor import (Controller, DEFAULT_ROUTE_BINDINGS, Settings, _pool_areas, prefer_same_region, region_candidates,
                      ProbeScopeChanged, ProbeUnavailable, controller_backoff, group_policy, region_label,
                      retry_after_seconds, valid_snapshot_name)
-from .live import CONNECTIONS, LiveRules, Pools, PREFIX, HEALTH, ProviderPending
+from .live import CONNECTIONS, LiveRules, Pools, PREFIX, SETS, HEALTH, ProviderPending, _selection_check
 from source_priority import FIELD, LOCAL_ID, LOCAL_OWNER, ranked
 from .policy_scope import connection_policy, selection_paused, source_owners, staged_groups
 from . import probe_copies
 from . import pair_policy, session_pairs
 from .startup_health import PARALLEL as HEALTH_PARALLEL
-from .sources import Problem, atomic
+from .sources import Problem, seal
+from file_ops import atomic_write as atomic
 from .capture_errors import TunChangeError, external_state, failure_state
 
 BASE = Path(__file__).resolve().parent
@@ -67,12 +72,33 @@ class LocalController(Controller):
     """Controller snapshot for our private core whose nodes live in a provider."""
     independent_controller = True
 
+    def __init__(self, settings, *, inspection=None):
+        super().__init__(settings)
+        self._endpoint = (settings.api, settings.secret)
+        self._inspection = inspection
+        self._bound = inspection if inspection is not None else CONNECTIONS.get(self._endpoint)
+        self._token = getattr(self._bound, '_session_token', self._bound)
+
     @property
     def owner(self):
-        return CONNECTIONS.get((self.s.api, self.s.secret))
+        core = self._bound
+        if (core is None or (self.s.api, self.s.secret) != self._endpoint
+                or self._token is None or getattr(core, '_session_token', core) is not self._token):
+            return None
+        if self._inspection is not None:
+            return core if core.api is self else None
+        return core if CONNECTIONS.get(self._endpoint) is core else None
+
+    def _require_owner(self):
+        core = self.owner
+        if core is None or (getattr(core, 'child', None) is not None and not core.alive()):
+            raise ProbeScopeChanged('本机连接已变化，已取消旧会话的请求。')
+        return core
 
     def request(self, method, path, **kwargs):
-        core = self.owner
+        core = self._require_owner()
+        if self._inspection is not None and method != 'GET':
+            raise ProbeScopeChanged('检查内核只允许只读请求。')
         if core and method == 'GET' and path.startswith('/proxies/') and path.endswith('/delay'):
             name = unquote(path[len('/proxies/'):-len('/delay')])
             observed = self._probe_snapshot.get(name, {})
@@ -100,10 +126,13 @@ class LocalController(Controller):
                     response = super().request(method, path, **kwargs)
                     verify_bank()
                     return response
-        return super().request(method, path, **kwargs)
+        self._require_owner()
+        response = super().request(method, path, **kwargs)
+        self._require_owner()
+        return response
 
     def patch_configs(self, payload):
-        core = self.owner
+        core = self._require_owner()
         target = (payload.get('tun') or {}).get('enable')
         if isinstance(payload.get('tun'), dict) and (core is None or not core.owned()):
             raise TunChangeError('local_owner', '无法确认独立内核归属，未更改 TUN。请重新检测。')
@@ -161,13 +190,14 @@ class LocalController(Controller):
         return data
 
     def delay_result(self, name, *, url=None, timeout_ms=None, expected=None):
-        if self.owner and timeout_ms is None:
+        self._require_owner()
+        if timeout_ms is None:
             timeout_ms = max(6500,self.s.threshold)
         return super().delay_result(name,url=url,timeout_ms=timeout_ms,expected=expected)
 
     def group_delay(self, group, **kwargs):
-        core = self.owner
-        if not core or group not in GROUPS:
+        core = self._require_owner()
+        if self._inspection is not None or group not in GROUPS:
             return super().group_delay(group, **kwargs)
         pools = core.pools
         if pools is None:
@@ -185,13 +215,20 @@ class LocalController(Controller):
 
     def switch(self, name):
         core = self.owner
+        # Credential-free in-memory selectors have no transport or running
+        # core. Never adopt a late network/session binding for an old request.
+        if core is None and self._bound is None and not self.s.secret:
+            model = CONNECTIONS.get(self._endpoint)
+            if model is not None and not hasattr(model, 'api') and not hasattr(model, '_session_token'):
+                core = model
         live = getattr(core, 'live', None)
         if live is None:
             # An independent worker must never send a late selector PUT to
             # another controller that happens to have taken the same port.
             raise Problem('本次连接已结束，已取消旧的选点请求。')
         with live.lock:
-            if self.owner is not core or core.live is not live or not core.pools:
+            if ((self.owner is not core and (self._bound is not None or CONNECTIONS.get(self._endpoint) is not core))
+                    or core.live is not live or not core.pools):
                 raise Problem('本机连接已变化，已取消旧的选点请求。')
             prior = self._probe_snapshot.get(name, {})
             if ('rw-revision' in prior and (not core.pools or core.pools.revision != prior['rw-revision']
@@ -206,24 +243,34 @@ class LocalController(Controller):
             core.last_picks = None
             core.pools.choose(self.s.group, name)
 
+    def _rules(self, operation):
+        core = self._require_owner()
+        live = core.live
+        if live is None:
+            raise ProbeScopeChanged('检查内核不提供应用规则。')
+        with live.lock:
+            if self._require_owner().live is not live:
+                raise ProbeScopeChanged('规则所属连接已变化。')
+            result = operation(live)
+            self._require_owner()
+            return result
+
     def raw_rules(self):
-        return self.owner.live.rows() if self.owner else super().raw_rules()
+        return self._rules(lambda live: live.rows())
 
     def rule_providers(self):
-        return self.owner.live.providers() if self.owner else super().rule_providers()
+        return self._rules(lambda live: live.providers())
 
     def refresh_rule_provider(self, name):
-        if not self.owner:
-            return super().refresh_rule_provider(name)
-        live = self.owner.live
-        with live.lock:
+        def refresh(live):
             if name not in live.files or not live.core.owned():
                 raise ValueError('当前订阅不包含该应用规则。')
             live.mirror(name)
+        return self._rules(refresh)
 
     def proxies(self):
-        core = self.owner
-        if not core:
+        core = self._require_owner()
+        if self._inspection is not None:
             return super().proxies()
         live = core.live
         if live is None:
@@ -259,6 +306,7 @@ class LocalController(Controller):
                         row['_rw_pair'] = (proof.tag, proof.other)
             # Only controller readback can authorize periodic persistence. Stale
             # cards from a previous bank must never overwrite a newer selection.
+            self._require_owner()
             tagged = annotate(visible, getattr(core,'exit_map',{}))
             core.last_picks = (getattr(core.pools, 'revision', None),
                                {group: tagged.get(group, {}).get('now') for group in GROUPS})
@@ -421,12 +469,106 @@ def startup_preference(policy, nodes, saved, initial, areas_map=None, *, paused=
     return match
 
 
+_OWNER = '.routewatch-owner.bin'
+_FIXED = frozenset(('config.yaml', 'nodes.yaml', 'cache.db', 'mihomo.log'))
+
+
+def _folder_id(path):
+    """Use volume/file IDs and creation time, never a resolved path alone."""
+    path = path.absolute()
+    for part in (*reversed(path.parents), path):
+        info = part.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            raise OSError('运行目录存在重定向。')
+    if not info.st_ino:
+        raise OSError('无法核对运行目录身份。')
+    return [info.st_dev, info.st_ino, getattr(info, 'st_birthtime_ns', 0)]
+
+
+def _location(root):
+    return [str(root.absolute()), _folder_id(root.parent), _folder_id(root)]
+
+
+def _runtime_names(slots, key):
+    names = set(_FIXED)
+    if slots:
+        if not (type(slots) is int and 4 <= slots <= 65536 and re.fullmatch('[0-9a-f]{24}', key)):
+            raise ValueError
+        names.update(Pools.key(bank, i) + '.yaml' for bank in ('nodes', 'reserve') for i in range(slots))
+        names.update('rw-' + name + '.list' for name in SETS.values())
+        names.update(f'rw-FMApp-{key}-{phase}-{channel}.list'
+                     for channel in app_rules.CHANNELS for phase in ('first', 'rest'))
+    return names
+
+
+def _runtime_asset(name, names):
+    if name in names:
+        return True
+    # file_ops.atomic_write stages .<asset>.<8 random chars>.tmp. Never
+    # infer ownership from a generic .routewatch-* prefix.
+    staging = re.fullmatch(r'\.(.+)\.[a-z0-9_]{8}\.tmp', name)
+    return bool(staging and staging[1] in names)
+
+
+def _remove_empty(path, identity):
+    """Only remove the exact empty directory. Never traverse unknown children."""
+    if _folder_id(path) != identity or next(path.iterdir(), None) is not None:
+        return
+    if os.name != 'nt':
+        if _folder_id(path) == identity:
+            path.rmdir()
+        return
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    create = kernel.CreateFileW
+    create.argtypes = (wt.LPCWSTR, wt.DWORD, wt.DWORD, wt.LPVOID, wt.DWORD, wt.DWORD, wt.HANDLE)
+    create.restype = wt.HANDLE
+    # DELETE, no share-delete, OPEN_REPARSE_POINT | BACKUP_SEMANTICS.
+    handle = create(str(path), 0x10000, 3, None, 3, 0x02200000, None)
+    if handle == wt.HANDLE(-1).value:
+        return
+    try:
+        if _folder_id(path) == identity:
+            delete = wt.BOOL(1)
+            kernel.SetFileInformationByHandle(wt.HANDLE(handle), 4, ctypes.byref(delete), ctypes.sizeof(delete))
+    finally:
+        kernel.CloseHandle(wt.HANDLE(handle))
+
+
+def clean_sessions(root):
+    """A legacy, locked or unverifiable directory is retained for manual review."""
+    skipped = 0
+    try:
+        _folder_id(root)
+        candidates = [p for p in root.iterdir() if re.fullmatch(r'inspect-[a-z0-9_]{8}', p.name)]
+        sessions = root / 'sessions'
+        if sessions.exists():
+            _folder_id(sessions)
+            for folder in sessions.iterdir():
+                if re.fullmatch(r'[0-9]{1,20}', folder.name):
+                    candidates.append(folder / 'engine')
+    except OSError:
+        return 1
+    for path in candidates:
+        try:
+            _folder_id(path)
+            if not Core(path).clear_runtime():
+                skipped += 1
+        except FileNotFoundError:
+            continue
+        except OSError:
+            skipped += 1
+    return skipped
+
+
 class Core:
     def __init__(self, root, settings=None):
         self.root = Path(root)
         self.settings = settings or Settings()
         self.child = self.job = None
         self.api = None
+        self._session_token = object()
+        self._runtime_owner = None
         self.port = self.control = 0
         self.listeners = []
         self.expected = ()
@@ -474,7 +616,10 @@ class Core:
         secret = secrets.token_urlsafe(32)
         self.settings = replace(self.settings, api=f'http://127.0.0.1:{self.control}', secret=secret,
                                 group=self.settings.group if self.settings.group in GROUPS else GROUPS[0])
-        self.api = LocalController(self.settings)
+        self._session_token = object()
+        if probe:
+            self._claim_runtime(0, '')
+            self.api = LocalController(self.settings, inspection=self)
         config = {'mode':'rule','ipv6':False,'allow-lan':False,'bind-address':'127.0.0.1','log-level':'error',
                   'external-controller':f'127.0.0.1:{self.control}', 'secret':secret,
                   'profile':{'store-selected':False}, 'find-process-mode':'off',
@@ -502,6 +647,7 @@ class Core:
                          'auto-route':True,'auto-detect-interface':True,
                          'dns-hijack':['any:53','tcp://any:53']}
         config['find-process-mode'] = 'strict'
+        self._claim_runtime(max(4, getattr(self, 'source_slots', 0)), app.key)
         self.pools = Pools(self, config)
         slots = self.settings.route_bindings
         for slot,port in PORTS.items():
@@ -517,6 +663,7 @@ class Core:
         config['listeners'] = [dict(entry) for entry in self.listeners]
         self.live = LiveRules(self, config, app, make_rules, ROUTES['domains']['google'])
         CONNECTIONS[(self.settings.api, self.settings.secret)] = self
+        self.api = LocalController(self.settings)
         return config
 
     def _start_once(self, raw, picks, *, probe, dedicated, check_selection=None):
@@ -600,7 +747,9 @@ class Core:
     def start(self, raw, picks=None, *, probe=False, dedicated=True, check_selection=None):
         if self.child is not None:
             raise Problem("请先断开当前内核。")
+        file_revision(self.root / _OWNER)  # Reject redirected parents before mkdir.
         self.root.mkdir(parents=True, exist_ok=True)
+        _folder_id(self.root)
         last_bind = None
         for attempt in range(3):
             try:
@@ -619,16 +768,33 @@ class Core:
                 raise
         raise last_bind
 
-    def delay_map(self, url, *, timeout_ms=6500, bank=None, names=None):
+    def delay_map(self, url, *, timeout_ms=6500, bank=None, names=None, check=None):
         """Return a positive latency map for provider nodes through this core."""
         from monitor import ControllerHTTPError
         from quality import probe_summary
 
+        from threading import Event, Lock
         gate = getattr(self, 'start_gate', None)
-        if gate:
-            gate.check()
-        self.health_summary = None
-        self.health_unreported = frozenset()
+        guard = check or _selection_check.get()
+        session = getattr(self, '_session_token', None)
+        api = self.api
+        stopped = Event()
+        dispatch_lock = Lock()
+        sent = 0
+
+        def valid():
+            if (stopped.is_set() or getattr(self, '_session_token', None) is not session
+                    or self.api is not api or (isinstance(api, LocalController) and api.owner is not self)):
+                raise Problem('连接已变化，已取消测速。', code='cancelled')
+            if gate:
+                gate.check()
+            if guard:
+                guard()
+
+        valid()
+        if not guard:
+            self.health_summary = None
+            self.health_unreported = frozenset()
         if not self.owned() or not self.nodes:
             raise Problem("本机内核未就绪，无法检测节点。")
         pools = self.pools
@@ -639,19 +805,23 @@ class Core:
         delays, metadata = {}, {}
 
         def finish(error=None):
-            self.health_summary = probe_summary(statuses, metadata)
-            if error:
-                raise Problem(f'{error} {self.health_summary.text()}。', status=error.status,
-                              retry_after=error.retry_after) from None
+            valid()
+            summary = probe_summary(statuses, metadata)
+            valid()
             if self.pools is not pools or (pools and (
                     revision != getattr(pools, 'revision', None) or (not bank and chosen != pools.bank)
                     or layout is not pools.layouts.get(chosen))):
-                self.health_summary = None
                 raise Problem('测速期间订阅已变化，已丢弃结果。')
+            valid()
+            self.health_summary = summary
+            if error:
+                raise Problem(f'{error} {summary.text()}。', status=error.status,
+                              retry_after=error.retry_after) from None
             self.health_unreported = frozenset(n for n, status in statuses.items() if status == 'unreported')
             return delays
 
         def limited(seconds):
+            valid()
             retry = controller_backoff(self.settings, 'health', seconds or 60)
             return Problem(f'内核限流，请在 {retry} 秒后重试。', status=429, retry_after=retry)
 
@@ -678,11 +848,16 @@ class Core:
             metadata = {n: {'rw-source': row[0]} for n, row in layout.items()}
 
         def request(path):
-            if gate:
-                gate.check()
+            nonlocal sent
+            valid()
+            with dispatch_lock:
+                if stopped.is_set():
+                    raise Problem('已取消测速。', code='cancelled')
+                sent += 1
             try:
-                response = self.api.request('GET', path, params={'url':url, 'timeout':timeout_ms},
-                                            timeout=(2, timeout_ms/1000+2), allow_error=True)
+                response = api.request('GET', path, params={'url':url, 'timeout':timeout_ms},
+                                       timeout=(2, timeout_ms/1000+2), allow_error=True)
+                valid()
                 status = response.status_code
                 if status in (503, 504):
                     return 'timeout' if status == 504 else 'failed', None
@@ -730,19 +905,28 @@ class Core:
 
             remaining = iter(requests_by_name)
             errors = []
-            if gate:
-                gate.check()
-            with ThreadPoolExecutor(max_workers=HEALTH_PARALLEL) as executor:
-                pending = {executor.submit(probe, n): n for n in islice(remaining, HEALTH_PARALLEL)}
+            pending = {}
+            executor = ThreadPoolExecutor(max_workers=HEALTH_PARALLEL)
+
+            def submit(count):
+                for name in islice(remaining, count):
+                    valid()
+                    pending[executor.submit(probe, name)] = name
+                    valid()
+
+            try:
+                submit(HEALTH_PARALLEL)
                 while pending:
-                    if getattr(self, 'start_gate', None):
-                        self.start_gate.check()
-                    done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                    valid()
+                    done, _ = wait(pending, timeout=.05, return_when=FIRST_COMPLETED)
+                    valid()
                     for future in done:
                         name = pending.pop(future)
                         try:
                             status, delay = future.result()
                         except Problem as exc:
+                            if exc.code == 'cancelled':
+                                raise
                             errors.append(exc)
                             status = ('throttled' if exc.status == 429 else
                                       'timeout' if exc.code == 'timeout' else 'skipped')
@@ -752,9 +936,24 @@ class Core:
                             if delay:
                                 delays[member] = delay
                     if not errors:
-                        if getattr(self, 'start_gate', None):
-                            self.start_gate.check()
-                        pending.update((executor.submit(probe, n), n) for n in islice(remaining, len(done)))
+                        submit(len(done))
+            except Problem as exc:
+                stopped.set()
+                with dispatch_lock:
+                    count = sent
+                if count:
+                    raise Problem(f'{exc} 已发出的 {count} 个测速请求无法撤回，结果已丢弃。',
+                                  code=exc.code or 'cancelled', status=exc.status,
+                                  retry_after=exc.retry_after) from exc
+                raise
+            finally:
+                if pending:
+                    stopped.set()
+                for future in pending:
+                    future.cancel()
+                executor.shutdown(wait=False, cancel_futures=True)
+                if pending:
+                    wait(pending, timeout=.1)
             # A controller failure invalidates the map even when other probes succeeded.
             return finish(max(errors, key=lambda exc: exc.retry_after or 0, default=None))
         group = HEALTH[chosen] if pools else GROUPS[0]
@@ -809,20 +1008,65 @@ class Core:
                     app_routes._signature(self.settings.api,self.settings.secret),
                     hashlib.sha256(repr(self.expected).encode()).hexdigest(),'strict',registry,self.expected)
 
-    def clear_runtime(self):
-        # atomic() can leave its staging file if the process was killed.
-        for path in self.root.glob(".routewatch-*"):
-            if path.is_file():
-                path.unlink(missing_ok=True)
-        for bank in ('nodes', 'reserve'):
-            for path in self.root.glob(bank+'-[0-9]*.yaml'):
-                if path.stem[len(bank)+1:].isdigit() and path.is_file():
-                    path.unlink(missing_ok=True)
-        for path in self.root.glob('rw-*.list'):
-            if path.is_file() and (path.name.startswith('rw-RW-domains-') or path.name.startswith('rw-FMApp-')):
-                path.unlink(missing_ok=True)
-        for name in ('config.yaml','nodes.yaml','reserve.yaml','cache.db','mihomo.log'):
-            (self.root/name).unlink(missing_ok=True)
+    def _claim_runtime(self, slots, key):
+        file_revision(self.root / _OWNER)
+        root = self.root
+        root.mkdir(parents=True, exist_ok=True)
+        marker = root / _OWNER
+        location = _location(root)
+        if file_revision(marker) is not None and not self.clear_runtime(prune=False):
+            raise Problem('运行目录归属未核实，已保留原文件。请检查运行目录或恢复权限。')
+        names = _runtime_names(slots, key)
+        if any(_runtime_asset(p.name, names) for p in root.iterdir()):
+            raise Problem('运行目录有未确认归属的同名文件，已保留原文件。请核对后重试。')
+        # A copied marker cannot authorize another folder, even at the same path.
+        packet = seal(json.dumps([location, slots, key, secrets.token_hex(16)]).encode())
+        atomic_write(marker, packet, expected=None)
+        self._runtime_owner = packet
+
+    def clear_runtime(self, *, prune=True):
+        # Closing an unstarted core must not adopt another session's files.
+        # Crash recovery constructs a fresh Core with a live inspection token.
+        if self._session_token is None and self._runtime_owner is None:
+            return True
+        root = self.root
+        marker = root / _OWNER
+        try:
+            revision = file_revision(marker)
+            if revision is None:
+                return not root.exists() or not any(p.name in _FIXED for p in root.iterdir())
+            packet = checked_bytes(marker, 4096)
+            if self._runtime_owner is not None and packet != self._runtime_owner:
+                return False
+            location, slots, key, nonce = json.loads(seal(packet, decrypt=True))
+            if location != _location(root) or not re.fullmatch('[a-f0-9]{32}', nonce):
+                return False
+            names = _runtime_names(slots, key)
+            clean = True
+            for path in root.iterdir():
+                if not _runtime_asset(path.name, names):
+                    continue
+                try:
+                    stamp = file_revision(path)
+                    data = checked_bytes(path, 64 * 1024 * 1024)
+                    if location != _location(root) or file_revision(marker) != revision:
+                        return False
+                    unlink_verified(path, stamp, data)
+                except OSError:
+                    clean = False  # Keep proof and retry the remaining assets next start.
+            if not clean or location != _location(root):
+                return False
+            unlink_verified(marker, revision, packet)
+            self._runtime_owner = None
+            if prune and re.fullmatch(r'inspect-[a-z0-9_]{8}', root.name):
+                _remove_empty(root, location[2])
+            elif (prune and root.name == 'engine' and root.parent.parent.name == 'sessions'
+                  and re.fullmatch('[0-9]{1,20}', root.parent.name)):
+                _remove_empty(root, location[2])
+                _remove_empty(root.parent, location[1])
+            return True
+        except (OSError, Problem, TypeError, ValueError, KeyError):
+            return False
 
     def close(self):
         if self.alive():
@@ -837,19 +1081,30 @@ class Core:
                 if self.alive():
                     # Retain both process and job handles for a later retry.
                     raise Problem('未确认内核已经退出，已保留会话。请重试断开。') from exc
-        if self.live:
-            CONNECTIONS.pop((self.settings.api,self.settings.secret), None)
-            self.live = self.pools = None
+        self._session_token = None
+        key = (self.settings.api, self.settings.secret)
+        if CONNECTIONS.get(key) is self:
+            CONNECTIONS.pop(key, None)
+        self.live = self.pools = None
         if self.job:
             self.job()
         self.job = self.child = None
-        self.clear_runtime()
+        self.cleanup_pending = not self.clear_runtime()
 
 
 def inspect(raw, root):
-    with tempfile.TemporaryDirectory(prefix='inspect-',dir=root) as directory:
-        core = Core(Path(directory))
+    root = Path(root)
+    _folder_id(root)
+    # TemporaryDirectory recursively removes unrecognised children on exit.
+    core = Core(Path(tempfile.mkdtemp(prefix='inspect-', dir=root)))
+    identity = _folder_id(core.root)
+    try:
+        return core.start(raw, probe=True).nodes
+    finally:
+        core.close()
+        # A failure before the runtime claim (e.g. no free port) has no
+        # assets, but can still leave the newly created empty directory.
         try:
-            return core.start(raw,probe=True).nodes
-        finally:
-            core.close()
+            _remove_empty(core.root, identity)
+        except OSError:
+            pass

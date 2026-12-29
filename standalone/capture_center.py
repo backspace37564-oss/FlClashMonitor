@@ -11,10 +11,10 @@ import re
 import time
 import winreg
 
-from file_ops import atomic_write
+from file_ops import atomic_write, checked_bytes, file_revision, unlink_verified
 from . import windows_tun
 from .proxy import KEY, LEASE_LIMIT, WinInet
-from .sources import seal
+from .sources import Problem, seal
 from .capture_errors import CaptureProblem, failure_state
 
 
@@ -40,6 +40,44 @@ def _writable():
 
 def _record(backend):
     return backend.root / 'capture-handoff.bin'
+
+
+def _review(backend):
+    return backend.root / 'capture-review.bin'
+
+
+def _journal(path):
+    """Distinguish read errors from a readable record lacking a usable plan."""
+    try:
+        revision = file_revision(path)
+        if revision is None:
+            return '', '', None
+        if revision[2] > LEASE_LIMIT:
+            # Bind an oversized record to its full file identity without
+            # reading unbounded data or decrypting it.
+            with path.open('rb') as stream:
+                head = stream.read(LEASE_LIMIT)
+            if file_revision(path) != revision:
+                raise OSError
+            return hashlib.sha256(head + repr(revision).encode()).hexdigest(), 'oversized', revision
+        data = checked_bytes(path, LEASE_LIMIT)
+        if data is None or file_revision(path) != revision:
+            raise OSError
+    except OSError:
+        return 'invalid', 'inaccessible', None
+    tag = hashlib.sha256(data).hexdigest()
+    try:
+        plan = json.loads(seal(data, decrypt=True))
+        if (type(plan['tun']) is not bool or type(plan['proxy']) is not int
+                or not 0 <= plan['proxy'] <= 65535 or not isinstance(plan['identity'], str)
+                or not plan['identity'] or any(not re.fullmatch('[0-9a-f]{64}', plan[k])
+                                              for k in ('before', 'off'))):
+            raise ValueError
+    except OSError:
+        return 'invalid', 'inaccessible', None
+    except (ValueError, TypeError, KeyError, RecursionError, Problem):
+        return tag, 'corrupt', revision
+    return tag, 'valid', revision
 
 
 def _tag(path):
@@ -77,6 +115,23 @@ class CaptureState:
     lease: str = field(repr=False)
     record: str = field(repr=False)
     observed: float = field(default_factory=time.monotonic, compare=False)
+    auth_epoch: int = 0
+    review: str = field(default='', repr=False)
+    record_kind: str = field(default='', compare=False)
+    record_revision: tuple | None = field(default=None, repr=False, compare=False)
+
+    @property
+    def pending(self):
+        return bool(self.record or self.review)
+
+    @property
+    def can_repair(self):
+        local_free = not self.lease and (not self.session or (self.owned and self.tun is False))
+        if self.record:
+            return local_free and self.record != 'invalid' and self.record_kind != 'inaccessible'
+        return bool(self.review and self.review != 'invalid' and local_free
+                    and self.registry and self.pac is not None and self.proxy != 'unknown'
+                    and self.external.tun is not None)
 
     @property
     def blocker(self):
@@ -84,6 +139,12 @@ class CaptureState:
 
     @property
     def block_reason(self):
+        if self.record_kind == 'inaccessible' or self.review == 'invalid':
+            return 'handoff_pending', '无法读取交接记录，请恢复文件权限后重新核对。'
+        if self.record_kind in ('corrupt', 'oversized'):
+            return 'handoff_pending', '交接记录损坏或过大。可归档原件，再核对当前网络环境。'
+        if self.review and not self.record:
+            return 'handoff_pending', '旧记录已归档，尚未确认网络归还。请重新核对并确认当前环境。'
         if self.record:
             return 'handoff_pending', '已有交接记录，可选择还给 FlClash。'
         if self.pac is not False:
@@ -105,6 +166,8 @@ class CaptureState:
             return 'capture_changed', '未发现需要交接的 FlClash 流量。'
         if self.lease or self.tun:
             return 'capture_changed', '请先切到仅本机端口。'
+        if not self.external.can_modify:
+            return 'external_owner', '服务进程代次未核实。可继续查看状态或仅使用本机端口。'
         if self.external.ports != self.external.verified:
             return 'external_owner', 'FlClash 的代理端口归属未核实，不能交接。'
         if self.external.tun and not (self.admin or self.external.service_owned):
@@ -139,19 +202,54 @@ class CaptureState:
 
     def public(self):
         stale = not 0 <= time.monotonic()-self.observed <= 60
-        return dict(summary=self.summary, blocker=self.blocker, can_handoff=not self.blocker and not stale,
-                    pending=bool(self.record), tun=self.tun, external_tun=self.external.tun,
+        takeover = not self.blocker and not stale
+        return dict(summary=self.summary, blocker=self.blocker, can_handoff=takeover, can_takeover=takeover,
+                    usable=not stale, auth_epoch=self.auth_epoch, can_repair=self.can_repair and not stale,
+                    can_restore=bool(self.record or (not self.review and (self.external.tun or self.proxy == 'flclash'))),
+                    pending=self.pending, review=bool(self.review), tun=self.tun, external_tun=self.external.tun,
                     proxy=self.proxy, proxy_port=self.proxy_port, pac=self.pac, port=self.port, owned=self.owned,
                     external_ports=self.external.ports, verified_ports=self.external.verified,
                     admin=self.admin, writable=self.writable, stale=stale)
 
 
+@dataclass(frozen=True)
+class CaptureReadout:
+    """A historical observation can remain visible after all write rights expire."""
+    snapshot: CaptureState | None = None
+    usable: bool = False
+    auth_epoch: int = 0
+    changed_fields: tuple = ()
+    invalidated_at: float | None = None
+    pending_refresh: bool = False
+
+    def invalidate(self, *fields):
+        return replace(self, usable=False, auth_epoch=self.auth_epoch + 1,
+                       changed_fields=tuple(fields), invalidated_at=time.monotonic(), pending_refresh=False)
+
+    def accept(self, snapshot, epoch):
+        if epoch != self.auth_epoch or getattr(snapshot, 'auth_epoch', epoch) != epoch:
+            return self
+        return CaptureReadout(snapshot, True, epoch)
+
+    def public(self):
+        if not self.snapshot:
+            return {}
+        data = self.snapshot.public()
+        data.update(auth_epoch=self.auth_epoch, changed_fields=self.changed_fields,
+                    pending_refresh=self.pending_refresh)
+        if not self.usable:
+            data.update(usable=False, stale=True, can_takeover=False, can_handoff=False, can_repair=False)
+        return data
+
+
 def inspect_capture(backend=None):
     """Read-only worker API. Passing None never claims a local lease."""
+    epoch = getattr(backend, '_capture_auth_epoch', 0)
     core = backend.core if backend else None
     lease = backend.lease if backend else None
     tag = _tag(lease.path) if lease else ''
-    record = _tag(_record(backend)) if backend else ''
+    record, kind, revision = _journal(_record(backend)) if backend else ('', '', None)
+    review = _tag(_review(backend)) if backend else ''
     port = core.port if core else 0
     owned, tun = False, None
     if core:
@@ -171,7 +269,8 @@ def inspect_capture(backend=None):
         pac_row = raw.get('AutoConfigURL')
         if (not {'ProxyEnable', 'ProxyServer', 'ProxyOverride', 'AutoConfigURL'} <= raw.keys()
                 or enabled not in (None, [0, winreg.REG_DWORD], [1, winreg.REG_DWORD])
-                or (pac_row is not None and not isinstance(pac_row[0], str))):
+                or (pac_row is not None and (len(pac_row) != 2 or not isinstance(pac_row[0], str)
+                                              or pac_row[1] not in (winreg.REG_SZ, winreg.REG_EXPAND_SZ)))):
             raise ValueError
         pac = bool(pac_row and pac_row[0])
         manual = _manual_port(raw) if enabled and enabled[0] else 0
@@ -190,7 +289,8 @@ def inspect_capture(backend=None):
     except Exception:
         proxy, manual, pac, sig = 'unknown', 0, None, ''
     return CaptureState(peer, port, owned, tun, proxy, manual, pac, windows_tun.elevated(),
-                        _writable(), id(core) if core else 0, sig, tag, record)
+                        _writable(), id(core) if core else 0, sig, tag, record,
+                        auth_epoch=epoch, review=review, record_kind=kind, record_revision=revision)
 
 
 def confirmed_port_only(core, mixed_port, proxy, port_open):
@@ -204,7 +304,7 @@ def confirmed_port_only(core, mixed_port, proxy, port_open):
         state = inspect_capture(capture.backend)
         return (state.session == id(core) and state.owned and state.port == mixed_port
                 and state.tun is False and state.external.tun is False
-                and state.proxy == 'off' and state.pac is False and not state.record and not state.lease
+                and state.proxy == 'off' and state.pac is False and not state.pending and not state.lease
                 and port_open(mixed_port) and capture.backend.core is core
                 and capture.port_only_selected is True)
     except (OSError, ValueError, RuntimeError):
@@ -214,7 +314,8 @@ def confirmed_port_only(core, mixed_port, proxy, port_open):
 def _validate(backend, expected, confirmed):
     if confirmed is not True or not isinstance(expected, CaptureState):
         raise CaptureProblem('capture_changed', '请先核对接管中心并明确确认。')
-    if not 0 <= time.monotonic()-expected.observed <= 60 or inspect_capture(backend) != expected:
+    if (expected.auth_epoch != getattr(backend, '_capture_auth_epoch', 0)
+            or not 0 <= time.monotonic()-expected.observed <= 60 or inspect_capture(backend) != expected):
         raise CaptureProblem('capture_changed', CHANGED)
 
 
@@ -293,9 +394,11 @@ def consume_tun_commit(backend, core):
 
 def _finish(backend, token):
     path = _record(backend)
-    if token != _tag(path):
+    revision = file_revision(path)
+    data = checked_bytes(path, LEASE_LIMIT)
+    if not data or token != hashlib.sha256(data).hexdigest():
         raise CaptureProblem('capture_changed', CHANGED)
-    path.unlink()
+    unlink_verified(path, revision, data)
 
 
 def _restore(backend, state, plan):
@@ -303,6 +406,8 @@ def _restore(backend, state, plan):
     peer = state.external
     if peer.tun is None:
         raise CaptureProblem(peer.check_state or 'external_unknown', '未能核对原 FlClash 的 TUN 状态。')
+    if not peer.can_modify:
+        raise CaptureProblem('external_owner', '未确认原服务进程代次，已保留交接记录。请重新核对。')
     if (not peer.identity or plan['identity'] != peer.identity or peer.verified != peer.ports
             or (plan['proxy'] and plan['proxy'] not in peer.verified)):
         raise CaptureProblem('external_owner', '原 FlClash 实例或端口未核实，未向其他实例还原。')
@@ -345,10 +450,10 @@ def _restore(backend, state, plan):
 def restore_handoff(backend, expected, *, confirmed=False):
     with backend._connection_lock:
         _validate(backend, expected, confirmed)
-        if not expected.record or expected.record == 'invalid':
+        if not expected.record or expected.record == 'invalid' or expected.record_kind != 'valid':
             raise CaptureProblem('handoff_pending', '未找到可核对的交接记录，请先点「重新核对」。')
         try:
-            packet = _record(backend).read_bytes()
+            packet = checked_bytes(_record(backend), LEASE_LIMIT)
             if hashlib.sha256(packet).hexdigest() != expected.record:
                 raise CaptureProblem('capture_changed', CHANGED)
             plan = json.loads(seal(packet, decrypt=True))
@@ -386,11 +491,36 @@ def archive_handoff(backend, expected, *, confirmed=False):
     """Allow an explicitly retired client to be replaced without changing the network."""
     with backend._connection_lock:
         _validate(backend, expected, confirmed)
-        if (not expected.record or expected.lease or expected.tun
-                or (expected.session and expected.tun is not False) or expected.record == 'invalid'):
-            raise CaptureProblem('archive_unknown', '请先解除本软件的接管并重新检测。')
+        if not expected.can_repair:
+            raise CaptureProblem('archive_unknown', '请先解除本软件的接管、恢复读取权限并重新检测。')
+        marker = _review(backend)
+        if not expected.record:
+            # Only an explicit, newly validated observation can resolve quarantine.
+            revision = file_revision(marker)
+            data = checked_bytes(marker, LEASE_LIMIT)
+            if not data or hashlib.sha256(data).hexdigest() != expected.review:
+                raise CaptureProblem('capture_changed', CHANGED)
+            _require(backend, expected)
+            unlink_verified(marker, revision, data)
+            return '已核对并确认当前网络环境，未修改 Windows 或 FlClash 设置。'
         path = _record(backend)
-        path.rename(path.with_name('capture-archived-' + expected.record[:16] + '.bin'))
+        target = path.with_name('capture-archived-' + expected.record[:16] + '.bin')
+        if file_revision(target) is not None:
+            raise CaptureProblem('archive_unknown', '归档目标已存在，已保留原件。请核对后重试。')
+        damaged = expected.record_kind in ('corrupt', 'oversized')
+        if _journal(path) != (expected.record, expected.record_kind, expected.record_revision):
+            raise CaptureProblem('capture_changed', CHANGED)
+        if damaged and not expected.review:
+            # Write the barrier first. Even a crash immediately after rename
+            # must not look like a successful network restoration.
+            atomic_write(marker, expected.record.encode(), expected=None)
+            expected = replace(expected, review=_tag(marker))
+        _require(backend, expected)
+        if _journal(path) != (expected.record, expected.record_kind, expected.record_revision):
+            raise CaptureProblem('capture_changed', CHANGED)
+        path.rename(target)
+        if damaged or expected.review:
+            return '原件已归档，尚未确认网络归还。请重新核对并确认当前环境。'
         return '旧交接记录已加密归档，未修改网络。'
 
 

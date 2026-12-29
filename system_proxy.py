@@ -7,7 +7,7 @@ from egress_probe import _loopback_owners
 from monitor import Controller, local_controller_port, read_windows_proxy_state
 from standalone import mode
 from standalone.backend import _start_guard
-from standalone.proxy import Lease
+from standalone.proxy import Lease, lease_pending
 from standalone.sources import Problem
 from ui_kit import PillButton
 
@@ -97,6 +97,30 @@ def change(settings, lease, action, port, expected, launch_guard, *, verified=No
     return '已关闭 Windows 手动代理，原地址和绕过列表保留。'
 
 
+def restore_independent(app, *, displayed_tag=None):
+    """Confirmation and worker both bind to the same historical lease."""
+    backend = app.backend
+    lease = backend.lease
+    try:
+        tag = lease.recovery_tag()
+        if displayed_tag is not None and tag != displayed_tag:
+            raise LeaseChanged('代理租约已变化，请重新核对后再还原。')
+    except (OSError, Problem) as exc:
+        app.display(str(exc) if isinstance(exc, Problem) else '历史代理租约不可读，请核对权限后重试。', '#deab22')
+        return
+    if not messagebox.askyesno('还原历史代理', '确认原会话已退出，按这份租约还原 Windows 代理设置吗？',
+                               parent=app.root, default='no'):
+        return
+
+    def restore():
+        with backend._connection_lock:
+            if backend.core or app.backend is not backend or backend.lease is not lease:
+                raise LeaseChanged('连接已变化，请重新核对后再还原。')
+            return lease.restore_pending(tag)
+
+    app._work('release', '正在核对并还原上次代理设置', restore)
+
+
 class ProxyBar:
     def __init__(self, app):
         self.app = app
@@ -129,7 +153,16 @@ class ProxyBar:
         self.next = time.monotonic()+3
         app = self.app
         state = read_windows_proxy_state()
-        label, action = describe(state,self.port(),self.lease.path.exists())
+        pending = lease_pending(self.lease.path)
+        label, action = describe(state,self.port(),pending)
+        if app.independent and not app.backend.core and pending:
+            label, action = '待还原', 'release'
+        self._recovery_tag = None
+        if app.independent and not app.backend.core and action == 'release':
+            try:
+                self._recovery_tag = self.lease.recovery_tag()
+            except (OSError, Problem):
+                self._recovery_tag = ''
         if action == 'release' and self.release_failures:
             label = '重试还原' if self.release_failures >= 3 else '待还原'
         self.button.set_text('系统代理 · '+label)
@@ -168,7 +201,12 @@ class ProxyBar:
             app.display('请等待正在进行的操作结束。','gray')
             return
         state,port = read_windows_proxy_state(),self.port()
-        label,action = describe(state,port,self.lease.path.exists())
+        pending = lease_pending(self.lease.path)
+        label,action = describe(state,port,pending)
+        if app.independent and not app.backend.core:
+            shown = getattr(self, '_recovery_tag', None)
+            if shown is not None or pending:
+                return restore_independent(app, displayed_tag=shown)
         if action in ('external','unknown'):
             app.display('检测到其他代理或 PAC。请先关闭原代理，再开启本机代理。' if action=='external'
                         else '无法读取 Windows 代理状态，未更改设置。','#deab22')

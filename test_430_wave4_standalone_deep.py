@@ -620,6 +620,7 @@ class ControllerTransport(CatalogCase):
         self.s = replace(self.s, api=f'http://127.0.0.1:{self.server.server_port}', secret='loopback')
         core = self.core = engine.Core(self.root, self.s)
         core.alive = core.owned = lambda: True
+        self.enterContext(patch.dict(live.CONNECTIONS, {(self.s.api, self.s.secret): core}))
         core.api = engine.LocalController(self.s)
         core.live = SimpleNamespace(raw=monitor.Controller(self.s), failed=False, lock=threading.RLock())
         core.pools = live.Pools(core, {'proxy-providers': {'nodes': {}},
@@ -627,7 +628,6 @@ class ControllerTransport(CatalogCase):
         core.pools.layouts['nodes'] = {}
         core.pools.revision = 'first'
         core.nodes = ('active',)
-        self.enterContext(patch.dict(live.CONNECTIONS, {(self.s.api, self.s.secret): core}))
         self.enterContext(patch.dict(monitor._provider_wait, {}, clear=True))
 
     def reply(self, method, path, body):

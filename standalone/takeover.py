@@ -4,10 +4,11 @@ The Desktop serializes operations. A failed HTTP reply is not proof that a
 write failed: check the same core again before any compensating action.
 """
 from contextlib import contextmanager
+from dataclasses import dataclass
 from . import windows_tun
-from .capture_center import (CaptureState, inspect_capture, handoff, handoff_tun, restore_handoff,
+from .capture_center import (CaptureState, CaptureReadout, inspect_capture, handoff, handoff_tun, restore_handoff,
                              keep_flclash, archive_handoff, check_handoff_for_elevation,
-                             consume_tun_commit, _record, _tag)
+                             consume_tun_commit, _record, _review, _tag, _digest)
 from .sources import Problem
 from .capture_errors import CaptureProblem, TunChangeError, external_state, failure_state
 from file_ops import atomic_write
@@ -20,13 +21,15 @@ HANDOFF_PENDING = ('仍有 FlClash 交接记录，已暂停新的系统代理和
 
 def handoff_pending(backend):
     """Only confirmed absence permits ordinary capture, even after a restart."""
-    try:
-        _record(backend).lstat()
-    except FileNotFoundError:
-        return False
-    except OSError:
+    for path in (_record(backend), _review(backend)):
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return True
         return True
-    return True
+    return False
 
 
 def require_no_handoff(backend):
@@ -93,6 +96,27 @@ def _require_external_off():
                              windows_tun.CONFLICT if external else windows_tun.UNKNOWN)
 
 
+@dataclass(frozen=True)
+class OperationPlan:
+    """Bind an operation to local ownership, its baseline and intended changes."""
+    session: object
+    port: int
+    tun: bool
+    lease: str
+    registry: str
+    external_tun: bool | None
+    want_proxy: bool
+    want_tun: bool
+
+
+@dataclass
+class RestoreLedger:
+    tun_disabled: bool = False
+    acquired: str = ''
+    released: str = ''
+    restored_registry: str = ''
+
+
 class Capture:
     def __init__(self, backend, core):
         # Deliberately session-local. A previous system takeover failing or
@@ -118,12 +142,48 @@ class Capture:
 
     def _lease(self):
         lease = self.backend.lease
-        if not lease.path.exists():
+        tag = _tag(lease.path)
+        if not tag:
+            if getattr(self.backend, '_lease_tag', None):
+                self.backend.release_proxy()
             return False
         if (not self.backend._lease_tag or not lease.owns(self.core.port)
                 or _tag(lease.path) != self.backend._lease_tag):
             raise CaptureProblem('lease_changed', '系统代理归属已变化。请先核对 Windows 代理设置。')
         return True
+
+    def _plan(self, before, owned, *, proxy, tun):
+        lease = self.backend.lease
+        tag = self.backend._lease_tag if owned else ''
+        registry = _digest(lease.registry.read())
+        external = windows_tun.other_tun()
+        self._check()
+        if _tag(lease.path) != tag:
+            raise CaptureProblem('lease_changed', '系统代理租约已变化，请重新核对。')
+        return OperationPlan(getattr(self.core, '_session_token', self.core), self.core.port,
+                             before, tag, registry, external, proxy, tun)
+
+    def _verify(self, plan, ledger):
+        # No external TUN/PAC is turned off to satisfy a local-only operation.
+        self._check()
+        if (getattr(self.core, '_session_token', self.core) is not plan.session
+                or self.core.port != plan.port or self._tun() != plan.want_tun
+                or (plan.tun != plan.want_tun and not ledger.tun_disabled)):
+            raise CaptureProblem('capture_changed', '本机端口或 TUN 状态已变化，请重新核对。')
+        if windows_tun.other_tun() is not plan.external_tun:
+            raise CaptureProblem('external_tun', '外部 TUN 状态已变化，已保留外部设置。请重新核对。')
+        lease = self.backend.lease
+        expected_tag = ledger.acquired or (plan.lease if plan.want_proxy else '')
+        if (_tag(lease.path) != expected_tag or (plan.want_proxy and (not expected_tag or not self._lease()))
+                or (not plan.want_proxy and ledger.released != plan.lease)):
+            raise CaptureProblem('lease_changed', '系统代理归属已变化，请重新核对。')
+        current = lease.registry.read()
+        if not ledger.acquired and _digest(current) != (ledger.restored_registry or plan.registry):
+            raise CaptureProblem('lease_changed', '系统代理或 PAC 已变化，已保留外部设置。请重新核对。')
+        if plan.want_proxy:
+            require_no_handoff(self.backend)
+        self._check()
+        return bool((current.get('ProxyEnable') or [0])[0] or (current.get('AutoConfigURL') or [''])[0])
 
     def _free(self):
         state = self.backend.lease.registry.read()
@@ -147,20 +207,20 @@ class Capture:
                                  note or '未确认系统代理已还原，已停止切换。')
         self._free()
 
-    def _take_checked(self, expected_tun):
+    def _take_checked(self, expected_tun, plan=None, ledger=None):
         """A successful write is provisional until both owners are checked."""
         self._check()
         require_no_handoff(self.backend)
+        if plan is None:
+            plan = self._plan(expected_tun, False, proxy=True, tun=expected_tun)
+            ledger = RestoreLedger()
+        if plan.external_tun is not False:
+            _require_external_off()
         self.backend.take_proxy()
         tag = self.backend._lease_tag
         try:
-            if self._tun() != expected_tun:
-                raise CaptureProblem('capture_changed', 'TUN 状态已变化，请核对接管方式。')
-            _require_external_off()
-            require_no_handoff(self.backend)
-            self._check()
-            if not self._lease() or self.backend._lease_tag != tag:
-                raise CaptureProblem('lease_changed', '系统代理归属已变化，请重新检测。')
+            ledger.acquired = tag
+            self._verify(plan, ledger)
         except Exception as exc:
             # Never release a replacement lease or undo a newly installed PAC.
             lease = self.backend.lease
@@ -290,12 +350,15 @@ class Capture:
         before = self._tun()
         if expected_tun is not None and before != expected_tun:
             raise CaptureProblem('capture_changed', '确认期间 TUN 状态已变化，未执行切换。')
-        if self._lease():
+        owned = self._lease()
+        plan = self._plan(before, owned, proxy=True, tun=before and not exclusive)
+        ledger = RestoreLedger()
+        if owned:
             if before and exclusive:
                 require_no_handoff(self.backend)
                 self._finish_off()
-                if not self._lease():
-                    raise CaptureProblem('lease_changed', '系统代理已变化，应用可能直连，请重新检测。')
+                ledger.tun_disabled = True
+            self._verify(plan, ledger)
             return
         self._free()
         _require_external_off()
@@ -304,11 +367,12 @@ class Capture:
             if restore:
                 require_no_handoff(self.backend)
                 self.off()
+                ledger.tun_disabled = True
             expected = before and not exclusive
             if self._tun() != expected:
                 raise CaptureProblem('capture_changed', 'TUN 状态已变化，请核对接管方式。')
             _require_external_off()
-            self._take_checked(expected)
+            self._take_checked(expected, plan, ledger)
         except Exception as exc:
             if not restore:
                 raise
@@ -335,16 +399,33 @@ class Capture:
             raise CaptureProblem(failure_state(exc, 'tun_unknown'),
                                  '未确认 TUN 已关闭，请重新检测接管状态。') from exc
 
-    def port_only(self):
+    def port_only(self, *, observe_only=False):
         self.port_only_selected = False
-        self._lease()
-        if self._tun():
+        owned = self._lease()
+        before = self._tun()
+        plan = self._plan(before, owned, proxy=False, tun=False)
+        ledger = RestoreLedger()
+        if observe_only and (before or owned):
+            raise CaptureProblem('capture_changed', '接管状态已变化，请重新确认解除接管。')
+        if before:
             self._finish_off()
-        if self._lease():
+            ledger.tun_disabled = True
+        if owned:
+            lease = self.backend.lease
+            if not self._lease() or self.backend._lease_tag != plan.lease:
+                raise CaptureProblem('lease_changed', '代理租约已变化，未确认解除接管。请重新核对。')
             try:
                 self._release()
+                ledger.released = plan.lease
+                receipt = lease.last_restored
+                if not receipt or receipt[0] != plan.lease:
+                    raise CaptureProblem('lease_changed', '原租约未确认归还，请重新核对。')
+                ledger.restored_registry = receipt[1]
             except OSError as exc:
                 raise CaptureProblem(failure_state(exc, 'restore_pending'),
                                      '未确认系统代理已还原。请在「连接与订阅」重试断开。') from exc
+        external_proxy = self._verify(plan, ledger)
         self.port_only_selected = True
+        if plan.external_tun is not False or (not owned and external_proxy):
+            return '仅本机端口已核实。已保留外部代理、PAC 或 TUN，请核对实际流量范围。'
         return '已解除本软件的接管。本机端口仍可用，其他应用可能直连。'

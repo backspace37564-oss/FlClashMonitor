@@ -7,12 +7,22 @@ import os
 import json
 from pathlib import Path
 import winreg
+from file_ops import checked_bytes, file_revision, unlink_verified
 from .sources import Problem, atomic, seal
 from .capture_errors import CaptureProblem
 
 KEY = r'Software\Microsoft\Windows\CurrentVersion\Internet Settings'
 NAMES = ('ProxyServer', 'ProxyOverride', 'ProxyEnable')
 LEASE_LIMIT = 65536
+MISSING_LEASE = '代理租约已消失，未修改 Windows 设置。请重新核对系统代理和 PAC。'
+
+
+def lease_pending(path):
+    """An inaccessible lease is a recovery case, never a request to connect."""
+    try:
+        return path.exists()
+    except OSError:
+        return True
 
 
 def launch_network_rescue():
@@ -88,6 +98,22 @@ class Lease:
                 lock.seek(0)
                 msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
 
+    def recovery_tag(self):
+        """Read a bounded, non-redirected historical lease before confirmation."""
+        try:
+            data = checked_bytes(self.path, LEASE_LIMIT)
+        except OSError as exc:
+            raise CaptureProblem('restore_pending', '无法读取历史代理租约，请核对文件权限后重试还原。') from exc
+        if not data:
+            raise CaptureProblem('restore_pending', '未找到可用的历史代理租约，请重新核对。')
+        return hashlib.sha256(data).hexdigest()
+
+    def restore_pending(self, expected_tag):
+        with self._exclusive():
+            if not expected_tag or self.recovery_tag() != expected_tag:
+                raise CaptureProblem('lease_changed', '历史租约已更换，未修改系统代理。请重新核对。')
+            return self._release(expected_tag, required=True)
+
     def acquire(self, port, start_guard=None):
         with self._exclusive():
             self._acquire(port, start_guard)
@@ -140,23 +166,34 @@ class Lease:
                 and not (current.get('AutoConfigURL') or [''])[0])
 
     def release(self, expected_tag=None, *, resume_if=None):
-        if not self.path.exists():
-            return ""
+        self.last_restored = None
+        if not lease_pending(self.path):
+            return MISSING_LEASE if expected_tag is not None else ""
         with self._exclusive():
             return self._release(expected_tag, resume_if=resume_if)
 
-    def _release(self, expected_tag=None, *, resume_if=None):
-        if not self.path.exists():
-            return ""
-        snapshot = self.path.read_bytes()
+    def _release(self, expected_tag=None, *, resume_if=None, required=False):
+        revision = file_revision(self.path)
+        snapshot = checked_bytes(self.path, LEASE_LIMIT)
+        if snapshot is None:
+            if required:
+                raise CaptureProblem('lease_changed', '历史租约已消失，请重新核对系统代理。')
+            return MISSING_LEASE if expected_tag is not None else ""
         tag = hashlib.sha256(snapshot).hexdigest()
         if expected_tag is not None and tag != expected_tag:
+            if required:
+                raise CaptureProblem('lease_changed', '历史租约已变化，已保留当前设置。')
             return ""
         old, mine = json.loads(seal(snapshot, decrypt=True))
+
+        def same_lease():
+            return (file_revision(self.path) == revision
+                    and checked_bytes(self.path, LEASE_LIMIT) == snapshot)
         # Only a live transfer to TUN can undo a partially completed release.
         # Disconnect, crash recovery and startup must never re-enable the proxy.
         expected = {**old, **mine} if resume_if is not None else None
         written = []
+        attempted = False
         try:
             for name in reversed(NAMES):
                 current = self.registry.read()
@@ -180,26 +217,27 @@ class Lease:
                             "系统代理或 PAC 已变化，已保留现状及原租约。请核对 Windows 代理设置后重试。"
                         )
                     expected = current.copy()
-                if current != expected or self.path.read_bytes() != snapshot:
+                if current != expected or not same_lease():
                     raise CaptureProblem('lease_changed', "切换时系统代理已变化，已停止修改。")
                 # A replacement server may share our bypass list. Leave both intact.
                 if current.get('ProxyServer') != mine['ProxyServer']:
                     break
                 if current.get(name) == mine[name] and old[name] != mine[name]:
+                    attempted = True
                     self.registry.write(name, old[name])
                     written.append(name)
                     expected[name] = old[name]
-        except OSError:
+        except (OSError, CaptureProblem) as exc:
             # Undo only acknowledged writes under the same lease lock. If a write
             # actually succeeded but lost its reply, the expected snapshot differs.
-            if written:
+            if attempted:
                 try:
-                    if resume_if is not None:
+                    if isinstance(exc, OSError) and resume_if is not None:
                         for name in reversed(written):
                             # The TUN peer or PAC can change between restoring
                             # the bypass list and re-enabling the listener.
-                            if (self.registry.read() != expected or self.path.read_bytes() != snapshot
-                                    or not resume_if() or self.path.read_bytes() != snapshot
+                            if (self.registry.read() != expected or not same_lease()
+                                    or not resume_if() or not same_lease()
                                     or self.registry.read() != expected):
                                 break
                             self.registry.write(name, mine[name])
@@ -212,14 +250,20 @@ class Lease:
         if written or current == old:
             self.registry.notify()
         current = self.registry.read()
-        if self.path.read_bytes() != snapshot:
+        if not same_lease():
             raise CaptureProblem('lease_changed', '代理租约已变化，已保留新记录。请重新核对。')
-        if any(current.get(k) != old[k] for k in NAMES):
+        # WinInet represents an absent value as None. Compare the complete
+        # typed snapshot, including a missing versus empty AutoConfigURL.
+        if current != old:
             # Never discard the only encrypted original on a partial restore.
             # It must not be treated as an active lease by the next session.
             if current.get('ProxyServer') == mine['ProxyServer'] and current.get('ProxyEnable') == mine['ProxyEnable']:
                 raise CaptureProblem('restore_pending', "系统代理还未还原，请重试断开。")
-            os.replace(self.path, self.path.with_name('proxy-before-'+tag[:16]+'.bin'))
-            return "检测到系统代理已被其他程序修改，已保留当前设置及加密的原设置备份。"
-        self.path.unlink(missing_ok=True)
+            backup = self.path.with_name('proxy-before-'+tag[:16]+'.bin')
+            if backup.exists() or not same_lease():
+                raise CaptureProblem('lease_changed', '代理备份或租约已变化，请重新核对。')
+            self.path.rename(backup)
+            return "检测到系统代理或 PAC 已被其他程序修改，已保留当前设置及加密的原设置备份。"
+        unlink_verified(self.path, revision, snapshot)
+        self.last_restored = (tag, hashlib.sha256(json.dumps(current, sort_keys=True).encode()).hexdigest())
         return ""

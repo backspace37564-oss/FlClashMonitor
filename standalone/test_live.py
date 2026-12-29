@@ -316,6 +316,44 @@ class Switching(unittest.TestCase):
         self.assertEqual(self.b.sources.index.read_bytes(), before)
         self.assertEqual(self.stream()(), b'B')
 
+    def test_disconnect_revokes_staged_health_before_waiting_for_the_edit_lock(self):
+        from threading import Event, Thread
+        from unittest.mock import Mock
+        started, unblock = Event(), Event()
+        original = self.core.api.request
+        old_bank = self.core.pools.bank
+        failures = []
+
+        def request(method, path, **kwargs):
+            if path.endswith('/healthcheck'):
+                started.set()
+                unblock.wait(6)
+                return Mock(status_code=200, json=lambda: {'delay': 15})
+            return original(method, path, **kwargs)
+
+        def switch():
+            try:
+                self.b.use(self.bitem, self.s)
+            except Exception as exc:
+                failures.append(exc)
+
+        with patch.object(self.core.api, 'request', side_effect=request):
+            thread = Thread(target=switch)
+            thread.start()
+            try:
+                self.assertTrue(started.wait(4))
+                self.assertEqual(self.core.pools.bank, old_bank)
+                self.b.disconnect()
+                self.assertIsNone(self.b.core)
+                self.assertEqual(self.b.sources.active['id'], self.a['id'])
+            finally:
+                unblock.set()
+                thread.join(3)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(len(failures), 1)
+        self.assertIsInstance(failures[0], Problem)
+        self.assertIn('无法撤回', str(failures[0]))
+
     def test_live_cancel_after_health_keeps_the_original_provider(self):
         from threading import Event
         self.b.selection_cancel = Event()

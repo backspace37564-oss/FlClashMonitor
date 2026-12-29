@@ -160,7 +160,7 @@ class CaptureDiagnostics(TestCase):
         self.work('capture_check',lambda:snapshot)
         self.assertEqual(self.events(), [('capture_check','denied')])
         verified = replace(snapshot,external=windows_tun.FlClash(
-            32, 9090, True, (7890,), (7890,), 'private-id', service_owned=True))
+            32, 9090, True, (7890,), (7890,), 'private-id', born=1, service_owned=True))
         self.work('capture_check',lambda:verified)
         self.assertTrue(self.app.capture_status()['can_handoff'])
         self.assertEqual(self.events(), [('capture_check','denied')])

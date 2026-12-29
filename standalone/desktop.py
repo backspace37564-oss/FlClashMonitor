@@ -58,7 +58,8 @@ def _inspect_connection(backend):
     """Cache the port diagnosis with the worker's capture snapshot, never on redraw."""
     snapshot = takeover.inspect_capture(backend)
     core = backend.core
-    if core and snapshot.session == id(core):
+    if (core and snapshot.session == id(core)
+            and getattr(snapshot, 'auth_epoch', 0) == getattr(backend, '_capture_auth_epoch', 0)):
         core.dedicated_hint = (_dedicated_port_hint(core, snapshot.external, pending=bool(snapshot.record))
                                if snapshot.owned else _PORT_WARNING)
     return snapshot
@@ -302,7 +303,9 @@ class Desktop(main.App):
     def __init__(self, root, backend):
         self.backend = backend
         self.advanced_capture = takeover.prefer_advanced(backend.root)
-        self._capture_state = None
+        self._capture_readout = takeover.CaptureReadout()
+        self._capture_flight = self._capture_retry = None
+        self._capture_attempts = 0
         self._capture_open = False
         self._handoff_pending = takeover.handoff_pending(backend)
         self._resume_proxy = self._resume_tun = False
@@ -1585,22 +1588,77 @@ class Desktop(main.App):
         self._local_view('高级模式已开启。系统代理和 TUN 可以分别开关。当前网络未改变。' if target else
                          '已恢复普通模式。下次切换时会自动解除本软件的另一种接管。')
 
+    @property
+    def _capture_state(self):
+        return self._capture_readout.snapshot
+
+    @_capture_state.setter
+    def _capture_state(self, snapshot):
+        # Network rescue clears the cached observation with None. Revoke its
+        # authorization immediately, preserving only the historical reading.
+        if snapshot is None:
+            self._invalidate_capture('网络环境')
+            return
+        readout = getattr(self, '_capture_readout', takeover.CaptureReadout())
+        self._capture_readout = readout.accept(snapshot, readout.auth_epoch)
+
+    @_capture_state.deleter
+    def _capture_state(self):
+        del self._capture_readout
+
+    def _invalidate_capture(self, *fields):
+        readout = getattr(self, '_capture_readout', takeover.CaptureReadout())
+        self._capture_readout = readout.invalidate(*fields)
+        self.backend._capture_auth_epoch = self._capture_readout.auth_epoch
+        self._capture_attempts = 0
+        self._capture_retry = None
+
+    def _schedule_capture_check(self):
+        if (not getattr(self, '_capture_open', False) or getattr(self, 'closing', False)
+                or getattr(self, '_capture_retry', None) or getattr(self, '_capture_flight', None)
+                or getattr(self, '_capture_attempts', 0) >= 2 or not getattr(self, 'root', None)):
+            return
+        ticket = self._capture_retry = object()
+        epoch = self._capture_readout.auth_epoch
+        self._capture_attempts = getattr(self, '_capture_attempts', 0) + 1
+
+        def retry():
+            if ticket is not self._capture_retry:
+                return
+            self._capture_retry = None
+            if self.closing or not self._capture_open or epoch != self._capture_readout.auth_epoch:
+                return
+            if self.local_task or self.runtime_busy:
+                self._schedule_capture_check()
+            else:
+                self._inspect_capture(automatic=True)
+
+        self.root.after(250 * self._capture_attempts, retry)
+
     def capture_status(self):
         """Cached, redacted view for the rescue panel. Never do I/O on the UI thread."""
         snapshot = getattr(self, '_capture_state', None)
         core = self.backend.core
-        if snapshot and snapshot.session == (id(core) if core else 0):
-            result = snapshot.public()
-            if getattr(self, '_handoff_pending', False):
+        if snapshot:
+            result = self._capture_readout.public()
+            if snapshot.session != (id(core) if core else 0):
+                result.update(stale=True, usable=False, can_takeover=False, can_repair=False, can_handoff=False)
+            if (getattr(self, '_handoff_pending', False) and not result.get('review')
+                    and getattr(snapshot, 'record_kind', '') not in ('corrupt', 'oversized', 'inaccessible')):
                 hint = _RETURN_TUN if snapshot.tun else takeover.HANDOFF_PENDING
                 if snapshot.proxy == 'ours' and snapshot.tun is False:
                     hint = ('可继续使用本软件的系统代理。要切换到 TUN，请先点「还给 FlClash」，'
                             '核对原接管状态后再点「TUN 接管」。')
-                result.update(pending=True, can_handoff=False, blocker=hint)
+                result.update(pending=True, can_restore=True, can_takeover=False, can_handoff=False, blocker=hint)
             if self.local_task or self.runtime_busy or result['stale'] or (core and self._port_misses):
-                result.update(stale=True, can_handoff=False)
+                result.update(stale=True, usable=False, can_takeover=False, can_handoff=False, can_repair=False)
+            if result['stale']:
+                changed = '、'.join(result['changed_fields'])
+                result['summary'] = '上次核对（只读）' + (' · ' + changed + '已变化' if changed else '') + '\n' + result['summary']
             return result
         return dict(summary='接管状态尚未核对', blocker='请打开接管中心重新核对。', stale=True,
+                    usable=False, can_takeover=False, can_restore=bool(getattr(self, '_handoff_pending', False)),
+                    can_repair=False, auth_epoch=getattr(self.backend, '_capture_auth_epoch', 0),
                     can_handoff=False, pending=getattr(self, '_handoff_pending', None), proxy='unknown', pac=None, owned=False,
                     tun=None, external_tun=None, port=0, proxy_port=0, external_ports=(),
                     verified_ports=(), admin=None, writable=None)
@@ -1641,26 +1699,45 @@ class Desktop(main.App):
                 '请重新核对后再操作。' if status['stale'] else status['blocker'] or
                 '可保留 FlClash，也可交给本软件的系统代理。仅本机端口不接管系统流量。')
         self.capture_hint.configure(text=hint)
-        ready = not status['stale'] and not self.local_task and not self.runtime_busy
-        self.center_port_btn.configure(state='normal' if ready and self.backend.sources.active else 'disabled')
-        keep = status['pending'] or status['external_tun'] or status['proxy'] == 'flclash'
+        idle = not self.local_task and not self.runtime_busy
+        active = getattr(getattr(self.backend, 'sources', None), 'active', None)
+        self.center_port_btn.configure(state='normal' if idle and active else 'disabled')
         self.keep_btn.set_text('还给 FlClash' if status['pending'] else '继续让 FlClash 管')
-        return_blocked = status['pending'] and status['tun'] is True
-        self.keep_btn.configure(state='normal' if ready and keep and not return_blocked else 'disabled')
-        self.handoff_btn.configure(state='normal' if ready and status['can_handoff'] else 'disabled')
-        self.capture_refresh_btn.configure(state='disabled' if self.local_task or self.runtime_busy else 'normal')
+        # A stale return opens a fresh check and cannot execute an old plan.
+        can_return = status['can_restore'] and (status['stale'] or not status['pending'] or status['tun'] is not True)
+        self.keep_btn.configure(state='normal' if idle and can_return else 'disabled')
+        self.handoff_btn.configure(state='normal' if idle and status['can_takeover'] else 'disabled')
+        self.capture_refresh_btn.configure(state='normal' if idle else 'disabled')
         if status['pending']:
             self.archive_btn.master.pack(fill='x', pady=(8,0))
-            self.archive_btn.configure(state='normal' if ready and not return_blocked
-                                       and not self._capture_state.lease else 'disabled')
+            self.archive_btn.set_text('确认当前环境' if status.get('review') and not self._capture_state.record else '归档旧记录')
+            self.archive_btn.configure(state='normal' if idle and status['can_repair'] else 'disabled')
         else:
             self.archive_btn.master.pack_forget()
 
-    def _inspect_capture(self):
+    def _inspect_capture(self, *, automatic=False):
+        if getattr(self, '_capture_flight', None):
+            return
         if self.local_task or self.runtime_busy or self.closing:
             self._local_view('请等待当前操作完成后重新核对。')
             return
-        self._work('capture_check','正在核对端口和接管状态',lambda:_inspect_connection(self.backend))
+        if not automatic:
+            self._capture_retry = None
+            self._capture_attempts = 0
+        readout = getattr(self, '_capture_readout', takeover.CaptureReadout())
+        ticket = self._capture_flight = object()
+        self._capture_readout = replace(readout, pending_refresh=True)
+        def read():
+            try:
+                result = _inspect_connection(self.backend)
+            except Exception as exc:
+                result = _capture_failure('capture_check', exc)
+            return ticket, readout.auth_epoch, result
+
+        started = self._work('capture_check', '正在核对端口和接管状态', read)
+        if started is None and not self.local_task and getattr(self, '_capture_flight', None) is ticket:
+            self._capture_flight = None
+            self._capture_readout = replace(self._capture_readout, pending_refresh=False)
 
     def _capture_action(self, kind, *, tun=False):
         state = self._capture_state
@@ -1670,6 +1747,12 @@ class Desktop(main.App):
         if self.backend.core and not self._live():
             self._local_view('本机连接状态待核对，请先检查连接。')
             return
+        status = self.capture_status()
+        permission = {'handoff': 'can_takeover', 'keep': 'can_restore', 'archive': 'can_repair'}.get(kind)
+        if not permission or not status[permission]:
+            self._local_view(status['blocker'] or '请重新核对接管状态。')
+            return
+        epoch = status['auth_epoch']
         options = {}
         revision = getattr(self, 'runtime_revision', None)
         if kind == 'handoff':
@@ -1701,6 +1784,9 @@ class Desktop(main.App):
         elif kind == 'archive':
             title = '归档旧交接记录'
             detail = '仅在原客户端已更换或已自行恢复时使用。归档后无法再一键还原上次交接，当前网络不会改变。'
+            if state.review and not state.record:
+                title = '确认当前环境'
+                detail = '请确认当前网络设置可用。确认后可重新接管，不会修改系统设置。'
             operation = takeover.archive_handoff
         elif kind == 'keep':
             title = '还给 FlClash' if state.record else '继续让 FlClash 管'
@@ -1713,6 +1799,7 @@ class Desktop(main.App):
         if not messagebox.askyesno(title, state.summary+'\n\n'+detail+'继续吗？',parent=self.root,default='no'):
             return
         if (self._capture_state is not state or self._restore_blocked() or self.closing
+                or self._capture_readout.auth_epoch != epoch
                 or (tun and (self._strict_route != options['strict_before'] or self._current_tun() is not False
                              or getattr(self, 'runtime_revision', None) != revision
                              or getattr(self, 'connection_stale', False) or getattr(self, '_home_failed_runtime', False)))
@@ -1722,6 +1809,8 @@ class Desktop(main.App):
 
         def change():
             try:
+                if getattr(self.backend, '_capture_auth_epoch', 0) != epoch:
+                    raise CaptureProblem('capture_changed', '确认后网络已变化，请重新核对。')
                 note = operation(self.backend, state, confirmed=True, **options)
             except Exception as exc:
                 note = _capture_failure(kind, exc)
@@ -1745,8 +1834,14 @@ class Desktop(main.App):
         return True
 
     def _recheck_capture(self):
-        if not self.backend.core and self.backend.lease.path.exists():
-            self._work('release','正在核对上次代理设置',self.backend.lease.release)
+        from .proxy import lease_pending
+        if not self.backend.core and lease_pending(self.backend.lease.path):
+            from system_proxy import restore_independent
+            restore_independent(self)
+            return
+        if (self.backend.core and not lease_pending(self.backend.lease.path)
+                and (getattr(self.backend, '_lease_tag', None) or getattr(self.backend, '_listener_claim', None))):
+            self._work('release', '正在核对手动代理和 PAC 的端口引用', self.backend.release_proxy)
             return
         self.open_capture_center()
 
@@ -1757,13 +1852,8 @@ class Desktop(main.App):
                              '高级模式允许双开，可能造成应用分流与预期不符。')
         elif self._live() and not self._restore_blocked():
             if self._current_tun() is False and not self.backend.lease.path.exists():
-                if (self._home_proxy is not False or getattr(self, '_home_pac', False)
-                        or self._home_failed_runtime or getattr(self, '_external_tun', None) is not False
-                        or getattr(self, '_handoff_pending', False)):
-                    self._offer_capture_center('本软件未接管整机。请核对其他代理、PAC 或 TUN 的状态。')
-                else:
-                    core.capture.port_only_selected = True
-                    self._local_view('正在使用本机端口。请在需要代理的应用里填写上方地址。')
+                self._work('port', '正在核实本机端口和接管状态',
+                           lambda: core.capture.port_only(observe_only=True))
             elif messagebox.askyesno('切换到仅本机端口',
                     '解除本软件的系统代理和 TUN 接管，保留本机端口。其他应用可能直连，继续吗？',
                     parent=self.root,default='no') and self.backend.core is core:
@@ -1788,11 +1878,20 @@ class Desktop(main.App):
     def apply_runtime(self, data, proxy, *, strict=None):
         super().apply_runtime(data,proxy,strict=strict)
         state = getattr(self, '_capture_state', None)
-        if state and (state.tun != self._current_tun() or state.pac != self._home_pac
-                      or self._home_proxy != (state.proxy not in ('off', 'unknown'))
-                      or (state.proxy_port and (proxy.get('server') or '').lower() not in
-                          (f'127.0.0.1:{state.proxy_port}', f'localhost:{state.proxy_port}'))):
-            self._capture_state = None
+        if state:
+            fields = []
+            if state.tun != self._current_tun() or (state.session and self._current_tun() is None):
+                fields.append('TUN')
+            if state.pac != self._home_pac or self._home_pac is None:
+                fields.append('PAC')
+            if self._home_proxy != (state.proxy not in ('off', 'unknown')) or state.proxy == 'unknown':
+                fields.append('手动代理')
+            if state.proxy_port and (proxy.get('server') or '').lower() not in (
+                    f'127.0.0.1:{state.proxy_port}', f'localhost:{state.proxy_port}'):
+                fields.append('代理地址')
+            if fields and (self._capture_readout.usable or self._capture_readout.changed_fields != tuple(fields)):
+                self._invalidate_capture(*fields)
+                self._schedule_capture_check()
         if self.ready and self.active_page==6 and not self.local_task:
             self._local_view()
 
@@ -1869,7 +1968,7 @@ class Desktop(main.App):
                 core=self.backend.core
                 note=(f'本次用 {alternate} 检查启动连通性。原测速设置未修改，请复查服务。' if alternate else '')
                 core.proxy_requested = system
-                core.capture.port_only_selected = requested_port_only
+                core.capture.port_only_selected = False
                 core.proxy_failure = None
                 if system:
                     try:
@@ -1879,6 +1978,10 @@ class Desktop(main.App):
                         note = ' '.join(filter(None, (note, core.proxy_failure.note)))
                 core.proxy_note = core.proxy_failure.note if core.proxy_failure else ''
                 core.capture_snapshot = _inspect_connection(self.backend)
+                snapshot = core.capture_snapshot
+                if (requested_port_only and snapshot.session == id(core) and snapshot.owned
+                        and snapshot.tun is False and not snapshot.lease and snapshot.port == core.port):
+                    core.capture.port_only_selected = True
                 core.external_tun = core.capture_snapshot.external.tun
                 return settings,data,note
             self._work('start','正在逐个复测已选节点' if individual else '正在连接并检测可用节点',start)
@@ -1891,6 +1994,16 @@ class Desktop(main.App):
         if event[0]!='independent':
             return super()._handle_event(event)
         _,kind,result,error=event
+        if kind == 'capture_check':
+            if isinstance(result, tuple) and len(result) == 3:
+                ticket, epoch, result = result
+                if ticket is not getattr(self, '_capture_flight', None):
+                    return
+                if epoch != self._capture_readout.auth_epoch:
+                    result, error = None, '核对期间环境已变化，已忽略过期结果。'
+            self._capture_flight = None
+            if hasattr(self, '_capture_readout'):
+                self._capture_readout = replace(self._capture_readout, pending_refresh=False)
         if kind=='start':
             # The request belongs to this start only, including failed saves or cancelled starts.
             offer_tun = getattr(self,'_resume_tun',False)
@@ -1961,7 +2074,8 @@ class Desktop(main.App):
         if kind in ('capture_check','handoff','keep','archive'):
             snapshot, note = (result, '') if kind == 'capture_check' else (result or (None, ''))
             core = self.backend.core
-            if snapshot and snapshot.session != (id(core) if core else 0):
+            if snapshot and (snapshot.session != (id(core) if core else 0)
+                             or getattr(snapshot, 'auth_epoch', 0) != getattr(self.backend, '_capture_auth_epoch', 0)):
                 snapshot = None
                 if not isinstance(note, _CaptureFailure):
                     note = _CaptureFailure('capture_changed', '连接已变化，请重新核对。')
@@ -1982,9 +2096,27 @@ class Desktop(main.App):
                     self._health_event(kind, 'external_owner')
             elif kind != 'capture_check' and not err_text:
                 self._health_event(kind, 'ok')
-            self._capture_state = snapshot
-            if snapshot:
-                self._handoff_pending = bool(snapshot.record)
+            previous = getattr(self, '_capture_state', None)
+            incomplete = (kind == 'capture_check' and snapshot and
+                          (snapshot.external.tun is None or snapshot.proxy == 'unknown'
+                           or (core and (not snapshot.owned or snapshot.tun is None))))
+            if incomplete and previous and previous.session == snapshot.session:
+                # A failed automatic read must not replace good historical
+                # evidence or re-arm the retry budget indefinitely.
+                if self._capture_readout.usable:
+                    self._invalidate_capture('核对结果')
+                self._handoff_pending = bool(snapshot.pending or getattr(self, '_handoff_pending', False))
+                self._schedule_capture_check()
+                snapshot = None
+                err_text = err_text or '本次核对未完成，已保留上次结果。请重新核对。'
+            elif snapshot:
+                self._capture_state = snapshot
+                self._handoff_pending = bool(snapshot.record or getattr(snapshot, 'review', ''))
+                self._capture_attempts = 0
+            else:
+                if not hasattr(self, '_capture_readout') or self._capture_readout.usable:
+                    self._invalidate_capture('核对结果')
+                self._schedule_capture_check()
             if core and snapshot:
                 core.external_tun = self._external_tun = snapshot.external.tun
             self._local_view(err_text or note)
@@ -1994,8 +2126,8 @@ class Desktop(main.App):
             if core:
                 self.refresh_runtime(manual=True)
             return
-        if kind in ('start','stop','take','release','port'):
-            self._capture_state = None
+        if kind in ('stop','take','release','port') or (kind == 'start' and err_text):
+            self._invalidate_capture('连接或接管状态')
         if kind == 'preflight':
             self._local_view()
             self.offline_check.finish(result or (), err_text)
@@ -2141,7 +2273,7 @@ class Desktop(main.App):
             snapshot = getattr(self.backend.core, 'capture_snapshot', None)
             if isinstance(snapshot, takeover.CaptureState):
                 self._capture_state = snapshot
-                self._handoff_pending = bool(snapshot.record)
+                self._handoff_pending = snapshot.pending
                 if (self.active_page == 6 and not self._capture_open and
                         (snapshot.record or snapshot.external.tun is not False or snapshot.pac is not False
                          or snapshot.proxy not in ('off','ours'))):

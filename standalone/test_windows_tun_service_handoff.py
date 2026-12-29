@@ -27,7 +27,7 @@ class ServiceHandoff(TestCase):
         self.tasks = self.enterContext(patch('flclash_setup._tasklist_pids', return_value={
             'flclashcore.exe': {self.pid}, 'flclashhelperservice.exe': {6728}}))
         self.real_created = wt._created
-        self.created = self.enterContext(patch.object(wt, '_created', side_effect=PermissionError))
+        self.created = self.enterContext(patch.object(wt, '_created', return_value=300))
         self.image = self.enterContext(patch('flclash_setup._process_path', return_value=None))
         self.enterContext(patch('flclash_setup.find_executable', return_value=self.root/'FlClash.exe'))
         self.enterContext(patch('flclash_setup.find_client_root', return_value=self.root))
@@ -121,20 +121,24 @@ class ServiceHandoff(TestCase):
                 peer = wt.inspect_flclash()
                 self.assertTrue(peer.service_owned)
                 self.assertIs(peer.tun, True)
-                self.assertEqual((peer.pid, peer.control, peer.born), (self.pid, 9090, 0))
+                born = 0 if failure else 300
+                self.assertEqual((peer.pid, peer.control, peer.born), (self.pid, 9090, born))
+                self.assertEqual(peer.can_modify, bool(born))
                 self.assertEqual(peer.verified, (7890,))
-                stamp = ('service', self.pid, 9090, str(self.root), 54, 'fixture-key', (7890,))
+                stamp = ('service', self.pid, born, 9090, str(self.root), 54, 'fixture-key', (7890,))
                 self.assertEqual(peer.identity, hashlib.sha256(json.dumps(stamp).encode()).hexdigest())
                 self.assertNotIn('fixture-key', repr(peer))
                 self.assertEqual(peer, wt.inspect_flclash())
         self.tasks.return_value = {'flclash-core.exe': {self.pid}, 'flclash.exe': {126968}}
         self.assertTrue(wt.inspect_flclash().service_owned)
+        self.assertFalse(wt.inspect_flclash().can_modify)
         self.assertFalse(wt.FlClash(1, 2, True, (), (), 'id', 3).service_owned)
         self.admin.return_value = True
         self.created.side_effect = denied
         self.assertTrue(wt.inspect_flclash().service_owned)
         self.created.side_effect = OSError()
-        self.assertIsNone(wt.other_tun())
+        self.assertIs(wt.other_tun(), True)
+        self.assertFalse(wt.inspect_flclash().can_modify)
 
     def test_untrusted_controller_never_receives_credentials(self):
         for address in ('', '0.0.0.0:9090', '127.0.0.1:9090@host.invalid:9090', 'remote.invalid:9090'):
@@ -254,7 +258,7 @@ class ServiceHandoff(TestCase):
         peer = wt.inspect_flclash()
         self.created.reset_mock()
         wt.verify_listeners(peer)
-        self.created.assert_not_called()
+        self.created.assert_called_once_with(self.pid)
         for mapping, change in ((self.owners.return_value, {7890: 42}),
                                 (self.owners.return_value, {9090: 42}),
                                 (self.tasks.return_value, {'flclash-core.exe': {42}})):

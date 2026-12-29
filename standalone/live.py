@@ -1,5 +1,6 @@
 """Runtime adapters for the private Mihomo process only. Never write a FlClash config."""
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import replace
 from datetime import datetime
 import threading
@@ -10,13 +11,32 @@ from urllib.parse import quote
 import app_routes
 import app_rules
 from monitor import Controller, DEFAULT_ROUTE_BINDINGS, validate_route_domains, validated
-from .sources import Problem, atomic
+from .sources import Problem
+from file_ops import atomic_write as atomic
 
 DOMAINS = ('domestic', 'codex', 'claude', 'muse')
 GROUPS = tuple(g for g in DEFAULT_ROUTE_BINDINGS.values() if g != 'DIRECT')
 SLOTS = {k: 'RW-slot-' + k for k in DEFAULT_ROUTE_BINDINGS if k != 'domestic'}
 SETS = {k: 'RW-domains-' + k for k in DOMAINS}
 CONNECTIONS = {}
+_selection_check = ContextVar('independent_selection_check', default=None)
+
+
+@contextmanager
+def selection_scope(check):
+    token = _selection_check.set(check)
+    try:
+        check()
+        yield
+    finally:
+        _selection_check.reset(token)
+
+
+def check_stage():
+    check = _selection_check.get()
+    if check:
+        check()
+
 
 
 def checked_put(api, path, **kwargs):
@@ -264,9 +284,12 @@ class Pools:
             key = self.key(bank,i)
             for name, original in names.items():
                 public[name] = (key, self.prefix(bank,i)+original, label, original)
+            check_stage()
             atomic(self.core.root/(key+'.yaml'), content)
             if refresh:
+                check_stage()
                 checked_put(self.core.live.raw, '/providers/proxies/'+key)
+                check_stage()
         # Do not retain decrypted source contents in the index.
         self.layouts[bank] = public
 
@@ -343,6 +366,8 @@ class Pools:
 
     @contextmanager
     def staged(self):
+        # The idle bank may still serve old requests. Never force an empty
+        # provider reload during teardown (B18). Rewrite it on the next stage.
         # A retired or rejected subscription must not remain as a second
         # plaintext cache. The next stage always rewrites this file before PUT.
         try:
@@ -370,8 +395,10 @@ class Pools:
         deadline = time.monotonic() + 3
         failures = 0
         while self.core.alive():
+            check_stage()
             try:
                 data = api.raw_proxies()
+                check_stage()
                 names = self.snapshot(data, bank)
             except (requests.ConnectionError, requests.Timeout) as exc:
                 # Only repeat an idempotent status read, never the provider or selector PUT.
