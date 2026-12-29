@@ -1847,7 +1847,7 @@ class OverrideTest(unittest.TestCase):
                   ]}
         (self.root / "config.yaml").write_text(yaml.safe_dump(config, allow_unicode=True), encoding="utf-8")
         self.assertEqual(verify_live(self.root)[:2], ("http://127.0.0.1:9090", "fixture"))
-        port.side_effect = lambda number: number == 17890
+        port.side_effect = lambda number, **_: number in (9090, 17890)
         with self.assertRaisesRegex(SetupError, "17891.*启动"):
             verify_live(self.root)
 

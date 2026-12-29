@@ -42,7 +42,7 @@ from diagnostics import (
 from file_ops import replace_staged, retry_if_busy
 from github_cli import AccountState
 from flclash_setup import (
-    SCRIPT_NAME, ClientExited, SetupError, capture_selections, change_override, check_current_profile, current_selection_choices,
+    SCRIPT_NAME, ClientExited, SetupError, SelectionRestore, capture_selections, change_override, check_current_profile, current_selection_choices,
     find_executable, find_root, offline_lock, pending_legacy_upgrade, remember_current_selections, selection_origin,
     current_profile_id, require_other_group, selection_feedback, start_flclash, stop_flclash,
     wait_reconnect, wait_verify,
@@ -353,6 +353,7 @@ class _SelectionSnapshot(dict):
     def __init__(self, data, origin, *, confirmed=None, unverified=(), manual=False):
         super().__init__(data)
         self.origin = origin
+        self.ownership = getattr(data, "ownership", None)
         if hasattr(data, "priority_scope"):
             self.priority_scope = data.priority_scope
         self.confirmed = dict(confirmed or {})
@@ -368,15 +369,47 @@ def _classic_profile(data):
 
 
 def _mounts_changed(before, after):
-    """A primary profile can survive several different sets of additional Files.
+    """An unobserved File is neither a match nor proof that the File changed."""
+    from source_priority import same_source
+    a, b = (getattr(rows, "priority_scope", None) for rows in (before, after))
+    if (a is None or b is None or any(hasattr(v, "revision") and
+            (not v.revision or getattr(v, "unavailable", ())) for v in (a, b))):
+        return "unknown"
+    return "unchanged" if same_source(a, b) else "changed"
 
-    A plain /proxies read has no file evidence. It cannot negate the last
-    verified revision. The runtime YAML mtime alone can change on a refresh.
-    """
-    if not hasattr(before, "priority_scope") or not hasattr(after, "priority_scope"):
+
+def _known_client(app, settings):
+    from resident_priority import endpoint
+    from source_priority import origin_matches
+    if getattr(app, "independent", False) or not local_controller_port(settings.api):
         return False
-    from source_priority import mounts_changed
-    return mounts_changed(before.priority_scope, after.priority_scope)
+    return bool((getattr(app, "_classic_endpoint", None) is not None
+                 and app._classic_endpoint == endpoint(settings))
+                or origin_matches(settings, getattr(getattr(app, "data", None), "origin", None))
+                or getattr(getattr(app, "_hydration", None), "managed", False))
+
+
+def _file_required(app, rows):
+    from source_priority import has_file_providers
+    return bool(getattr(getattr(app, "_hydration", None), "managed", False)
+                or getattr(app, "_last_file_scope", None)
+                or getattr(getattr(getattr(app, "data", None), "priority_scope", None), "revision", ())
+                or has_file_providers(rows))
+
+
+def _authorize_snapshot(app, settings, data, origin, session):
+    if app.independent:
+        return data
+    from source_priority import managed_endpoint, source_ownership
+    snapshot = _SelectionSnapshot(data, origin)
+    managed = "managed" if _known_client(app, settings) or origin else managed_endpoint(settings)
+    scope = getattr(snapshot, "priority_scope", None)
+    # Quota scans can also report profiles for unrelated controllers.
+    profile = None if managed == "unmanaged" and not origin else session[3]
+    snapshot.ownership = source_ownership(
+        settings, origin, scope, managed=managed, profile=profile,
+        file_required=managed != "unmanaged" and _file_required(app, data))
+    return snapshot
 
 
 @dataclass
@@ -392,6 +425,20 @@ class _ProbeRefresh:
 @dataclass(frozen=True)
 class _ProbeTicket:
     session: tuple
+    startup: object = None
+    version: int = 0
+
+
+@dataclass(frozen=True)
+class _ProfileUpgrade:
+    generation: int
+    session: tuple
+    startup: object
+    identity: int
+
+    def current(self, generation, session, startup):
+        return (self.startup is startup and self.generation == generation
+                and self.session[:3] == session[:3])
 
 
 @dataclass(frozen=True)
@@ -449,12 +496,109 @@ WORKER_UNAVAILABLE = "无法启动后台任务，请稍后重试。"
 
 
 def start_worker(target, **options):
-    """Let the request owner deliver its normal failure receipt on dispatch errors."""
+    """Retain the lease if work has entered, even if start() raised afterwards."""
+    from threading import Lock
+    gate = Lock()
+    entered = cancelled = False
+    thread = None
+
+    def run():
+        nonlocal entered
+        with gate:
+            if cancelled:
+                return
+            entered = True
+        target()
+
     try:
-        threading.Thread(target=target, daemon=True, **options).start()
+        thread = threading.Thread(target=run, daemon=True, **options)
+        thread.start()
     except (RuntimeError, OSError):
-        return False
+        with gate:
+            if entered or isinstance(getattr(thread, "ident", None), int):
+                return True
+            # Revoke admission before releasing the UI lease. A thread whose
+            # start outcome is ambiguous cannot enter the old target later.
+            cancelled = True
+            return False
     return True
+
+
+class _JobEvent(tuple):
+    """Keep the public event tuple layout. Match completions by private request ID."""
+    def __new__(cls, job, *args):
+        event = super().__new__(cls, args)
+        event.job = job
+        return event
+
+
+class _QualityGuard:
+    """Worker snapshot. No filenames, credentials or controller details in event repr."""
+    def __init__(self, app, settings, data, session, generation):
+        self.app, self.settings, self.session = app, settings, session
+        self.generation = generation
+        self.origin = getattr(data, "origin", None)
+        self.scope = getattr(data, "priority_scope", None)
+        self.managed = _known_client(app, settings) or bool(self.origin)
+        self.file_required = len(session) == 4 and _file_required(app, data)
+        self.instance = session[4:] if len(session) > 4 else self.runtime()
+        self.bound = False
+        self.rows = data
+
+    def runtime(self):
+        if len(self.session) > 4:
+            return self.app._quality_session()[4:]
+        from egress_probe import controller_instance
+        return controller_instance(self.settings)
+
+    def current(self):
+        return (self.generation == self.app.generation and self.app._valid_probe_session(self.session)
+                and self.instance == self.runtime())
+
+    def __call__(self, fresh):
+        if not self.current():
+            return False
+        if len(self.session) > 4:
+            return True
+        from source_priority import classic_scope, same_source, managed_endpoint, origin_matches
+        if not self.bound:
+            self.managed = self.managed or managed_endpoint(self.settings) == "managed"
+        if not self.managed and not getattr(self.scope, "revision", ()):
+            self.bound = True
+            return True
+        if self.origin:
+            origin = selection_origin(self.settings)
+            if (not origin_matches(self.settings, origin, self.session[3])
+                    or origin[:5] != self.origin[:5]):
+                return False
+            if not self.file_required and not getattr(self.scope, "revision", ()):
+                self.bound = True
+                return self.current()
+        scope = classic_scope(self.settings)
+        if scope is None or self.session[3] not in (None, getattr(scope, "profile", scope)):
+            return False
+        # A profile-only read can support measurements. It cannot replace
+        # a previously verified File revision, even during a retry gap.
+        prior = getattr(self.app, "_last_file_scope", None)
+        if prior and not same_source(prior, scope):
+            return False
+        if self.scope is not None and not same_source(self.scope, scope):
+            return False
+        if not self.bound:
+            self.scope, self.bound = scope, True
+        shown = getattr(self.app.data, "priority_scope", self.scope)
+        if shown is None:
+            shown = getattr(self.app, "_last_file_scope", None)
+        return shown is not None and same_source(shown, self.scope) and self.current()
+
+    def checkpoint(self):
+        if not self(self.rows):
+            raise QualitySnapshotChanged(self.rows)
+
+    def compatible(self, previous):
+        from source_priority import same_source
+        return (previous is not None and self.session == previous.session and self.instance == previous.instance
+                and (self.scope is previous.scope or same_source(self.scope, previous.scope)))
 
 
 def _recover_client(exe, root, profile, progress, client=None):
@@ -599,7 +743,7 @@ class App:
         self.egress_next_due = 0.0
         self.leak_fingerprint = ""
         self.evidence_revision = 0
-        self.egress_cancel = threading.Event()
+        self.egress_cancel = None
         self.egress_note = None
         self.route_evidence = {}
         self._last_clock_second = -1
@@ -3326,7 +3470,12 @@ class App:
                 report = error_report(f"{prefix}：{detail}", "settings")
             self.events.put(("diagnostics_done", generation, revision, report, settings, job))
 
-        threading.Thread(target=worker, daemon=True).start()
+        if not start_worker(worker) and self._diagnostic_job is job:
+            self._diagnostic_job = None
+            self.diagnostic_busy = self.diagnostic_repairing = False
+            self._set_diagnostic_selection_enabled(True)
+            self._set_quick(text="一键自查", state="normal")
+            self.display(WORKER_UNAVAILABLE, "#deab22")
 
     def retry_config_read(self):
         """Recover the current file after a transient read failure, without restoring a backup."""
@@ -3811,8 +3960,7 @@ class App:
         self.evidence_revision = getattr(self, "evidence_revision", 0) + 1
         self._home_exit_note = ""
         self.leak_fingerprint = ""
-        if getattr(self, "egress_cancel", None) is not None:
-            self.egress_cancel.set()
+        self._cancel_egress()
         had_egress = bool(getattr(self, "egress_last", None))
         if had_egress:
             self.egress_last.clear()
@@ -3887,6 +4035,13 @@ class App:
             self._invalidate_evidence("规则或节点已变化，请重新自查。")
         self.leak_fingerprint = key
 
+    def _egress_identity(self):
+        from egress_probe import controller_instance
+        active = tuple((slot, path_identity(self.data, self.s.route_bindings.get(slot, "")))
+                       for slot in ("claude", "muse"))
+        return (self.generation, self.evidence_revision, getattr(self, "_network_epoch", 0),
+                self._quality_session(), controller_instance(self.s), active)
+
     def run_egress_check(self):
         if self.egress_busy:
             return
@@ -3898,6 +4053,7 @@ class App:
         if remaining > 0:
             self.egress_note.set(f"出口检查冷却中，约 {remaining} 秒后可再试。")
             return
+        request = self._egress_identity()
         if not messagebox.askyesno(
             "核对出口 IP",
             "将分别通过 Claude 和 Muse 的专用代理端口访问 api.ipify.org，核对公网 IPv4。"
@@ -3905,6 +4061,12 @@ class App:
             "本次只保留用于比较的摘要，退出监控器后清除。不会切换节点或额外直连测试。确认联网？",
             parent=self.root, default="no",
         ):
+            return
+        if (request != self._egress_identity() or self.egress_busy or self.busy or self.runtime_busy
+                or self.diagnostic_busy or self.diagnostic_repairing or self.override_cancel is not None
+                or self.config_read_failed or self.closing or self.connection_stale
+                or self.egress_next_due > time.monotonic()):
+            self.egress_note.set("确认期间连接或任务发生变化，请重新检查。")
             return
         self.egress_busy = True
         self.egress_btn.configure(state="disabled", text="核对出口中…")
@@ -3915,15 +4077,39 @@ class App:
 
         def worker():
             try:
-                results, retry, note = run_verified_check(settings, cancelled=token.is_set)
+                results, retry, note = run_verified_check(
+                    settings, cancelled=lambda: token.is_set() or request != self._egress_identity())
             except Exception:
                 results, retry, note = {}, 0, "出口检查未完成，请重新自查。"
-            self.events.put(("egress_result", generation, revision, results, retry, note))
+            self.events.put(("egress_result", generation, revision, results, retry, note, token, request))
 
-        threading.Thread(target=worker, daemon=True).start()
+        if not start_worker(worker):
+            self._finish_egress(generation, revision, {}, 0, WORKER_UNAVAILABLE, token, request)
 
-    def _finish_egress(self, generation, revision, results, retry, note):
+    def _cancel_egress(self):
+        job = getattr(self, "egress_cancel", None)
+        if job is not None:
+            job.set()
+        self.egress_cancel = None
+        if getattr(self, "egress_busy", False):
+            self.egress_busy = False
+            if not getattr(self, "closing", False) and hasattr(self, "egress_btn"):
+                self.egress_btn.configure(state="normal", text="核对出口 IP")
+
+    def _finish_egress(self, generation, revision, results, retry, note, job=None, request=None):
+        if job is not None:
+            if job is not getattr(self, "egress_cancel", None):
+                if getattr(self, "egress_cancel", None) is None:
+                    self._cancel_egress()
+                return
+            self.egress_cancel, self.egress_busy = None, False
+            if job.is_set() or request != self._egress_identity():
+                results, retry, note = {}, 0, "连接或网络已变化，已丢弃出口结果。"
+        elif getattr(self, "egress_cancel", None) is not None:
+            return
         self.egress_busy = False
+        if getattr(self, "closing", False):
+            return
         self.egress_btn.configure(state="normal", text="核对出口 IP")
         self.egress_next_due = time.monotonic() + max(60 if results else 0, retry)
         if generation != self.generation or revision != self.evidence_revision:
@@ -4084,10 +4270,19 @@ class App:
         # on-disk quality signature. They still scope in-flight measurements.
         self._probe_epoch = getattr(self, '_probe_epoch', 0) + 1
         self._probe_refresh = None
+        self._pending_quota = self._profile_upgrade = None
+        self._last_file_scope = None
+        self._file_retry_at = self._file_misses = 0
+        self._retire_quality_limits()
+        self._quality_retry_guard = None
+        if network_changed:
+            self._network_epoch = getattr(self, "_network_epoch", 0) + 1
+            self.group_retry_until = {}
+            self._quality_blocked_until = 0
         if getattr(self, "pending", None) and self.pending[0] in ("manual", "measure"):
             # A node name or queued probe belongs to the File set shown at
             # click time. Only connection and refresh requests may carry over.
-            self.pending = None
+            self._retire_pending(force=True)
         self._priority_scope = None
         if getattr(self, "_runtime_job", None) is not None:
             # A refresh for the old profile must not block a new profile, nor
@@ -4170,7 +4365,7 @@ class App:
                 or self.override_cancel is not None or not self._subscription_due):
             self._subscription_due = 0.
             return
-        if result == self._home_subscription:
+        if result == self._home_subscription and not getattr(self, "_profile_upgrade", None):
             return
         self._home_subscription = result
         if hasattr(self, "inventory") and self.active_page == self.inventory.index:
@@ -4179,10 +4374,36 @@ class App:
             # Keep the last confirmed ID across a temporary database lock. Two
             # subscriptions can have identical names, nodes and routing rules.
             previous = _probe_profile(self)
-            self._subscription_identity = result.current.identity
-            if previous is not None and previous != self._subscription_identity:
-                self._discard_profile_state()
+            identity = result.current.identity
+            startup = getattr(self, "_startup_regions", None)
+            if previous is None and startup and not self.independent and identity is not None:
+                # An unpaired quota receipt has no controller snapshot. It cannot
+                # upgrade the worker's session, even for one event-loop turn.
+                pending = _ProfileUpgrade(self.generation, self._quality_session(), startup, identity)
+                prior = getattr(self, "_pending_quota", None)
+                if (prior and prior.current(self.generation, pending.session, startup)
+                        and prior.identity != identity):
+                    self._profile_conflict()
+                else:
+                    self._pending_quota = pending
+            else:
+                upgrade = getattr(self, "_profile_upgrade", None)
+                if upgrade and identity is not None:
+                    self._profile_upgrade = None
+                    if (upgrade.current(self.generation, self._quality_session(), startup)
+                            and upgrade.identity != identity):
+                        self._profile_conflict()
+                        return
+                self._subscription_identity = identity
+                if previous is not None and previous != identity:
+                    self._discard_profile_state()
         self._refresh_home()
+
+    def _profile_conflict(self):
+        self._subscription_identity = None
+        self._reset_subscriptions(new_session=False)
+        self._discard_profile_state("配额与启动订阅不一致，正在重新核对。")
+        self.record("启动选点", "订阅身份冲突，本次启动选点已取消。")
 
     def _discard_profile_state(self, reason="代理订阅已更换，请重新自查。"):
         self.invalidate()
@@ -4790,8 +5011,17 @@ class App:
             return
         original = self.s
         try:
-            restore_revision = config_revision(CONFIG, force=True)
-            candidate = restore_candidate(original, retry_if_busy(Path(path).read_bytes))
+            try:
+                disk, restore_revision = read_config_snapshot(CONFIG)
+            except ValueError as damaged:
+                # Even an undecodable file has a revision bound to those exact bytes.
+                restore_revision = getattr(damaged, "revision", None)
+                if restore_revision is None:
+                    raise
+                disk = original
+            if not restore_revision.exists:
+                disk = original
+            candidate = restore_candidate(disk, retry_if_busy(Path(path).read_bytes))
             warnings = ""
             if getattr(self, 'independent', False):
                 catalog = self._restore_token()
@@ -4800,10 +5030,10 @@ class App:
         except (OSError, ValueError, TypeError) as exc:
             self.display(f"无法读取备份：{exc}。当前配置未修改。", "#db4444")
             return
-        old_data, new_data = asdict(self.s), asdict(candidate)
+        old_data, new_data = asdict(disk), asdict(candidate)
         changed = [key for key in new_data if new_data[key] != old_data.get(key)]
-        connection = "地址将变更" if candidate.api != original.api else "地址不变"
-        if candidate.secret == original.secret:
+        connection = "地址将变更" if candidate.api != disk.api else "地址不变"
+        if candidate.secret == disk.secret:
             credentials = "密钥不变"
         else:
             credentials = "将恢复备份中的密钥" if candidate.secret else "密钥将清空"
@@ -4830,7 +5060,7 @@ class App:
                 if confirmed != candidate or pending_warning != warnings or self._restore_token() != catalog:
                     raise ValueError("当前订阅发生变化，请重新核对后恢复")
             archive, self._config_revision = install_backup(
-                CONFIG, self._persisted(self.s) if getattr(self,'independent',False) else self.s,
+                CONFIG, self._persisted(disk) if getattr(self,'independent',False) else disk,
                 candidate, expected=restore_revision, return_revision=True)
         except ConfigConflictError:
             self._external_config_conflict()
@@ -4910,6 +5140,8 @@ class App:
 
     def _clear_connection_state(self, *, same_controller=False):
         self._startup_regions = None
+        if not same_controller:
+            self._classic_endpoint = None
         self._reload_until = 0.
         self._waiting_first_bind = False
         if hasattr(self, "watch"):
@@ -5059,9 +5291,18 @@ class App:
                 or not isinstance(data, _SelectionSnapshot) or not data or not self.s.api):
             return False
         origin = data.origin
-        if (not origin or self.connection_stale or data is not self.data
-                or getattr(data, "priority_scope", True) is None):
+        if not origin or self.connection_stale or data is not self.data:
             return False
+        from source_priority import depends_on_unavailable, origin_matches
+        scope = getattr(data, "priority_scope", None)
+        if not origin_matches(self.s, origin, _probe_profile(self)):
+            # Legacy snapshots have no endpoint digest. Require a fresh exact read.
+            if (type(origin) is not tuple or len(origin) != 5 or origin[3:] != ("", "")
+                    or _probe_profile(self) not in (None, origin[1]) or selection_origin(self.s) != origin):
+                return False
+        if (hasattr(scope, "matches") and not scope.matches(self.s, origin[1], origin)):
+            return False
+        missing_file = _file_required(self, data) and not getattr(scope, "revision", ())
         startup = getattr(self, '_startup_regions', None)
         if startup and startup.profile_wait:
             return False
@@ -5078,11 +5319,12 @@ class App:
         now = time.monotonic()
         for slot, group in self.s.known_bindings.items():
             node = eligible.get(group)
-            if not node or group in data.unverified or retries.get(group, 0) > now:
+            if (not node or group in data.unverified or retries.get(group, 0) > now
+                    or depends_on_unavailable(scope, data, group)):
                 continue
             if data.confirmed.get(group) == node:
                 confirmed.add(group)
-            elif group in blocked or baseline.get(group) not in (None, node):
+            elif missing_file or group in blocked or baseline.get(group) not in (None, node):
                 continue
             elif group_policy(self.s, group)["regions"] and (
                     not rule_mode or getattr(evidence.get(slot), "level", None) != "ok"):
@@ -5249,7 +5491,9 @@ class App:
                 state = AccountState("error")
             self.events.put(("github_account", seq, state))
 
-        threading.Thread(target=worker, daemon=True).start()
+        if not start_worker(worker) and seq == self._github_seq:
+            self._set_github_state(AccountState("error"))
+            self.display(WORKER_UNAVAILABLE, "#deab22")
 
     def _set_update_notice(self, tag=""):
         label = f"检查更新 · {tag} 可用" if tag else "检查更新"
@@ -5279,6 +5523,7 @@ class App:
         # and never pass the user's session into the download path.
         use_cli = manual and self.s.use_github_cli and not self._github_state.cooling
         seq = self._begin_github_query() if use_cli else None
+        job = self._update_job = object()
 
         def worker():
             states = []
@@ -5293,9 +5538,15 @@ class App:
                 error = redact_text(exc)
             if seq is not None:
                 self.events.put(("github_account", seq, states[-1] if states else AccountState("error")))
-            self.events.put(("update_checked", manual, info, error, repo, seq))
+            self.events.put(_JobEvent(job, "update_checked", manual, info, error, repo, seq))
 
-        threading.Thread(target=worker, daemon=True).start()
+        if not start_worker(worker) and job is self._update_job:
+            self._update_job = None
+            self.updating = False
+            self.update_btn.configure(state="normal")
+            if seq is not None and seq == self._github_seq:
+                self._set_github_state(AccountState("error"))
+            self.display(WORKER_UNAVAILABLE, "#deab22")
 
     @staticmethod
     def _update_problem(info):
@@ -5306,6 +5557,9 @@ class App:
         return ""
 
     def start_upgrade(self, info):
+        if getattr(self, "downloading_update", False) or getattr(self, "_update_job", None) is not None:
+            self.display("正在检查或下载更新，请稍候…", "gray")
+            return
         problem = self._update_problem(info) or self._change_blocked()
         if problem:
             self.display(problem, "#deab22")
@@ -5318,6 +5572,7 @@ class App:
             return
         repo = self.s.update_repo.strip()
         self.updating = True
+        job = self._update_job = object()
         self.downloading_update = True
         self.update_btn.configure(state="disabled")
         self.update_bar.configure(value=0)
@@ -5335,15 +5590,20 @@ class App:
                     pct = int(done * 100 / total) if total > 0 else -1
                     if pct != last_pct[0]:
                         last_pct[0] = pct
-                        self.events.put(("update_progress", info.tag, done, total))
+                        self.events.put(_JobEvent(job, "update_progress", info.tag, done, total))
 
                 download_update(info.download_url, dest, progress=on_progress,
                                 expected_digest=info.digest, expected_size=info.size)
-                self.events.put(("update_downloaded", info, str(dest), "", repo))
+                self.events.put(_JobEvent(job, "update_downloaded", info, str(dest), "", repo))
             except Exception as exc:
-                self.events.put(("update_downloaded", info, "", redact_text(exc) or "下载未完成", repo))
+                self.events.put(_JobEvent(job, "update_downloaded", info, "", redact_text(exc) or "下载未完成", repo))
 
-        threading.Thread(target=worker, daemon=True).start()
+        if not start_worker(worker) and self._update_job is job:
+            self._update_job = None
+            self.updating = self.downloading_update = False
+            self.update_btn.configure(state="normal")
+            self.update_bar.pack_forget()
+            self.display(WORKER_UNAVAILABLE, "#deab22")
 
     def _consume_upgrade_warning(self, rolled_back=False):
         status = read_upgrade_status(self._upgrade_status_path)
@@ -6037,6 +6297,7 @@ class App:
             # or a background scan must still allow a new manual request.
             self.display("正在评估节点，无需重复点击。", "gray")
             return
+        self._expire_controller_limit()
         remaining = getattr(self, "_quality_blocked_until", 0) - time.monotonic()
         if remaining > 0:
             self.quality_next_due = max(self.quality_next_due, self._quality_blocked_until)
@@ -6060,6 +6321,7 @@ class App:
         signature = subscription_signature(data, s.route_bindings)
         session = self._quality_session()
         resume = getattr(self, "_quality_retry", None)
+        previous_guard = getattr(self, "_quality_retry_guard", None)
         if (automatic and resume and not getattr(self, "_quality_background", False)
                 and resume[0][0] == signature and resume[0][2] == session):
             # A timer may be resuming an explicit scan. Keep its manual-only
@@ -6099,6 +6361,7 @@ class App:
             automatic = getattr(self, "_quality_background", False)
         else:
             start, previous = 0, ()
+            self._quality_empty_attempts = 0
             self._quality_retry = None
         self._quality_manual_requested = False
         self._quality_background = automatic
@@ -6107,6 +6370,8 @@ class App:
         wall = time.time()
         deferred = {key: background_deferred_nodes(self.quality_store, s, groups, data, signature, now=wall)
                     for key, groups, _stamp in plan} if automatic else {}
+        # Pin the instance before start_worker can yield to a new controller.
+        guard = _QualityGuard(self, s, data, session, generation)
         self.busy = True
         self.active_worker_generation = generation
         self.quality_pending = False
@@ -6122,9 +6387,13 @@ class App:
         def valid():
             return not token.is_set() and self._valid_probe_session(session)
 
-        def worker():
+        def worker(guard=guard):
+            completed, target_hash, skipped = start + 1, "", ()
             try:
                 total = len(plan)
+                guard.checkpoint()
+                if (start or previous) and previous_guard and not guard.compatible(previous_guard):
+                    raise QualitySnapshotChanged(data)
                 for completed, ((target_hash, _threshold), groups, _stamp) in enumerate(plan, start=1):
                     if completed <= start:
                         continue
@@ -6133,13 +6402,18 @@ class App:
                     skipped = previous if completed == start + 1 else ()
                     later = deferred.get((target_hash, _threshold), ())
                     results = probe_shard(s, list(groups), data, valid, Controller, expected_signature=signature,
-                                          skip_nodes=skipped, **({"deferred_nodes": later} if later else {}))
+                                          snapshot_guard=guard, skip_nodes=skipped,
+                                          **({"deferred_nodes": later} if later else {}))
                     if not valid():
                         break
-                    if not any(item.status in ("success", "timeout", "failed") for item in results.values()):
-                        raise ValueError("本批没有可用样本，请检查控制器。")
+                    guard.checkpoint()
+                    empty = not any(item.status in ("success", "timeout", "failed") for item in results.values())
+                    pause = empty and getattr(self, "_quality_empty_attempts", 0) < 1
                     self.events.put(("quality_result", generation, signature, results,
-                                     completed, total, target_hash, "", plan, 0, (), session))
+                                     completed - int(pause), total, target_hash,
+                                     "本批暂无有效读数。" if pause else "", plan, 0, skipped, session, guard))
+                    if pause:
+                        break
             except QualitySnapshotChanged as exc:
                 self.events.put(("quality_changed", generation, exc.snapshot, session))
             except Exception as exc:
@@ -6147,7 +6421,7 @@ class App:
                 retry = getattr(exc, "retry_after", 0) or 0
                 error = "控制器要求稍后重试。" if retry else "未能核对本批测速结果，请检查控制器。"
                 self.events.put(("quality_result", generation, signature, getattr(exc, "partial_results", {}),
-                                 completed - 1, total, target_hash, error, plan, retry, skipped, session))
+                                 completed - 1, total, target_hash, error, plan, retry, skipped, session, guard))
             finally:
                 self.events.put(("done", generation))
 
@@ -7056,7 +7330,7 @@ class App:
                     client = start_flclash(exe)
                     started = True
                 if restore:
-                    suffix = "启动选点备份无法核验，已保留当前订阅选点。" if history_verified is False else ""
+                    suffix = "启动选点备份无法核验，已保留当前订阅选点。" if history_verified is SelectionRestore.UNVERIFIED or history_verified is False else ""
                     if exe:
                         verified = wait_reconnect(root, profile[0], client, cancel, progress)
                         outcome = ("client_ready", verified, "已恢复原规则，FlClash 已重连。" + suffix, True)
@@ -7383,6 +7657,18 @@ class App:
             return True
         return False
 
+    def _retire_pending(self, *, force=False):
+        request = getattr(self, "pending", None)
+        if not request or (not force and request[2] == self.generation):
+            return
+        self.pending = None
+        kind = request[0]
+        label = {"auto_bind": "连接", "measure": "测速", "manual": "选点",
+                 "sync": "同步", "refresh": "刷新"}.get(kind, "任务")
+        if kind == "auto_bind":
+            self._set_quick(text="一键自查" if CONFIG.exists() else "一键连接", state="normal")
+        self.display(f"设置或订阅已变化，已取消排队{label}。", "#deab22")
+
     def invalidate(self):
         self._probe_refresh = None
         if self.busy and self.last_launch_kind == "quality":
@@ -7390,9 +7676,13 @@ class App:
             self.quality_next_due = time.monotonic() + 10
         self.cancel.set()
         self.cancel = threading.Event()
+        self._cancel_egress()
         # A new operation never waits on a probe belonging to a cancelled generation.
         self.probe_coordinator = ProbeCoordinator()
         self.generation += 1
+        self._retire_quality_limits()
+        self._retire_pending()
+        self._pending_quota = self._profile_upgrade = None
         # A queued service belongs to that generation. Retire it even if
         # the independent controller goes offline before the worker finishes.
         self._cancel_service_wait()
@@ -8363,21 +8653,26 @@ class App:
     def _connected_proxies(self, api, settings, valid, emit, *, force=False):
         data = api.proxies()
         guard = getattr(self, "_hydration", None)
-        if self.independent or not guard or not valid():
+        if self.independent or not valid():
             return data
-        with self.switch_lock:
-            if not valid() or self.override_cancel is not None or self.closing or not self._selection_authorized():
-                # An unverified read must not inherit the last subscription's
-                # File or inline provider evidence from the UI.
-                unverified = _SelectionSnapshot(data, getattr(data, "origin", None))
-                unverified.priority_scope = None
-                return unverified
-            result = guard.check(settings, controller=Controller, force=force, valid=valid,
-                                 reconnected=getattr(self, "connection_stale", False), snapshot=data)
-        if result and result.summary():
-            emit("audit", "多订阅", result.summary(), None)
-        if result and result.hydrated and valid():
-            data = api.proxies()
+        if guard:
+            with self.switch_lock:
+                if not valid() or self.override_cancel is not None or self.closing or not self._selection_authorized():
+                    # An unverified read must not inherit the last subscription's
+                    # File or inline provider evidence from the UI.
+                    unverified = _SelectionSnapshot(data, getattr(data, "origin", None))
+                    unverified.priority_scope = None
+                    return unverified
+                result = guard.check(settings, controller=Controller, force=force, valid=valid,
+                                     reconnected=getattr(self, "connection_stale", False), snapshot=data)
+            if result and result.summary():
+                emit("audit", "多订阅", result.summary(), None)
+            if result and result.hydrated and valid():
+                data = api.proxies()
+        if not force and time.monotonic() < getattr(self, "_file_retry_at", 0):
+            pending = _SelectionSnapshot(data, getattr(data, "origin", None))
+            pending.priority_scope = None
+            return pending
         return _with_source_scope(data, settings, valid)
 
     def _resume_probe(self, now):
@@ -8396,35 +8691,47 @@ class App:
             return False
         eligible = self.managed_group_names(self.data, include_unmonitored=not task.scheduled)
         groups = tuple(g for g in task.groups if g in eligible and now >= self.group_retry_until.get(g, 0))
-        self._probe_refresh = None
         if not groups:
             return False
-        self.launch_multi(probe_all=not task.scheduled, groups=groups, allow_switch=False,
-                          only_slot=task.focus or None, repeat=True)
+        dispatched = self.launch_multi(probe_all=not task.scheduled, groups=groups, allow_switch=False,
+                                       only_slot=task.focus or None, repeat=True)
+        if not dispatched:
+            return False
+        # A successful Thread.start owns exactly the submitted subset. A
+        # reentrant callback may already have installed a different request.
+        if self._probe_refresh is task:
+            claimed = dispatched if isinstance(dispatched, tuple) else groups
+            remaining = tuple(g for g in task.groups if g not in claimed)
+            self._probe_refresh = replace(task, groups=remaining) if remaining else None
         return True
 
-    def _probe_emitter(self, generation, session):
+    def _probe_emitter(self, generation, session, *, startup_token=None):
         # Keep the whole worker on one epoch, not just the final latency rows.
         # A late error must not mark the new controller offline.
         ticket = _ProbeTicket(session)
 
         def emit(kind, *args):
             nonlocal ticket
+            if kind == "startup_profile":
+                source, = args
+                args = (startup_token, source)
             if kind != "multi_result" and (kind != "done" or args):
                 args = (*args, ticket)
             self.events.put((kind, generation, *args))
-            if kind == "startup_profile" and len(session) == 4 and session[3] is None:
+            if (kind == "startup_profile" and startup_token is not None
+                    and len(session) == 4 and session[3] is None):
                 # The first receipt for this exact GET installs the verified
                 # profile. Pair the following snapshot with that ID, never
                 # treat an unknown ID as a wildcard for another session.
-                identity = getattr(args[1], "identity", None)
+                identity = getattr(source, "identity", None)
                 if identity is not None:
-                    ticket = _ProbeTicket((*session[:3], identity))
+                    ticket = _ProbeTicket((*session[:3], identity), startup_token, 1)
 
         return emit
 
     def launch_multi(self, probe_all=True, groups=None, *, allow_switch=True, only_slot=None, recovery=False,
                      startup=False, repeat=False):
+        self._retire_pending()
         if startup and (not groups or only_slot or recovery or not allow_switch or not self._startup_regions):
             return
         if only_slot is not None:
@@ -8522,7 +8829,7 @@ class App:
         def worker():
             offer = None
 
-            emit = self._probe_emitter(generation, session)
+            emit = self._probe_emitter(generation, session, startup_token=startup_window)
             try:
                 api = Controller(s)
                 # A domestic-only tick has no group result. Do not replace the
@@ -8539,7 +8846,8 @@ class App:
                     if not self.independent:
                         data = _with_source_scope(data, s, valid)
                 if pick_origin and not startup and (
-                        session[3] not in (None, pick_origin[1]) or not _same_selection_read(s, pick_origin, data)):
+                        session[3] not in (None, pick_origin[1])
+                        or not _same_selection_read(s, pick_origin, data, display_only=True)):
                     emit("selection_stale")
                     return
                 if active_group and (not expected or path_identity(data, active_group) != expected):
@@ -8564,14 +8872,28 @@ class App:
                     options["write_valid"] = self._selection_authorized
                 # Keep the pre-GET profile with the probe snapshot. A provider
                 # name can be identical in two different FlClash subscriptions.
-                probes = _SelectionSnapshot(data, pick_origin) if pick_origin else data
+                probes = _authorize_snapshot(self, s, data, pick_origin, session)
+                # StartupCheck has a separate, single-use verified native profile
+                # and selection. It cannot stand in for a previous or active File.
+                if (startup and startup_check and getattr(startup_window, "profile", None)
+                        and startup_window.profile.identity is not None
+                        and getattr(probes, "ownership", None) == "confirmed"
+                        and not getattr(getattr(probes, "priority_scope", None), "revision", ())):
+                    probes.ownership = "startup"
+                if getattr(probes, "ownership", None) == "unknown":
+                    if allow_switch:
+                        emit("audit", "来源核对", "订阅来源待确认，本轮仅测速，暂不自动换点。", None)
+                    allow_write = False
+                    options.pop("switching", None)
+                else:
+                    allow_write = allow_switch
                 results = check_groups(
                     s, selected, probes, valid,
                     lambda message: emit("progress", message),
                     probe_all=probe_all,
                     coordinator=coordinator,
                     max_workers=min(4, max(1, len(selected))),
-                    allow_switch=allow_switch, before_switch=verify_switch_route, write_lock=self.switch_lock, **options,
+                    allow_switch=allow_write, before_switch=verify_switch_route, write_lock=self.switch_lock, **options,
                 )
                 if not valid():
                     return
@@ -8583,14 +8905,15 @@ class App:
                     # native selection and members). Its acknowledgement
                     # still has to reach the UI if optional File attribution
                     # was unavailable on both sides of that operation.
-                    if not _same_selection_read(s, pick_origin, data, display_only=startup):
+                    if not _same_selection_read(s, pick_origin, data, display_only=True):
                         emit("selection_stale")
                         return
                 if active_group and not snapshot_error and path_identity(data, active_group) != expected:
                     emit("retest_moved", only_slot, data)
                     return
                 results = checked_group_results(measured, data, results, snapshot_error=snapshot_error)
-                if _mounts_changed(measured, data):
+                mount_state = _mounts_changed(measured, data)
+                if mount_state == "changed":
                     # Some providers reuse names and IDs. The local script or
                     # attached File changed while the requests were running.
                     results = {g: r if getattr(r, "issue", "") in ("limited", "auth") else
@@ -8599,10 +8922,14 @@ class App:
                                for g, r in results.items()}
                 if not valid():
                     return
-                if switching and not snapshot_error:
+                if (switching and allow_write and not snapshot_error and
+                        (mount_state != "unknown" or getattr(probes, "ownership", None) != "confirmed"
+                         or not _file_required(self, probes))):
                     switching.commit(results)
                 for group, result in results.items():
-                    if result.error and (repeat or getattr(result, "issue", "") not in ("loading", "changed")):
+                    deferred = (not (startup or result.pending or snapshot_error)
+                                and getattr(result, "issue", "") in ("loading", "changed"))
+                    if result.error and not deferred:
                         emit("audit", group, result.error, None)
                     elif result.switch:
                         emit("audit", group, result.switch.reason, result.switch)
@@ -8640,6 +8967,8 @@ class App:
         if not start_worker(worker):
             self.display("暂时无法启动测速，请稍后重试。", "#deab22")
             self.events.put(("done", generation))
+            return ()
+        return tuple(g for g in (requested_groups or ()) if g not in blocked) if repeat else True
 
     def _offer_recovery_node(self, offer, origin):
         if ((self.active_page, self._recovery_target().scope) != origin or self._repair_blocked()
@@ -8661,6 +8990,21 @@ class App:
         self.launch("manual", offer.target, repair_offer=offer)
 
     def launch(self, mode, node=None, *, repair_offer=None):
+        self._retire_pending()
+        shared = None
+        managed_child = _known_client(self, self.s)
+        if mode == "manual" and node and managed_child and not self.busy:
+            from monitor import submenu_dependents
+            branch = nested_leaf_owners(self.data, self.s.group, self.s).get(node)
+            if branch and self.data[branch].get("now") != node:
+                shared = submenu_dependents(self.data, self.s, branch)
+                if shared:
+                    before = (self.generation, self._quality_session(), self.s.group)
+                    names = "、".join(name for _, name in shared)
+                    if (not messagebox.askyesno("共用子组", f"此选点也会改变「{names}」的出口，继续？",
+                                                parent=self.root, default="no")
+                            or self.busy or before != (self.generation, self._quality_session(), self.s.group)):
+                        return
         if repair_offer is not None and (self.busy or mode != "manual" or repair_offer.target != node):
             return
         if self.override_cancel is not None:
@@ -8747,7 +9091,7 @@ class App:
         def worker():
             confirmed_repair = False
 
-            emit = self._probe_emitter(generation, session)
+            emit = self._probe_emitter(generation, session, startup_token=startup)
             try:
                 if mode == "auto_bind":
                     try:
@@ -8777,7 +9121,7 @@ class App:
                             or (known_id is not None and known_id != identity)):
                         emit("selection_stale")
                         return
-                    emit("startup_profile", startup, source)
+                    emit("startup_profile", source)
                 if mode == "sync":
                     emit("node_snapshot", _SelectionSnapshot(data, pick_origin) if pick_origin else data)
                     return
@@ -8831,6 +9175,7 @@ class App:
                             if child:
                                 data, confirmed = switch_nested_leaf(
                                     api, data, child, node, valid=valid, controller=Controller,
+                                    managed=managed_child, confirmed_routes=shared,
                                     write_valid=lambda: self._selection_authorized() and same_manual_profile(pick_origin),
                                 )
                             else:
@@ -8979,7 +9324,13 @@ class App:
         else:
             signature = layout_signature(layout)
             self._quality_layout = layout
-        changed_mounts = not self.independent and not degraded and _mounts_changed(old, data)
+        from source_priority import same_source
+        prior_file = getattr(self, "_last_file_scope", None) or getattr(old, "priority_scope", None)
+        incoming = getattr(data, "priority_scope", None)
+        file_known = bool(getattr(incoming, "revision", ()) and not getattr(incoming, "unavailable", ()))
+        changed_mounts = (not self.independent and not degraded and file_known
+                          and bool(getattr(prior_file, "revision", ()))
+                          and not same_source(prior_file, incoming))
         if changed_mounts:
             self._reload_until = time.monotonic() + 30
         if (signature == self.quality_signature and old and not profile_changed and
@@ -9049,12 +9400,29 @@ class App:
         if not degraded:
             self._remember_node_choices(data)
             if (refresh and not profile_changed and refresh.profile == _probe_profile(self)
-                    and (not getattr(data, "origin", None) or getattr(data, "priority_scope", True) is not None)):
+                    and (self.independent or file_known or not _known_client(self, self.s)
+                         or not _file_required(self, data))):
                 refresh.confirmed = True
                 self._probe_refresh = refresh
         if not self.independent:
             previous_scope = getattr(self, "_priority_scope", None)
-            scope = getattr(data, "priority_scope", previous_scope)
+            scope = incoming
+            from source_priority import origin_matches
+            from resident_priority import ClassicScope, endpoint
+            if not degraded and (origin_matches(self.s, getattr(data, "origin", None))
+                                 or isinstance(scope, ClassicScope) and scope.endpoint == endpoint(self.s)):
+                self._classic_endpoint = endpoint(self.s)
+            if not degraded and file_known:
+                self._last_file_scope = scope
+                self._file_retry_at = self._file_misses = 0
+            elif not degraded and _known_client(self, self.s) and (
+                    _file_required(self, data) or getattr(prior_file, "revision", ())):
+                if getattr(prior_file, "revision", ()) and not profile_changed:
+                    self._last_file_scope = prior_file
+                if now >= getattr(self, "_file_retry_at", 0):
+                    self._file_misses = min(5, getattr(self, "_file_misses", 0) + 1)
+                    self._file_retry_at = now + min(30, 2 ** self._file_misses)
+                self.next_node_sync = self._file_retry_at
             if degraded:
                 scope = None
             elif getattr(self, "_profile_confirming", False) and (
@@ -9070,7 +9438,10 @@ class App:
                 # The profile was confirmed while FlClash was still writing
                 # its runtime YAML. Do not wait for the next tray interval.
                 self.next_node_sync = 0
-            if scope != previous_scope:
+            if getattr(old, "unverified", frozenset()) != getattr(data, "unverified", frozenset()):
+                changed = True
+            if (scope is not None and previous_scope is not None and scope is not previous_scope
+                    and not same_source(scope, previous_scope)):
                 changed = True
         before_results = self.route_results
         self.route_results = reconcile_group_measurements(
@@ -9113,7 +9484,8 @@ class App:
         kind, generation, *args = event
         if args and isinstance(args[-1], _ProbeTicket):
             ticket = args.pop()
-            if not self._valid_probe_session(ticket.session):
+            if (not self._valid_probe_session(ticket.session)
+                    or (ticket.version and ticket.startup is not getattr(self, "_startup_regions", None))):
                 if kind != "done":
                     return
                 args.clear()  # Release the worker, without replaying an old offer.
@@ -9159,8 +9531,8 @@ class App:
                     self.launch_multi(probe_all=False, allow_switch=False, only_slot=args[1].slot)
             return
         if generation != self.generation:
-            if kind == "quality_result" and len(args) == 10 and args[5]:
-                self._quality_backoff(args[9], args[6], args[2], args[7])
+            if kind == "quality_result" and len(args) > 10 and args[5]:
+                self._quality_backoff(args[9], args[6], args[2], args[7], generation=generation, guard=args[10])
             if kind in ("auto_bound", "auto_bind_failed"):
                 self._set_quick(text="一键自查" if CONFIG.exists() else "一键连接", state="normal")
             return
@@ -9183,7 +9555,19 @@ class App:
             return
         if kind == "startup_profile":
             startup, source = args
-            if startup is self._startup_regions:
+            if startup is not None and startup is self._startup_regions:
+                identity = getattr(source, "identity", None)
+                session = self._quality_session()
+                if identity is not None and len(session) == 4 and session[3] is None:
+                    upgrade = _ProfileUpgrade(generation, session, startup, identity)
+                    pending = getattr(self, "_pending_quota", None)
+                    matched = pending and pending.current(generation, session, startup)
+                    if matched and pending.identity != identity:
+                        self._profile_conflict()
+                        return
+                    self._pending_quota = None
+                    self._profile_upgrade = None if matched else upgrade
+                    self._subscription_identity = identity
                 note = startup.record_profile(source, time.monotonic())
                 if note:
                     self.record("启动选点", note)
@@ -9286,6 +9670,7 @@ class App:
                 results = {g: item for g, item in results.items() if g not in waiting}
                 for g in waiting:
                     self.route_results.pop(g, None)
+                    self.record(g, f"{g} 的节点信息发生变化或尚未就绪，本轮结果已丢弃。")
             self.apply_node_snapshot(data, results, manual=not scheduled, degraded=bool(snapshot_error),
                                      current_only=bool(focus) and not (len(args) > 7 and args[7]))
             if self.generation != generation:
@@ -9660,22 +10045,67 @@ class App:
     def _valid_probe_session(self, session):
         return session == self._quality_session()
 
-    def _quality_backoff(self, session, plan, completed, retry):
-        if not retry or retry <= 0 or (session and session[:2] != (self.s.api, hash(self.s.secret))):
+    def _expire_controller_limit(self):
+        bound = getattr(self, "_quality_limit_instance", None)
+        if bound is None or time.monotonic() >= getattr(self, "_quality_blocked_until", 0):
             return
-        until = time.monotonic() + retry
+        from egress_probe import controller_instance
+        session = self._quality_session()
+        current = session[4:] if len(session) > 4 else controller_instance(self.s)
+        if current != bound:
+            self._quality_blocked_until = 0
+            self._quality_limit_instance = self._quality_retry = None
+            self._retire_quality_limits()
+            self.quality_next_due = 0
+
+    def _retire_quality_limits(self):
+        # Keep unrelated limits (ordinary patrol, inventory, user-initiated).
+        deadlines = getattr(self, "group_retry_until", {})
+        for group, (until, prior) in getattr(self, "_quality_limits", {}).items():
+            if deadlines.get(group) == until:
+                if prior:
+                    deadlines[group] = prior
+                else:
+                    deadlines.pop(group, None)
+        self._quality_limits = {}
+
+    def _quality_backoff(self, session, plan, completed, retry, *, generation=None, guard=None):
+        if (not session or not isinstance(retry, (int, float)) or not math.isfinite(retry) or retry <= 0
+                or session[:2] != (self.s.api, hash(self.s.secret))):
+            return
+        current = (generation in (None, self.generation) and self._valid_probe_session(session))
+        if guard and (guard.instance != guard.runtime() or (not current and guard.instance is None)):
+            return
+        if not current and (not guard or not guard.instance):
+            return
+        until = time.monotonic() + min(900, retry)
         self._quality_blocked_until = max(getattr(self, '_quality_blocked_until', 0), until)
-        # Retry-After belongs to the same controller even when the collection
-        # changed. Retain only that deadline for the shard it throttled; the
-        # session guard below still discards stale samples and retry plans.
-        if 0 <= completed < len(plan):
-            for _, group in plan[completed][1]:
-                self.group_retry_until[group] = max(self.group_retry_until.get(group,0),until)
+        self._quality_limit_instance = guard.instance if guard else None
+        if not current or not 0 <= completed < len(plan):
+            return
+        if plan != self._quality_plan(self._quality_groups(background=getattr(self, "_quality_background", False))):
+            return
+        limits = self.__dict__.setdefault("_quality_limits", {})
+        for _, group in plan[completed][1]:
+            prior = self.group_retry_until.get(group, 0)
+            if until > prior:
+                old, base = limits.get(group, (None, prior))
+                limits[group] = (until, base if old == prior else prior)
+                self.group_retry_until[group] = until
 
     def _accept_quality_batch(self, signature, results, completed, total, url, error, plan, retry=0,
-                              previous=(), session=None):
+                              previous=(), session=None, guard=None):
+        if guard and not guard(self.data):
+            if self._valid_probe_session(session):
+                self._quality_retry = None
+                self.quality_pending = True
+                self.next_node_sync = 0
+                self.quality_next_due = time.monotonic() + 15
+                self.display("来源已变化或暂未核实，已隔离本批结果。", "#deab22")
+            return
         if error:
-            self._quality_backoff(session, plan, completed, retry)
+            retry = min(900, retry)
+            self._quality_backoff(session, plan, completed, retry, guard=guard)
         if session and not self._valid_probe_session(session):
             return  # Never displace a newer session's retry plan.
         background = getattr(self, "_quality_background", False)
@@ -9713,6 +10143,11 @@ class App:
             self.schedule_quality_save()
             self._quality_cache = None
         self._quality_retry = ((signature, plan, session), completed, tuple(sorted(finished)) if error else ())
+        self._quality_retry_guard = guard
+        if error == "本批暂无有效读数。":
+            self._quality_empty_attempts = getattr(self, "_quality_empty_attempts", 0) + 1
+        elif not error:
+            self._quality_empty_attempts = 0
         self.quality_progress = {"completed": completed, "total": total, "current": url}
         # A paused shard already has verified results. A retry returns only the
         # missing names, and must not give earlier samples a new timestamp.
@@ -9732,7 +10167,8 @@ class App:
             self.display(f"质量评估暂停，{saved}{math.ceil(max(120, retry))} 秒后续测。{error}", "#db4444")
         elif completed >= total:
             self._quality_retry = None
-            self.quality_last_full_scan = datetime.now()
+            if any(batch.tested for batch in scan.batches):
+                self.quality_last_full_scan = datetime.now()
             pending_manual = getattr(self, "_quality_manual_requested", False)
             self.quality_pending = pending_manual
             interval = 3600 if self.root.state() in ("withdrawn", "iconic") else 1800
@@ -9759,7 +10195,10 @@ class App:
                 missed.append(slot)
             if missed:
                 summary = "、".join(HOME_NAMES[k] for k in missed) + " 当前出口未连通 · " + summary
-            if failed or any(b.sparse for b in scan.batches):
+            if not any(batch.tested for batch in scan.batches) or any(
+                    batch.skipped and not batch.success for batch in scan.batches):
+                self.display(f"质量评估无法判定 · {summary} · 缺少有效读数，请稍后复测", "#deab22")
+            elif failed or any(b.sparse for b in scan.batches):
                 label = "本次可达" if failed else "仅少数节点可达"
                 self.display(f"{label} · {summary} · Ctrl+F8 网络急救", "#db4444" if failed else "#deab22")
                 if self.independent and hasattr(self, "rescue") and not self.s.paused:
@@ -10113,6 +10552,9 @@ class App:
             if seq == self._github_seq and self.s.use_github_cli and not self.closing:
                 self._set_github_state(state)
         elif event[0] == "update_checked":
+            if isinstance(event, _JobEvent) and event.job is not getattr(self, "_update_job", None):
+                return
+            self._update_job = None
             _, manual, info, err, *origin = event
             self.updating = False
             self.update_btn.configure(state="normal")
@@ -10182,6 +10624,8 @@ class App:
                         return
                     self.start_upgrade(info)
         elif event[0] == "update_progress":
+            if isinstance(event, _JobEvent) and event.job is not getattr(self, "_update_job", None):
+                return
             _, tag, done, total = event
             if total > 0:
                 pct = int(done * 100 / total)
@@ -10192,6 +10636,9 @@ class App:
             else:
                 self.status.set(f"正在下载更新 {tag}：{done / (1024 * 1024):.1f} MB")
         elif event[0] == "update_downloaded":
+            if isinstance(event, _JobEvent) and event.job is not getattr(self, "_update_job", None):
+                return
+            self._update_job = None
             _, info, path_str, err, *origin = event
             self.updating = False
             self.downloading_update = False
@@ -10244,6 +10691,7 @@ class App:
         startup = getattr(self, "_startup_regions", None)
         if startup and not startup.active(now) and not self.busy:
             self._startup_regions = startup = None
+            self._pending_quota = self._profile_upgrade = None
         can_probe = connected and not controller_backoff(self.s, 'snapshot')
         # An unrelated startup region can wait indefinitely for an empty
         # provider. A verified, read-only retry has its own validity checks
@@ -10261,6 +10709,10 @@ class App:
             self.next_node_sync = min(self.next_node_sync, startup.next_read)
             if groups:
                 self.launch_multi(probe_all=False, groups=groups, startup=True)
+        if (can_probe and now >= getattr(self, "_next_limit_check", 0)
+                and getattr(self, "_quality_limit_instance", None) is not None):
+            self._next_limit_check = now + 2
+            self._expire_controller_limit()
         if (can_probe and self.override_cancel is None and not self.busy and not getattr(self, "_probe_refresh", None)
                 and not self.runtime_busy and not self.diagnostic_busy
                 and now >= max(self.quality_next_due, self.monitor_retry_at, self._quality_blocked_until)):

@@ -119,14 +119,132 @@ def _provider_key(profile, provider):
     return "classic:" + hashlib.sha256(raw.encode("ascii")).hexdigest()
 
 
+def same_source(old, new, *, authorize=False):
+    """Never equate a bare profile number to a fully attributed snapshot."""
+    if old is None or new is None or type(old) is not type(new):
+        return False
+    if not isinstance(old, ClassicScope):
+        return old == new
+    if authorize:
+        return old.provenance() == new.provenance()
+    return old.semantic_key() == new.semantic_key()
+
+
 def mounts_changed(old, new):
-    """Compare two File observations, ignoring a timestamp-only rewrite of the runtime YAML."""
-    left = getattr(old, "revision", ())
-    right = getattr(new, "revision", ())
-    if bool(left) != bool(right):
-        return True  # One of the two explicit reads lost the previous proof.
-    return bool(left and right and (old.profile != new.profile or old.endpoint != new.endpoint
-                or (left[:3], left[4:]) != (right[:3], right[4:])))
+    """Legacy boolean API. A lost proof must still stop a manual File write."""
+    return not same_source(old, new)
+
+
+def managed_endpoint(settings):
+    """Distinguish a different controller from unreadable preferences."""
+    from monitor import local_controller_port
+    from flclash_setup import CONTROLLER, SetupError, find_client_root, read_preferences
+    port = local_controller_port(settings.api)
+    if not port:
+        return "unmanaged"
+    try:
+        try:
+            root = find_client_root()
+        except SetupError:
+            # No installation is positive evidence of a generic controller.
+            # A partially installed or inaccessible client remains unknown.
+            from flclash_runtime import client_root
+            candidate = client_root()
+            if candidate is None:
+                import os
+                if os.environ.get("APPDATA"):
+                    return "unmanaged"
+            else:
+                try:
+                    candidate.stat()
+                except FileNotFoundError:
+                    return "unmanaged"
+            return "unknown"
+        _, config, patch = read_preferences(root)
+        address = patch.get("external-controller") or CONTROLLER
+        configured = local_controller_port("http://" + address)
+        secret = patch.get("secret", "")
+        if not configured or not isinstance(secret, str):
+            return "unknown"
+        if configured != port or secret != settings.secret:
+            return "unmanaged"
+        return "managed" if type(config.get("currentProfileId")) is int else "unknown"
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return "unknown"
+
+
+def origin_matches(settings, origin, profile=None):
+    """An ID from the subscription list alone is not proof of controller ownership."""
+    return (isinstance(origin, tuple) and len(origin) >= 5 and type(origin[1]) is int
+            and profile in (None, origin[1]) and origin[3] == settings.api
+            and origin[4] == hashlib.sha256(settings.secret.encode("utf-8")).digest())
+
+
+def has_file_providers(rows):
+    # HTTP and inline providers also have names. Only positive File evidence
+    # can turn an otherwise valid single profile into a pending mount.
+    for row in rows.values():
+        if not isinstance(row, dict):
+            continue
+        if row.get("use") or any(str(row.get(key, "")).casefold() == "file"
+                                 for key in ("provider-type", "vehicle-type", "provider-vehicle-type",
+                                             "provider-name")):
+            return True
+        if str(row.get("provider-name", "")).startswith(("[订阅] ", "[自建] ")):
+            return True
+    return False
+
+
+def source_ownership(settings, origin, scope, *, managed=None, profile=None, file_required=False):
+    """A failed read can withhold permission, but cannot turn a known client into a generic one."""
+    if not origin:
+        remote = scope == ("controller", settings.api)
+        if file_required or (scope is not None and not remote) or profile is not None:
+            return "unknown"
+        if managed is None:
+            managed = managed_endpoint(settings)
+        return "generic" if managed == "unmanaged" else "unknown"
+    if not isinstance(origin, tuple) or len(origin) < 5 or profile not in (None, origin[1]):
+        return "unknown"
+    matched = origin_matches(settings, origin, profile)
+    if scope is not None:
+        if not isinstance(scope, ClassicScope) or not scope.matches(settings, origin[1], origin):
+            return "unknown"
+        if scope.revision:
+            # Older selection tuples can lack a digest. A complete matching
+            # scope independently binds the API, credential and profile file.
+            if matched or (origin[3] == settings.api and origin[4] == b"" and not scope.origin_controller):
+                return "confirmed"
+            return "unknown"
+        if scope.unavailable or scope.sources:
+            return "unknown"
+    return "confirmed" if matched and not file_required else "unknown"
+
+
+def depends_on_unavailable(scope, rows, group):
+    """Walk candidates too. A failure in an unrelated File does not disqualify verified inline nodes."""
+    missing = getattr(scope, "unavailable", ())
+    if not missing:
+        return False
+    todo, seen = [group], set()
+    while todo:
+        name = todo.pop()
+        if not isinstance(name, str) or name in seen:
+            continue
+        seen.add(name)
+        row = rows.get(name, {})
+        use = row.get("use") or ()
+        if isinstance(use, str):
+            use = (use,)
+        if isinstance(use, (tuple, list, set)) and any(
+                isinstance(provider, str) and provider in missing for provider in use):
+            return True
+        if "all" in row:
+            todo.extend(row.get("all") or ())
+        elif row.get("provider-name") in missing or (
+                not row.get("provider-name") and not scope.is_inline(name, row)):
+            return True
+    return False
 
 
 def classic_scope(settings):
@@ -185,7 +303,7 @@ def snapshot_sources(data, nodes, order, scope=None, *, independent=False):
     # failed profile check for this read, even if a later check succeeds.
     if isinstance(scope, ClassicScope) or type(scope) is int:
         attached = getattr(data, "priority_scope", scope)
-        if attached is not scope and attached != scope:
+        if attached is not scope and not same_source(attached, scope):
             return {}
         if isinstance(scope, ClassicScope) and not scope.matches_origin(getattr(data, "origin", None)):
             return {}

@@ -76,3 +76,24 @@ def client_owners(ports, *, distinguish_failure=False):
             else:
                 found[port] = pid
     return found
+
+
+def route_owners(ports, *, ipv6_control=None):
+    """One view of all dedicated listeners. None means the tables were unreadable.
+
+    A dedicated IPv4 listener cannot be duplicated, wildcard-bound or shadowed
+    by an IPv6 listener. An explicitly IPv6 controller uses ::1 exclusively.
+    """
+    try:
+        found = loopback_owners(ports, distinguish_failure=True)
+        rows = _table(socket.AF_INET6, ports)
+    except OSError:
+        return None
+    if found is None or rows is None:
+        return None
+    if ipv6_control in found:
+        found[ipv6_control] = None
+    for addr, port, pid in rows:
+        found[port] = (pid if port == ipv6_control and addr == _LOCAL6 and port not in found
+                       else None)
+    return found

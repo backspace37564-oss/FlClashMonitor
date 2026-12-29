@@ -71,6 +71,27 @@ class ClassicScope:
     # The dictionaries are shared with the worker cache, including non-resident Files.
     file_indexes: tuple | None = None
     origin_controller: tuple = ()
+    runtime_digest: bytes = b""
+    unavailable: frozenset = frozenset()
+
+    def provenance(self):
+        """Keep all file identities for authorization, including the runtime version."""
+        return (self.profile, self.endpoint, self.revision, self.sources, self.inline,
+                self.file_indexes, self.origin_controller, self.runtime_digest, self.unavailable)
+
+    def semantic_key(self):
+        # Only a verified digest can explain a new runtime file timestamp.
+        # A changed Concord generation, controller or script is still significant.
+        revision = self.revision
+        if self.runtime_digest and len(revision) >= 5:
+            runtime = revision[3]
+            if isinstance(runtime, flclash_runtime.Accepted):
+                runtime = (runtime.generation, runtime.digest, runtime.profile, runtime.script,
+                           runtime.address, runtime.mixed_port, runtime.offset, runtime.length)
+            else:
+                runtime = self.runtime_digest
+            revision = (*revision[:3], runtime, *revision[4:])
+        return (self.profile, self.endpoint, revision, *self.provenance()[3:])
 
     def __eq__(self, other):
         # The selection origin carries only the profile number. Two worker
@@ -78,10 +99,7 @@ class ClassicScope:
         if type(other) is int:
             return self.profile == other
         if isinstance(other, ClassicScope):
-            return (self.profile, self.endpoint, self.revision, self.sources, self.inline,
-                    self.file_indexes, self.origin_controller) == (
-                other.profile, other.endpoint, other.revision, other.sources, other.inline,
-                other.file_indexes, other.origin_controller)
+            return self.provenance() == other.provenance()
         return NotImplemented
 
     def matches(self, settings, profile, origin):
@@ -250,7 +268,7 @@ def _runtime_index(root, profile, controller, version):
     # that from an explicit list with no matching inline endpoint.
     inline = _inline_nodes(config) if "proxies" in config else None
     if not providers:
-        return {}, inline, 0, host_port
+        return {}, inline, 0, host_port, hashlib.sha256(runtime).digest()
     targets = Counter(root / entry["path"] for entry in providers.values()
                       if isinstance(entry, dict) and isinstance(entry.get("path"), str))
     directory = multi._path(root, f"profiles/providers/{profile}/proxies")
@@ -270,7 +288,7 @@ def _runtime_index(root, profile, controller, version):
             files[label] = cache.relative_to(root).as_posix()
         elif entry["path"].startswith(f"./{multi.DIRECTORY}/"):
             files[label] = entry["path"]
-    return files, inline, len(providers), host_port
+    return files, inline, len(providers), host_port, hashlib.sha256(runtime).digest()
 
 
 @lru_cache(maxsize=3)
@@ -330,7 +348,7 @@ def read_scope(root, settings, profile):
         saved = _profile_index(root, profile, main)
         if not saved:
             return plain
-        files, running, provider_count, host_port = live
+        files, running, provider_count, host_port, runtime_digest = live
         running = running or {}
         original, configured = saved
 
@@ -339,6 +357,7 @@ def read_scope(root, settings, profile):
         # Only a fresh match below can place a source in the returned scope.
         checked = {}
         sources, snapshots, expected, indexes = [], [], [], []
+        unavailable = {label for label, *_ in bindings}
         for label, pid, path, owner, pinned in bindings:
             if not pinned and not (configured and running):
                 continue
@@ -374,6 +393,7 @@ def read_scope(root, settings, profile):
                 expected.append((path[2:], version))
                 snapshots.append((pid, version, residual))
                 indexes.append(nodes)
+                unavailable.discard(label)
                 if pinned:
                     sources.append((label, pid, nodes))
             except (OSError, ValueError):
@@ -394,7 +414,7 @@ def read_scope(root, settings, profile):
             verified = tuple(indexes) if len(indexes) == provider_count else None
             origin_controller = settings.api, hashlib.sha256(settings.secret.encode("utf-8")).digest()
             return ClassicScope(profile, controller, revision, tuple(sources), (configured, running),
-                                verified, origin_controller)
+                                verified, origin_controller, runtime_digest, frozenset(unavailable))
     except (OSError, ValueError, TypeError, KeyError, AttributeError, sqlite3.Error):
         pass
     return plain

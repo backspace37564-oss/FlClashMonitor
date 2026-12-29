@@ -33,6 +33,7 @@ class SwitchingCross(unittest.TestCase):
         app.group_retry_until, app.route_next_due = {}, {}
         app.domestic_next_due, app.domestic_retry_until = float("inf"), 0
         app.display, app.summary, app._set_rail_state, app._refresh_home = Mock(), Mock(), Mock(), Mock()
+        app.record = Mock()
         app.update_domain_status = Mock()
         app.update_live_route_conflicts()
         self.assertEqual(app.route_evidence[slot].level, "ok")
@@ -72,10 +73,15 @@ class SwitchingCross(unittest.TestCase):
             if not app._selection_memory_ready:
                 app.data = deepcopy(self.backend.data)
         origin = getattr(app.data, "origin", None)
+        from resident_priority import ClassicScope, endpoint
+        scope = (ClassicScope(origin[1], endpoint(app.s), (None, None, (0, *origin[2]), (0,), ()),
+                              runtime_digest=b"fixture")
+                 if origin else None)
         with patch.object(main, "Controller", self.backend.connect), \
                 patch.object(m, "Controller", self.backend.connect), \
                 patch.object(main, "selection_origin", return_value=origin), \
                 patch("flclash_setup.selection_origin", return_value=origin), \
+                patch("source_priority.classic_scope", return_value=scope), \
                 patch.object(main, "read_startup_profile", return_value=getattr(app._startup_regions, "profile", None)), \
                 patch.object(main, "start_worker", side_effect=lambda fn: fn() or True):
             app.launch_multi(probe_all=False, groups=(group,), **options)

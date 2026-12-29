@@ -19,7 +19,7 @@ import yaml
 
 import flclash_runtime
 from app_rules import FileBatch, safe_file
-from file_ops import atomic_write, retry_if_busy
+from file_ops import file_revision, retry_if_busy, unlink_verified
 from monitor import (Controller, ControllerHTTPError, NON_NODE_TYPES, ProbeUnavailable,
                      controller_backoff, local_controller_port, parse_yaml_controller, valid_snapshot_name)
 
@@ -1271,8 +1271,20 @@ class HydrationGuard:
         return result
 
 
-class ProviderBatch(FileBatch):
-    """FileBatch's creation rollback uses app_rules.contents (256 KiB max)."""
+class LargeFileBatch(FileBatch):
+    """Use the same bounded, identity-checked reader for snapshots and sibling scripts."""
+
+    limit = LIMIT
+
+    def read_published(self, path):
+        try:
+            return _read(path)
+        except FileNotFoundError:
+            return None
+
+
+class ProviderBatch(LargeFileBatch):
+    """Track owner-scoped snapshots under the managed provider directory."""
 
     def __init__(self, root):
         super().__init__()
@@ -1287,20 +1299,7 @@ class ProviderBatch(FileBatch):
         super().write(path, old, new)
 
     def undo(self):
-        complete = True
-        items = list(reversed(self.done))
-        self.done.clear()
-        for path, old, new, _ in items:
-            try:
-                target = _path(self.root, f"{DIRECTORY}/{path.name}")
-                if old is None:
-                    if _read(target) != new:
-                        raise OSError
-                    retry_if_busy(target.unlink)
-                else:
-                    atomic_write(target, old, expected=new)
-            except (OSError, ValueError):
-                complete = False
+        complete = super().undo()
         if self.created_dir:
             _remove_empty_directory(self.root)
             self.created_dir = False
@@ -1360,8 +1359,11 @@ def cleanup_managed_providers(root, *, keep=()):
             continue
         pid = int(match[1])
         try:
-            if pid not in keep and _existing(root, pid) is not None:
-                retry_if_busy(path.unlink)
+            if pid not in keep:
+                revision = file_revision(path)
+                expected = _existing(root, pid)
+                if expected is not None:
+                    retry_if_busy(lambda: unlink_verified(path, revision, expected))
         except (OSError, ValueError):
             continue
     _remove_empty_directory(root)
@@ -1462,6 +1464,8 @@ def stage_multisub(root, state, plan, file_batch, *, scoped=False, prior_mounts=
         path = _provider_file(root, pid, owner)
         if old != new:
             updates.append((path, old, new))
+        elif isinstance(file_batch, ProviderBatch):
+            file_batch.watch(path, old)
         providers[label] = dict(entry, path=f"./{DIRECTORY}/{path.name}")
     for path, old, new in updates:
         file_batch.write(path, old, new)

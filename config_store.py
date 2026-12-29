@@ -90,7 +90,11 @@ def _decode_existing(data):
 def read_config_snapshot(path):
     """Return (settings, revision) derived from one stable read, including first use."""
     data, revision = _read_disk(Path(path))
-    return ConfigSnapshot(Settings() if data is None else _decode_existing(data), revision)
+    try:
+        return ConfigSnapshot(Settings() if data is None else _decode_existing(data), revision)
+    except ValueError as exc:
+        exc.revision = revision
+        raise
 
 
 def _lock_path(path):

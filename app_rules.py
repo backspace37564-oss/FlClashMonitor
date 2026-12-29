@@ -15,7 +15,7 @@ from ctypes import wintypes
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from file_ops import atomic_write, retry_if_busy
+from file_ops import Publication, atomic_write, checked_bytes, file_revision, retry_if_busy, unlink_verified
 
 CHANNELS = {
     "google": "Google / 反重力", "codex": "Codex 国际", "claude": "Claude",
@@ -234,7 +234,7 @@ def contents(path):
     try:
         if not stat.S_ISREG(path.lstat().st_mode) or path.stat().st_size > MAX_FILE:
             raise AppRuleError("应用分流文件格式或大小异常，未覆盖。")
-        return retry_if_busy(path.read_bytes)
+        return retry_if_busy(lambda: checked_bytes(path, MAX_FILE))
     except FileNotFoundError:
         return None
 
@@ -278,41 +278,146 @@ def changes(root, app, previous, *, repair=False):
     return updates
 
 
+@dataclass(repr=False)
+class _Intent:
+    path: Path
+    old: bytes | None
+    new: bytes
+    provider: str
+    publication: Publication
+    old_digest: bytes | None
+    new_digest: bytes
+
+
+@dataclass(frozen=True)
+class RollbackResult:
+    restored: tuple
+    unchanged: tuple
+    conflicts: tuple
+    unverified: tuple
+    refresh_failed: tuple
+
+    @property
+    def complete(self):
+        return not (self.conflicts or self.unverified or self.refresh_failed)
+
+
 class FileBatch:
-    """Commit the manifest last. Compare-and-replace also during compensation."""
+    """Record intent before any rename. A failed write permanently blocks commit."""
+
+    limit = MAX_FILE
 
     def __init__(self):
         self.done = []
+        self._watched = {}
+        self.failed = False
+        self.rollback = None
+
+    def read_published(self, path):
+        return contents(path)
+
+    def _publish(self, path, data, **options):
+        atomic_write(path, data, **options)
+
+    def _matches(self, path, revision, data):
+        return (file_revision(path) == revision and self.read_published(path) == data
+                and file_revision(path) == revision)
+
+    def watch(self, path, data):
+        revision = file_revision(path)
+        if not self._matches(path, revision, data):
+            raise OSError("文件已被外部修改，请核对后重试。")
+        self._watched[path] = revision, data
+        return revision
 
     def write(self, path, old, new, provider=""):
-        if old == new:
-            return
+        if self.failed or self.rollback is not None:
+            raise OSError("本次文件写入已终止，请重新核对。")
         try:
-            atomic_write(path, new, expected=old)
-        except FileExistsError:
+            if len(new) > self.limit or (old is not None and len(old) > self.limit):
+                raise ValueError("文件超过允许的大小，未写入。")
+            if old == new:
+                self.watch(path, old)
+                return
+            revision = file_revision(path)
+            if old is None and revision is not None:
+                raise FileExistsError("目标文件已存在，未覆盖。")
+            if old is not None and (revision is None or revision[2] != len(old)):
+                raise OSError("文件已变化，未覆盖。")
+            publication = Publication(revision)
+            intent = _Intent(path, old, new, provider, publication,
+                             hashlib.sha256(old).digest() if old is not None else None,
+                             hashlib.sha256(new).digest())
+            self.done.append(intent)
+            self._publish(path, new, expected=old, publication=publication)
+            self._check_intent(intent)
+        except Exception:
+            self.failed = True
             raise
-        except OSError:
-            # A failure in post-replace cleanup can follow successful publication.
-            if contents(path) == new:
-                self.done.append((path, old, new, provider))
+
+    def _check_intent(self, item):
+        staged = item.publication.staged
+        if staged is None or not self._matches(item.path, staged, item.new):
+            raise OSError("保存期间文件已变化或无法核实，请核对后重试。")
+
+    def check(self):
+        if self.failed or self.rollback is not None:
+            raise OSError("本次文件写入未完整确认，不能提交。")
+        try:
+            for item in self.done:
+                self._check_intent(item)
+            for path, (revision, data) in self._watched.items():
+                if not self._matches(path, revision, data):
+                    raise OSError("保存期间文件已变化，请核对后重试。")
+        except Exception:
+            self.failed = True
             raise
-        self.done.append((path, old, new, provider))
 
     def commit(self, root, app, previous):
+        self.check()
         self.write(manifest(root, app.profile), previous.pack() if previous else None, app.pack())
+        self.check()
+
+    def _restore(self, item):
+        path, old, new = item.path, item.old, item.new
+        before, staged = item.publication.before, item.publication.staged
+        if self._matches(path, before, old):
+            return "unchanged"
+        if staged is None or not self._matches(path, staged, new):
+            return "conflicts"
+        if old is None:
+            retry_if_busy(lambda: unlink_verified(path, staged, new))
+            restored = None
+        else:
+            undo = Publication(staged)
+            try:
+                self._publish(path, old, expected=new, publication=undo)
+            except OSError:
+                # The undo itself may have succeeded before staging cleanup failed.
+                if undo.staged is None or not self._matches(path, undo.staged, old):
+                    raise
+            restored = undo.staged
+        return "restored" if self._matches(path, restored, old) else "conflicts"
 
     def undo(self, refresh=None):
-        complete = True
-        for path, old, new, provider in reversed(self.done):
+        if self.rollback is not None:
+            return self.rollback.complete
+        results = {name: [] for name in ("restored", "unchanged", "conflicts", "unverified", "refresh_failed")}
+        for item in reversed(self.done):
             try:
-                if old is None:
-                    if contents(path) != new:
-                        raise OSError
-                    retry_if_busy(path.unlink)
-                else:
-                    atomic_write(path, old, expected=new)
-                if provider and refresh:
-                    refresh(provider)
-            except Exception:  # noqa: BLE001 - continue restoring the other files after a callback failure
-                complete = False
-        return complete
+                status = self._restore(item)
+            except Exception:
+                # Distinguish a competing replacement during retry from an unreadable file.
+                try:
+                    status = ("unverified" if self._matches(item.path, item.publication.staged, item.new)
+                              else "conflicts")
+                except Exception:
+                    status = "unverified"
+            results[status].append(item.path)
+            if status == "restored" and item.provider and refresh:
+                try:
+                    refresh(item.provider)
+                except Exception:
+                    results["refresh_failed"].append(item.path)
+        self.rollback = RollbackResult(**{key: tuple(value) for key, value in results.items()})
+        return self.rollback.complete

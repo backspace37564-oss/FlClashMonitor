@@ -978,3 +978,70 @@ class ClassicStore(ClassicStoreFixture):
             db.execute("UPDATE profiles SET extend_type='script', script_id=? WHERE id=?", (other_sid, AMAZON))
             shared = multi.other_mounts(self.root, db, MAIN)
         self.assertIn(EXTRA, shared)
+
+
+class ProviderPublication(unittest.TestCase):
+    def test_large_snapshots_late_error_and_exact_compensation(self):
+        import app_rules
+        from file_ops import atomic_write
+
+        for size in (255 * 1024, 257 * 1024, 1024 * 1024, multi.LIMIT - 1):
+            with self.subTest(size=size), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                path = multi._provider_file(root, EXTRA)
+                header = b"proxies: [{type: ss, name: Tokyo}]\n#"
+                padding = size - len(multi._owned_yaml(EXTRA, header))
+                data = multi._owned_yaml(EXTRA, header + b"x" * padding)
+                self.assertEqual(len(data), size)
+                old = multi._owned_yaml(EXTRA, b"proxies: []\n")
+
+                def fail_late(target, blob, **kwargs):
+                    atomic_write(target, blob, **kwargs)
+                    raise OSError("post-replace")
+
+                for before in (None, old):
+                    if before is not None:
+                        path.parent.mkdir(exist_ok=True)
+                        path.write_bytes(before)
+                    batch = multi.ProviderBatch(root)
+                    with patch.object(app_rules, "atomic_write", side_effect=fail_late), self.assertRaises(OSError):
+                        batch.write(path, before, data)
+                    self.assertEqual(multi._existing(root, EXTRA), data)
+                    with self.assertRaises(OSError):
+                        batch.check()
+                    self.assertTrue(batch.undo())
+                    self.assertEqual(multi._existing(root, EXTRA), before)
+
+    def test_uncertain_readback_blocks_commit_and_never_blindly_deletes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = multi._provider_file(root, EXTRA)
+            data = multi._owned_yaml(EXTRA, b"proxies: []\n#" + b"x" * (300 * 1024))
+            batch = multi.ProviderBatch(root)
+            with patch.object(batch, "read_published", side_effect=OSError("locked")):
+                with self.assertRaises(OSError):
+                    batch.write(path, None, data)
+                with self.assertRaises(OSError):
+                    batch.check()
+                self.assertFalse(batch.undo())
+            self.assertEqual(batch.rollback.unverified, (path,))
+            self.assertEqual(path.read_bytes(), data)
+
+    def test_before_rename_failure_and_external_edit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = multi._provider_file(root, EXTRA)
+            data = multi._owned_yaml(EXTRA, b"proxies: []\n#" + b"x" * (300 * 1024))
+            batch = multi.ProviderBatch(root)
+            with patch("file_ops.replace_staged", side_effect=OSError("busy")), self.assertRaises(OSError):
+                batch.write(path, None, data)
+            self.assertTrue(batch.undo())
+            self.assertFalse(path.exists())
+            batch = multi.ProviderBatch(root)
+            batch.write(path, None, data)
+            path.write_bytes(b"external")
+            self.assertFalse(batch.undo())
+            self.assertEqual(batch.rollback.conflicts, (path,))
+            self.assertEqual(path.read_bytes(), b"external")
+            with self.assertRaises(ValueError):
+                multi.ProviderBatch(root).write(path, b"external", b"x" * (multi.LIMIT + 1))

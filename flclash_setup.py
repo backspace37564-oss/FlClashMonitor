@@ -1,7 +1,9 @@
 """Install a reversible profile override using FlClash's local data format."""
 
 from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 from typing import NamedTuple
 import csv
@@ -24,13 +26,15 @@ import yaml
 import classic_multisub
 import flclash_runtime
 import flclash_tray
+import windows_listeners
+import resident_sources
 from windows_listeners import client_owners as _listener_owners
 from app_rules import FileBatch
 from file_ops import atomic_write, retry_if_busy
 from monitor import (
     PROTECTED_DEFAULT_GROUPS, ROUTE_SPECS, Controller, Settings, candidate_pool, group_policy,
     local_controller_port, members, parse_yaml_controller, route_cooldown_remaining, route_domain_conflicts,
-    route_group_options, nested_node,
+    route_group_options, nested_node, _nested_choices,
 )
 
 
@@ -65,6 +69,16 @@ def active_script_id(mode, script_id, schema):
     return script_id if mode == "script" or schema in (26, 27) else None
 
 
+class SelectionRestore(Enum):
+    NO_BACKUP = "no_backup"
+    RESTORED = "restored"
+    UNVERIFIED = "unverified"
+
+    def __bool__(self):
+        # Compatibility for older callers. New code distinguishes all three outcomes.
+        return self is not SelectionRestore.UNVERIFIED
+
+
 class SetupError(ValueError):
     pass
 
@@ -96,7 +110,8 @@ def offline_lock(root, *, cancel=None, wait=0):
                     raise BlockingIOError("FlClash 仍占用配置锁，本次未改写。") from exc
                 time.sleep(.12)
         try:
-            yield
+            with flclash_tray.profile_switch():
+                yield
         finally:
             lock.seek(0)
             msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
@@ -956,10 +971,12 @@ def inject_legacy_managed_rules(script, source):
     return (updated, True) if count == 1 else (script, False)
 
 
-def port_listening(port, *, allow_ipv6=False):
+def port_listening(port, *, allow_ipv6=False, verify=None):
     for address in (("127.0.0.1", "::1") if allow_ipv6 else ("127.0.0.1",)):
         try:
             with socket.create_connection((address, port), timeout=0.35):
+                if verify:
+                    verify()  # Re-read ownership while the socket is still open.
                 return True
         except OSError:
             continue
@@ -1082,10 +1099,12 @@ def _client_listeners():
             rows = _tasklist_pids()
             if any(pid in rows.get(k, ()) for k in ("flclashcore.exe", "flclash-core.exe")):
                 return {p: owner for p, owner in owners.items() if owner == pid}
+        if owners:
+            raise SetupError("无法确认旧核心的端口归属，未请求退出。请稍后重试。")
     except SetupError:
         raise
-    except (OSError, ValueError, KeyError, TypeError):
-        pass
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise SetupError("暂时无法核对 FlClash 的本机端口，未请求退出。请稍后重试。") from exc
     return {}
 
 
@@ -1140,8 +1159,9 @@ def _request_exit(pid, executable, cancel, progress, alive):
     prompted = False
     while alive():
         elapsed = time.monotonic() - since
-        if (cancel is not None and cancel.is_set() and state not in ("sent", "uncertain")
-                and (state != "close_sent" or elapsed >= .5)):
+        # All three outcomes can leave an exit in flight. Keep the original
+        # process handle until it signals or the bounded observation expires.
+        if cancel is not None and cancel.is_set() and state not in ("sent", "uncertain", "close_sent"):
             raise InterruptedError
         if not prompted and (state != "sent" or elapsed >= 5):
             if progress:
@@ -1149,7 +1169,7 @@ def _request_exit(pid, executable, cancel, progress, alive):
                 progress(detail + "仍在等待 FlClash 退出。可点其托盘菜单的「退出」，本次操作会自动继续。")
             prompted = True
         if elapsed >= 30:
-            raise SetupError("FlClash 尚未退出，本次未改写配置。请核对两款程序权限，或在 FlClash 托盘退出后重试。")
+            raise SetupError("FlClash 尚未退出或退出结果未知，本次未改写配置。请核对两款程序权限，或在 FlClash 托盘退出后重试。")
         time.sleep(0.2)
 
 
@@ -1166,6 +1186,61 @@ def start_flclash(executable):
     return ClientStart(executable, pid, time.monotonic())
 
 
+# The public wait functions also accept callbacks that can call ClientStart
+# indirectly. Share their deadline and post-commit observation in this context.
+_active_wait = ContextVar("flclash_active_wait", default=None)
+
+
+class _WaitExpired(SetupError):
+    pass
+
+
+@dataclass
+class _WaitWindow:
+    cancel: threading.Event
+    deadline: float
+    single_read: bool = False
+    pending: object = None
+
+    def allowed(self):
+        return not self.cancel.is_set() and time.monotonic() < self.deadline
+
+    def check(self):
+        if self.cancel.is_set():
+            raise InterruptedError
+        if not self.single_read and time.monotonic() >= self.deadline:
+            raise _WaitExpired("未能在时限内确认 FlClash 重连，请稍后重试。")
+
+
+@contextmanager
+def _wait_window(cancel, timeout):
+    # A zero timeout is the existing read-once API. It never authorizes a start.
+    window = _WaitWindow(cancel, time.monotonic() + timeout, timeout == 0)
+    token = _active_wait.set(window)
+    try:
+        yield window
+    except BaseException:
+        if window.pending is not None:
+            _observe_after_abort(window.pending)
+        raise
+    finally:
+        _active_wait.reset(token)
+
+
+def _observe_after_abort(client):
+    # A late tray read is diagnostic only. Never replace the original failure.
+    try:
+        client.observe_start()
+    except BaseException:
+        pass
+
+
+def _check_wait():
+    window = _active_wait.get()
+    if window is not None:
+        window.check()
+
+
 @dataclass
 class ClientStart:
     executable: Path
@@ -1176,7 +1251,42 @@ class ClientStart:
     next_check: float = 0.
     listening: bool = False
     running: bool = False
-    status_checked: bool = False
+    status_checks: int = 0
+    observe_until: float = 0.
+    tun_only: bool = False
+
+    def _read_status(self):
+        if _process_path(self.pid) != self.executable:
+            raise ClientChanged("FlClash 进程已变化，停止核对原启动请求。")
+        self.status_checks += 1
+        self.next_check = time.monotonic() + 1.
+        try:
+            state = flclash_tray.request(
+                self.pid, self.executable, "status", _process_path,
+                valid=lambda: _process_path(self.pid) == self.executable)
+        except OSError:
+            return
+        if _process_path(self.pid) != self.executable:
+            raise ClientChanged("FlClash 进程已变化，无法确认原启动请求。")
+        self.running = state == "running"
+        if self.running and self.tun_only:
+            self.listening = True
+
+    def observe_start(self):
+        """Finish bounded read-only observation, even on cancel or expiry."""
+        if not self.requested or self.running or self.listening:
+            return
+        deadline = min(self.observe_until, time.monotonic() + 1.5)
+        for _ in range(4):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or self.status_checks >= 8:
+                return
+            time.sleep(min(.3, max(0., self.next_check - time.monotonic()), remaining))
+            if time.monotonic() >= deadline:
+                return
+            self._read_status()
+            if self.running:
+                return
 
     def recover(self, root, profile, progress):
         if not self.listening:
@@ -1194,25 +1304,58 @@ class ClientStart:
         if _process_path(self.pid) != self.executable:
             raise ClientChanged("FlClash 进程已变化，未向其他实例发送启动请求。")
 
-    def _request_start(self, cancel, progress):
+    def _request_start(self, cancel, progress, *, root=None, profile=None, endpoint=None):
         now = time.monotonic()
         if self.requested or self.listening or self.attempts >= 3 or now < max(self.opened + 2, self.next_check):
             return
         self._check_instance(cancel)
+        window = _active_wait.get()
+
+        def allowed():
+            return not cancel.is_set() and (window is None or window.allowed())
+
+        def identity():
+            try:
+                return (root is None or (current_profile_id(root) == profile and
+                        (endpoint is None or discovery_endpoints(root, legacy=True)[:2] == endpoint)))
+            except (OSError, ValueError, TypeError, KeyError):
+                return False
+
+        guard = flclash_tray.StartGuard(identity, allowed)
+        if not allowed():
+            return
         self.attempts += 1
         self.next_check = now + min(6, 1 + self.attempts)
         progress("FlClash 已打开，正在检查是否需要启动代理…")
+        if not guard():
+            if cancel.is_set():
+                raise InterruptedError
+            if not identity():
+                raise ClientChanged("FlClash 主订阅或控制器已变化，未请求启动。")
+            return
         try:
             state = flclash_tray.request(self.pid, self.executable, "start", _process_path,
-                                        valid=lambda: not cancel.is_set())
+                                        valid=guard)
         except OSError:
-            state = "unavailable"
-        if state == "denied" and not cancel.is_set():
-            raise ClientChanged("无法向本机 FlClash 请求启动，请确认两款程序使用相同权限。")
+            state = "uncertain"  # A lost reply cannot authorize another toggle.
         self.requested = state in ("sent", "running", "uncertain")
         self.running = state == "running"
+        if self.requested and not self.running:
+            self.observe_until = time.monotonic() + 8.
+            if window is not None:
+                window.pending = self
+        # Record the command first. A failed post-read must never replay it.
+        if not identity():
+            raise ClientChanged("FlClash 主订阅或控制器变化，无法核实启动结果。")
+        if cancel.is_set():
+            if window is None:
+                _observe_after_abort(self)
+            raise InterruptedError
+        _check_wait()
+        if state == "denied":
+            raise ClientChanged("无法向本机 FlClash 请求启动，请确认两款程序使用相同权限。")
 
-    def wake(self, root, profile, cancel, progress):
+    def wake(self, root, profile, cancel, progress, *, endpoint=None):
         """Cold clients may only publish the external controller *after* Start."""
         if self.listening or self.requested or time.monotonic() < max(self.opened + 2, self.next_check):
             return
@@ -1222,7 +1365,13 @@ class ClientStart:
             return  # preferences are still being installed
         if selected != profile:
             raise ClientChanged("FlClash 已切换主订阅，未启动其他配置。")
-        self._request_start(cancel, progress)
+        if endpoint is None:
+            try:
+                endpoint = discovery_endpoints(root, legacy=True)[:2]
+            except (OSError, ValueError, TypeError, KeyError):
+                # Cold starts may precede the first published controller.
+                pass
+        self._request_start(cancel, progress, root=root, profile=profile, endpoint=endpoint)
 
     def confirm(self, root, controller, profile, cancel, progress):
         # A new client can restore another subscription or a different API.
@@ -1232,12 +1381,18 @@ class ClientStart:
         api, secret, _ = discovery_endpoints(root, legacy=True)
         if not local_controller_port(api) or (api, secret) != (controller.s.api, controller.s.secret):
             raise ClientChanged("FlClash 的本机控制器已变化，请重新连接后核对。")
-        self.ensure_running(controller, cancel, progress)
+        self.ensure_running(controller, cancel, progress, root=root, profile=profile)
+        if current_profile_id(root) != profile:
+            raise ClientChanged("代理启动期间主订阅发生变化，请重新连接后核对。")
 
-    def ensure_running(self, controller, cancel, progress):
+    def ensure_running(self, controller, cancel, progress, *, root=None, profile=None):
         """A controller GET can succeed while FlClash's Start button is still off."""
+        if cancel.is_set() and _active_wait.get() is None:
+            _observe_after_abort(self)
         self._check_instance(cancel)
+        _check_wait()
         config = controller.configs()
+        _check_wait()
         ports = [config.get(k) for k in ("mixed-port", "port", "socks-port")]
         ports = [p for p in ports if type(p) is int and 0 < p < 65536]
         open_ports = {p for p in ports if port_listening(p, allow_ipv6=True)}
@@ -1252,19 +1407,20 @@ class ClientStart:
             return
         if time.monotonic() - self.opened < 2:
             raise SetupError("FlClash 已打开，正在等待代理端口…")
-        self._request_start(cancel, progress)
-        if not ports and isinstance(config.get("tun"), dict) and config["tun"].get("enable") is True:
-            # TUN-only setups have no TCP listener to observe. The native
-            # menu is a toggle: after sending Start, only ever *read* it.
-            if self.requested and not self.running and not self.status_checked and time.monotonic() >= self.next_check:
-                self.status_checked = True
-                self.running = flclash_tray.request(
-                    self.pid, self.executable, "status", _process_path,
-                    valid=lambda: not cancel.is_set()) == "running"
+        self.tun_only = (not ports and isinstance(config.get("tun"), dict)
+                         and config["tun"].get("enable") is True)
+        self._request_start(cancel, progress, root=root, profile=profile,
+                            endpoint=(controller.s.api, controller.s.secret))
+        if self.tun_only:
+            # The native action is a toggle. Retry only the read-only menu query.
+            if (self.requested and not self.running and self.status_checks < 8
+                    and time.monotonic() >= self.next_check):
+                self._read_status()
+                _check_wait()
             if self.running:
                 self.listening = True
                 return
-            if self.status_checked:
+            if self.status_checks >= 8:
                 raise SetupError("未确认 TUN 已运行，请在 FlClash 核对启动状态。")
             if self.requested:
                 raise SetupError("正在确认 FlClash 的 TUN 运行状态…")
@@ -1282,36 +1438,51 @@ def current_profile_id(root):
 
 def wait_reconnect(root, profile, client, cancel, progress, *, timeout=40, on_connected=None):
     """Verify a normal launch, including a restore where our custom listeners are gone."""
-    deadline = time.monotonic() + timeout
+    with _wait_window(cancel, timeout) as window:
+        if client is not None and client.requested:
+            window.pending = client
+        return _reconnect(root, profile, client, cancel, progress, window, on_connected)
+
+
+def _reconnect(root, profile, client, cancel, progress, window, on_connected):
+    deadline = window.deadline
     prior = None
+    endpoint = None
     while not cancel.is_set():
+        window.check()
         try:
             api, secret, ports = discovery_endpoints(root, legacy=True)
+            endpoint = api, secret
+            window.check()
             settings = Settings(api=api, secret=secret)
             controller = Controller(settings)
             if client:
                 client.confirm(root, controller, profile, cancel, progress)
             if current_profile_id(root) != profile:
                 raise ClientChanged("重连期间已切换主订阅，请核对当前配置。")
-            if on_connected:
+            window.check()
+            if on_connected and window.allowed():
                 on_connected(api, secret)
+            window.check()
             data = controller.proxies()
+            window.check()
             if not data or not any(row.get("all") for row in data.values()):
                 raise SetupError("正在等待 FlClash 载入策略组和节点。")
             if (discovery_endpoints(root, legacy=True) != (api, secret, ports)
                     or current_profile_id(root) != profile):
                 raise SetupError("启动配置仍在更新，正在重新读取。")
-            if cancel.is_set():
-                raise InterruptedError
+            window.check()
             return api, secret, data
-        except (InterruptedError, ClientChanged):
+        except (InterruptedError, ClientChanged, _WaitExpired):
             raise
         except SetupError as exc:
             reason = str(exc)
         except (OSError, ValueError, TypeError, KeyError, requests.RequestException):
             reason = "正在等待 FlClash 的本地控制器。"
-        if client:
-            client.wake(root, profile, cancel, progress)
+        window.check()
+        if client and window.allowed():
+            client.wake(root, profile, cancel, progress, endpoint=endpoint)
+        window.check()
         if reason != prior:
             progress(reason)
             prior = reason
@@ -1386,6 +1557,7 @@ class _OverrideWrites:
         return incomplete
 
 
+@flclash_tray.profile_switch()
 def change_override(root, script, *, restore=False, expected_profile=None, managed_only=False,
                     selections=None, expected_legacy="", apps=None, multisub=None, restore_preview=None):
     """Only an explicit, confirmed resident plan may touch other profiles."""
@@ -1424,11 +1596,20 @@ def change_override(root, script, *, restore=False, expected_profile=None, manag
                 _check_restore_target(restore_preview, state, restore, current, previous)
             # A lost optional selection backup must never prevent detaching
             # our override. Leave unverifiable selections and files untouched.
-            selections_restored = True
-            try:
-                _, old_backup = _sync_selections(db, root, state, current, "", None)
-            except SetupError:
-                old_backup, selections_restored = None, False
+            old_backup = None
+            selection_result = SelectionRestore.UNVERIFIED
+            if managed_copy_unchanged(current):
+                try:
+                    _, old_backup = _sync_selections(db, root, state, current, "", None)
+                except SetupError:
+                    pass  # Detach the override without touching ambiguous selections.
+                else:
+                    selection_result = (SelectionRestore.RESTORED if old_backup
+                                        else SelectionRestore.NO_BACKUP)
+            elif not any(line.startswith((SELECTION_HASH, CONTENT_HASH))
+                         for line in current.split("\n", 3)[1:3]):
+                # Older generated scripts predate both hashes and selection backups.
+                selection_result = SelectionRestore.NO_BACKUP
             db.execute("UPDATE profiles SET extend_type=?, script_id=? WHERE id=?", (*baseline, profile))
             removed = db.execute("DELETE FROM scripts WHERE id=? AND NOT EXISTS "
                                  "(SELECT 1 FROM profiles WHERE script_id=?)", (script_id, script_id))
@@ -1462,7 +1643,7 @@ def change_override(root, script, *, restore=False, expected_profile=None, manag
                     # The DB is committed. Preserve an ambiguous leftover rather
                     # than trying to roll back the restored user association.
                     pass
-            return selections_restored
+            return selection_result
 
         controller_port = local_controller_port("http://" + (patch.get("external-controller") or CONTROLLER))
         for port in [*(route[2] for route in ROUTES), controller_port]:
@@ -1573,7 +1754,11 @@ def change_override(root, script, *, restore=False, expected_profile=None, manag
                 raise SetupError("FlClash 偏好设置已变化，请刷新当前订阅后重试。")
             selection_writes.check()
             writes.check()
-            db.commit()
+            resident_sources.commit_checked(
+                db, selection_writes, writes, recipients, provider_files, app_files
+            )
+        except resident_sources.CommitConflict as exc:
+            raise SetupError(str(exc)) from exc
         except Exception as exc:
             # Each file is replaced atomically. Only undo completed writes.
             # A locked preference file must not prevent a separate script rollback.
@@ -1621,6 +1806,50 @@ def listener_matches(listeners, name, port, group):
     return item.get("proxy") == group and not item.get("rule")
 
 
+def _dedicated_owner(api, expected=None):
+    control = local_controller_port(api)
+    ports = {port for _, _, port in ROUTES}
+    if not control or control in ports:
+        raise SetupError("本地控制器端口与专用端口冲突。")
+    ports.add(control)
+    owners = windows_listeners.route_owners(
+        ports, ipv6_control=control if "://[::1]:" in api else None)
+    if owners is None:
+        raise SetupError("暂时无法查询控制器和专用端口归属，正在等待重试。")
+    missing = sorted(ports.difference(owners))
+    if missing:
+        raise SetupError(f"FlClash 的 {missing[0]} 尚未监听，正在等待启动。")
+    pid = owners[control]
+    if (type(pid) is not int or pid <= 0 or (expected is not None and pid != expected)
+            or any(owners[port] != pid for port in ports)):
+        raise SetupError("控制器与专用端口未由同一进程独占本机回环地址，请检查端口占用。")
+    return pid
+
+
+def _route_selectable(data, group, slot, bindings):
+    row = data.get(group, {})
+    if str(row.get("type", "")).lower() != "selector":
+        return False
+    if members(data, group):
+        return True
+    # Match the monitor's one-level manual submenu contract. The active
+    # branch needs a unique, non-reserved real leaf. Protected routes stay direct.
+    if slot not in ("google", "codex", "other"):
+        return False
+    branches = _nested_choices(data, group, bindings)
+    if not branches or row.get("now") not in branches or set(branches) != set(row["all"]):
+        return False
+    from monitor import _nested_leaf
+    reserved = {*bindings.values(), *branches, "DIRECT", "REJECT", "GLOBAL"}
+    seen = set()
+    for child in branches:
+        for name in data[child]["all"]:
+            if not _nested_leaf(data, name, reserved) or name in seen:
+                return False
+            seen.add(name)
+    return True
+
+
 def verify_live(root, bindings=None, *, settings=None, on_connected=None):
     """Read the local controller and verify all four published listener mappings."""
     bindings = bindings or {}
@@ -1661,52 +1890,90 @@ def verify_live(root, bindings=None, *, settings=None, on_connected=None):
             ]
             if codex_rules != expected:
                 raise SetupError("Codex 专用端口的国产直连或国际分流顺序与设置不符。")
+    route_bindings = {LISTENER_SLOT[name]: default for name, default, _ in ROUTES}
+    route_bindings.update(getattr(settings, "known_bindings", {}) or {})
+    route_bindings.update(bindings)
+    for name, default, port in ROUTES:
+        slot = LISTENER_SLOT[name]
+        group = route_bindings[slot]
+        if not isinstance(group, str) or not group.strip():
+            raise SetupError(f"{slot} 路由绑定为空，无法核验监听器。")
+        if not listener_matches(listeners, name, port, group):
+            raise SetupError(f"FlClash 未加载 {group} 的监听器。请检查订阅覆写和端口冲突。")
+    _check_wait()
+    owner = None
+
+    def verify_owner():
+        nonlocal owner
+        _check_wait()
+        owner = _dedicated_owner(api, owner)
+
+    # Anchor ownership to an open controller socket before controller I/O.
+    if not port_listening(local_controller_port(api), allow_ipv6="://[::1]:" in api, verify=verify_owner):
+        raise SetupError("无法连接本地控制器，正在等待启动。")
+
     controller = Controller(Settings(api=api, secret=secret))
     if isinstance(revision, flclash_runtime.Accepted):
         mixed = controller.configs().get("mixed-port")
         if type(mixed) is not int or mixed != separate_host_port(raw, config, revision):
             raise SetupError("当前混合端口与 FlClash 的运行记录不符，请等待重新加载。")
+    _check_wait()
     data = controller.proxies()
+    if owner is not None:
+        verify_owner()
     # First establish that the restarted core is online. A selector may have
     # no members at all until its rewritten File providers have been loaded.
     if on_connected and on_connected(api, secret):
+        if owner is not None:
+            verify_owner()
         data = controller.proxies()
-    for name, group, port in ROUTES:
+    for name, _, port in ROUTES:
         slot = LISTENER_SLOT[name]
-        group = bindings.get(slot, group)
-        if not isinstance(group, str) or not group.strip():
-            raise SetupError(f"{slot} 路由绑定为空，无法核验监听器。")
-        if not listener_matches(listeners, name, port, group):
-            raise SetupError(f"FlClash 未加载 {group} 的监听器。请检查订阅覆写和端口冲突。")
-        if data.get(group, {}).get("type", "").lower() != "selector" or not members(data, group):
+        group = route_bindings[slot]
+        if not _route_selectable(data, group, slot, route_bindings):
             raise SetupError(f"{group} 尚无可切换节点，请确认订阅或节点提供器已加载。")
-        if not port_listening(port):
+        _check_wait()
+        if not port_listening(port, verify=verify_owner):
             raise SetupError(f"FlClash 已加载覆写，但 {port} 尚未监听。"
                              "若 FlClash 处于停止状态，请打开 FlClash 并点击「启动」。")
+    if owner is not None:
+        verify_owner()
     if isinstance(revision, flclash_runtime.Accepted) and revision != flclash_runtime.revision(root):
         raise SetupError("核验期间运行配置发生变化，请重新检查。")
     return api, secret, data
 
 
 def wait_verify(root, cancel, progress, bindings=None, *, settings=None, on_connected=None, wake=None):
-    deadline = time.monotonic() + 40
+    with _wait_window(cancel, 40) as window:
+        return _verify_until(root, cancel, progress, bindings, settings, on_connected, wake, window)
+
+
+def _verify_until(root, cancel, progress, bindings, settings, on_connected, wake, window):
+    deadline = window.deadline
     last_reason = ""
     while not cancel.is_set():
+        window.check()
         try:
-            return verify_live(root, bindings, settings=settings, on_connected=on_connected)
-        except (InterruptedError, ClientChanged):
+            result = verify_live(root, bindings, settings=settings, on_connected=on_connected)
+            window.check()
+            return result
+        except (InterruptedError, ClientChanged, _WaitExpired):
             raise
         except SetupError as exc:
             reason = str(exc)
         except (OSError, requests.RequestException, ValueError, KeyError, TypeError):
             reason = "暂时无法连接 FlClash 的本地控制器。"
-        if wake and not cancel.is_set():
+        if cancel.is_set():
+            raise InterruptedError
+        if wake and window.allowed():
             wake()
+        if cancel.is_set():
+            raise InterruptedError
         if reason != last_reason:
             progress(reason)
             last_reason = reason
         if time.monotonic() >= deadline:
             hint = "" if "一键自查" in reason else " 请先运行「一键自查」核对当前分流。"
             raise SetupError(reason + hint + " 需要回退时，可点击「恢复原规则」。")
-        cancel.wait(1)
+        cancel.wait(min(1, max(0., deadline - time.monotonic())))
     raise InterruptedError

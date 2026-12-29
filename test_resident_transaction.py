@@ -2,6 +2,7 @@
 from contextlib import closing
 import json
 import sqlite3
+import unittest
 from unittest.mock import patch
 
 import yaml
@@ -269,3 +270,49 @@ class OrdinaryMounts(ClassicStoreFixture):
         with self.assertRaisesRegex(sqlite3.IntegrityError, "refuse link"):
             setup.change_override(self.root, TEMPLATE, multisub=plan)
         self.assertEqual(self.snapshot(), before)
+
+
+class CommitBoundary(unittest.TestCase):
+    def test_every_batch_checked_before_and_after_the_sqlite_commit(self):
+        import tempfile
+        from pathlib import Path
+        from app_rules import FileBatch
+
+        for phase in ("before", "after", "after_error"):
+            for changed in range(3):
+                with self.subTest(phase=phase, changed=changed), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    paths = (root / "scripts" / "11.js", multi._provider_file(root, EXTRA), root / "apps.json")
+                    batches = (resident.Batch(root), multi.ProviderBatch(root), FileBatch())
+                    target = paths[changed]
+
+                    class Connection(sqlite3.Connection):
+                        def commit(self):
+                            super().commit()
+                            if phase == "after":
+                                target.write_bytes(b"external")
+                            elif phase == "after_error":
+                                raise sqlite3.OperationalError("cleanup failed")
+
+                    with closing(sqlite3.connect(root / "profiles.sqlite", factory=Connection)) as db:
+                        db.execute("CREATE TABLE state (id INTEGER)")
+                        db.execute("BEGIN IMMEDIATE")
+                        db.execute("INSERT INTO state VALUES (1)")
+                        for batch, path in zip(batches, paths):
+                            batch.write(path, None, b"ours")
+                        if phase == "before":
+                            target.write_bytes(b"external")
+                            with self.assertRaises(OSError):
+                                resident.commit_checked(db, *batches)
+                            db.rollback()
+                            for index, batch in enumerate(batches):
+                                self.assertEqual(batch.undo(), index != changed)
+                            self.assertEqual(db.execute("SELECT * FROM state").fetchall(), [])
+                            self.assertTrue(all(not p.exists() for p in paths if p != target))
+                        else:
+                            with self.assertRaises(resident.CommitConflict) as raised:
+                                resident.commit_checked(db, *batches)
+                            self.assertIs(raised.exception.committed, True if phase == "after" else None)
+                            self.assertEqual(db.execute("SELECT * FROM state").fetchall(), [(1,)])
+                            self.assertTrue(all(p.exists() for p in paths))
+                        self.assertEqual(target.read_bytes(), b"ours" if phase == "after_error" else b"external")

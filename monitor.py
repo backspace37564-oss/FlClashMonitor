@@ -2000,21 +2000,42 @@ def nested_stamp(data, group, child, settings):
             leaf, runtime_node_identity(data[leaf]))
 
 
-def _protected_submenus(data, settings):
-    """Changing a shared child moves every route currently using it."""
+def submenu_dependents(data, settings, child):
+    """Return every other live route whose active path goes through this child."""
+    affected = []
+    for slot, other in settings.known_bindings.items():
+        if not other or other == settings.group:
+            continue
+        if any(step[0] == child for step in _display_route(data, other)):
+            affected.append((slot, other))
+    return tuple(affected)
+
+
+def _protected_submenus(data, settings, *, automatic=True):
     protected = {}
     for slot, other in settings.known_bindings.items():
-        child = data.get(other, {}).get("now")
-        if not child or other == settings.group:
+        if not other or other == settings.group:
             continue
-        if group_policy(settings, other)["pinned_node"]:
-            protected[child] = "另一路已锁定此子组的节点，未更改选点。"
+        policy = group_policy(settings, other)
+        if policy["pinned_node"]:
+            reason = "另一路已锁定此子组的节点，未更改选点。"
         elif route_cooldown_remaining(settings, slot):
-            protected[child] = "共用此子组的另一路正在冷却，未更改选点。"
+            reason = "共用此子组的另一路正在冷却，未更改选点。"
+        elif automatic and (not policy["monitor_enabled"] or not policy["auto_switch_enabled"]):
+            reason = f"共用此子组的「{other}」已暂停监控或自动换点，未更改选点。"
+        else:
+            continue
+        route = _display_route(data, other)
+        # Generic controllers retain only the explicit direct lock/cooldown
+        # of a configured peer. They never inherit managed pause dependencies.
+        for name, *_ in (route if automatic else route[1:2]):
+            if "all" in data.get(name, {}):
+                protected[name] = reason
     return protected
 
 
-def switch_nested_leaf(api, live, child, node, *, valid=None, write_valid=None, controller=None):
+def switch_nested_leaf(api, live, child, node, *, valid=None, write_valid=None, controller=None,
+                       automatic=False, managed=True, confirmed_routes=None):
     """Select a validated child leaf under the caller's write lock. Return (snapshot, confirmed)."""
     settings = api.s
     group = settings.group
@@ -2033,8 +2054,12 @@ def switch_nested_leaf(api, live, child, node, *, valid=None, write_valid=None, 
         return valid is None or valid()
 
     if live[child]["now"] != node:
-        if reason := _protected_submenus(live, settings).get(child):
-            raise ProbeUnavailable(reason)
+        if managed or automatic:
+            reason = _protected_submenus(live, settings, automatic=automatic and managed).get(child)
+            if reason:
+                raise ProbeUnavailable(reason)
+            if confirmed_routes is not None and submenu_dependents(live, settings, child) != confirmed_routes:
+                raise ProbeUnavailable("共用子组的路线已变化，请重新确认。")
         if not authorized():
             return live, False
         (controller or Controller)(replace(settings, group=child)).switch(node)
@@ -2377,6 +2402,12 @@ def check(api, proxies, valid, progress, probe_all: bool = True, delay=None, *, 
           remeasure=None, before_switch=None, write_lock=None, current_only=False, probe_workers=10,
           startup: StartupCheck | None = None, write_valid=None, switching=None):
     s = api.s
+    ownership = getattr(proxies, "ownership", None)
+    managed = (ownership in ("confirmed", "startup", "unknown")
+               and getattr(api, "independent_controller", False) is not True)
+    if managed and (ownership == "unknown" or source_priority.depends_on_unavailable(
+            getattr(proxies, "priority_scope", None), proxies, s.group)):
+        allow_switch = False
     policy = group_policy(s, s.group)
     selection = candidate_pool(proxies, s.group, policy)
     current, pool = selection.current, selection.nodes
@@ -2550,7 +2581,7 @@ def check(api, proxies, valid, progress, probe_all: bool = True, delay=None, *, 
     if nested and others:
         # Exclude inadmissible writes before batching, deferral and ranking.
         # Selecting a child already on the requested leaf needs no child write.
-        protected = _protected_submenus(proxies, s)
+        protected = _protected_submenus(proxies, s, automatic=managed)
         if protected:
             available = [n for n in others if owners[n] not in protected or proxies[owners[n]]["now"] == n]
             if not available:
@@ -2738,13 +2769,17 @@ def check(api, proxies, valid, progress, probe_all: bool = True, delay=None, *, 
 
         def verify_source():
             observed = getattr(proxies, "priority_scope", None)
+            if managed and ownership == "unknown":
+                raise ProbeScopeChanged("订阅归属待确认，保留当前节点。")
             if classic_order or (not independent and getattr(observed, "revision", ())):
-                # Protect the actual write even when no source preference
-                # was set. The post-probe reconciliation alone is too late.
                 latest = source_priority.classic_scope(api.s)
-                if ((classic_order and latest != scope)
-                        or (getattr(observed, "revision", ()) and source_priority.mounts_changed(observed, latest))):
+                if ((classic_order and not source_priority.same_source(scope, latest))
+                        or (getattr(observed, "revision", ()) and
+                            not source_priority.same_source(observed, latest, authorize=ownership == "confirmed"))):
                     raise ProbeScopeChanged("核对期间来源已变化，保留当前节点。")
+                if ownership == "confirmed" and source_priority.source_ownership(
+                        api.s, origin, latest, managed=True) != "confirmed":
+                    raise ProbeScopeChanged("订阅来源暂未核实，未切换节点。")
             if not independent and hasattr(origin, "selected"):
                 from flclash_setup import selection_origin
                 fresh = selection_origin(api.s)
@@ -2777,13 +2812,21 @@ def check(api, proxies, valid, progress, probe_all: bool = True, delay=None, *, 
                         and (write_valid is None or write_valid()))
 
             latest, confirmed = switch_nested_leaf(api, live, child, target, valid=valid,
-                                                    write_valid=nested_write_valid)
+                                                    write_valid=nested_write_valid, automatic=True, managed=managed)
             reason += f"（经 {child}）"
         else:
             if write_valid is not None and (not write_valid() or not valid()):
                 raise ProbeUnavailable("设置已变化或暂不可读，本轮未换点。")
-            api.switch(target)
+            try:
+                api.switch(target)
+            except (OSError, requests.RequestException, ControllerHTTPError):
+                # A transport error may be observed after the controller applied a PUT.
+                # Never resend it. Only the readback below may confirm success.
+                if not valid():
+                    raise
             latest, confirmed = confirm_manual_selection(api, s.group, target, live, valid=valid)
+        if confirmed and ownership == "confirmed" and valid():
+            verify_source()
     if not valid():
         return CheckResult(latest.get(s.group, {}).get("now", ""), values, None)
     info = SwitchInfo(current, target, values.get(current), values[target], f"{mode} · {reason}")
@@ -2982,22 +3025,47 @@ def confirm_manual_selection(api, group, target, previous, retry_wait=time.sleep
     return latest, False
 
 
+def _valid_active_path(rows, group):
+    seen = set()
+    name = group
+    while isinstance(name, str) and name and name not in seen:
+        seen.add(name)
+        row = rows.get(name)
+        if not isinstance(row, dict):
+            return False
+        if not _display_group(row):
+            return True
+        members, name = row.get("all"), row.get("now")
+        if not isinstance(members, (list, tuple)) or members.count(name) != 1:
+            return False
+    return False
+
+
 def checked_group_results(before, after, results, *, snapshot_error=False):
     """Keep other routes usable if a subscription changes during one probe."""
     checked = {}
     for group, result in results.items():
         initial, latest = before.get(group, {}), after.get(group, {})
+        branch = initial.get("now")
+        child, fresh = before.get(branch, {}), after.get(branch, {})
+        # Direct siblings have identities independent of the active submenu.
+        lost_branch = (not result.switch and not result.pending and "all" in child
+                       and (snapshot_error or latest.get("now") != branch
+                            or any(fresh.get(k) != child.get(k) for k in ("type", "id", "now", "all"))
+                            or _display_route(before, group) != _display_route(after, group)))
+        retained = None
+        if lost_branch:
+            retained = {name for name in result.values
+                        if direct_member(before, group, name) and direct_member(after, group, name)
+                        and runtime_node_identity(before[name]) == runtime_node_identity(after[name])}
         changed = (initial.get("type") != latest.get("type")
                    or initial.get("all") != latest.get("all")
-                   or (not result.switch and not result.pending
+                   or (not retained and not result.switch and not result.pending
                        and str(initial.get("type", "")).lower() == "selector"
                        and initial.get("now") != latest.get("now"))
-                   or any(runtime_node_identity(before.get(node, {})) != runtime_node_identity(after.get(node, {}))
-                          for node in result.values))
-        # A live standby can rotate while the *parent* name remains unchanged.
-        # Its old leaf must not supply a reading to the newly selected path.
-        branch = initial.get("now")
-        child = before.get(branch, {})
+                   or (not lost_branch and any(
+                       runtime_node_identity(before.get(node, {})) != runtime_node_identity(after.get(node, {}))
+                       for node in result.values)))
         nested_switch = (result.switch and result.current != result.switch.new
                          and "all" in before.get(result.current, {}))
         if nested_switch:
@@ -3010,10 +3078,11 @@ def checked_group_results(before, after, results, *, snapshot_error=False):
                         or str(selected.get("type")).lower() != "selector"
                         or selected.get("all", ()).count(result.switch.new) != 1
                         or any(selected.get(key) != expected.get(key) for key in ("type", "all")))
-        elif "all" in child and child.get("now") in result.values and not direct_member(before, group, child.get("now")):
-            fresh = after.get(branch, {})
-            changed |= (bool(snapshot_error) or latest.get("now") != branch or any(
-                fresh.get(key) != child.get(key) for key in ("type", "now", "all")))
+        elif lost_branch:
+            if retained:
+                result = result._replace(current=latest.get("now", ""))
+            elif result.values:
+                changed = True
         superseded = result.switch and not nested_switch and latest.get("now") != result.switch.new
         if changed or superseded:
             result = result._replace(current=latest.get("now", ""), values={}, switch=None, pending=None,
@@ -3029,14 +3098,21 @@ def checked_group_results(before, after, results, *, snapshot_error=False):
         if (
             result.values
             and result.switch is None
-            and before.get(group, {}).get("now") == after.get(group, {}).get("now")
+            and (retained or before.get(group, {}).get("now") == after.get(group, {}).get("now")
+                 or str(initial.get("type", "")).lower() in AUTO_GROUP_TYPES)
         ):
             before_identity = _display_keyer(before, group, {})
             after_identity = _display_keyer(after, group, {})
+            automatic = str(initial.get("type", "")).lower() in AUTO_GROUP_TYPES
+            active_valid = (not automatic or
+                            (_valid_active_path(before, group) and _valid_active_path(after, group)
+                             and initial.get("now") == latest.get("now")))
             stable = {
                 name: delay
                 for name, delay in result.values.items()
-                if before_identity(name) == after_identity(name)
+                    if before_identity(name) == after_identity(name)
+                and (retained is None or name in retained)
+                    and (active_valid or (name != group and direct_member(after, group, name)))
             }
             if len(stable) != len(result.values):
                 if isinstance(result.values, _DisplaySamples):
@@ -3237,7 +3313,11 @@ def reconcile_group_measurements(proxies, previous, updates, *, current_only=Fal
                 pending=pending,
                 error=error,
             )
-        available = set(item.get("all", ())) | {current, group}
+        available = set(item.get("all", ())) | {group}
+        if automatic:
+            available = {current, group} if _valid_active_path(proxies, group) else set()
+        elif current in item.get("all", ()):
+            available.add(current)
         policy = group_policy(settings, group) if settings else {}
         if settings and not automatic and (leaf := nested_node(proxies, group, settings)):
             available = (set(nested_leaf_owners(proxies, group, settings))

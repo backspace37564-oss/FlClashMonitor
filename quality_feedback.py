@@ -61,12 +61,20 @@ class Batch:
     skipped: int
 
     @property
+    def tested(self):
+        return self.success + self.timeout + self.failed
+
+    @property
+    def observed_outage(self):
+        return self.tested > 0 and self.success == 0
+
+    @property
     def total(self):
-        return self.success + self.timeout + self.failed + self.skipped
+        return self.tested + self.skipped
 
     @property
     def none_reachable(self):
-        return self.total > 0 and not (self.success or self.skipped)
+        return self.observed_outage and not self.skipped
 
     @property
     def sparse(self):
@@ -84,7 +92,8 @@ class Batch:
         return 'partial' if self.success < self.total else 'ok'
 
     def caption(self):
-        return '/'.join(SLOTS[s] for s in self.slots) + f' {self.success}/{self.total}'
+        suffix = f'，实测 {self.tested}，跳过 {self.skipped}' if self.skipped else ''
+        return '/'.join(SLOTS[s] for s in self.slots) + f' {self.success}/{self.total}' + suffix
 
 
 class Scan:

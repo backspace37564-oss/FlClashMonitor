@@ -984,6 +984,10 @@ class CatalogTests(unittest.TestCase):
         self.assertIsNone(app._quality_retry)
         plan=(('a',(('google','G'),)), ('b',(('codex','C'),)))
         app.accept(('quality_result',5,'stable',{},0,2,'a','429',plan,307,(),old))
+        self.assertNotIn('G',app.group_retry_until)
+        self.assertNotIn('C',app.group_retry_until)
+        with patch.object(app, '_quality_plan', return_value=plan), patch.object(app, '_quality_groups', return_value=()):
+            app._quality_backoff(app._quality_session(), plan, 0, 307, generation=app.generation)
         self.assertGreater(app.group_retry_until['G'],time.monotonic()+300)
         self.assertNotIn('C',app.group_retry_until)
 

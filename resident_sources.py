@@ -12,7 +12,7 @@ import sqlite3
 import time
 
 import classic_multisub as multi
-from file_ops import atomic_write, retry_if_busy
+from file_ops import atomic_write, file_revision, retry_if_busy, unlink_verified
 
 
 @dataclass(frozen=True)
@@ -327,66 +327,79 @@ def cleanup(root, profile, keep=()):
     for path in files:
         try:
             pid = int(path.name.split("_")[1])
-            if (pid not in keep and path == multi._provider_file(root, pid, profile)
-                    and multi._existing(root, pid, profile) is not None):
-                retry_if_busy(path.unlink)
+            if pid not in keep and path == multi._provider_file(root, pid, profile):
+                revision = file_revision(path)
+                expected = multi._existing(root, pid, profile)
+                if expected is not None:
+                    retry_if_busy(lambda: unlink_verified(path, revision, expected))
         except (ValueError, OSError):
             continue
     multi._remove_empty_directory(root)
 
 
-class Batch:
+class CommitConflict(RuntimeError):
+    """The database may already be durable. Never enter the pre-commit undo path."""
+
+    def __init__(self, committed):
+        self.committed = committed
+        super().__init__(("数据库已提交，但文件或数据库随后发生变化或无法核实。" if committed
+                          else "数据库提交结果无法核实。") +
+                         "已保留当前文件和备份，请核对订阅及覆写后再操作。")
+
+
+def commit_checked(db, *batches):
+    """A single SQLite commit with checks on both sides of its irreversible boundary."""
+    version = db.execute("PRAGMA data_version").fetchone()
+    for batch in batches:
+        batch.check()
+    try:
+        db.commit()
+    except Exception as exc:
+        # An exception after COMMIT (e.g. a wrapper's cleanup) is not proof of failure.
+        try:
+            pending = db.in_transaction
+        except Exception:
+            pending = False
+        if pending:
+            raise
+        raise CommitConflict(None) from exc
+    try:
+        for batch in batches:
+            batch.check()
+        if db.execute("PRAGMA data_version").fetchone() != version:
+            raise OSError("数据库已被其他连接修改。")
+    except Exception as exc:
+        raise CommitConflict(True) from exc
+
+
+class Batch(multi.LargeFileBatch):
     """All JS writes share the active profile's database transaction and File rollback."""
     def __init__(self, root):
+        super().__init__()
         self.root = root
-        self.writes = []
         self.retired = []
         self.backups = []
         self.keep = {}
 
-    def undo(self):
-        ok = True
-        for sid, before, after in reversed(self.writes):
-            try:
-                path = multi._path(self.root, f"scripts/{sid}.js")
-                if before is None:
-                    if multi._read(path) != after:
-                        raise OSError
-                    retry_if_busy(path.unlink)
-                else:
-                    atomic_write(path, before, expected=after)
-            except (ValueError, OSError):
-                ok = False
-        return ok
+    def _publish(self, path, data, **options):
+        atomic_write(path, data, **options)
 
     def finish(self):
         import flclash_setup as setup
         for backup in self.backups:
             setup._discard_backup(backup)
-        for sid, blob in self.retired:
+        for sid, blob, revision in self.retired:
             try:
                 path = multi._path(self.root, f"scripts/{sid}.js")
-                if multi._read(path) == blob:
-                    retry_if_busy(path.unlink)
+                retry_if_busy(lambda: unlink_verified(path, revision, blob))
             except (OSError, ValueError):
                 continue
         for pid, keep in self.keep.items():
             cleanup(self.root, pid, keep)
 
     def _write(self, sid, old, source):
-        blob = source.encode("utf-8")
-        if blob == old:
-            return
         path = multi._path(self.root, f"scripts/{sid}.js")
-        try:
-            atomic_write(path, blob, expected=old)
-        except FileExistsError:
-            raise
-        except OSError:
-            if multi._read(path) == blob:
-                self.writes.append((sid, old, blob))
-            raise
-        self.writes.append((sid, old, blob))
+        self.write(path, old, source.encode("utf-8"))
 
     def apply(self, db, change, template, providers, active_script):
         import flclash_setup as setup
@@ -424,7 +437,8 @@ class Batch:
                 db.execute("UPDATE profiles SET extend_type=?, script_id=? WHERE id=?", (*baseline, pid))
                 if db.execute("DELETE FROM scripts WHERE id=? AND NOT EXISTS "
                               "(SELECT 1 FROM profiles WHERE script_id=?)", (sid, sid)).rowcount:
-                    self.retired.append((sid, old))
+                    path = multi._path(root, f"scripts/{sid}.js")
+                    self.retired.append((sid, old, self.watch(path, old)))
                 self.keep[pid] = ()
                 continue
             local = row.local

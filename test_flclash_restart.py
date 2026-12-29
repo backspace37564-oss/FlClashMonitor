@@ -202,16 +202,26 @@ class NativeClient(TestCase):
                 patch("time.sleep"):
             self.assertTrue(setup.stop_flclash(EXE, cancel))
 
-    def test_close_to_tray_fallback_does_not_lock_cancel_for_thirty_seconds(self):
-        cancel = Event()
-        def click(pid, exe, action, *_a, **_kw):
-            if action == "close":
-                cancel.set()
-                return "sent"
-            return "unavailable"
-        with patch.object(tray, "request", side_effect=click), patch("time.sleep"), \
-                patch("time.monotonic", side_effect=[0, .1, .6]), self.assertRaises(InterruptedError):
-            setup._request_exit(PID, EXE, cancel, Mock(), lambda: True)
+    def test_close_to_tray_fallback_tracks_late_exit_even_after_cancel(self):
+        for cancel_at in (.1, .49, .6, 2.):
+            with self.subTest(cancel_at=cancel_at):
+                clock = [0.]
+                cancel = Event()
+
+                def advance(seconds):
+                    clock[0] += seconds
+                    if clock[0] >= cancel_at:
+                        cancel.set()
+
+                with patch.object(tray, "request", side_effect=["unavailable", "sent"]) as request, \
+                        patch.object(setup, "_only_client", return_value=PID), \
+                        patch.object(setup, "_observe_process", return_value=nullcontext(lambda: clock[0] < 2.5)), \
+                        patch("time.monotonic", side_effect=lambda: clock[0]), patch("time.sleep", side_effect=advance):
+                    self.assertTrue(setup.stop_flclash(EXE, cancel))
+                self.assertTrue(cancel.is_set())
+                self.assertGreaterEqual(clock[0], 2.5)
+                self.assertEqual([c.args[2] for c in request.call_args_list], ["exit", "close"])
+
 
     def test_real_file_lock_retry_and_cancellation_in_disposable_directory(self):
         import msvcrt
@@ -312,13 +322,13 @@ class StartClient(TestCase):
 
     def test_native_timeout_is_not_permission_for_another_toggle(self):
         self.api.configs.return_value = {"tun": {"enable": True}}
-        self.tray.side_effect = ["uncertain", "stopped"]
+        self.tray.side_effect = ["uncertain", "stopped", "busy", "stopped", "stopped"]
         for _ in range(5):
             self.launch.next_check = 0
             with self.assertRaises(setup.SetupError):
                 self.launch.ensure_running(self.api, self.cancel, self.progress)
         self.assertFalse(self.launch.listening)
-        self.assertEqual([c.args[2] for c in self.tray.call_args_list], ["start", "status"])
+        self.assertEqual([c.args[2] for c in self.tray.call_args_list], ["start"] + ["status"] * 4)
 
     def test_already_listening_or_cancelled_or_replaced_never_receives_start(self):
         self.listener.return_value = True
@@ -708,3 +718,168 @@ class MonitorLifecycle(TestCase):
         self.app.configure_override(restore=True)
         self.assertIsNone(self.app.override_cancel)
         self.assertEqual(self.flow, [])
+
+
+class PhaseOneRuntime(TestCase):
+    def test_profile_switch_while_menu_is_open_cannot_commit(self):
+        selected = [7]
+        cancel = Event()
+        client = setup.ClientStart(EXE, PID, -10.)
+        commits = []
+
+        def request(*args, valid):
+            self.assertTrue(valid())
+            selected[0] = 8
+            if valid():
+                commits.append(True)
+            return "unavailable"
+
+        with patch.object(setup, "current_profile_id", side_effect=lambda _: selected[0]), \
+                patch.object(setup, "_process_path", return_value=EXE), \
+                patch.object(tray, "request", side_effect=request), self.assertRaises(setup.ClientChanged):
+            client.wake(Path("."), 7, cancel, Mock())
+        self.assertEqual(commits, [])
+
+    def test_generation_and_native_commit_share_a_gate(self):
+        guard = tray.StartGuard(lambda: True, lambda: True)
+        self.assertTrue(guard())
+        with tray.profile_switch():
+            self.assertFalse(guard())
+        self.assertFalse(guard.reserve())  # ABA, even if the ID has switched back.
+        active = tray.StartGuard(lambda: True, lambda: True)
+        self.assertTrue(active.reserve())
+        try:
+            with self.assertRaises(BlockingIOError), tray.profile_switch():
+                self.fail("profile switch entered while a Start was committed")
+        finally:
+            active.release()
+        with tray.profile_switch():
+            pass
+
+    def test_profile_switch_in_final_menu_verification_rejects_native_commit(self):
+        guard = tray.StartGuard(lambda: True, lambda: True)
+
+        def verify():
+            with tray.profile_switch():
+                pass
+            return True
+
+        with patch.object(tray, "_invoke_accessible", side_effect=lambda popup, pos, commit: commit()):
+            self.assertFalse(tray._invoke(1, 2, verify, start_guard=guard))
+
+    def test_cancel_after_committed_start_finishes_read_only_observation(self):
+        for sent in ("sent", "uncertain"):
+            for intermediate in ("stopped", "busy"):
+                cancel = Event()
+                client = setup.ClientStart(EXE, PID, -10.)
+                actions = []
+                states = iter([sent, intermediate, "running"])
+
+                def request(pid, path, action, *args, **kwargs):
+                    actions.append(action)
+                    if action == "start":
+                        cancel.set()
+                    return next(states)
+
+                api = Mock()
+                api.configs.return_value = {"tun": {"enable": True}}
+                with patch.object(setup, "_process_path", return_value=EXE), \
+                        patch.object(tray, "request", side_effect=request), patch("time.sleep"), \
+                        self.assertRaises(InterruptedError):
+                    client.ensure_running(api, cancel, Mock())
+                self.assertEqual(actions, ["start", "status", "status"])
+                self.assertTrue(client.listening)
+
+    def test_status_observation_stops_on_pid_replacement(self):
+        client = setup.ClientStart(EXE, PID, -10., requested=True, observe_until=100.)
+        with patch.object(setup, "_process_path", return_value=None), patch("time.monotonic", return_value=0), \
+                patch.object(tray, "request") as request, self.assertRaises(setup.ClientChanged):
+            client.observe_start()
+        request.assert_not_called()
+
+    def test_unavailable_profile_and_cancel_prevent_new_side_effects(self):
+        for expiry, success in ((False, True), (True, True), (True, False)):
+            clock, cancel, wake = [0.], Event(), Mock()
+
+            def verify(*args, **kwargs):
+                if expiry:
+                    clock[0] = 41.
+                else:
+                    cancel.set()
+                if success:
+                    return "late"
+                raise setup.SetupError("late")
+
+            with patch("time.monotonic", side_effect=lambda: clock[0]), patch.object(setup, "verify_live", verify), \
+                    self.assertRaises(setup.SetupError if expiry else InterruptedError):
+                setup.wait_verify(Path("."), cancel, Mock(), wake=wake)
+            wake.assert_not_called()
+
+    def test_reconnect_rejects_late_discovery_without_waking_client(self):
+        clock = [0.]
+        client = Mock()
+
+        def discover(*args, **kwargs):
+            clock[0] = 9.
+            return "http://127.0.0.1:9090", "", ()
+
+        with patch("time.monotonic", side_effect=lambda: clock[0]), \
+                patch.object(setup, "discovery_endpoints", side_effect=discover), self.assertRaises(setup.SetupError):
+            setup.wait_reconnect(Path("."), 7, client, Event(), Mock(), timeout=1)
+        client.wake.assert_not_called()
+        client.confirm.assert_not_called()
+
+    def test_all_dedicated_ports_and_control_require_one_owner(self):
+        api = "http://127.0.0.1:9090"
+        ports = {9090, *(p for _, _, p in setup.ROUTES)}
+        valid = {p: PID for p in ports}
+        with patch.object(listeners, "route_owners", return_value=valid) as table:
+            self.assertEqual(setup._dedicated_owner(api), PID)
+            self.assertEqual(table.call_args.args[0], ports)
+            for port in ports:
+                table.return_value = dict(valid)
+                table.return_value[port] = PID + 1
+                with self.assertRaisesRegex(setup.SetupError, "同一进程"):
+                    setup._dedicated_owner(api)
+            table.return_value = None
+            with self.assertRaisesRegex(setup.SetupError, "重试"):
+                setup._dedicated_owner(api)
+            table.return_value = {p: PID + 1 for p in ports}
+            with self.assertRaises(setup.SetupError):
+                setup._dedicated_owner(api, PID)
+
+    def test_port_reuse_verified_before_socket_closes(self):
+        with patch.object(socket, "create_connection") as connection:
+            def check():
+                connection.return_value.__exit__.assert_not_called()
+                raise setup.SetupError("owner changed")
+
+            with self.assertRaisesRegex(setup.SetupError, "owner changed"):
+                setup.port_listening(17890, verify=check)
+            connection.return_value.__exit__.assert_called_once()
+
+    def test_route_tables_disallow_duplicates_wildcards_and_ipv6_shadow(self):
+        row = (listeners._LOCAL4, 17890, PID)
+        for v4, v6 in (([row, row], []), ([(bytes(4), 17890, PID)], []),
+                       ([row], [(listeners._LOCAL6, 17890, PID)])):
+            with patch.object(listeners, "_table", side_effect=[v4, v6]):
+                self.assertIsNone(listeners.route_owners({17890})[17890])
+        with patch.object(listeners, "_table", side_effect=[[row], [(listeners._LOCAL6, 9090, PID)]]):
+            self.assertEqual(listeners.route_owners({17890, 9090}, ipv6_control=9090), {17890: PID, 9090: PID})
+        with patch.object(listeners, "_table", side_effect=[[row], None]):
+            self.assertIsNone(listeners.route_owners({17890}))
+
+    def test_nested_route_requires_permitted_slot_and_unique_active_leaf(self):
+        def selector(*names):
+            return {"type": "Selector", "now": names[0], "all": list(names)}
+
+        data = {"A": selector("B"), "B": selector("leaf"), "leaf": {"type": "Vless"}}
+        for slot in ("google", "codex", "other", "claude", "muse"):
+            self.assertEqual(setup._route_selectable(data, "A", slot, {slot: "A"}),
+                             slot in ("google", "codex", "other"))
+        for child in (selector("A"), selector("B"), selector("leaf", "leaf"), selector("C")):
+            data.update(B=child, C=selector("leaf"))
+            self.assertFalse(setup._route_selectable(data, "A", "google", {"google": "A"}))
+        data["A"] = selector("B", "leaf")
+        self.assertTrue(setup._route_selectable(data, "A", "google", {"google": "A"}))
+

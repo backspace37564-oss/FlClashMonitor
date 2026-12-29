@@ -491,3 +491,70 @@ class LiveRouteTest(unittest.TestCase):
             self.apply(self.saved.change("second.exe", "codex"))
         self.assertEqual(routes.read_state(self.root), self.state)
         self.assertFalse(rules.changes(self.root, self.saved, self.saved))
+
+
+class BatchOwnership(unittest.TestCase):
+    def test_busy_retry_preserves_new_identity_and_continues_rollback(self):
+        for replacement in (b"external", b"new"):
+            with self.subTest(replacement=replacement), TemporaryDirectory() as tmp:
+                first, second, third = (Path(tmp) / name for name in ("first", "second", "third"))
+                first.write_bytes(b"before")
+                batch = rules.FileBatch()
+                batch.write(first, b"before", b"after")
+                batch.write(second, None, b"new")
+                third.write_bytes(replacement)
+                original = rules.unlink_verified
+                calls = []
+
+                def busy_then_replace(*args):
+                    if not calls:
+                        calls.append(True)
+                        third.replace(second)
+                        error = PermissionError("sharing violation")
+                        error.winerror = 32
+                        raise error
+                    return original(*args)
+
+                with patch.object(rules, "unlink_verified", side_effect=busy_then_replace):
+                    self.assertFalse(batch.undo())
+                self.assertEqual(batch.rollback.conflicts, (second,))
+                self.assertEqual(batch.rollback.restored, (first,))
+                self.assertEqual(first.read_bytes(), b"before")
+                self.assertEqual(second.read_bytes(), replacement)
+                self.assertFalse(batch.undo())
+
+    def test_hard_link_blocks_compensation(self):
+        import os
+        with TemporaryDirectory() as tmp:
+            target = Path(tmp) / "rule"
+            alias = Path(tmp) / "alias"
+            batch = rules.FileBatch()
+            batch.write(target, None, b"new")
+            os.link(target, alias)
+            with self.assertRaises(OSError):
+                batch.check()
+            self.assertFalse(batch.undo())
+            self.assertTrue(target.samefile(alias))
+
+    def test_busy_restore_rechecks_identity_even_for_identical_bytes(self):
+        import os
+        with TemporaryDirectory() as tmp:
+            target = Path(tmp) / "rule"
+            other = Path(tmp) / "external"
+            target.write_bytes(b"old")
+            batch = rules.FileBatch()
+            batch.write(target, b"old", b"new")
+            other.write_bytes(b"new")
+            original = os.replace
+
+            def replace_once(source, destination):
+                original(other, destination)
+                error = PermissionError("sharing violation")
+                error.winerror = 32
+                raise error
+
+            with patch("file_ops.os.replace", side_effect=replace_once) as replace:
+                self.assertFalse(batch.undo())
+            self.assertEqual(replace.call_count, 1)
+            self.assertEqual(batch.rollback.conflicts, (target,))
+            self.assertEqual(target.read_bytes(), b"new")

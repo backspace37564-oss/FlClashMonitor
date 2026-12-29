@@ -6,6 +6,7 @@ an unverified command number. See REFERENCES.md for the supported menu.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import ctypes as c
 from ctypes import wintypes as w
 from pathlib import Path
@@ -98,7 +99,65 @@ def _invoke_accessible(popup, position, verify):
             done()
 
 
-def _invoke(popup, position, verify):
+# Profile writers reserve a generation without holding the admission lock
+# across disk I/O. A committed Start owns a lease through the native call,
+# including a late COM return after the caller has timed out.
+_profile_gate = threading.Lock()
+_profile_writer = threading.RLock()
+_profile_generation = _writers = _starts = 0
+
+
+@contextmanager
+def profile_switch():
+    global _profile_generation, _writers
+    with _profile_writer:
+        with _profile_gate:
+            if _starts:
+                raise BlockingIOError("代理启动请求正在提交，请稍后再切换主订阅。")
+            _profile_generation += 1
+            _writers += 1
+        try:
+            yield
+        finally:
+            with _profile_gate:
+                _writers -= 1
+                _profile_generation += 1
+
+
+class StartGuard:
+    """Separate slow evidence reads from the final in-memory admission."""
+    def __init__(self, identity, allowed):
+        self.identity, self.allowed = identity, allowed
+        with _profile_gate:
+            self.generation = _profile_generation
+
+    def __call__(self):
+        if not self.allowed() or not self.identity() or not self.allowed():
+            return False
+        with _profile_gate:
+            return self._current()
+
+    def _current(self):
+        return not _writers and not _starts and self.generation == _profile_generation
+
+    def reserve(self):
+        global _starts
+        if not self.allowed():
+            return False
+        with _profile_gate:
+            if not self._current():
+                return False
+            _starts += 1
+            return True
+
+    @staticmethod
+    def release():
+        global _starts
+        with _profile_gate:
+            _starts -= 1
+
+
+def _invoke(popup, position, verify, *, start_guard=None):
     """Return None if a command was committed but its completion is uncertain."""
     done = threading.Event()
     deadline = time.monotonic() + 2.
@@ -109,8 +168,13 @@ def _invoke(popup, position, verify):
         nonlocal committed
         if time.monotonic() >= deadline or not verify():
             return False
+        # Re-read after menu validation, outside both short critical sections.
+        if start_guard is not None and not start_guard():
+            return False
         with gate:
-            if abandoned or time.monotonic() >= deadline:
+            if abandoned or committed or time.monotonic() >= deadline:
+                return False
+            if start_guard is not None and not start_guard.reserve():
                 return False
             committed = True
             return True
@@ -122,6 +186,8 @@ def _invoke(popup, position, verify):
         except (OSError, ValueError, c.ArgumentError):
             pass
         finally:
+            if committed and start_guard is not None:
+                start_guard.release()
             done.set()
 
     try:
@@ -217,6 +283,8 @@ def request(pid, executable, action, image, *, valid=lambda: True):
     if api.windows(pid, "#32768"):
         return "busy"
     if action == "close":
+        if not same_window():
+            return "denied"
         return "sent" if api.post(window, 0x10, 0, 0) else "denied"
     # FlClash 0.9.3 TrayPlugin: notify this instance's icon, never the shell.
     if not api.post(window, 0x401, 1, 0x205):
@@ -239,7 +307,10 @@ def request(pid, executable, action, image, *, valid=lambda: True):
                     return (same_window() and api.popup(pid, window, thread) == popup
                             and api.read(popup, action) == command)
 
-                invoked = _invoke(popup, command[1], verify)
+                if action == "start" and isinstance(valid, StartGuard):
+                    invoked = _invoke(popup, command[1], verify, start_guard=valid)
+                else:
+                    invoked = _invoke(popup, command[1], verify)
                 if invoked is None:
                     # An in-flight COM call may return after the timeout. It
                     # must never be followed by another Start/Stop toggle.

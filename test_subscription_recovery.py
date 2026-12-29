@@ -36,7 +36,7 @@ class ExtraSubscriptionRecovery(TestCase):
         a.route_results[G] = reading("之前的巡检异常")
 
     def proof(self, version):
-        return ClassicScope(41, endpoint(self.app.s), (7, (1,), (9, 1, 2, 3), (9,), ((8, version, None),)))
+        return ClassicScope(41, endpoint(self.app.s), (7, (1,), (9, 1, 2, 3), (9,), ((8, version, None),)), runtime_digest=b"same runtime")
 
     def rows(self, version=2):
         result = main._SelectionSnapshot(deepcopy(self.ui.rows), self.ui.origin)
@@ -172,16 +172,19 @@ class ExtraSubscriptionRecovery(TestCase):
         self.assertTrue(a._valid_probe_session(old))
         self.assertEqual(a.route_results[G].values[N], 42)
 
-    def test_newer_session_keeps_real_retry_after_but_never_inherits_obsolete_quality_plan(self):
+    def test_current_quality_throttle_does_not_cross_sessions_without_instance_proof(self):
         a = self.app
         before = a._quality_session()
-        a._new_probe_session()
-        a._quality_backoff(before, (("shard", (("google", G),)),), 0, 90)
-        self.assertGreater(a._quality_blocked_until, time.monotonic() + 85)
+        plan = a._quality_plan(a._quality_groups())
+        a._quality_backoff(before, plan, 0, 90)
         self.assertGreater(a.group_retry_until[G], time.monotonic() + 85)
+        a._new_probe_session()
+        deadline = a._quality_blocked_until
+        a._quality_backoff(before, plan, 0, 200)
+        self.assertEqual(a._quality_blocked_until, deadline)
+        self.assertNotIn(G, a.group_retry_until)
         self.assertIsNone(a._quality_retry)
-        a.group_retry_until.clear()
-        a._quality_backoff(("http://127.0.0.1:1", *before[1:]), (("shard", (("google", G),)),), 0, 90)
+        a._quality_backoff(("http://127.0.0.1:1", *before[1:]), plan, 0, 90)
         self.assertNotIn(G, a.group_retry_until)
 
     def test_change_region_adopts_new_policy_without_old_failure_or_immediate_write(self):
@@ -330,9 +333,11 @@ class ExtraSubscriptionRecovery(TestCase):
     def test_same_profile_but_evidence_unavailable_is_not_a_confirmed_match(self):
         unknown, known = self.rows(), self.rows()
         unknown.priority_scope = None
-        self.assertTrue(main._mounts_changed(known, unknown))
-        self.assertTrue(main._mounts_changed(unknown, known))
-        self.assertFalse(main._mounts_changed(known, self.rows()))
+        self.assertEqual(main._mounts_changed(known, unknown), "unknown")
+        self.assertEqual(main._mounts_changed(unknown, known), "unknown")
+        self.assertEqual(main._mounts_changed(known, self.rows()), "unchanged")
+        self.assertEqual(main._mounts_changed(known, self.rows(1)), "changed")
+        self.assertEqual(main._mounts_changed(known, dict(known)), "unknown")
 
     def test_new_collection_has_its_own_quality_schedule(self):
         a = self.app

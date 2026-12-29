@@ -700,8 +700,15 @@ def probe_shard(settings, groups, proxies, valid, controller_cls, *, expected_si
     identities = {n: runtime_source_key(proxies.get(n, {})) for n in union | skip_nodes}
     paths = {g: (proxies[g].get("now"), node) for _,g in groups if (node := nested_node(proxies, g, settings))}
 
+    def checkpoint():
+        # Extra boundaries are local checks, never an extra controller GET per node.
+        guard = getattr(snapshot_guard, "checkpoint", None)
+        if guard is not None and valid():
+            guard()
+
     def check_snapshot():
         if expected_signature is not None and valid():
+            checkpoint()
             fresh = api.proxies()
             if (subscription_signature(fresh, settings.route_bindings) != expected_signature
                     or (deferred and any(fresh.get(g, {}).get('now') in deferred for _, g in groups))
@@ -724,7 +731,9 @@ def probe_shard(settings, groups, proxies, valid, controller_cls, *, expected_si
         for name, peers in probe_copies.batches(ordered, copies).items():
             if not valid():
                 return {}
+            checkpoint()
             sample = api.delay_result(name, url=url, timeout_ms=review_timeout_ms)
+            checkpoint()
             if isinstance(sample, ProbeResult) and sample.url == url:
                 for peer in peers:
                     reviewed[route, peer] = sample
@@ -732,9 +741,11 @@ def probe_shard(settings, groups, proxies, valid, controller_cls, *, expected_si
         return reviewed if valid() else {}
     found = {}
     try:
+        checkpoint()
         response = api.group_delay(
             best_group, url=url, timeout_ms=min(45000, max(15000, api.s.threshold * 2 + 10000))
         ) if safe_groups and only_nodes is None and union.isdisjoint(copies) else {}
+        checkpoint()
         if not isinstance(response, dict):
             raise ValueError("invalid group delay response")
         for node, delay in response.items():
@@ -762,12 +773,14 @@ def probe_shard(settings, groups, proxies, valid, controller_cls, *, expected_si
         if stop.is_set() or not valid():
             return node, ProbeResult("cancelled", None, "node", url)
         try:
+            checkpoint()
             # Browsing a large inventory should remain cancellable even with
             # a two-minute policy threshold. Do not change scheduled checks.
             if only_nodes is not None and api.s.threshold > 8000:
                 sample = api.delay_result(node, url=url, timeout_ms=8000)
             else:
                 sample = api.delay_result(node, url=url)
+            checkpoint()
             if not isinstance(sample, ProbeResult) or sample.url != url:
                 sample = ProbeResult("skipped", None, "node", url)
             return node, sample

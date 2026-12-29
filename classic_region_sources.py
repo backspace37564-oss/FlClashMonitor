@@ -108,7 +108,7 @@ def local_index(settings, opt, raw, runtime):
     live = evidence._runtime_index(root, opt.identity, evidence.endpoint(settings), runtime)
     if not live:
         return {}
-    _, running, _, port = live
+    _, running, _, port, *_ = live
     if port is not None and setup.host_controller(root, port, opt.identity, runtime) != (
             settings.api, settings.secret):
         return {}
@@ -161,7 +161,7 @@ def merge(root, settings, profile, records):
         if not saved or not live:
             return
         original, _ = saved
-        files, _, _, host_port = live
+        files, _, _, host_port, *_ = live
         revision = state, script, main, runtime, controller, host_port
         if not _current(root, settings, profile, revision):
             return

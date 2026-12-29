@@ -5700,9 +5700,10 @@ class PanelIntegrationTest(unittest.TestCase):
         app.ensure_route_policies(tuple(app.data))
         calls = []
 
-        def probe(s, groups, data, valid, controller, expected_signature, skip_nodes=()):
+        def probe(s, groups, data, valid, controller, expected_signature, skip_nodes=(), snapshot_guard=None):
             calls.append(tuple(groups))
             self.assertEqual(expected_signature, app.quality_signature)
+            self.assertIsNotNone(snapshot_guard)
             if len(calls) == 2:
                 raise monitor.ProbeUnavailable("控制器限流", 241)
             return {(route, node): quality.ProbeResult("success", 40, "group", group_policy(s, group)["probe_url"])
