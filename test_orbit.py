@@ -301,6 +301,34 @@ class OrbitUI(unittest.TestCase):
         picker.listbox.choose(0)
         return picker
 
+    def test_accelerated_picker_shares_native_checks_and_submits_once(self):
+        from orbit_protocol import DashboardSession
+        app = self.app
+        app._refresh_home()
+        view = DashboardSession(app)
+        def send(seq, kind, **kw):
+            view.handle(dict(type=kind, slot=self.h.slot, seq=seq, revision=view.revision, **kw))
+        view.state()
+        with patch.object(app, 'manual_node') as change:
+            send(1, 'action', key='pick-node')
+            options = view.responses.pop()
+            self.assertEqual(options['type'], 'options')
+            pick = next(row for row in options['items'] if row['name']==self.second)
+            self.assertNotIn("英国 · 池外", [r['name'] for r in options['items']])
+            app.s.group_policies[app.s.group]['pinned_node'] = self.first
+            send(2, 'commit', picker=options['picker'], index=pick['id'])
+            change.assert_not_called()
+            app.s.group_policies[app.s.group].pop('pinned_node')
+            app._refresh_home()
+            view.state()
+            send(3, 'action', key='pick-node')
+            current = view.responses.pop()
+            self.assertEqual(current['type'], 'options')
+            idx = next(row['id'] for row in current['items'] if row['name']==self.second)
+            send(4, 'commit', picker=current['picker'], index=idx)
+            send(5, 'commit', picker=current['picker'], index=idx)
+            change.assert_called_once_with(self.second)
+
     def test_picker_preselection_is_local_rechecks_identity_and_dispatches_once(self):
         with patch.object(self.app, "manual_node") as switch:
             panel = self._open()

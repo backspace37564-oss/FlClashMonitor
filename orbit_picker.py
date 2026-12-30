@@ -61,6 +61,25 @@ class Option:
     detail: str = field(repr=False)
     latency: str
     tone: str
+    milliseconds: float | None = None
+
+
+def favorite_ids(app, names):
+    """Map live aliases to inventory identities without guessing a subscription."""
+    from all_nodes import display_sources, favorite_identity, origin
+    if not app.independent:
+        return {name: favorite_identity(app, (None, name)) for name in names}
+    from standalone.poolset import source_label
+    store = app.backend.sources
+    view = display_sources(store)
+    by_source = {source_label(s): (s['id'], set(s.get('names') or ())) for s in store.items}
+    result = {}
+    for name in names:
+        source = by_source.get(origin(app, name))
+        original = app.data.get(name, {}).get('rw-original', name)
+        if source and original in source[1]:
+            result[name] = favorite_identity(app, (source[0], original), view)
+    return result
 
 
 def options(app, scope):
@@ -81,9 +100,35 @@ def options(app, scope):
         else:
             value = f"{ms} ms" if measured else f"参考 {ms} ms"
             tone = "success" if measured else "muted"
-        rows.append(Option(node, detail, value, tone))
+        rows.append(Option(node, detail, value, tone, ms))
     rows.sort(key=lambda item: item.key != scope.current)
     return tuple(rows)
+
+
+def commit_selection(app, scope, name, *, still_open, dismiss, invalidate):
+    """A single commit path for the native and accelerated pickers."""
+    if not scope or not name or name == scope.current or name not in scope.names:
+        return "invalid"
+    app._refresh_home()
+    if not still_open() or choices(app, scope.slot) != scope:
+        invalidate()
+        return "changed"
+    if (app.runtime_busy or app.diagnostic_busy or app.diagnostic_repairing
+            or app.egress_busy or app.override_cancel is not None or app._binding_in_progress()):
+        app.display("正在核对线路，完成后可继续切换。", "#deab22")
+        return "busy"
+    dismiss()
+    if app.s.group != scope.group:
+        app.activate_group(scope.group)
+    # Saving the previous group's draft may itself change the source.
+    if app.s.group != scope.group or choices(app, scope.slot) != scope:
+        app.display("策略组状态已变化，请按当前列表重新选点。", "#deab22")
+        return "changed"
+    if scope.manual_only or name in dict(scope.owners):
+        app.manual_node(name, inventory_group=scope.group)
+    else:
+        app.manual_node(name)
+    return "submitted"
 
 
 class Candidates(PaintSurface):
@@ -457,25 +502,5 @@ class Picker(CardFrame):
 
     def commit(self):
         app, scope, name = self.app, self.scope, self.listbox.selected
-        if not scope or not name or name == scope.current or name not in scope.names:
-            return
-        app._refresh_home()
-        if not self.scope or choices(app, scope.slot) != scope:
-            self.guard()
-            return
-        if (app.runtime_busy or app.diagnostic_busy or app.diagnostic_repairing
-                or app.egress_busy or app.override_cancel is not None or app._binding_in_progress()):
-            app.display("正在核对线路，完成后可继续切换。", "#deab22")
-            return
-        self.dismiss(immediate=True)
-        if app.s.group != scope.group:
-            app.activate_group(scope.group)
-        # activate_group saves the draft and may synchronously invalidate it.
-        # Re-evaluate ownership and membership after that boundary too.
-        if app.s.group != scope.group or choices(app, scope.slot) != scope:
-            app.display("策略组状态已变化，请按当前列表重新选点。", "#deab22")
-            return
-        if scope.manual_only or name in dict(scope.owners):
-            app.manual_node(name, inventory_group=scope.group)
-        else:
-            app.manual_node(name)
+        commit_selection(app, scope, name, still_open=lambda: self.scope is scope,
+                         dismiss=lambda: self.dismiss(immediate=True), invalidate=self.guard)

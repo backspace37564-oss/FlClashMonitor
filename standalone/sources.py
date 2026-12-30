@@ -483,6 +483,7 @@ class Sources:
                     pass
                 raise
         self._stamp = hashlib.sha256(raw).digest()
+        self._remembered_revision = None
         self.data = data
         self.recovery_required = False
         self._finish_sync(raw)
@@ -686,6 +687,13 @@ class Sources:
     def revision(self):
         with _CATALOG_LOCK:
             return getattr(self, '_stamp', None)
+
+    @property
+    def live_revision(self):
+        """For an already running UI only. File and edit guards always use revision."""
+        with _CATALOG_LOCK:
+            saved = getattr(self, '_remembered_revision', None)
+            return saved if saved is not None else self.revision
 
     def verify_node(self, source_id, name, inspect):
         item = next((p for p in self.items if p['id'] == source_id), None)
@@ -1142,11 +1150,17 @@ class Sources:
                                and confirmed_plan(self.data, confirmed) == self.data.get('previous_mix')):
             return
         key = self.data['active']
-        if self.mix:
-            self.commit(rows, key, mix=dict(self.mix, picks=dict(picks)), expected=revision)
-        else:
-            self.commit([dict(p, picks=dict(picks)) if p['id'] == key else p for p in rows], key,
-                        expected=revision, confirmed=confirmed)
+        with catalog_guard(self, revision):
+            live = self.live_revision
+            if self.mix:
+                self.commit(rows, key, mix=dict(self.mix, picks=dict(picks)), expected=revision)
+            else:
+                self.commit([dict(p, picks=dict(picks)) if p['id'] == key else p for p in rows], key,
+                            expected=revision, confirmed=confirmed)
+            # Writing confirmed, already visible choices does not replace the live node
+            # set. An offline preselection or any other publication starts a new scope.
+            if group is None:
+                self._remembered_revision = live
 
     def summary(self):
         from .poolset import source_captions, source_label

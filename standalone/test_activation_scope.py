@@ -37,6 +37,27 @@ class ActivationScope(unittest.TestCase):
     def snapshot(self):
         return {p.name: p.read_bytes() for p in self.store.folder.iterdir() if p.is_file()}
 
+    def test_persisting_confirmed_picks_preserves_only_live_context(self):
+        store = self.store
+        origin = store.revision
+        for node in (US, UK):
+            previous = store.revision
+            store.remember({G: node})
+            self.assertNotEqual(store.revision, previous)
+            self.assertEqual(store.live_revision, origin)
+            self.assertEqual(store.picks[G], node)
+            with self.assertRaises(Problem):
+                store.commit(store.items, store.data['active'], expected=previous)
+        store.remember({G: US}, group=G)
+        self.assertEqual(store.live_revision, store.revision)
+        self.assertNotEqual(store.live_revision, origin)
+        offline = store.revision
+        store.remember({G: UK})
+        self.assertEqual(store.live_revision, offline)
+        store.commit(store.items, self.other['id'], expected=store.revision)
+        self.assertEqual(store.live_revision, store.revision)
+        self.assertNotEqual(store.live_revision, offline)
+
     def test_known_routes_only(self):
         routes = dict(self.s.route_bindings, other='DIRECT', future=G)
         s = replace(self.s, route_bindings=routes, group_regions={GROUPS[-1]: []})

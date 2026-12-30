@@ -68,12 +68,13 @@ from monitor import (
 from observations import RouteWatch, current_sample, matching_trail, path_identity, recent_series
 from recovery import StartupRegions, can_offer, choose_offer, offer_current, target_for
 from overview import HomePage
-from overview_state import ActionState, NAMES as HOME_NAMES, Signals
+from overview_state import ActionState, NAMES as HOME_NAMES, Signals, controller_failure_caption
 from service_evidence import merge_service_reports, merged_checks
 from switching import SwitchingState
 from subscription_summary import StartupProfile, Subscription, Subscriptions, read_startup_profile, read_subscriptions
 from tun_policy import StrictChange, StrictRoute, capture_change, strict_change, strict_route_state
 from network_care import ProtectionPanel, protection_error
+from page_motion import PageMotion
 from route_insights import ObservationPage
 from quality_feedback import History, Scan
 from quality import (
@@ -978,7 +979,7 @@ class App:
 
         from desk_preferences import Preferences
         self.views = Preferences(CONFIG.parent)
-        if self.views.values.get("dashboard") == "orbit":
+        if self.views.values.get("dashboard") in ("orbit", "native"):
             from orbit_art import warm_plates
             warm_plates()
         self.view_controls = {}
@@ -1100,9 +1101,12 @@ class App:
             origin = getattr(getattr(self, "data", None), "origin", None)
             if isinstance(origin, tuple) and len(origin) > 1:
                 profile = origin[1]
+        core = getattr(backend, "core", None)
+        catalog = getattr(source, "revision", None)
+        if core is not None and getattr(self, "independent", False):
+            catalog = getattr(source, "live_revision", catalog)
         stamp = (self._ui_mode(), getattr(self, "generation", 0), getattr(self, "_probe_epoch", 0),
-                 profile, id(getattr(backend, "core", None)),
-                 getattr(source, "revision", None))
+                 profile, id(core), catalog)
         if stamp != getattr(self, "_ui_stamp", None):
             self._ui_stamp = stamp
             self._ui_revision = getattr(self, "_ui_revision", 0) + 1
@@ -1352,9 +1356,8 @@ class App:
         self.brand = brand = tk.Frame(self.rail, bd=0, padx=14, pady=16)
         brand.pack(fill="x")
         self._rail_frames.append(brand)
-        brand_size = max(34, round(38 * self.scale))
-        self.brand_img = ImageTk.PhotoImage(render_app_icon("brand", size=brand_size), master=self.root)
-        self.brand_icon_lbl = tk.Label(brand, image=self.brand_img, bd=0)
+        self.brand_icon_lbl = tk.Label(brand, bd=0)
+        self._sync_home_brand()
         self.brand_icon_lbl.pack(side="left")
         self.brand_text = brand_txt = tk.Frame(brand, bd=0)
         brand_txt.pack(side="left", padx=(10, 0), fill="x")
@@ -1485,8 +1488,12 @@ class App:
         self.page_host.pack(fill="both", expand=True)
         self._bg_frames.append(self.page_host)
         self._page_swap = PageSwap()
+        self._page_motion = PageMotion(self.root, self._page_swap)
+        self._page_body = tk.Frame(self.page_host, bd=0, takefocus=False)
+        self._page_motion.mount(self._page_body)
+        self._bg_frames.append(self._page_body)
 
-        self.pages = [tk.Frame(self.page_host, bd=0) for _ in range(6)]
+        self.pages = [tk.Frame(self._page_body, bd=0) for _ in range(6)]
         for pg in self.pages:
             self._bg_frames.append(pg)
 
@@ -1508,6 +1515,8 @@ class App:
         self.home.surface.route_first = self.views.values['layout'] == 'routes'
         self.home.pack(fill="both", expand=True)
         self._themed_widgets.append(self.home)
+        from orbit_view import install_dashboard
+        install_dashboard(self)
 
         # 底部状态条（Material 3 圆角提示条）
         self.status_bar = CardFrame(self.main_area, padx=12, pady=7)
@@ -1607,6 +1616,19 @@ class App:
         self._layout_node_toolbar()
         self._show_page_header()
 
+    def _sync_home_brand(self):
+        if not hasattr(self, 'brand_icon_lbl'):
+            return  # Preferences can be applied before the sidebar is mounted.
+        use_orbit = self.views.values.get('dashboard', 'orbit') != 'classic'
+        if getattr(self, '_orbit_mark', None) == use_orbit:
+            return
+        from orbit_art import rail_mark
+        size = max(34, round(40 * self.scale))
+        image = rail_mark(size) if use_orbit else render_app_icon("brand", size=size)
+        self.brand_img = ImageTk.PhotoImage(image, master=self.root)
+        self.brand_icon_lbl.configure(image=self.brand_img)
+        self._orbit_mark = use_orbit
+
     def _show_page_header(self):
         # The per-group controls belong to the policy page. Keep the vertical
         # space available for log details and connection controls elsewhere.
@@ -1638,7 +1660,7 @@ class App:
         for key, label, choices in (
             ('accent', '强调色', [('blue','海蓝'),('jade','青松'),('iris','鸢尾'),('amber','琥珀')]),
             ('start', '启动时打开', start),
-            ('dashboard', '首页样式', [('orbit','星轨'),('classic','经典')]),
+            ('dashboard', '首页样式', [('orbit','星轨'),('native','轻量'),('classic','经典')]),
             ('layout', '首页顺序', [('usage','订阅在前'),('routes','线路在前')]),
             ('traffic', '首页流量', [('off','关闭'),('rates','速率'),('graph','速率与曲线')]),
             ('view', '全部节点视图', [('cards','卡片'),('list','列表')]),
@@ -1682,7 +1704,8 @@ class App:
         self.view_undo.pack(side='right', padx=(0, 6))
         self._themed_widgets.extend((reset, self.view_undo))
         self._sync_view_undo()
-        note = tk.Label(parent, text='Ctrl + 数字 切页    Ctrl + F 搜索    Ctrl + , 外观',
+        note = tk.Label(parent, text='星轨使用流畅动效，轻量版使用原生绘制，经典版保留旧布局。'
+                        '\nCtrl + 数字 切页    Ctrl + F 搜索    Ctrl + , 外观',
                         font=FONT_SM, anchor='w', justify='left')
         note.pack(fill='x', pady=(0, 5))
         note.bind('<Configure>', lambda e: note.configure(wraplength=max(100, e.width-6)))
@@ -1754,6 +1777,9 @@ class App:
         if recovered and hasattr(self,'view_warning'):
             self.view_warning.pack_forget()
         self.home.surface.set_dashboard(options.get('dashboard', 'orbit'))
+        self._sync_home_brand()
+        if hasattr(self.home, 'accelerator'):
+            self.home.accelerator.preference_changed()
         self.home.surface.route_first = options['layout'] == 'routes'
         self.home.surface.traffic_mode = options['traffic']
         self.traffic.poll(self)
@@ -2752,8 +2778,11 @@ class App:
             value="connect", command=self._show_settings_section, bg_key="bg")
         self.settings_tabs.pack(fill="x", padx=(0, 6), pady=(0, 10))
         self._themed_widgets.append(self.settings_tabs)
-        self.settings_scroll = ScrollArea(page, bg_key="bg")
-        self.settings_scroll.pack(fill="both", expand=True)
+        self._settings_viewport = tk.Frame(page, bd=0, takefocus=False)
+        self._settings_viewport.pack(fill="both", expand=True)
+        self._bg_frames.append(self._settings_viewport)
+        self.settings_scroll = ScrollArea(self._settings_viewport, bg_key="bg")
+        self._page_motion.mount(self.settings_scroll)
         self._themed_widgets.append(self.settings_scroll)
         host = self.settings_scroll.inner
 
@@ -3264,7 +3293,7 @@ class App:
         if any(focused == str(parent) or focused.startswith(str(parent)+".") for parent in containers):
             destination.focus_set()
 
-    def _show_settings_section(self, key):
+    def _show_settings_section(self, key, *, animate=True):
         if key not in self._settings_cards:
             return
         previous = self._settings_key
@@ -3272,8 +3301,11 @@ class App:
         if changing:
             self._conceal_secret()
             if previous:
+                self._page_motion.before_hide(self.settings_scroll)
                 self._focus_before_hide(self.settings_tabs, self.settings_scroll)
-        with self._page_swap.hold(self.settings_scroll.canvas, enabled=changing and bool(previous)):
+        switching = changing and bool(previous) and animate
+        with self._page_motion.hold(self._settings_viewport, self.settings_scroll,
+                                    enabled=switching, scale=self.scale) as enter:
             if changing:
                 self.settings_scroll.jump(0)
                 for card in self.settings_scroll.inner.pack_slaves():
@@ -3285,6 +3317,8 @@ class App:
             self._sync_recovery_button()
             if key == "routes" and self._has_domain_draft():
                 self._show_domains(True)
+            if switching and self.animations_enabled and not self._visual_hidden:
+                enter()
         if (key == "update" and not self.config_read_failed and self.s.use_github_cli
                 and (not self._github_checked_at or time.monotonic() - self._github_checked_at > 300)):
             self.refresh_github_account()
@@ -5200,13 +5234,35 @@ class App:
     def select_page(self, idx, *, settings_section=None):
         # The independent desktop can replace a page with its offline
         # equivalent. Keep that final layout inside the same visual change.
-        changing = idx != self.active_page and not self._initializing and not self._visual_hidden
-        with self._page_swap.hold(self.main_area, enabled=changing):
+        previous = self.active_page
+        changing = idx != previous and not self._initializing and not self._visual_hidden
+        with self._page_motion.hold(self.main_area, self._page_body,
+                                    enabled=changing, scale=self.scale) as enter:
             self._select_page(idx, settings_section=settings_section)
+            web = getattr(self.home, "accelerator", None)
+            if web and self.active_page != previous:
+                if self.active_page == 5:
+                    web.enter()
+                elif previous == 5:
+                    web.leave()
+            # Offline groups/checks are packed by the independent desktop
+            # after the standard page has been replaced.
+            if self.independent:
+                for replacement in self.page_host.pack_slaves():
+                    replacement.pack(in_=self._page_body)
+            showing = changing and self.active_page != previous
+            # The embedded browser owns its own pointer routing. The native
+            # fallback, like the other Tk pages, can hand input to PageMotion.
+            web_visible = self.active_page == 5 and getattr(self.home.surface, "_web_visible", False)
+            if showing and self.animations_enabled and not web_visible:
+                enter()
+            for page in self._page_body.pack_slaves():
+                self._page_motion.prepare_page(page, showing=showing)
 
     def _select_page(self, idx, *, settings_section=None):
         previous = getattr(self, "active_page", None)
         if previous is not None and previous != idx and not self._initializing:
+            self._page_motion.before_hide(self.page_host)
             self._focus_before_hide(self.nav_items[idx], self.page_host)
         if idx != 2:
             self._conceal_secret()
@@ -5224,7 +5280,7 @@ class App:
         self._show_page_header()
         for i, page in enumerate(self.pages):
             if i == idx:
-                page.pack(fill="both", expand=True)
+                page.pack(in_=self._page_body, fill="both", expand=True)
             else:
                 page.pack_forget()
         animate = not self._visual_hidden and not self._initializing
@@ -5249,9 +5305,9 @@ class App:
             self._sync_backup_action()
             self.refresh_route_settings()
             if self.config_read_failed:
-                self._show_settings_section("backup")
+                self._show_settings_section("backup", animate=previous == idx)
                 return
-            self._show_settings_section(settings_section or self._settings_key)
+            self._show_settings_section(settings_section or self._settings_key, animate=previous == idx)
             self.refresh_runtime(manual=False)
             if not self.data and CONFIG.exists() and not self.busy:
                 self.launch("refresh")
@@ -10533,8 +10589,9 @@ class App:
             self._set_rail_state("连接失败", "danger")
             self.render()
             focus = getattr(self, "_home_measuring", "")
-            label = f"{HOME_NAMES[focus]} 复测失败" if focus else "控制器请求失败"
-            self.display(f"{label} | {args[0]}", "#db4444" if focus else "gray")
+            self.display(controller_failure_caption(args[0], independent=self.independent,
+                                                    service=HOME_NAMES.get(focus, "")),
+                         "#db4444" if focus else "gray")
         elif kind == "progress":
             self._set_rail_state(args[0], "warn")
             self.display(args[0], "#db4444")

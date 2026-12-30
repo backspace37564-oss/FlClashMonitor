@@ -152,6 +152,20 @@ def draw_globe(surface, x, y, edge):
     surface.stamp(x*s, y*s, globe, round(edge*s), p['chart'], p['card'])
 
 
+def offline_summary(d):
+    """The two home renderers must agree on what the saved catalog permits."""
+    ready = bool(d.sources and d.selected and not d.recovery)
+    title = '导入第一份订阅' if not d.sources else '代理未连接'
+    note = '可使用订阅链接、本地文件或 FlClash 已下载的副本。'
+    if d.recovery:
+        title, note = '订阅目录需要恢复', '已暂停连接，原文件仍保留。请先核对本机副本。'
+    elif d.sources:
+        if not ready:
+            title = '先选择节点'
+        note = f'{d.sources} 个来源 · 已选 {d.selected} 个节点 · 共 {d.total} 条记录'
+    return ready, d.task or title, note
+
+
 def offline(surface, w, pad, d):
     """The same two explicitly scoped connect actions as the subscription page."""
     p = surface._palette
@@ -161,7 +175,7 @@ def offline(surface, w, pad, d):
     dense = getattr(surface, '_density', 0) in (2, 3)
     art = 0 if dense else globe_size(w, live=False)
     end = w-pad-art
-    ready = bool(d.sources and d.selected and not d.recovery)
+    ready, title, note = offline_summary(d)
     bottom = 222 if not small or not ready else 267
     offset = (22 if d.draft and d.sources else 0) - (20 if dense else 0)
     bottom += offset
@@ -178,16 +192,7 @@ def offline(surface, w, pad, d):
     text(pad+27, 34, '独立代理', 90, 10, 'on_primary_container', True)
     # Keep the quiet secondary action off the illustration and out of the connect row.
     surface._button('rescue', pad+112, 34, 92, '网络急救')
-    title = '导入第一份订阅' if not d.sources else '代理未连接'
-    note = '可使用订阅链接、本地文件或 FlClash 已下载的副本。'
-    if d.recovery:
-        title, note = '订阅目录需要恢复', '已暂停连接，原文件仍保留。请先核对本机副本。'
-    elif d.sources and not d.selected:
-        title = '先选择节点'
-        note = f'{d.sources} 个来源 · 已选 0 个节点 · 共 {d.total} 条记录'
-    elif d.sources:
-        note = f'{d.sources} 个来源 · 已选 {d.selected} 个节点 · 共 {d.total} 条记录'
-    text(pad, 71 if dense else 79, d.task or title, end-pad, 20 if small or dense else 23, 'text', True)
+    text(pad, 71 if dense else 79, title, end-pad, 20 if small or dense else 23, 'text', True)
     text(pad, 100 if dense else 118, note, end-pad, 10, 'muted')
     if d.draft and d.sources:
         hint = '勾选待应用，连接仍用上次生效的范围' if ready else '节点勾选尚未应用'

@@ -114,6 +114,23 @@ class ToastTests(HiddenTk):
         manager.set_animation_enabled(True)
         return manager
 
+    def test_confirmed_retry_retires_only_its_previous_noninteractive_failure(self):
+        m = self.manager()
+        self.assertTrue(m.show("local/start", "启动失败", tone="error", op_id=10))
+        self.assertFalse(m.clear_resolved_error("local/stop", 11))
+        self.assertFalse(m.clear_resolved_error("local/start", 9))
+        self.assertFalse(m.clear_resolved_error("local/start", 10))
+        self.assertFalse(m.show("local/refresh", "订阅更新失败", tone="error", op_id=11))
+        self.assertTrue(m.clear_resolved_error("local/start", 12))
+        self.assertEqual(m.current.key, "local/refresh")
+        self.assertFalse(m.show("local/start", "启动失败", tone="error", op_id=13))
+        self.assertTrue(m.clear_resolved_error("local/start", 14))
+        m.dismiss()
+        self.assertIsNone(m.current)
+        self.assertTrue(m.show("local/start", "有待恢复的设置", tone="error", op_id=17,
+                               action=("恢复", Mock())))
+        self.assertFalse(m.clear_resolved_error("local/start", 18))
+
     def test_priority_queue_update_and_escape_order(self):
         m = self.manager()
         widget = m.toast

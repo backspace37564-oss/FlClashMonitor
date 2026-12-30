@@ -139,11 +139,16 @@ class LocalViews(unittest.TestCase):
         self.assertEqual(d.values['accent'], 'jade')
         self.assertEqual(d.undo_key, 'accent')
 
+    def test_new_install_uses_iris_while_existing_blue_is_preserved(self):
+        self.assertEqual(self.desks.values['accent'], 'iris')
+        self.desks.set('accent', 'blue')
+        self.assertEqual(Preferences(self.home).values['accent'], 'blue')
+
     def test_view_reset_cancel_undo_and_shortcut(self):
         import main
         a = object.__new__(main.App)
         a.views, a.root, a.view_undo = self.desks, Mock(), Mock()
-        a.root._desktop_accent = 'blue'
+        a.root._desktop_accent = a.views.values['accent']
         a.home, a.inventory, a.traffic = Mock(), Mock(), Mock()
         a.home.surface.model = None
         a.service_keys, a.service_combo = CHOICES['focus'], Mock()

@@ -2,6 +2,7 @@
 
 from functools import lru_cache
 import math
+import re
 from dataclasses import dataclass, field, replace
 
 from leakguard import resolve_terminal
@@ -24,6 +25,27 @@ from subscription_summary import Subscription, Subscriptions, format_bytes, cata
 
 NAMES = {"google": "Google", "codex": "Codex", "claude": "Claude", "muse": "Muse",
          "domestic": "国产模型", "other": "其他流量"}
+
+
+def controller_failure_caption(detail, *, independent, service=""):
+    """One actionable line. The preceding audit event retains the redacted detail."""
+    reason = str(detail).lower()
+    client = "独立代理" if independent else "FlClash"
+    page = "连接与订阅" if independent else "设置 → 连接"
+    prefix = f"{service} 复测失败，" if service else ""
+    code = re.search(r"(?:^|http[ /]|status[ =]|响应码[ ：]?)(401|403|429)\b", reason)
+    if code and code[1] in ("401", "403"):
+        return prefix + f"控制器未授权，请在「{page}」核对连接。"
+    if code:
+        return prefix + "控制器请求过多，请稍后重试。"
+    if any(token in reason for token in ("timeout", "timed out", "超时")):
+        return prefix + f"{client} 响应超时，请在「{page}」检查连接。"
+    if any(token in reason for token in ("connectionpool", "connection refused", "10061",
+                                          "failed to establish", "拒绝连接", "offline")):
+        return prefix + ("请在「连接与订阅」检查独立代理。" if independent else
+                         "暂时连不上 FlClash，请确认它已启动。")
+    return prefix + "操作未完成，请在「运行日志」查看原因。"
+
 
 @dataclass(frozen=True, slots=True)
 class ActionState:

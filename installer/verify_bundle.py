@@ -8,6 +8,11 @@ import re
 
 from PyInstaller.archive.readers import CArchiveReader
 
+if __package__:
+    from .orbit_build import CONTENTS, OUTPUT, WEB_FILES
+else:
+    from orbit_build import CONTENTS, OUTPUT, WEB_FILES
+
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULES = ("routewatch", "standalone.mode", "standalone.windows_tun", "standalone.takeover", "standalone.backend", "standalone.engine", "standalone.live", "standalone.desktop",
@@ -25,8 +30,22 @@ MODULES += ("network_rescue", "network_watch", "probe_recheck", "service_evidenc
             "standalone.startup_health", "standalone.capture_errors", "standalone.resident",
             "switching", "resident_sources", "resident_priority", "priority_feedback", "flclash_runtime",
             "flclash_tray", "windows_listeners",
-            "classic_region_sources", "orbit_home", "orbit_art", "orbit_chart", "orbit_picker", "orbit_panels")
+            "classic_region_sources", "orbit_home", "orbit_art", "orbit_chart", "orbit_picker", "orbit_panels",
+            "orbit_protocol", "orbit_view", "orbit_series", "motion_timing", "page_motion")
 SCRIPT = "installer/FlClash双出站覆写脚本.js"
+
+
+def verify_dashboard(archive, members):
+    for name in WEB_FILES:
+        key = 'assets/dashboard/' + name
+        if key not in members or archive.extract(members[key]) != (ROOT / key).read_bytes():
+            raise ValueError(f"Missing or stale dashboard file: {name}")
+    expected = {Path(key).name: digest for key, digest in CONTENTS.items()}
+    expected[OUTPUT] = sha256(ROOT / 'build' / 'orbit-host' / OUTPUT)
+    for name, digest in expected.items():
+        key = 'orbit-host/' + name
+        if key not in members or hashlib.sha256(archive.extract(members[key])).hexdigest() != digest:
+            raise ValueError(f"Missing or stale OrbitView file: {name}")
 
 
 def verify_binary(binary):
@@ -37,6 +56,7 @@ def verify_binary(binary):
                   {".sqlite", ".db", ".log", ".json", ".yaml", ".yml", ".env"}]
     if unexpected:
         raise ValueError(f"Unexpected data files in executable: {len(unexpected)}")
+    verify_dashboard(archive, members)
     if archive.extract(members[SCRIPT]) != (ROOT / SCRIPT).read_bytes():
         raise ValueError("Bundled override differs from installer source")
     rescue = "installer/RouteWatchRescue.ps1"
@@ -67,7 +87,7 @@ def verify_binary(binary):
                            dont_inherit=True, optimize=0)
         if expected != actual:
             raise ValueError(f"Stale product module: {name}")
-    print(f"OK: {len(MODULES)} compiled product modules, exact override and service icons, no user data files")
+    print(f"OK: {len(MODULES)} compiled modules, exact override, icons and dashboard payload, no user data files")
 
 
 def sha256(path):

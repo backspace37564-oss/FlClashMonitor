@@ -16,6 +16,31 @@ from .test_independent import Registry
 
 
 class RecoveryRetry(unittest.TestCase):
+    def test_empty_star_home_shows_imports_but_does_not_hide_a_recovery_or_saved_preference(self):
+        app = object.__new__(Desktop)
+        sources = SimpleNamespace(active=None, items=[], recovery_required=False)
+        app.backend = SimpleNamespace(sources=sources)
+        app.views = SimpleNamespace(values={'dashboard': 'orbit'})
+        app._first_page = Mock(return_value=5)
+        self.assertEqual(app._opening_page(''), 5)
+        self.assertEqual(app._opening_page('待核对'), 6)
+        sources.recovery_required = True
+        self.assertEqual(app._opening_page(''), 6)
+        sources.recovery_required = False
+        for layout in ('native', 'classic'):
+            app.views.values['dashboard'] = layout
+            self.assertEqual(app._opening_page(''), 6)
+        app.views.values['dashboard'] = 'orbit'
+        app._first_page.return_value = 6
+        self.assertEqual(app._opening_page(''), 6)
+        sources.items = [{'id': 1}]
+        app._first_page.return_value = 5
+        self.assertEqual(app._opening_page(''), 6)
+        sources.active = sources.items[0]
+        for choice in (0, 5, 6, 7):
+            app._first_page.return_value = choice
+            self.assertEqual(app._opening_page(''), choice)
+
     def make_app(self):
         app = object.__new__(Desktop)
         app.backend = SimpleNamespace(
@@ -129,7 +154,10 @@ class Layout(unittest.TestCase):
                 if getattr(app, '_startup_update_job', None):
                     br.after_cancel(app._startup_update_job)
                     app._startup_update_job = None
-                self.assertEqual(app.active_page,6)
+                self.assertEqual(app.active_page,5)
+                self.assertFalse(app.home.surface.launch.sources)
+                app.home.surface.activate('desk-sources')
+                self.assertEqual(app.active_page, 6)
                 self.assertEqual(len(app.nav_items),len(app.pages))
                 self.assertEqual(len(app.pages),8)
                 self.assertEqual(app.inventory.index,7)
@@ -278,7 +306,15 @@ class Layout(unittest.TestCase):
                 self.assertEqual(b.sources.selected,original)
                 self.assertEqual(len(app.views.plans['双订阅']),2)
                 pane.refresh(reset=True)
-                pane.load_plan()
+                draft = tuple(pane.ids)
+                with patch("all_nodes.messagebox.askyesno", return_value=False) as decline:
+                    pane.load_plan()
+                decline.assert_called_once()
+                self.assertEqual(tuple(pane.ids), draft)
+                self.assertEqual(b.sources.selected, original)
+                with patch("all_nodes.messagebox.askyesno", return_value=True) as accept:
+                    pane.load_plan()
+                accept.assert_called_once()
                 self.assertTrue(pane.dirty)
                 self.assertEqual(b.sources.selected,original)
                 self.assertTrue(pane.plan_name.bind('<Control-Return>'))
@@ -345,6 +381,15 @@ class Layout(unittest.TestCase):
                     app._import_file()
                     choose.assert_not_called()
                 self.assertEqual(len(app.data[params[0].group]['all']),1)
+                # Persisting a verified selection must not invalidate the live receipt
+                # or its return action. This uses the controller's actual selector.
+                group = params[0].group
+                node = app.data[group]['now']
+                self.assertIn(node, app.data[group]['all'])
+                session = app._session_revision()
+                b.sources.remember({group: node})
+                self.assertEqual(session, app._session_revision())
+                self.assertEqual(b.sources.picks[group], node)
                 self.assertNotIn(params[0].secret,main.CONFIG.read_text(encoding='utf8'))
                 # Simulate a lost controller while its process still exists. A failed
                 # system proxy restore must never leave the old endpoint usable.

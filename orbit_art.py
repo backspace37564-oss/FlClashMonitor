@@ -9,6 +9,30 @@ from PIL import Image, ImageChops, ImageColor, ImageDraw, ImageOps, WebPImagePlu
 
 ASSETS = Path(__file__).resolve().parent / "assets" / "orbit"
 LANCZOS = Image.Resampling.LANCZOS
+
+
+@lru_cache(maxsize=8)
+def rail_mark(size):
+    """Two folded planes from the local motion study, rasterized at the UI scale."""
+    side = 264
+    art = Image.new("RGBA", (side, side))
+
+    def plane(points, low, high, angle):
+        mask = Image.new("L", art.size)
+        ImageDraw.Draw(mask).polygon([(round(6*x), round(6*y)) for x, y in points], fill=255)
+        field = Image.linear_gradient("L").resize((side*2, side*2)).rotate(angle)
+        field = ImageOps.autocontrast(field.crop((side//2, side//2, side*3//2, side*3//2)))
+        art.paste(ImageOps.colorize(field, low, high), mask=mask)
+
+    plane([(2.7,11.4),(2.5,10.2),(3.6,9.5),(40.4,2),(41.9,2.1),(41.35,3.3),
+           (30.85,15.05),(28.45,16.3),(10.65,19.7)], "#7b74ff", "#e0d5ff", 135)
+    plane([(11.4,22.75),(28.3,19.4),(29.2,19.6),(28.85,20.23),
+           (11.05,41),(10,41.4),(9.88,40.42)], "#d0c5ff", "#825fff", 42)
+    fold = Image.new("RGBA", art.size)
+    ImageDraw.Draw(fold).polygon([(64,118),(248,20),(185,90),(171,98)], fill=(133,112,245,166))
+    return Image.alpha_composite(art, fold).resize((size, size), LANCZOS)
+
+
 # Schematic anchors in the two projections, not coordinates or exit claims.
 ANCHORS = {
     "pacific": ((.165, .794), (.856, .704)),

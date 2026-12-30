@@ -88,6 +88,7 @@ class HomePage(ScrollArea):
 
 class Dashboard(OrbitHome, PaintSurface):
     """A single, responsive, keyboard-operable drawing surface in logical pixels."""
+    _web_visible = False
 
     # ScrollArea already throttles width changes. The content height is an
     # output of paint(), so its Configure must not trigger a second frame.
@@ -310,7 +311,7 @@ class Dashboard(OrbitHome, PaintSurface):
         self._profile_page = min(self._profile_page, max(0, (len(model.profiles)-2)//PROFILE_PAGE_SIZE))
         if not old or model.paused != old.paused or model.switch_enabled != old.switch_enabled:
             origin = self._knob
-            if old and self._animate and self.winfo_viewable():
+            if old and self._animate and not self._web_visible and self.winfo_viewable():
                 self._move_knob(origin)
             else:
                 self._stop_switch()
@@ -630,7 +631,7 @@ class Dashboard(OrbitHome, PaintSurface):
             self._stop_reveal()
             self.tools = False
             self._stop_slide()
-            if self._animate and self.winfo_ismapped() and self._tab_item:
+            if self._animate and not self._web_visible and self.winfo_ismapped() and self._tab_item:
                 coords = self.coords(self._tab_item)
                 if coords:
                     self._slide_from = time.monotonic(), coords[0]
@@ -1347,7 +1348,7 @@ class Dashboard(OrbitHome, PaintSurface):
         return height
 
     def paint(self, width, height):
-        if not self.model or width < 32:
+        if self._web_visible or not self.model or width < 32:
             return
         w = width / self.scale
         launch = self._effective_launch()

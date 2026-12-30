@@ -2649,7 +2649,7 @@ class WindowLayoutTest(unittest.TestCase):
         chip.after_cancel = Mock()
         chip.set_animation_enabled(True)
         now = [1.]
-        with patch("ui_kit._clock", side_effect=lambda: now[0]):
+        with patch("ui_kit.MotionClock._now", side_effect=lambda: now[0]):
             # A reversal before the first visible frame should cancel the
             # pending animation without scheduling a no-op return trip.
             chip.set_selected(True)

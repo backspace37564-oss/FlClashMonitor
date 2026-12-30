@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark" data-accent="iris">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>网络概览</title>
+  <link rel="stylesheet" href="dashboard.css">
+  <script src="motion.js" defer></script>
+  <script src="dashboard.js" defer></script>
+</head>
+<body>
+  <main id="dashboard" hidden>
+    <header class="top row">
+      <div class="row heading"><h1>网络概览</h1><button id="status" data-do="info" class="pill"><i></i><span></span></button></div>
+      <div class="row tools">
+        <button id="alerts" data-do="info" class="text-link" hidden></button>
+        <button data-do="rescue" class="soft" title="网络急救"><i data-icon="rescue"></i><span>网络急救</span></button>
+        <div class="row global">
+          <button id="auto-label" data-do="info"><strong>自动切换总开关</strong><small></small></button>
+          <button id="power" role="switch" data-do="pause" aria-label="自动切换总开关"><i></i></button>
+        </div>
+        <button id="theme" class="icon-only" data-do="theme" aria-label="切换主题"></button>
+        <button class="icon-only" data-do="appearance" aria-label="外观设置" title="外观设置"><i data-icon="settings"></i></button>
+      </div>
+    </header>
+
+    <section class="hero" aria-label="当前策略组">
+      <div class="space" aria-hidden="true">
+        <div id="camera">
+          <img class="sky" src="../orbit/pacific.webp" alt="">
+          <img class="sky" id="asia" src="../orbit/asia.webp" alt="">
+        </div>
+        <div class="tint"></div>
+        <div id="art"></div>
+        <div class="scan"></div>
+        <small>线路示意</small>
+      </div>
+      <div class="copy">
+        <div class="row service">
+          <span class="row" id="service"></span>
+          <button id="mode" data-do="policy"><span></span><i data-icon="down"></i></button>
+        </div>
+        <div id="ink">
+          <h2 id="name" aria-live="polite"></h2>
+          <div class="row meta">
+            <strong class="row" id="metric"><i data-icon="signal"></i><span></span></strong>
+            <span class="row" id="uptime"><i data-icon="clock"></i><span></span></span>
+          </div>
+          <div class="row feedback">
+            <button id="hint" data-do="details"><span></span><i data-icon="right"></i></button>
+            <button id="previous" data-do="pick-previous" title="先核对原节点，再确认切回" hidden>选回上一节点</button>
+          </div>
+        </div>
+        <div class="row choices">
+          <button id="primary" class="primary"></button>
+          <button id="secondary" class="outline"></button>
+        </div>
+      </div>
+      <div class="launch-copy" hidden>
+        <strong class="row"><i data-icon="power"></i>独立代理</strong>
+        <h2 id="launch-title" aria-live="polite"></h2>
+        <p id="launch-note"></p>
+        <p id="launch-draft" hidden>勾选待应用，连接仍使用上次保存的节点。</p>
+        <div class="row choices">
+          <button id="launch-primary" class="primary"></button>
+          <button id="launch-secondary" class="outline"></button>
+        </div>
+      </div>
+    </section>
+    <section id="imports" hidden>
+      <h3>选择导入方式</h3>
+      <div class="link-grid">
+        <button class="card" data-do="desk-import/link"><i data-icon="link"></i><strong>订阅链接</strong><small>支持多条 HTTPS 链接</small></button>
+        <button class="card" data-do="desk-import/file"><i data-icon="file"></i><strong>本地文件</strong><small>可一次选择多个配置</small></button>
+        <button class="card" data-do="desk-import/cache"><i data-icon="layers"></i><strong>从 FlClash 导入</strong><small>选择本机已下载的副本</small></button>
+      </div>
+      <p>添加订阅后可以先选节点。只有点击连接，才会启动代理。</p>
+    </section>
+    <section id="saved" hidden>
+      <div class="row section-title"><h3>本机配置</h3><button class="text-link" data-do="desk-groups">分组预选<i data-icon="right"></i></button></div>
+      <div class="link-grid">
+        <button class="card" data-do="desk-sources">
+          <span class="row"><i data-icon="layers"></i><b></b><i data-icon="right"></i></span>
+          <strong></strong><small></small>
+          <span class="progress"><i></i></span>
+          <small></small>
+        </button>
+        <button class="card" data-do="desk-nodes">
+          <span class="row"><i data-icon="grid"></i><b>全部节点</b><i data-icon="right"></i></span>
+          <strong></strong><small></small><small></small>
+        </button>
+      </div>
+      <p>仅开本机端口时，只有指定了该端口的应用使用代理。</p>
+    </section>
+    <div class="runtime row" hidden>
+      <button data-do="info"><i data-icon="power"></i><span></span></button>
+      <button data-do="profiles">连接与订阅<i data-icon="right"></i></button>
+      <button data-do="desk-stop">断开连接</button>
+    </div>
+    <section class="groups">
+      <div class="row section-title">
+        <h3>策略组</h3>
+        <div class="row">
+          <button data-do="applications" class="text-link">应用分流</button>
+          <button data-do="policies" class="text-link">管理策略<i data-icon="right"></i></button>
+        </div>
+      </div>
+      <div id="groups" role="group" aria-label="预览策略组，不会改变实际节点">
+        <div id="marker" aria-hidden="true"></div>
+      </div>
+    </section>
+    <div class="metrics">
+      <section class="card traffic">
+        <div class="row section-title">
+          <h3><button data-do="traffic">实时流量<i data-icon="right"></i></button></h3>
+          <div id="range" role="group" aria-label="图表范围" title="点击「实时流量」可选更多时间范围">
+            <i></i>
+            <button data-do="period/60">1 分钟</button>
+            <button data-do="period/300">5 分钟</button>
+            <button data-do="period/3600">1 小时</button>
+          </div>
+          <button class="text-link" data-do="traffic-graph">显示曲线</button>
+        </div>
+        <div class="row counters">
+          <div class="row" id="download"><i data-icon="arrow"></i>下载<strong></strong><small></small></div>
+          <div class="row" id="upload"><i data-icon="arrow"></i>上传<strong></strong><small></small></div>
+        </div>
+        <div class="plot">
+          <svg id="chart" viewBox="0 0 600 120" preserveAspectRatio="none" aria-label="下载和上传的采样速率">
+            <defs>
+              <linearGradient id="fill-a" x2="0" y2="1">
+                <stop stop-color="var(--accent)" stop-opacity=".34"/><stop offset="1" stop-color="var(--accent)" stop-opacity=".015"/>
+              </linearGradient>
+              <linearGradient id="fill-b" x2="0" y2="1">
+                <stop stop-color="var(--line2)" stop-opacity=".20"/><stop offset="1" stop-color="var(--line2)" stop-opacity="0"/>
+              </linearGradient>
+            </defs>
+            <path id="grid" d="M0 0H600M0 40H600M0 80H600M0 120H600"></path>
+            <path class="shade" fill="url(#fill-a)"></path><path class="shade" fill="url(#fill-b)"></path>
+            <path class="curve"></path><path class="curve up"></path>
+          </svg>
+          <div id="yaxis"></div><div id="xaxis"></div>
+          <i class="point"></i><i class="point up"></i>
+          <div id="readout" hidden></div>
+        </div>
+        <div id="empty" hidden><span></span><button data-do="traffic-toggle" class="soft">开启采样</button></div>
+        <button class="flow-summary" data-do="traffic"></button>
+      </section>
+      <section class="card quota">
+        <div class="row section-title">
+          <h3 id="quota-title">订阅用量</h3>
+          <button data-do="quota" class="text-link"><span>详情</span><i data-icon="right"></i></button>
+        </div>
+        <div class="row usage">
+          <div class="dial">
+            <svg viewBox="0 0 120 120" aria-hidden="true">
+              <defs><linearGradient id="fill-ring" x2=".2" y2="1">
+                <stop stop-color="var(--accent)"/><stop offset="1" stop-color="var(--ring)"/>
+              </linearGradient></defs>
+              <circle r="53" cx="60" cy="60"/><circle id="level" r="53" cx="60" cy="60" pathLength="100"/>
+            </svg>
+            <div><strong id="percent"></strong><small id="descriptor"></small></div>
+          </div>
+          <div class="statistics"><small></small><strong></strong><small></small><strong></strong></div>
+        </div>
+        <button class="row source" data-do="quota">
+          <i data-icon="layers"></i><strong></strong><small></small><i data-icon="right"></i>
+        </button>
+      </section>
+    </div>
+    <section class="distribution card" hidden>
+      <div class="row section-title"><h3>已选节点分布</h3><button class="text-link" data-do="library">全部节点<i data-icon="right"></i></button></div>
+      <small></small><div class="bars"></div><div class="legend"></div>
+    </section>
+    <section class="summary card">
+      <button data-do="details"><i data-icon="route"></i><strong></strong><span></span><i data-icon="right"></i></button>
+    </section>
+  </main>
+  <dialog id="drawer" aria-labelledby="panel-title">
+    <div class="sheet">
+      <header class="row">
+        <button data-do="back" class="icon-only" aria-label="返回" hidden><i data-icon="left"></i></button>
+        <h2 id="panel-title" tabindex="-1"></h2>
+        <button data-do="dismiss" class="icon-only" aria-label="关闭"><i data-icon="close"></i></button>
+      </header>
+      <div id="body"></div>
+      <div id="panel-actions" class="row" hidden></div>
+    </div>
+  </dialog>
+  <div id="toast" role="status" hidden></div>
+  <template id="map">
+    <div class="layer">
+      <svg viewBox="0 0 1000 384" aria-hidden="true" preserveAspectRatio="none">
+        <path class="halo" pathLength="100"/><path class="path" pathLength="100"/><path class="tracer" pathLength="100"/>
+      </svg>
+      <div class="location"><em></em><i></i><span>本机</span></div>
+      <div class="location target"><em></em><i></i><span></span></div>
+    </div>
+  </template>
+</body>
+</html>

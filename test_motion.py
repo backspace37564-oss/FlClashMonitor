@@ -18,9 +18,11 @@ class HiddenTk(unittest.TestCase):
         self.root = self.new_root()
         self.clock = ui.MotionClock.for_widget(self.root)
         self.now = 10.
-        timer = patch("ui_kit._clock", side_effect=lambda: self.now)
-        timer.start()
-        self.addCleanup(timer.stop)
+        # Drive both the animation frames and notification expiry in tests.
+        for source in ("ui_kit._clock", "ui_kit.MotionClock._now"):
+            timer = patch(source, side_effect=lambda: self.now)
+            timer.start()
+            self.addCleanup(timer.stop)
 
     def new_root(self):
         root = tk.Tk()

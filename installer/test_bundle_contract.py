@@ -8,12 +8,28 @@ from installer.verify_bundle import MODULES, application_version, check_versions
 
 
 class BundleContract(unittest.TestCase):
+    def test_dashboard_requires_local_assets_and_checked_runtime(self):
+        from installer.orbit_build import WEB_FILES, unpack_sdk
+        root = Path(__file__).resolve().parents[1] / 'assets' / 'dashboard'
+        for name in WEB_FILES:
+            self.assertGreater((root / name).stat().st_size, 0)
+        markup = (root / 'index.html').read_text('utf-8')
+        for rule in ("default-src 'none'", "script-src 'self'", "connect-src 'none'", "form-action 'none'"):
+            self.assertIn(rule, markup)
+        with TemporaryDirectory() as folder:
+            fake = Path(folder) / 'wrong.nupkg'
+            fake.write_bytes(b'not an SDK')
+            destination = Path(folder) / 'payload'
+            with self.assertRaises(ValueError):
+                unpack_sdk(fake, destination)
+            self.assertFalse(destination.exists())
+
     def test_release_sources_match(self):
         root = Path(__file__).resolve().parents[1]
-        self.assertEqual(application_version(), '5.1.2')
+        self.assertEqual(application_version(), '5.2.0')
         setup = (root / 'installer' / 'FlClashMonitor.iss').read_text('utf-8-sig')
         self.assertEqual([line for line in setup.splitlines() if line.startswith('#define MyAppVersion ')],
-                         ['#define MyAppVersion "5.1.2"'])
+                         ['#define MyAppVersion "5.2.0"'])
 
     def test_desktop_modules_are_checked(self):
         required = {'standalone.group_plan', 'standalone.policy_scope', 'standalone.takeover',
@@ -25,7 +41,8 @@ class BundleContract(unittest.TestCase):
                     'standalone.capture_errors', 'standalone.resident', 'switching',
                     'resident_sources', 'resident_priority', 'priority_feedback', 'flclash_runtime',
                     'classic_region_sources', 'flclash_tray', 'windows_listeners',
-                    'orbit_home', 'orbit_art', 'orbit_chart', 'orbit_picker', 'orbit_panels'}
+                    'orbit_home', 'orbit_art', 'orbit_chart', 'orbit_picker', 'orbit_panels',
+                    'orbit_protocol', 'orbit_view', 'motion_timing', 'page_motion'}
         self.assertFalse(required.difference(MODULES))
 
     def test_version_must_match_both_product_and_setup_before_writing_hashes(self):

@@ -17,6 +17,7 @@ from tkinter import font as tkfont
 from PIL import Image, ImageDraw, ImageFilter, ImageTk
 
 import surface_art as art
+from motion_timing import FramePacer, Spring, WindowsDisplay
 
 
 def _clock():
@@ -1267,6 +1268,8 @@ class _Transition:
     interpolate: object
     repeating: bool
     restore: bool
+    sampled_at: float
+    spring: Spring | None = None
 
 
 def _main_thread():
@@ -1308,10 +1311,16 @@ class MotionClock:
         self._waiting = WeakSet()
         self._dispatching = False
         self._timer = self._host = None
-        self._next_due = None
+        self._pacer = FramePacer()
+        self._display = self._probe_owner = None
+        self._probe_at = 0.
         self._epoch = self._serial = 0
         self._suspended = self._closed = self._reduce = False
         self._watch(root)
+
+    @property
+    def _next_due(self):
+        return self._pacer.next_due
 
     @property
     def reduce_motion(self):
@@ -1400,14 +1409,50 @@ class MotionClock:
             except tk.TclError:
                 pass
 
+    @staticmethod
+    def _now():
+        # Keep visual time on one high-resolution counter even across window
+        # mapping and display changes. Switch receipts use monotonic time.
+        return time.perf_counter()
+
+    def _release_timing(self):
+        self._probe_owner = None
+        self._probe_at = 0.
+        self._pacer.reset(60)
+        if self._display is not None:
+            self._display.precision(False)
+
+    def _sync_display(self):
+        if self._display is None:
+            return
+        # Pulses and long countdowns must not hold a precision request.
+        owner = next((widget for (widget, _), job in self._jobs.items()
+                      if not job.repeating and job.duration <= .8), None)
+        now = self._now()
+        if owner is self._probe_owner and (owner is None or now < self._probe_at):
+            return
+        self._probe_owner, self._probe_at = owner, now + .1
+        hz = 60
+        if owner is not None:
+            try:
+                hz = self._display.refresh_rate(owner.winfo_toplevel().winfo_id(), now)
+            except (tk.TclError, OSError, ValueError, ctypes.ArgumentError):
+                pass
+        self._display.precision(hz > 60)
+        if self._pacer.hz != hz:
+            self._pacer.reset(hz)
+            if self._timer is not None:
+                self._disarm()
+
     def _arm(self):
         if self._dispatching:
             return
         if self._timer is not None and not any(owner is self._host for owner, _ in self._jobs):
             self._disarm()
         if not self._jobs or self._closed or self._suspended or self._reduce:
-            self._next_due = None
+            self._release_timing()
             return
+        self._sync_display()
         if self._timer is not None:
             return
         # The first live owner hosts the single Tcl command. Transfer it when
@@ -1415,15 +1460,13 @@ class MotionClock:
         self._host = next(iter(self._jobs))[0]
         self._epoch += 1
         epoch = self._epoch
-        # Count rendering time against this frame, never against the next.
-        now = _clock()
-        period = 1 / 60
-        if self._next_due is None:
-            self._next_due = now + period
-        elif self._next_due <= now:
-            self._next_due += (1 + int((now - self._next_due) / period)) * period
-        delay = max(1, round((self._next_due - now) * 1000))
-        self._timer = self._host.after(delay, lambda: self._tick(epoch))
+        delay = self._pacer.delay_ms(self._now())
+        try:
+            self._timer = self._host.after(delay, lambda: self._tick(epoch))
+        except tk.TclError:
+            self._host = None
+            self._release_timing()
+            raise
 
     def _deliver(self, key, job, value):
         try:
@@ -1439,11 +1482,10 @@ class MotionClock:
             return
         self._timer = self._host = None
         self._epoch += 1
-        if self._next_due is not None:
-            self._next_due += 1 / 60
         self._dispatching = True
         try:
-            now = _clock()
+            now = self._now()
+            self._pacer.tick(now)
             for key, job in tuple(self._jobs.items()):
                 owner, channel = key
                 # Pending tombstones and replacements invalidate this generation
@@ -1456,18 +1498,25 @@ class MotionClock:
                 if self._reduce:
                     self._finish(owner, channel)
                     continue
-                progress = max(0., now-job.started) / job.duration
-                if not job.repeating and progress >= 1.:
-                    self._change(key, None)
-                    value = job.goal
-                else:
-                    try:
-                        value = (pulse_wave(progress) if job.repeating else
-                                 job.interpolate(job.start, job.goal, job.easing(progress)))
-                    except Exception:
+                try:
+                    origin = job.sampled_at if job.spring is not None else job.started
+                    elapsed = max(0., now-origin)
+                    if job.spring is not None:
+                        value = job.spring.advance(elapsed, self._pacer.period)
+                        job.sampled_at = now
+                        if job.spring.done:
+                            self._change(key, None)
+                    elif job.repeating:
+                        value = pulse_wave(elapsed/job.duration)
+                    elif elapsed >= job.duration:
                         self._change(key, None)
-                        self.root.report_callback_exception(*sys.exc_info())
-                        continue
+                        value = job.goal
+                    else:
+                        value = job.interpolate(job.start, job.goal, job.easing(elapsed/job.duration))
+                except Exception:
+                    self._change(key, None)
+                    self.root.report_callback_exception(*sys.exc_info())
+                    continue
                 self._deliver(key, job, value)
         finally:
             self._dispatching = False
@@ -1480,25 +1529,51 @@ class MotionClock:
               frame, interpolate=interpolate_number, restore=True):
         return self._start(owner, channel, start, goal, duration, easing, frame, interpolate, False, restore)
 
+    def spring(self, owner, channel, start, goal, *, frame, frequency=3.45, damping=.82,
+               precision=.08, restore=True):
+        """Animate a number or tuple. An active channel keeps its position and velocity."""
+        _main_thread()
+        previous = self._lookup((owner, channel))
+        spring = Spring(start, goal, frequency=frequency, damping=damping, precision=precision,
+                        previous=previous.spring if previous is not None else None)
+        return self._start(owner, channel, start, goal, 0., None, frame, None, False, restore, spring)
+
     def pulse(self, owner, channel, frame, *, period=1.35):
         return self._start(owner, channel, 0., 0., period, None, frame, None, True, True)
 
-    def _start(self, owner, channel, start, goal, duration, easing, frame, interpolate, repeating, restore):
+    def _start(self, owner, channel, start, goal, duration, easing, frame, interpolate, repeating, restore,
+               spring=None):
         _main_thread()
         if self._closed or not owner.winfo_exists():
             return None
         self._watch(owner)
-        self.cancel(owner, channel)
-        self._serial += 1
         key = owner, channel
-        job = _Transition(self._serial, _clock(), duration, start, goal, frame,
-                          easing, interpolate, repeating, restore)
-        if not self._visible(owner):
+        visible = self._visible(owner)
+        instant = self._reduce or (spring.done if spring is not None else
+                                   duration <= 0 or (not repeating and start == goal))
+        previous = self._lookup(key)
+        if spring is None or previous is None or previous.spring is None or instant or not visible:
+            self.cancel(owner, channel)
+            previous = None
+        if (sys.platform == "win32" and self._display is None and not self._jobs
+                and not self._dispatching and visible and not instant and owner.winfo_toplevel().winfo_viewable()):
+            try:
+                self._display = WindowsDisplay()
+            except (OSError, AttributeError):
+                pass
+        self._serial += 1
+        now = sampled_at = self._now()
+        if previous is not None:
+            # Preserve this channel's existing deadline across repeated input.
+            sampled_at = max(previous.sampled_at, now-self._pacer.period)
+        job = _Transition(self._serial, now, duration, start, goal, frame,
+                          easing, interpolate, repeating, restore, sampled_at, spring)
+        if not visible:
             if restore:
                 owner._motion_endpoints[channel] = job
                 self._waiting.add(owner)
             return None
-        if self._reduce or duration <= 0 or (not repeating and start == goal):
+        if instant:
             self._deliver(key, job, goal)
             return None
         self._change(key, job)
@@ -1565,6 +1640,7 @@ class MotionClock:
         _main_thread()
         self._closed = True
         self._disarm()
+        self._release_timing()
         self._jobs.clear()
         self._pending.clear()
         for owner in self._waiting:
@@ -2143,7 +2219,8 @@ class SegmentedControl(Motion, SoftCanvas):
         self._palette = THEMES["dark"]
         self._metrics = []
         self._labels = []
-        self._tray = self._slider = self._slide = self._geometry_now = None
+        self._tray = self._slider = self._geometry_now = None
+        self._slider_box = None
         self._dpi = max(1., self.winfo_fpixels("1i") / 96)
         self._inset = round(4*self._dpi)
         self._init_motion(self._index())
@@ -2206,7 +2283,9 @@ class SegmentedControl(Motion, SoftCanvas):
             self._metrics.append((round(x), max(1, round(x+cell)-round(x))))
             x += cell
         self._actual = width
-        self._slide = None
+        # The old pixel target is invalid after text, width or DPI changes.
+        if self._animating or "base" in self._motion_endpoints:
+            self.cancel_motion("base", settle=True)
         self._reserve_slider()
         self._draw()
 
@@ -2228,7 +2307,8 @@ class SegmentedControl(Motion, SoftCanvas):
         edge = p["active_border"] if self._focused else (p["border_subtle"] if dark else p["border"])
         self._tray = self.stamp(0, 0, art.round_rect, self._actual, self._height, radius, tray_bg,
                                 edge, 1, item=self._tray)
-        self._frame(self._current)
+        if not self._animating:
+            self._frame(self._current)
         for i, (key, (left, width)) in enumerate(zip(self._keys, self._metrics, strict=True)):
             font = (FONT_FAMILY, 9, "bold") if key == self._value else FONT_SM
             title = fit_text(lambda t: int(self.tk.call("font", "measure", font, t)), self._items[key], width-2)
@@ -2250,26 +2330,31 @@ class SegmentedControl(Motion, SoftCanvas):
         left, width = (interpolate_number(a, b, t) for a, b in zip(start, end, strict=True))
         return left + width/2, width
 
-    def _frame(self, position):
+    def _paint_slide(self, value):
+        self._current, center, span = value
+        self._frame(self._current, (center, span))
+
+    def _frame(self, position, geometry=None):
         if not self._metrics or self._value not in self._keys:
             if self._slider is not None:
                 self.delete(self._slider)
-            self._slider = self._geometry_now = None
+            self._slider = self._geometry_now = self._slider_box = None
             return
-        if self._slide and position != self._goal:
-            start, goal, origin, target = self._slide
-            t = (position-start)/(goal-start)
-            center, span = (interpolate_number(a, b, t) for a, b in zip(origin, target, strict=True))
-        else:
-            center, span = self._geometry_at(position)
+        center, span = geometry or self._geometry_at(position)
         w = max(1, min(self._actual-2, round(span)))
         left = min(self._actual-w-1, max(1, round(center-w/2)))
-        self._geometry_now = left+w/2, w
+        self._geometry_now = center, span
         dy = round(3*self._dpi)
+        old_box, self._slider_box = self._slider_box, (left, dy, w)
+        if self._animating and old_box and old_box[1:] == (dy, w):
+            # Most settings cells share a width. Move the existing image
+            # and skip even that Tcl call when the rounded pixel is unchanged.
+            if left != old_box[0]:
+                self.coords(self._slider, left, dy)
+            return
         args = (w, self._height-2*dy+2, round(8*self._dpi), *raised_colors(self._palette))
         first = self._slider is None
-        if position == self._goal:
-            self._slide = None
+        if position == self._goal and not self._animating:
             self._slider = self.stamp(left, dy, art.raised_pill, *args, item=self._slider)
         else:
             self._slider = self.live_stamp("slider", self._slider, left, dy, args,
@@ -2338,12 +2423,16 @@ class SegmentedControl(Motion, SoftCanvas):
         if val == self._value:
             return
         self._value = val
-        target = self._index()
+        self._goal = self._index()
         self._reserve_slider()
-        self._slide = None
-        if target >= 0 and self._geometry_now and self._current != target:
-            self._slide = self._current, target, self._geometry_now, self._geometry_at(target)
-        self._to(target, self._slide is not None, .24, easing=ease_out_back_soft)
+        if (self._goal >= 0 and self._geometry_now and self._animation_enabled
+                and not self._motion.reduce_motion and self.winfo_viewable()):
+            # Move the center and width together without visiting intervening
+            # cells. The logical index remains available to legacy Motion users.
+            self._motion.spring(self, "base", (self._current, *self._geometry_now),
+                                (self._goal, *self._geometry_at(self._goal)), frame=self._paint_slide)
+        else:
+            self.cancel_motion("base", settle=True)
         self._draw()
 
     def apply_theme(self, palette):
@@ -2619,7 +2708,7 @@ class NavRail:
         self._closed = False
         self._palette = THEMES["dark"]
         self.track = SoftCanvas(rail, width=5, bd=0, highlightthickness=0, takefocus=False)
-        self._bar = None
+        self._bar = self._bar_y = None
         self._destination = None
         self._drawn_page = None
         self._instant = False
@@ -2686,6 +2775,7 @@ class NavRail:
         self.track.tk.call("raise", self.track._w)
         self._bar = self.track.surface(self._bar, (0, 0, self._thickness, self._length),
                                        self._thickness//2, self._palette["chart"])
+        self._bar_y = None
         if self._position is not None:
             self._draw(self._position)
         y = item.winfo_rooty()-self.rail.winfo_rooty()+item.winfo_height()/2
@@ -2699,13 +2789,15 @@ class NavRail:
             self.clock.cancel(self.rail, "rail")
             self._draw(y)
         elif self._destination != y or not moving:
-            self.clock.tween(self.rail, "rail", self._position, y, duration=.26,
-                             easing=ease_out_back_soft, frame=self._draw)
+            self.clock.spring(self.rail, "rail", self._position, y, frame=self._draw)
         self._destination = y
 
     def _draw(self, y):
         self._position = y
-        self.track.coords(self._bar, 0, round(y-self._length/2))
+        pixel = round(y-self._length/2)
+        if pixel != self._bar_y:
+            self.track.coords(self._bar, 0, pixel)
+            self._bar_y = pixel
 
     def set_notice(self, page_id, tone=None):
         item = self.items[page_id]
@@ -2725,6 +2817,7 @@ class NavRail:
         if self._bar is not None and getattr(self, "_thickness", 0) and getattr(self, "_length", 0):
             self._bar = self.track.surface(self._bar, (0, 0, self._thickness, self._length),
                                            self._thickness//2, palette["chart"])
+            self._bar_y = None
             if self._position is not None:
                 self._draw(self._position)
         for item in self.items.values():
@@ -3101,6 +3194,15 @@ class ToastManager:
             elif reason == "hover":
                 self._illuminate()
             self._start()
+
+    def clear_resolved_error(self, key, operation_id):
+        """A later verified retry can retire its own sticky error, including a queued one."""
+        notice = self.current if self.current and self.current.key == key else self._queue.get(key)
+        if (not notice or notice.tone != "error" or notice.action is not None
+                or type(notice.op_id) is not int or type(operation_id) is not int
+                or notice.op_id >= operation_id):
+            return False
+        return self.dismiss(key=key, immediate=True)
 
     def dismiss(self, *, key=None, immediate=False):
         if key is not None and (not self.current or self.current.key != key):

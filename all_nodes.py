@@ -41,6 +41,22 @@ def favorite_scope(app, key, name):
     return ('classic', identity, app.data.get(name, {}).get('provider-name') or 'default')
 
 
+def favorite_identity(app, token, view=None):
+    """Use the same saved identity for a live alias and its inventory row."""
+    if view is not None:
+        token = view.aliases.get(token, token)
+    scope = favorite_scope(app, *token)
+    if scope is None:
+        return None
+    identity = star_key(scope, token[1])
+    if view is not None and token in view.hosted:
+        for member in view.members(token):
+            saved = star_key(*member)
+            if saved in app.views.stars:
+                return saved
+    return identity
+
+
 def node_stamp(data, name):
     meta = data.get(name, {})
     return tuple(meta.get(k) for k in ('id','type','provider-name','rw-source','rw-original'))
@@ -1483,15 +1499,12 @@ class AllNodes:
     def star(self,token):
         if not self._fresh(token) or token not in self.tokens:
             return
-        scope = favorite_scope(self.app, *token)
-        if scope is None:
+        view = getattr(self, '_groups_view', None) if self.local else None
+        star = favorite_identity(self.app, token, view)
+        if star is None:
             self.tell('尚未确认订阅来源。请确认 FlClash 已选配置，刷新后再收藏。')
             return
         try:
-            star = star_key(scope, token[1])
-            if self.local and self.tokens[token].star:
-                view = getattr(self, '_groups_view', SourceGroups())
-                star = next((star_key(*t) for t in view.members(token) if star_key(*t) in self.app.views.stars), star)
             self.app.views.toggle_star(star)
         except Problem as exc:
             self.hint.configure(text=str(exc))

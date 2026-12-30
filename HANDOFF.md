@@ -1,3 +1,14 @@
+# Windows v5.2.0 · 星轨首页还原与原生切页 · 2026-12-30
+
+基于 `6a47b17eb` 的 Windows 5.2.0 本地候选已构建，在配对 Windows 客机里完成两种模式的界面检查。工作树为 `work/orbit-ui-510`，分支为 `codex/orbit-ui-510`。主机安装和 GitHub 发布未改动。后续如开新会话，请从本节和本工作树的 `work/orbit/动效还原验收.md` 接续。
+
+- 首页用本机内置资源和 WebView2。宿主见 `installer/OrbitView.cs`，数据边界见 `orbit_protocol.py`，渲染器生命周期见 `orbit_view.py`，视觉与交互见 `assets/dashboard/`。失败自动走原生首页，首份订阅引导继续保留。
+- 原生页面共用 `motion_timing.py` 和 `page_motion.py`。切页、连续操作、弹出层与减少动效的客机结果见 `work/orbit/motion52/guest/out-testmotionz.json`。192 次普通切换中有 180 次可以比较共同内容。不能据此推定用户显卡和高刷屏的真实帧率。
+- 独立模式通过 `Sources.live_revision` 保持已回读的选点回执。文件写入和离线选择仍按 `revision` 校验。使用回环测试节点和真实内核，在最终便携版中走完首次导入、全部不可达、逐个复测、仅本机端口连接、美国到日本再切回、断开和退出。没有用真实订阅或切换系统代理与 TUN。
+- 主机无窗口检查与客机补测共 2,815 个独立用例，已核对名称并集。包、校验和在 `release/`，两份 EXE 已与客机散列比对。运行 `python -B work/orbit/motion52/check52.py` 可复核本地保留的证据。客机本轮临时目录与传输服务已清理。
+- 同一工作树的 `work/orbit/星轨界面对照.html` 含原稿、两张桌面样例和十张 EXE 实测图，`work/orbit/星轨动效试用.html` 是单独的交互样例。两者均不进安装包。
+- 交接时先读本节和验收文档，核对工作树中的版本、安装包散列与实际运行程序。不要操作主机的 FlClash、代理或旧版安装目录。
+
 # Windows v5.1.2 · 减少切页闪烁 · 2026-12-30
 
 基于本工作树的 v5.1.1（b9bbadeb3763）。此前已按要求安装 v5.1.1。本轮在 `release/` 生成 v5.1.2 本地候选、便携版和校验文件。未升级主机，未发布，未改代理配置、订阅、内核或 Android。

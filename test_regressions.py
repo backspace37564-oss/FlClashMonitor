@@ -2694,7 +2694,7 @@ class PanelIntegrationTest(unittest.TestCase):
         with patch.object(toggle, "winfo_viewable", return_value=True), \
                 patch.object(toggle, "after", side_effect=schedule), \
                 patch.object(toggle, "after_cancel", side_effect=callbacks.pop), \
-                patch("ui_kit._clock", side_effect=lambda: now[0]):
+                patch("ui_kit.MotionClock._now", side_effect=lambda: now[0]):
             toggle._toggle()
             ids = toggle.find_all()
             now[0] += .055
@@ -4212,7 +4212,7 @@ class PanelIntegrationTest(unittest.TestCase):
                 return "test-after"
 
             with patch.object(control, "after", side_effect=next_frame), \
-                    patch("ui_kit._clock", side_effect=lambda: now[0]):
+                    patch("ui_kit.MotionClock._now", side_effect=lambda: now[0]):
                 if control is controls[0]:
                     control._toggle()
                 else:

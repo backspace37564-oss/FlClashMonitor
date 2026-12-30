@@ -344,7 +344,7 @@ class Desktop(main.App):
                                           backend.sources.backup_warning,
                                           '有上次交接记录，请打开「接管中心」核对是否要还给 FlClash。'
                                           if self._handoff_pending else '')))
-        self.select_page(self._first_page() if backend.sources.active and not warning else 6)
+        self.select_page(self._opening_page(warning))
         self._local_view(warning)
         self.status.set(warning or ('可先预选节点，也可直接连接。' if backend.sources.active
                                    else '先添加订阅，再选择连接方式。'))
@@ -352,6 +352,18 @@ class Desktop(main.App):
         if repair:
             self.select_page(self.inventory.index)
             self.root.after_idle(lambda: self.inventory.repair_sources(repair))
+
+    def _opening_page(self, warning):
+        """First-time users can now import from the selected Star home itself."""
+        sources = self.backend.sources
+        if warning or sources.recovery_required:
+            return 6
+        preferred = self._first_page()
+        if sources.active:
+            return preferred
+        if not sources.items and preferred == 5 and self.views.values.get('dashboard') == 'orbit':
+            return 5
+        return 6
 
     def _release_variable_traces(self, event=None):
         if event is None or event.widget is self.root:
@@ -861,7 +873,7 @@ class Desktop(main.App):
         if steps is not None:
             initial = (not item and not recovery and not core and not handoff_pending
                        and not self.local_task and not self._capture_open
-                       and self.views.values.get('dashboard') == 'orbit')
+                       and self.views.values.get('dashboard') in ('orbit', 'native'))
             if initial and not steps.winfo_manager():
                 steps.pack(fill='x', before=self.local_info, pady=(6, 4))
             elif not initial and steps.winfo_manager():
@@ -1085,6 +1097,10 @@ class Desktop(main.App):
         label = labels.get(kind)
         self._end_feedback(op, label or ('已核对' if kind == 'capture_check' else ''))
         if label:
+            # A failed local operation stays visible until dismissed. A verified retry
+            # supersedes that same operation only, never an unrelated failure.
+            if getattr(self, 'toasts', None) is not None:
+                self.toasts.clear_resolved_error('local/' + kind, op.operation_id)
             self._toast('local/' + kind, label, 'success', op)
 
     def _sync_recovery_copy(self):

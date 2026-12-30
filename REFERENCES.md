@@ -1,5 +1,13 @@
 # 参考项目与来源记录
 
+## 2026-12-30 · Windows v5.2.0 星轨交互与动效
+
+- 同系列项目 `FlClash-Showcase/FlClash-Demo.html` 及 `output/Desktop.png` 用于比对地球视角、六组服务、流量曲线、抽屉层级和选中标记的运动。沿用 v5.1 的地球和服务图标资源。离线样例的节点和测速数据没有进入客户端。
+- Manrope 拉丁字形来自设计样例，随字体保留 [SIL OFL 1.1](https://github.com/googlefonts/manrope) 文本，见 `assets/dashboard/manrope.txt`。
+- 首页宿主参考 Microsoft 的 [WebView2 线程模型](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/threading-model)、[本地内容](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/working-with-local-content)和[安全建议](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/security)。本项目使用专用 UI 线程、受限本地资源与明确的消息类型，原生业务层复核每次选点。
+- 构建依赖 [WebView2 SDK 1.0.2957.106](https://www.nuget.org/packages/Microsoft.Web.WebView2/1.0.2957.106)，见 `installer/orbit_build.py` 中的固定版本、校验值和许可文件。客户端优先使用机器已有的[运行时](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/distribution)，缺失时直接退回原生界面。
+- 原生短动画参考 Windows [timeBeginPeriod](https://learn.microsoft.com/en-us/windows/win32/api/timeapi-timebeginperiod) 的作用范围和配对释放要求。计时精度只在需要时申请，帧间位移按实际经过时间计算。
+
 ## 2026-12-30 · Windows v5.1.2 切页中间画面
 
 - 对照本仓库 v5.1.1（b9bbadeb3763）。首版排查只看点击总耗时和最终画面，容易遗漏旧卡片隐藏后露出的底色。本次在相同 Windows 客机上，对两版的窗口内容区做同位置、同主题、同顺序的切换采样。方法与边界见本工作树 `work/orbit/防闪烁验收.md`。

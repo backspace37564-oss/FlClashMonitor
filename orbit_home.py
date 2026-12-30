@@ -57,7 +57,7 @@ class OrbitHome:
     _graph_hit = _graph_cursor = None
 
     def set_dashboard(self, value):
-        enabled = value == "orbit"
+        enabled = value in ("orbit", "native")
         if self.orbit == enabled:
             return
         self._stop_arc()

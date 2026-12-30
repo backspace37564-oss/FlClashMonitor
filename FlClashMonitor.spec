@@ -5,6 +5,7 @@ import sys
 sys.path.insert(0, str(SPECPATH))
 from standalone.build import core
 from installer.verify_bundle import application_resource
+from installer.orbit_build import build as orbit_payload
 
 engine = core('windows-amd64-compatible')
 a = Analysis(
@@ -12,6 +13,7 @@ a = Analysis(
     pathex=[],
     binaries=[],
     datas=[
+        *orbit_payload(),
         ('installer/FlClash双出站覆写脚本.js', 'installer'),
         ('installer/RouteWatchRescue.ps1', 'installer'),
         (str(engine), 'standalone/bin'),

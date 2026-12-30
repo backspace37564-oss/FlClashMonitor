@@ -14,9 +14,9 @@ from ui_kit import ACCENTS, palette_for  # Re-export the shared palette API.
 
 SERVICES = ('claude', 'google', 'codex', 'muse', 'domestic', 'other')
 CHOICES = {
-    'accent': ('blue', 'jade', 'iris', 'amber'),
+    'accent': ('iris', 'blue', 'jade', 'amber'),
     'start': ('home', 'library', 'groups', 'sources'),
-    'dashboard': ('orbit', 'classic'),
+    'dashboard': ('orbit', 'native', 'classic'),
     'layout': ('usage', 'routes'),
     'focus': ('last', *SERVICES),
     'last_service': SERVICES,
