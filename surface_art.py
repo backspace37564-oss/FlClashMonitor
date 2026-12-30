@@ -13,14 +13,15 @@ LANCZOS = Image.Resampling.LANCZOS
 @lru_cache(maxsize=192)
 def _cached_corner(radius, border, fill, outline, top_highlight, inner_outline):
     # Sample the perimeter only. A 2000px-wide panel costs the same as a button.
-    if not (fill or outline or top_highlight or inner_outline):
+    if not radius or not (fill or outline or top_highlight or inner_outline):
         return (Image.new('RGBA', (radius, radius)),) * 4
     size = (radius + 1) * 2
     image = Image.new("RGBA", (size * AA, size * AA))
     draw = ImageDraw.Draw(image)
     draw.rounded_rectangle((0, 0, size * AA - 1, size * AA - 1), radius * AA,
                            fill=fill or None, outline=outline or None, width=border * AA)
-    quarter = image.resize((size, size), LANCZOS).crop((0, 0, radius, radius))
+    # Only the left-hand corners are used. Passing a box to resize keeps
+    # neighbouring pixels available to the filter, unlike cropping first.
     if inner_outline or top_highlight:
         inset = (border if outline else 0) * AA
         for color, top in ((inner_outline, False), (top_highlight, True)):
@@ -35,16 +36,24 @@ def _cached_corner(radius, border, fill, outline, top_highlight, inner_outline):
                 edge.putalpha(ImageChops.multiply(edge.getchannel("A"), fade))
             image.alpha_composite(edge)
             inset += AA
-        image = image.resize((size, size), LANCZOS)
+        image = image.resize((radius, size), LANCZOS, box=(0, 0, radius*AA, size*AA))
         quarter = image.crop((0, 0, radius, radius))
         lower = image.crop((0, size-radius, radius, size))
     else:
+        quarter = image.resize((radius, radius), LANCZOS, box=(0, 0, radius*AA, radius*AA))
         lower = ImageOps.flip(quarter)
     return quarter, ImageOps.mirror(quarter), lower, ImageOps.mirror(lower)
 
 
+# At 200% scaling even a 21 logical pixel panel needs a 42 pixel radius.
+# Keep a small separate LRU so its four corners share a single render.
+_large_corner = lru_cache(maxsize=12)(_cached_corner.__wrapped__)
+
+
 def _corner(radius, border, fill, outline, top_highlight="", inner_outline="", *, cache=True):
-    render = _cached_corner if cache and radius <= 40 else _cached_corner.__wrapped__
+    render = _cached_corner.__wrapped__
+    if cache and radius <= 80:
+        render = _cached_corner if radius <= 40 else _large_corner
     return render(radius, border, fill, outline, top_highlight, inner_outline)
 
 
@@ -379,14 +388,30 @@ def usage_ring(size, ticks, track, ink):
 def sparkline(width, height, samples, scale, peak, total, small, ink, warn, failure):
     """A single antialiased layer. Missing probes split paths, never interpolate them."""
     aa = 3 if not small else AA
-    image = Image.new("RGBA", (width*aa, height*aa))
-    draw = ImageDraw.Draw(image)
     pad = round((3 if small else 5)*scale)
-    prev = None
+    points = []
     for i, value in enumerate(samples):
         x = pad + (width-2*pad) * (i/(len(samples)-1) if len(samples) > 1 else .5)
         x, y = round(x*aa), round((height-pad-(height-2*pad)*(value or 0)/peak)*aa)
-        weight = max(1, round(aa*scale*(1.65 if small else 2.2)))
+        points.append((x, y, value))
+    # A first reading can be a single dot on a 4K display. Supersample
+    # just the ink, with room for halos, failure marks and the Lanczos filter.
+    left, top, right, bottom = 0, 0, width, height
+    if not small and points:
+        margin = round(6*scale) + 5
+        left = max(0, min(x for x, _, _ in points)//aa - margin)
+        right = min(width, max(x for x, _, _ in points)//aa + margin + 1)
+        top = max(0, min(y for _, y, _ in points)//aa - margin)
+        bottom = min(height, max(y for _, y, _ in points)//aa + margin + 1)
+    if not points or left >= right or top >= bottom:
+        return Image.new("RGBA", (width, height))
+    w, h = right-left, bottom-top
+    image = Image.new("RGBA", (w*aa, h*aa))
+    draw = ImageDraw.Draw(image)
+    weight = max(1, round(aa*scale*(1.65 if small else 2.2)))
+    prev = None
+    for i, (x, y, value) in enumerate(points):
+        x, y = x-left*aa, y-top*aa
         if value is None:
             d = round((2 if small else 3.4)*scale*aa)
             for dx in (d, -d):
@@ -402,4 +427,9 @@ def sparkline(width, height, samples, scale, peak, total, small, ink, warn, fail
             draw.ellipse((x-halo, y-halo, x+halo, y+halo), fill=ink+"30")
         draw.ellipse((x-r, y-r, x+r, y+r), fill=warn if total and value < total else ink)
         prev = x, y
-    return image.resize((width, height), LANCZOS)
+    layer = image.resize((w, h), LANCZOS)
+    if (w, h) == (width, height):
+        return layer
+    result = Image.new("RGBA", (width, height))
+    result.paste(layer, (left, top))
+    return result

@@ -85,7 +85,7 @@ from ui_kit import (
     MotionClock, NavRail, PageGlint, ToastManager, SwitchTarget, InternalSwitchReceipt, SwitchFeedbackStore,
     FilterChip, NavRailItem, NodeCardGrid, PillButton, RouteStatusCard, ScrollArea, SegmentedControl,
     THEMES, ToggleSwitch, apply_win_titlebar, configure_ttk_style, render_app_icon,
-    fit_text, system_animations_enabled, LogTableLayout, NodeTableLayout,
+    bind_widget_event, fit_text, system_animations_enabled, LogTableLayout, NodeTableLayout,
 )
 from update_guard import (download_dest, installed_build, normalize_digest, read_upgrade_status,
                           release_kind, releases_page, sha256_file, upgrade_event_name,
@@ -1028,8 +1028,8 @@ class App:
         self._visual_hidden = not root.winfo_viewable()
         if self._visual_hidden:
             self._motion_clock.suspend()
-        root.bind("<Map>", self._map_visuals, add="+")
-        root.bind("<Unmap>", self._unmap_visuals, add="+")
+        bind_widget_event(root, "<Map>", self._map_visuals)
+        bind_widget_event(root, "<Unmap>", self._unmap_visuals)
         root.bind("<Escape>", self._escape, add="+")
         root.bind("<Control-Return>", self._primary_shortcut)
         self._restore_mode_drafts()
@@ -1621,6 +1621,7 @@ class App:
         if self.active_page != 2 or self._settings_key != 'appearance' or self.config_read_failed:
             self.select_page(2, settings_section='appearance')
         if self.active_page == 2 and self._settings_key == 'appearance':
+            self.settings_scroll.takeover()
             self.settings_scroll.canvas.yview_moveto(0)
             self.theme_seg.focus_set()
         return 'break'
@@ -2916,6 +2917,7 @@ class App:
         self._policy_rows = []
         self._policy_controls = []
         self._policy_compact = self._policy_stacked = None
+        route_titles = []
         for slot in ("google", "codex", "claude", "muse", "other"):
             row = tk.Frame(manage_card.body, bd=0)
             row.pack(fill="x", pady=5)
@@ -2926,8 +2928,9 @@ class App:
             self._policy_rows.append((identity, actions))
             identity.pack(side="left", fill="x", expand=True)
             actions.pack(side="right")
-            title = tk.Label(identity, text=ROUTE_SPECS[slot]["title"], font=FONT_BOLD, width=17, anchor="w")
+            title = tk.Label(identity, text=ROUTE_SPECS[slot]["title"], font=FONT_BOLD, anchor="w")
             title.pack(side="left")
+            route_titles.append(title)
             self._text_labels.append(title)
             combo = ttk.Combobox(identity, state="readonly", width=17)
             combo.pack(side="left", fill="x", expand=True, padx=(0, 8))
@@ -2990,10 +2993,14 @@ class App:
         direct_row = tk.Frame(manage_card.body, bd=0)
         direct_row.pack(fill="x", pady=(8, 5))
         self._card_frames.append(direct_row)
-        direct_title = tk.Label(
-            direct_row, text="国产模型直连", font=FONT_BOLD, width=18, anchor="w"
-        )
+        direct_title = tk.Label(direct_row, text="国产模型直连", font=FONT_BOLD, anchor="w")
         direct_title.pack(side="left")
+        # Measure once in the actual UI font. A fixed character count can
+        # clip the longest title or leave it flush against the combobox.
+        route_titles.append(direct_title)
+        column = max(t.winfo_reqwidth() for t in route_titles) + round(10*self.scale)
+        for label in route_titles:
+            label.pack_configure(padx=(0, column-label.winfo_reqwidth()))
         self._text_labels.append(direct_title)
         direct_value = tk.Label(direct_row, text="DIRECT · 直连", font=FONT_SM, anchor="w")
         direct_value.pack(side="left")
@@ -3250,20 +3257,30 @@ class App:
         self._settings_key = ""
         self._show_settings_section("backup" if self.config_read_failed else "connect")
 
+    def _focus_before_hide(self, destination, *containers):
+        """Do not let an unmapped entry continue accepting keystrokes."""
+        # Tcl popdowns need not have a Python widget, so compare paths.
+        focused = str(self.root.tk.call("focus", "-displayof", self.root))
+        if not focused:
+            focused = str(self.root.tk.call("focus", "-lastfor", self.root))
+        if any(focused == str(parent) or focused.startswith(str(parent)+".") for parent in containers):
+            destination.focus_set()
+
     def _show_settings_section(self, key):
         if key not in self._settings_cards:
             return
         previous = self._settings_key
         if previous != key:
             self._conceal_secret()
-            for group in self._settings_cards.values():
-                for card in group:
-                    card.pack_forget()
+            if previous:
+                self._focus_before_hide(self.settings_tabs, self.settings_scroll)
+            self.settings_scroll.jump(0)
+            for card in self.settings_scroll.inner.pack_slaves():
+                card.pack_forget()
             for card in self._settings_cards[key]:
                 card.pack(fill="x", pady=(0, 12), padx=(0, 6))
             self._settings_key = key
             self.settings_tabs.set(key)
-            self.settings_scroll.canvas.yview_moveto(0)
         self._sync_recovery_button()
         if key == "routes" and self._has_domain_draft():
             self._show_domains(True)
@@ -3276,6 +3293,7 @@ class App:
             self._connection_form.pack(fill="x", pady=(8, 0))
         else:
             self._conceal_secret()
+            self._focus_before_hide(self._connection_toggle, self._connection_form)
             self._connection_form.pack_forget()
         self._connection_toggle.set_text("收起设置" if opened else "手动设置")
 
@@ -3284,6 +3302,7 @@ class App:
             self._domain_form.pack(fill="x", pady=(6, 0))
             self._domain_buttons.pack(fill="x", pady=(6, 0))
         else:
+            self._focus_before_hide(self._domain_toggle, self._domain_form, self._domain_buttons)
             self._domain_form.pack_forget()
             self._domain_buttons.pack_forget()
         self._domain_toggle.set_text("收起域名" if opened else "编辑域名")
@@ -5179,6 +5198,8 @@ class App:
 
     def select_page(self, idx, *, settings_section=None):
         previous = getattr(self, "active_page", None)
+        if previous is not None and previous != idx and not self._initializing:
+            self._focus_before_hide(self.nav_items[idx], self.page_host)
         if idx != 2:
             self._conceal_secret()
         if idx != 0 and hasattr(self, "app_routes"):
@@ -8290,12 +8311,23 @@ class App:
         self._refresh_log_table()
 
     def _refresh_log_table(self):
+        history = getattr(self, "_health_history", None)
+        note = " · 摘要未保存" if history is not None and not history.saved else ""
+        # Reopening the log should keep the user's exact viewport and pin.
+        # Compare record identity: a full deque can roll over to equal text.
+        state = (self.log_filter, note)
+        entries = tuple(self.logs)
+        if (getattr(self, "_log_render_state", None) == state
+                and len(entries) == len(self._log_render_entries)
+                and all(a is b for a, b in zip(entries, self._log_render_entries))):
+            self._log_layout.schedule()
+            return
         selection = self.log_table.selection()
         selected = self._log_rows.get(selection[0]) if selection else None
         self.log_table.delete(*self.log_table.get_children())
         self._log_rows.clear()
         shown = 0
-        for row, kind in reversed(self.logs):
+        for row, kind in reversed(entries):
             if self.log_filter == "switch" and kind != "switch":
                 continue
             if self.log_filter == "error" and kind != "error":
@@ -8319,9 +8351,9 @@ class App:
         if self.log_table.selection():
             self.log_table.see(self.log_table.selection()[0])
         self._show_log_entry()
-        history = getattr(self, "_health_history", None)
-        note = " · 摘要未保存" if history is not None and not history.saved else ""
-        self.log_count_var.set(f"显示 {shown} / 共 {len(self.logs)} 条" + note)
+        self.log_count_var.set(f"显示 {shown} / 共 {len(entries)} 条" + note)
+        self._log_render_state = state
+        self._log_render_entries = entries
 
     def _show_log_entry(self, _event=None):
         selected = self.log_table.selection()

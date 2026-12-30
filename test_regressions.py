@@ -4073,6 +4073,54 @@ class PanelIntegrationTest(unittest.TestCase):
             app._show_connection_form(False)
             app._show_settings_section("connect")
 
+    def test_settings_switch_cancels_previous_scroll_and_keeps_tab_order(self):
+        app = self.app
+        app.select_page(2, settings_section="connect")
+        scroll = app.settings_scroll
+        offsets = []
+        for identity, _ in app._policy_rows:
+            title = identity.pack_slaves()[0]
+            gap = title.pack_info()["padx"][1]
+            self.assertGreaterEqual(int(gap), round(10*app.scale))
+            offsets.append(title.winfo_reqwidth()+int(gap))
+        self.assertEqual(len(set(offsets)), 1)
+        for key in ("routes", "appearance", "update", "connect", "update", "backup", "connect"):
+            scroll._wheel_remainder = 57
+            app.settings_tabs._select(key)
+            self.assertEqual(scroll._wheel_remainder, 0)
+            self.assertEqual(scroll.canvas.yview()[0], 0)
+            self.assertEqual(tuple(scroll.inner.pack_slaves()), app._settings_cards[key])
+        self.assertEqual(app.settings_tabs.get(), "connect")
+
+    def test_reopening_log_reuses_rows_but_respects_filter_and_full_deque_rollover(self):
+        app = self.app
+        app.select_page(1)
+        def entry():
+            return (tuple(["2026-12-01 01:02:03", "示例", "—", "—", "相同内容"]), "normal")
+        app.logs.extend(entry() for _ in range(app.logs.maxlen))
+        app._set_log_filter("all")
+        table = app.log_table
+        keys = table.get_children()
+        table.selection_set(keys[7])
+        app._show_log_entry()
+        app.select_page(2)
+        app.select_page(1)
+        self.assertEqual(table.get_children(), keys)
+        self.assertEqual(table.selection(), (keys[7],))
+        app.select_page(2)
+        fresh = entry()
+        app.logs.append(fresh)
+        app.select_page(1)
+        self.assertIs(next(iter(app._log_rows.values())), fresh[0])
+        app._set_log_filter("error")
+        self.assertFalse(table.get_children())
+        app.record("示例", "新异常")
+        self.assertEqual(len(table.get_children()), 1)
+        self.assertIn("新异常", app._log_text)
+        app.logs.clear()
+        app._set_log_filter("all")
+        self.assertFalse(table.get_children())
+
     def test_diagnostic_action_targets_only_the_relevant_settings_section(self):
         app = self.app
         for code, section in (("route.mismatch", "routes"), ("storage.cooldown", "backup"),

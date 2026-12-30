@@ -1,5 +1,7 @@
 """Rendering budgets measured with real Tcl image names and Canvas item IDs."""
 import itertools
+import math
+from types import SimpleNamespace
 import tkinter as tk
 from tkinter import ttk
 import unittest
@@ -8,6 +10,8 @@ from unittest.mock import patch
 from desk_preferences import ACCENTS, palette_for
 import surface_art as art
 import ui_kit as ui
+from observations import Point, Series
+from route_insights import HistoryChart
 from test_motion import HiddenTk
 
 
@@ -23,6 +27,29 @@ def contrast(a, b):
 
 
 class PaletteTests(unittest.TestCase):
+    def test_large_corners_share_one_render_and_live_frames_bypass_the_cache(self):
+        args = (42, 1, "#fafafa", "#334455", "#eeeeee", "#bbbbbb")
+        corners = art._corner(*args)
+        self.assertIs(corners, art._corner(*args))
+        transient = art._corner(*args, cache=False)
+        self.assertIsNot(transient, corners)
+        for first, second in zip(corners, transient):
+            self.assertEqual(first.tobytes(), second.tobytes())
+        self.assertLessEqual(art._large_corner.cache_info().maxsize, 16)
+
+    def test_trend_single_reading_and_timeout_keep_coordinates_in_a_wide_chart(self):
+        def layer(values):
+            return art.sparkline(1500, 300, values, 2, 100, 0, False, "#3366ee", "#eeaa22", "#ee2222")
+        lone = layer((50,))
+        self.assertEqual(lone.size, (1500, 300))
+        for actual, expected in zip(lone.getpixel((750, 150)), (51, 102, 238, 255)):
+            self.assertAlmostEqual(actual, expected, delta=2)
+        self.assertIsNone(layer(()).getbbox())
+        gaps = layer((100, None, 100))
+        for actual, expected in zip(gaps.getpixel((750, 290)), (238, 34, 34, 255)):
+            self.assertAlmostEqual(actual, expected, delta=2)
+        self.assertEqual(gaps.getpixel((750, 10))[3], 0)
+
     def test_static_and_animated_contrast(self):
         for base, name in itertools.product(ui.THEMES.values(), ACCENTS):
             p = palette_for(base, name)
@@ -60,6 +87,81 @@ class PaletteTests(unittest.TestCase):
 
 
 class RenderBudgetTests(HiddenTk):
+    def test_trend_reuses_canvas_until_palette_series_or_width_changes(self):
+        chart = self.visible(HistoryChart(self.root))
+        chart.winfo_width = lambda: round(890*chart.scale)
+        chart.winfo_height = lambda: round(284*chart.scale)
+        chart.winfo_id()
+        chart.set_data(Series((Point(1, 42),)), False, False)
+        self.root.update_idletasks()
+        original = chart.find_all()
+        self.assertTrue(original)
+        chart.event_generate("<Unmap>")
+        chart.event_generate("<Map>")
+        self.root.update_idletasks()
+        self.assertEqual(chart.find_all(), original)
+        chart.winfo_viewable = lambda: False
+        chart.set_data(Series((Point(1, 42), Point(2, None))), False, False)
+        self.assertIsNone(chart._scheduled)
+        self.visible(chart)
+        chart.event_generate("<Map>")
+        self.root.update_idletasks()
+        self.assertNotEqual(chart.find_all(), original)
+        self.assertEqual(len(chart._coords), 2)
+        chart.winfo_width = lambda: round(730*chart.scale)
+        chart.event_generate("<Map>")
+        self.root.update_idletasks()
+        self.assertEqual(chart._painted_size, (chart.winfo_width(), chart.winfo_height()))
+        prior = chart.find_all()
+        chart.apply_theme(ui.THEMES["light"])
+        self.root.update_idletasks()
+        self.assertNotEqual(prior, chart.find_all())
+
+    def test_full_width_fields_share_a_bounded_number_of_tiles_without_forcing_width(self):
+        style = ttk.Style(self.root)
+        self.addCleanup(self.root.tk.call, "tk", "scaling", self.root.tk.call("tk", "scaling"))
+        for scale in (1, 1.25, 2):
+            self.root.tk.call("tk", "scaling", 96*scale/72)
+            ui.configure_ttk_style(self.root, "light")
+            field = style.layout("TEntry")[0][0]
+            self.assertEqual(style.layout("TCombobox")[0][0], field)
+            images = self.root._field_sets[field]
+            inset = max(6, round(9*self.root.winfo_fpixels("1i")/96)) + 1
+            for image in images[:4]:
+                w, h = image.width()-2*inset, image.height()-2*inset
+                self.assertLessEqual(math.ceil(1440/w)*math.ceil(48/h), 12)
+                self.assertLessEqual(w*h, 32768)
+            for control in (ttk.Entry(self.root, width=1, show="*"),
+                            ttk.Combobox(self.root, state="readonly", width=3)):
+                self.assertLess(control.winfo_reqwidth(), 150*scale)
+                self.assertLess(control.winfo_reqheight(), 56*scale)
+                control.destroy()
+            ui.configure_ttk_style(self.root, "light")
+            self.assertIs(images, self.root._field_sets[field])
+
+    def test_root_lifecycle_events_do_not_repeat_for_descendants(self):
+        frame = tk.Frame(self.root)
+        frame.winfo_id()
+        events = []
+        for widget in (self.root, frame):
+            ui.bind_widget_event(widget, "<<LocalLifecycle>>", lambda e: events.append(e.widget))
+        frame.event_generate("<<LocalLifecycle>>")
+        self.root.event_generate("<<LocalLifecycle>>")
+        self.assertEqual(events, [frame, self.root])
+
+    def test_scroll_area_reentry_fits_first_frame_but_resize_stays_coalesced(self):
+        area = ui.ScrollArea(self.root)
+        area._schedule_width(SimpleNamespace(width=800))
+        area._schedule_width(SimpleNamespace(width=730))
+        self.assertIsNotNone(area._width_job)
+        self.assertEqual(area._applied_width, 800)
+        area._pause_layout()
+        self.assertIsNone(area._width_job)
+        area._resume_layout(SimpleNamespace(width=610))
+        self.assertIsNone(area._width_job)
+        self.assertEqual(area._applied_width, 610)
+        self.assertEqual(int(area.canvas.itemcget(area._win_id, "width")), 610)
+
     def test_actual_ttk_state_maps(self):
         style = ttk.Style(self.root)
         for theme, accent in itertools.product(ui.THEMES, ACCENTS):

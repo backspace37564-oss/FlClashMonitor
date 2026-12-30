@@ -1,5 +1,10 @@
 # 参考项目与来源记录
 
+## 2026-12-30 · Windows v5.1.1 切页重绘
+
+- 对照本仓库 v5.1.0（da5b70957202）的 `ui_kit.py`、`main.py`、`route_insights.py`、`surface_art.py`。复现时把控件点击回调、空闲布局、事件派发分开计时，再分别替换九宫格底图和窗口事件绑定，确认耗时来自哪一段。
+- 复测使用程序集成测试的临时配置和隔离显示。步骤、各页对比、压力样本和边界留在本工作树 `work/orbit/切换性能验收.md`。可随代码运行的渲染与导航回归在 `test_render_budget.py`、`test_desktop_views.py` 和 `test_regressions.py`。未新增外部依赖或拷贝第三方素材。
+
 ## 2026-12-30 · Windows v5.1 星轨
 
 - 以本仓库 v5.0.1 的 Windows 桌面实现为基础，保留抗锯齿控件、原策略与双模式操作链路。

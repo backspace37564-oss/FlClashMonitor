@@ -248,10 +248,20 @@ def _make_dot_check(size, palette, *, checked=False, hover=False, disabled=False
     return img.resize((max(14, size), max(14, size)), Image.Resampling.LANCZOS)
 
 
+# Ttk repeats the *middle* of a bordered image, including the edge strips.
+# A 3×3 middle made a single full-width field issue thousands of image copies
+# on every expose. Use one reusable strip for the four states, independent
+# of the number of entries, their text or the current window width.
+_FIELD_TILE = (512, 32)
+
+
 def _configure_fields(style, owner, p, scale):
     """Nine-slice skins keep the original Tk entry, IME, caret and combobox bindings."""
     radius = max(6, round(9 * scale))
-    size = radius*2 + 5
+    inset = radius + 1
+    # The requested widget size must not grow with the texture (including
+    # narrow sidebars, masked fields, and compact comboboxes).
+    minimum = radius*2 + 5
     arrow = max(11, round(13 * scale))
     suffix = f"{p['name']}_{p['primary'][1:]}_{radius}_{arrow}"
     field, down = f"Desk_{suffix}.field", f"Desk_{suffix}.downarrow"
@@ -262,7 +272,8 @@ def _configure_fields(style, owner, p, scale):
             return ImageTk.PhotoImage(image, master=owner)
 
         def box(edge, fill="input_bg"):
-            return photo(art.round_rect(size, size, radius, p[fill], edge))
+            width, height = _FIELD_TILE
+            return photo(art.round_rect(2*inset+width, 2*inset+height, radius, p[fill], edge))
 
         def glyph(tone):
             # Right gutter is part of the hit area, not a separate button.
@@ -278,7 +289,7 @@ def _configure_fields(style, owner, p, scale):
     if field not in existing:
         style.element_create(field, "image", normal, ("disabled", disabled),
                              ("focus", focus), ("hover", hover), ("active", hover),
-                             border=radius+1, padding=2, sticky="nswe")
+                             border=inset, width=minimum, height=minimum, padding=2, sticky="nswe")
     if down not in existing:
         style.element_create(down, "image", mark, ("disabled", dim), ("active", hot))
     for name in ("Entry", "Combobox"):
@@ -1262,6 +1273,20 @@ def _main_thread():
         raise RuntimeError("Tk motion is confined to the main thread")
 
 
+def bind_widget_event(widget, sequence, callback):
+    """Keep root lifecycle handlers local, just like ordinary widget bindings."""
+    if not isinstance(widget, tk.Tk):
+        return widget.bind(sequence, callback, add="+")
+    # Tk includes "." in every descendant's bindtags. Binding directly to
+    # "." sends every field/label's Map and Unmap across the Tcl/Python bridge.
+    # This private tag is attached only to the root in this interpreter.
+    tag = "FlClashMonitorRoot"
+    tags = widget.bindtags()
+    if tag not in tags:
+        widget.bindtags((tag, *tags))
+    return widget.bind_class(tag, sequence, callback, add="+")
+
+
 class MotionClock:
     """One interpreter, one visual timer. Business deadlines never register here."""
 
@@ -1305,9 +1330,9 @@ class MotionClock:
         if top is not owner:
             self._watch(top)
         owner._motion_endpoints = {}
-        owner.bind("<Destroy>", self._destroyed, add="+")
-        owner.bind("<Unmap>", self._unmapped, add="+")
-        owner.bind("<Map>", self._mapped, add="+")
+        bind_widget_event(owner, "<Destroy>", self._destroyed)
+        bind_widget_event(owner, "<Unmap>", self._unmapped)
+        bind_widget_event(owner, "<Map>", self._mapped)
 
     def _visible(self, owner):
         try:
@@ -3314,6 +3339,7 @@ class PaintSurface(SoftCanvas):
     """Coalesce layout changes. Repaint only visible widgets with new content."""
 
     _resize_delay = 32
+    _retain_on_map = False
 
     def __init__(self, master, height, **kwargs):
         self.scale = max(1, master.winfo_fpixels("1i") / 96)
@@ -3325,7 +3351,7 @@ class PaintSurface(SoftCanvas):
         self._paint_dirty = True
         self._measures = {}
         self.bind("<Configure>", self._resized)
-        self.bind("<Map>", self._schedule_paint)
+        self.bind("<Map>", self._exposed if self._retain_on_map else self._schedule_paint)
         # Switching pages can hide an ancestor while this canvas remains
         # mapped. On return Tk exposes it without firing Map or Configure.
         self.bind("<Expose>", self._exposed, add="+")
@@ -4004,7 +4030,9 @@ class ScrollArea(tk.Frame, WheelMotion):
         combo.bind("<MouseWheel>", on_wheel)
 
     def _resume_layout(self, event):
-        self._schedule_width(event)
+        # A page hidden during a resize should already fit on its first
+        # visible frame. Only continuous visible resizes need coalescing.
+        self._schedule_width(event, immediate=True)
         self._sync_scrollregion()
 
     def _sync_scrollregion(self, event=None):
@@ -4026,7 +4054,7 @@ class ScrollArea(tk.Frame, WheelMotion):
             self._last_scrollregion = bbox
             self.canvas.configure(scrollregion=bbox)
 
-    def _schedule_width(self, event=None):
+    def _schedule_width(self, event=None, *, immediate=False):
         raw = getattr(event, "width", None)
         width = raw if isinstance(raw, int) else self.canvas.winfo_width()
         if width == self._applied_width and self._width_job is None:
@@ -4034,7 +4062,7 @@ class ScrollArea(tk.Frame, WheelMotion):
         if width <= 1:
             return
         self._pending_width = width
-        if self._applied_width is None:
+        if immediate or self._applied_width is None:
             if self._width_job is not None:
                 self.after_cancel(self._width_job)
             self._apply_width()

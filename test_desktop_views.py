@@ -19,6 +19,26 @@ from traffic_panel import size, Samples, Meter, curve
 from ui_kit import THEMES
 
 
+class NavigationFocus(unittest.TestCase):
+    def test_only_a_field_in_the_departing_view_yields_focus(self):
+        import main
+        app = object.__new__(main.App)
+        app.root = Mock()
+        next_tab = Mock()
+        for path in (".card", ".card.entry", ".card.combo.popdown.f.l", ".buttons.save"):
+            app.root.tk.call.return_value = path
+            app._focus_before_hide(next_tab, ".card", ".buttons")
+            next_tab.focus_set.assert_called_once_with()
+            next_tab.reset_mock()
+        for path in (".card2.entry", ".dialog.input", ".sidebar"):
+            app.root.tk.call.return_value = path
+            app._focus_before_hide(next_tab, ".card")
+            next_tab.focus_set.assert_not_called()
+        app.root.tk.call.side_effect = ["", ".card.entry"]
+        app._focus_before_hide(next_tab, ".card")
+        next_tab.focus_set.assert_called_once_with()
+
+
 class LocalViews(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()

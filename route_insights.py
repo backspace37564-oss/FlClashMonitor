@@ -34,6 +34,10 @@ def clock(stamp):
 class HistoryChart(PaintSurface):
     """Round-by-round values with keyboard and pointer inspection. A gap is never interpolated."""
 
+    # The series, palette and geometry invalidate the canvas explicitly.
+    # A visit alone need not rasterize several million pixels at high DPI.
+    _retain_on_map = True
+
     def __init__(self, master):
         super().__init__(master, 284, takefocus=True)
         self.series = Series()
