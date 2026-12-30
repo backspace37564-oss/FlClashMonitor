@@ -87,6 +87,78 @@ class PaletteTests(unittest.TestCase):
 
 
 class RenderBudgetTests(HiddenTk):
+    def test_page_swap_reuses_one_noninteractive_cover_and_settles_geometry(self):
+        host = self.visible(tk.Frame(self.root))
+        host.pack()
+        child = self.visible(tk.Frame(host))
+        child.pack()
+        swap = ui.PageSwap()
+        events = []
+        original = tuple(self.root.tk.call("image", "names"))
+        for _ in range(3):
+            with swap.hold(host):
+                cover, = host.place_slaves()
+                self.assertEqual(cover.cget("background"), "")
+                self.assertFalse(self.root.tk.getboolean(cover.cget("takefocus")))
+                self.assertEqual(host.pack_slaves(), [child])
+                with swap.hold(child):
+                    self.assertEqual(child.place_slaves(), [])
+                    host.after_idle(lambda: events.append(bool(host.place_slaves())))
+            self.assertEqual(host.place_slaves(), [])
+        self.assertEqual(events, [True, True, True])
+        self.assertEqual(host.winfo_children(), [child, cover])
+        self.assertEqual(tuple(self.root.tk.call("image", "names")), original)
+
+    def test_page_swap_skips_hidden_or_unchanged_pages_and_recovers_from_error(self):
+        host = tk.Frame(self.root)
+        swap = ui.PageSwap()
+        with swap.hold(host):
+            self.assertFalse(host.winfo_children())
+        self.visible(host)
+        with swap.hold(host, enabled=False):
+            self.assertFalse(host.winfo_children())
+        with self.assertRaisesRegex(ValueError, "layout failed"):
+            with swap.hold(host):
+                raise ValueError("layout failed")
+        self.assertFalse(host.place_slaves())
+        with swap.hold(host):
+            self.assertEqual(len(host.place_slaves()), 1)
+        self.assertFalse(host.place_slaves())
+
+    def test_page_swap_paints_final_size_before_reveal_and_preserves_other_timers(self):
+        swap = ui.PageSwap()
+        host = self.visible(tk.Frame(self.root))
+        paints = []
+
+        class Probe(ui.PaintSurface):
+            def paint(self, width, height):
+                paints.append((self, width, bool(host.place_slaves())))
+
+        chart = self.visible(Probe(host, 100))
+        sibling = self.visible(Probe(self.root, 100))
+        stale = Probe(host, 100)
+        gone = Probe(host, 100)
+        gone.destroy()
+        sibling._resized(SimpleNamespace(width=200, height=100))
+        outside_job = sibling._scheduled
+        self.assertIsNotNone(outside_job)
+        with swap.hold(host):
+            chart._resized(SimpleNamespace(width=300, height=100))
+            self.assertIsNotNone(chart._scheduled)
+            chart.winfo_width = lambda: 520
+            stale._schedule_paint()
+            self.visible(stale)  # ancestor became visible without a child Map
+        self.assertCountEqual(paints, [(chart, 520, True), (stale, 1, True)])
+        self.assertIsNone(chart._scheduled)
+        self.assertEqual(sibling._scheduled, outside_job)
+        with swap.hold(host):
+            pass
+        self.assertEqual(len(paints), 2)
+        chart._resized(SimpleNamespace(width=521, height=100))
+        self.root.update_idletasks()
+        self.assertIsNotNone(chart._scheduled)
+        self.assertEqual(len(paints), 2)
+
     def test_trend_reuses_canvas_until_palette_series_or_width_changes(self):
         chart = self.visible(HistoryChart(self.root))
         chart.winfo_width = lambda: round(890*chart.scale)

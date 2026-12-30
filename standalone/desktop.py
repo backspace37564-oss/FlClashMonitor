@@ -2734,7 +2734,7 @@ class Desktop(main.App):
             self._show_page_header()
             self._queue_controls_size()
 
-    def select_page(self,idx,*,settings_section=None):
+    def _select_page(self,idx,*,settings_section=None):
         if idx != 6:
             self._dismiss_switch()
         reason=None
@@ -2772,7 +2772,7 @@ class Desktop(main.App):
         if idx != 3:
             self.offline_check.pack_forget()
         # Only the resolved destination can start the shared navigation animation.
-        super().select_page(idx, settings_section=settings_section)
+        super()._select_page(idx, settings_section=settings_section)
         if idx == 0 and self.ready:
             self._present_groups()
         elif idx == 3 and self.ready:

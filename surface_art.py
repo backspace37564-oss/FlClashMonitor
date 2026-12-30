@@ -145,14 +145,6 @@ def sheen_band(width, height, radius, color, progress, *, mask=None, band=None):
     return image
 
 
-def page_glint(width, height, color):
-    image = Image.new("RGBA", (width, height), color)
-    ramp = Image.new("L", (width, 1))
-    ramp.putdata([round(255*sin(pi*x/max(1, width-1))**2) for x in range(width)])
-    image.putalpha(ramp.resize((width, height)))
-    return image
-
-
 # The Google G comes directly from Google. Codex and Muse use Lobe Icons.
 # See REFERENCES.md for source URLs, versions, terms and integrity.
 BRAND_FILES = {

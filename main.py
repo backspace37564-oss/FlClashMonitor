@@ -82,7 +82,7 @@ from quality import (
 )
 from ui_kit import (
     CardFrame, RoundPanel, FONT, FONT_BOLD, FONT_FAMILY, FONT_HERO, FONT_METRIC, FONT_SM, FONT_TITLE,
-    MotionClock, NavRail, PageGlint, ToastManager, SwitchTarget, InternalSwitchReceipt, SwitchFeedbackStore,
+    MotionClock, NavRail, PageSwap, ToastManager, SwitchTarget, InternalSwitchReceipt, SwitchFeedbackStore,
     FilterChip, NavRailItem, NodeCardGrid, PillButton, RouteStatusCard, ScrollArea, SegmentedControl,
     THEMES, ToggleSwitch, apply_win_titlebar, configure_ttk_style, render_app_icon,
     bind_widget_event, fit_text, system_animations_enabled, LogTableLayout, NodeTableLayout,
@@ -1220,8 +1220,6 @@ class App:
         if event.widget is not self.root or self._visual_hidden:
             return
         self._visual_hidden = True
-        if hasattr(self, "_page_glint"):
-            self._page_glint.stop()
         self._motion_clock.suspend()
         self.toasts.pause("hidden")
         for name in ("_theme_job", "import_job", "_hero_labels_job", "_status_wrap_job",
@@ -1486,7 +1484,7 @@ class App:
         self.page_host = tk.Frame(self.main_area, bd=0)
         self.page_host.pack(fill="both", expand=True)
         self._bg_frames.append(self.page_host)
-        self._page_glint = PageGlint(self.page_host)
+        self._page_swap = PageSwap()
 
         self.pages = [tk.Frame(self.page_host, bd=0) for _ in range(6)]
         for pg in self.pages:
@@ -3270,20 +3268,23 @@ class App:
         if key not in self._settings_cards:
             return
         previous = self._settings_key
-        if previous != key:
+        changing = previous != key
+        if changing:
             self._conceal_secret()
             if previous:
                 self._focus_before_hide(self.settings_tabs, self.settings_scroll)
-            self.settings_scroll.jump(0)
-            for card in self.settings_scroll.inner.pack_slaves():
-                card.pack_forget()
-            for card in self._settings_cards[key]:
-                card.pack(fill="x", pady=(0, 12), padx=(0, 6))
-            self._settings_key = key
-            self.settings_tabs.set(key)
-        self._sync_recovery_button()
-        if key == "routes" and self._has_domain_draft():
-            self._show_domains(True)
+        with self._page_swap.hold(self.settings_scroll.canvas, enabled=changing and bool(previous)):
+            if changing:
+                self.settings_scroll.jump(0)
+                for card in self.settings_scroll.inner.pack_slaves():
+                    card.pack_forget()
+                for card in self._settings_cards[key]:
+                    card.pack(fill="x", pady=(0, 12), padx=(0, 6))
+                self._settings_key = key
+                self.settings_tabs.set(key)
+            self._sync_recovery_button()
+            if key == "routes" and self._has_domain_draft():
+                self._show_domains(True)
         if (key == "update" and not self.config_read_failed and self.s.use_github_cli
                 and (not self._github_checked_at or time.monotonic() - self._github_checked_at > 300)):
             self.refresh_github_account()
@@ -5197,6 +5198,13 @@ class App:
             self._switch_views.replay(self._switch_views._detail)
 
     def select_page(self, idx, *, settings_section=None):
+        # The independent desktop can replace a page with its offline
+        # equivalent. Keep that final layout inside the same visual change.
+        changing = idx != self.active_page and not self._initializing and not self._visual_hidden
+        with self._page_swap.hold(self.main_area, enabled=changing):
+            self._select_page(idx, settings_section=settings_section)
+
+    def _select_page(self, idx, *, settings_section=None):
         previous = getattr(self, "active_page", None)
         if previous is not None and previous != idx and not self._initializing:
             self._focus_before_hide(self.nav_items[idx], self.page_host)
@@ -5221,8 +5229,6 @@ class App:
                 page.pack_forget()
         animate = not self._visual_hidden and not self._initializing
         self.nav_rail.select(idx, animate=animate)
-        if animate and self.animations_enabled and previous is not None and previous != idx:
-            self._page_glint.play(self.palette)
         if idx == getattr(getattr(self, 'inventory', None), 'index', -1):
             self.inventory.refresh()
             self._subscription_due = 0.

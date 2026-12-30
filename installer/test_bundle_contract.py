@@ -10,10 +10,10 @@ from installer.verify_bundle import MODULES, application_version, check_versions
 class BundleContract(unittest.TestCase):
     def test_release_sources_match(self):
         root = Path(__file__).resolve().parents[1]
-        self.assertEqual(application_version(), '5.1.1')
+        self.assertEqual(application_version(), '5.1.2')
         setup = (root / 'installer' / 'FlClashMonitor.iss').read_text('utf-8-sig')
         self.assertEqual([line for line in setup.splitlines() if line.startswith('#define MyAppVersion ')],
-                         ['#define MyAppVersion "5.1.1"'])
+                         ['#define MyAppVersion "5.1.2"'])
 
     def test_desktop_modules_are_checked(self):
         required = {'standalone.group_plan', 'standalone.policy_scope', 'standalone.takeover',

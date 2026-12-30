@@ -1,5 +1,6 @@
 """FlClash 节点监控的桌面组件与矢量图标。"""
 from collections import OrderedDict
+from contextlib import contextmanager
 import ctypes
 from dataclasses import dataclass, field, replace
 from math import ceil, cos, pi, sin, sqrt
@@ -2568,39 +2569,43 @@ class NavRailItem(Motion, tk.Frame):
         self.text_lbl.configure(bg=bg)
 
 
-class PageGlint(SoftCanvas):
-    """A non-layout top edge shared by all pages in a single host."""
-    def __init__(self, host):
-        super().__init__(host, bd=0, highlightthickness=0, takefocus=False)
-        self.clock = MotionClock.for_widget(host)
-        self._stripe = None
-        host.bind("<Unmap>", self.stop, add="+")
+class PageSwap:
+    """Keep the previous paint in place while Tk re-packs a visible subtree."""
 
-    def stop(self, _event=None):
-        self.clock.cancel(self.master, "page-glint")
-        self.place_forget()
+    def __init__(self):
+        self._covers = {}
+        self._busy = False
 
-    def play(self, palette):
-        host = self.master
-        if not self.clock._visible(host) or self.clock.reduce_motion:
-            self.stop()
+    @contextmanager
+    def hold(self, host, *, enabled=True):
+        # Opening a particular settings tab from another page is one swap.
+        if not enabled or self._busy or not host.winfo_viewable():
+            yield
             return
-        self._width = max(1, host.winfo_width())
-        self._span = max(24, round(.48*self._width))
-        height = min(4, max(3, round(3*host.winfo_fpixels("1i")/96)))
-        self.configure(bg=palette["bg"])
-        self._stripe = self.stamp(-self._span, 0, art.page_glint, self._span, height,
-                                  palette["chart"], item=self._stripe)
-        self.place(x=0, y=0, relwidth=1, height=height)
-        self.tk.call("raise", self._w)
-        self.clock.tween(host, "page-glint", 0., 1., duration=.36,
-                         easing=ease_out_cubic, frame=self._frame)
-
-    def _frame(self, t):
-        if t >= 1:
-            self.place_forget()
-        else:
-            self.coords(self._stripe, round((self._width+self._span)*t)-self._span, 0)
+        cover = self._covers.get(host)
+        if cover is None:
+            # A borderless frame with no background does not paint over the
+            # old pixels. No screen capture, copied text or extra focus stop.
+            cover = tk.Frame(host, bg="", bd=0, highlightthickness=0, takefocus=False)
+            self._covers[host] = cover
+        self._busy = True
+        try:
+            cover.place(x=0, y=0, relwidth=1, relheight=1)
+            cover.lift()
+            # Map the cover before any unmap, then settle the new geometry
+            # beneath it. Never dispatch clicks/timers with a nested update().
+            host.update_idletasks()
+            yield
+            host.update_idletasks()
+            PaintSurface.prepare_visible(host)
+        finally:
+            try:
+                cover.place_forget()
+            except tk.TclError:
+                # The application may have been destroyed by an idle callback.
+                self._covers.pop(host, None)
+            finally:
+                self._busy = False
 
 
 class NavRail:
@@ -3350,12 +3355,36 @@ class PaintSurface(SoftCanvas):
         self._painted_size = None
         self._paint_dirty = True
         self._measures = {}
+        root = self._root()
+        if not hasattr(root, "_paint_surfaces"):
+            root._paint_surfaces = WeakSet()
+        root._paint_surfaces.add(self)
         self.bind("<Configure>", self._resized)
         self.bind("<Map>", self._exposed if self._retain_on_map else self._schedule_paint)
         # Switching pages can hide an ancestor while this canvas remains
         # mapped. On return Tk exposes it without firing Map or Configure.
         self.bind("<Expose>", self._exposed, add="+")
         self.bind("<Unmap>", self._stop_pending)
+
+    @staticmethod
+    def prepare_visible(host):
+        """Finish newly visible charts and cards at their final layout size."""
+        # Children of a re-packed page may never get Map. Waiting for Expose
+        # would briefly show their old data. A pending resize timer would also
+        # leave an empty chart on the first visit. Only promote work inside the
+        # changing page; continuous window resizes retain their normal delay.
+        prefix = str(host) + "."
+        pending = False
+        for surface in tuple(getattr(host._root(), "_paint_surfaces", ())):
+            if not surface._paint_dirty and surface._scheduled is None:
+                continue
+            if not str(surface).startswith(prefix) or not surface.winfo_viewable():
+                continue
+            surface._stop_pending()
+            surface._exposed()
+            pending = True
+        if pending:
+            host.update_idletasks()
 
     def apply_theme(self, palette):
         self._palette = palette
@@ -3400,6 +3429,7 @@ class PaintSurface(SoftCanvas):
                 self._painted_size = size
 
     def destroy(self):
+        self._root()._paint_surfaces.discard(self)
         self._stop_pending()
         super().destroy()
 

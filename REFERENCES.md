@@ -1,5 +1,11 @@
 # 参考项目与来源记录
 
+## 2026-12-30 · Windows v5.1.2 切页中间画面
+
+- 对照本仓库 v5.1.1（b9bbadeb3763）。首版排查只看点击总耗时和最终画面，容易遗漏旧卡片隐藏后露出的底色。本次在相同 Windows 客机上，对两版的窗口内容区做同位置、同主题、同顺序的切换采样。方法与边界见本工作树 `work/orbit/防闪烁验收.md`。
+- 参考 [Tk frame](https://www.tcl-lang.org/man/tcl8.6/TkCmd/frame.htm) 的空背景与 [Tcl update](https://www.tcl-lang.org/man/tcl8.6/TclCmd/update.htm) 的空闲任务处理。产品只复用现有 Tk 控件，不截屏、不保存输入框画面，不引入新的依赖。
+- 比较过 Windows [扩展窗口样式](https://learn.microsoft.com/en-us/windows/win32/winmsg/extended-window-styles) 中的 `WS_EX_COMPOSITED` 和 [WM_SETREDRAW](https://learn.microsoft.com/en-us/windows/win32/gdi/wm-setredraw)。前者在隔离试验中卡住，后者可能影响可见性判断，成品均未使用。回归用例在 `test_render_budget.py`。
+
 ## 2026-12-30 · Windows v5.1.1 切页重绘
 
 - 对照本仓库 v5.1.0（da5b70957202）的 `ui_kit.py`、`main.py`、`route_insights.py`、`surface_art.py`。复现时把控件点击回调、空闲布局、事件派发分开计时，再分别替换九宫格底图和窗口事件绑定，确认耗时来自哪一段。
