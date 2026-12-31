@@ -420,6 +420,164 @@ class DashboardContract(unittest.TestCase):
         self.send(key='region/5')
         self.assertEqual(self.app.inventory.show_regions.call_count,1)
 
+    def warm_home(self):
+        self.app._visual_hidden = False
+        self.app.home.picker = None
+        self.app.home.after = Mock(return_value='park')
+        self.app.home.after_cancel = Mock()
+        self.app.home.after_idle = Mock(return_value='idle')
+        host = EmbeddedHome(self.app, None)
+        host.host, host.channel = Mock(), Mock()
+        host.channel.failed.is_set.return_value = False
+        host.active = host.ready = host.shown = True
+        host.last = host.session.state()
+        host._accept({'type': 'painted', 'revision': host.session.revision}, 0.)
+        host._native = Mock(side_effect=lambda: setattr(host, "shown", False))
+        host._reveal = Mock(side_effect=lambda: setattr(host, "shown", True))
+        return host
+
+    def test_quick_return_reuses_pixels_but_not_the_old_revision(self):
+        host = self.warm_home()
+        before = host.session.revision
+        self.app.active_page = 0
+        host.leave()
+        host.leave()  # the subsequent Unmap must not reset the timer
+        host.channel.send.assert_called_once_with({'type':'reset'})
+        self.assertFalse(host.active or host.shown or host.last)
+        host.home.after.assert_called_once()
+        self.app.active_page = 5
+        host.enter()
+        host.home.after_idle.assert_called_once_with(host._tick)
+        host._reveal.assert_called_once()
+        # Tk can run this callback before it has mapped the nested page.
+        # The Map event is still due, so do not expose the native fallback.
+        host.home.winfo_viewable = lambda: False
+        host._native.reset_mock()
+        host._tick()
+        self.assertTrue(host.shown)
+        host._native.assert_not_called()
+        self.assertIsNone(host.job)
+        host._start(100.)
+        host.home.after_cancel.assert_called_once_with('park')
+        self.assertIsNone(host._park_job)
+        host.last = host.session.state()
+        self.assertGreater(host.session.revision, before)
+        host.session.handle(dict(type='action', key='measure', slot='codex', seq=1, revision=before))
+        self.app._home_action.assert_not_called()
+
+    def test_rapid_reversal_and_real_hide_stop_the_compositor(self):
+        host = self.warm_home()
+        self.app.active_page = 2
+        host.leave()
+        self.app.active_page = 5
+        host.enter()
+        self.app.active_page = 0
+        host.leave()  # before pack's idle callback
+        host.home.after_cancel.assert_called_once_with('idle')
+        host.home.after.call_args.args[1]()
+        self.assertIsNone(host._park_job)
+        self.assertFalse(host.active or host.shown)
+        self.assertIsNone(host.last)
+        self.assertIsNone(host.session.signature)
+        host.channel.send.assert_called_with('@hide')
+        host = self.warm_home()
+        self.app._visual_hidden = True
+        host.leave()
+        host.home.after.assert_not_called()
+        host.channel.send.assert_called_with('@hide')
+
+    def test_no_cached_reveal_across_controller_change_and_no_park_after_close(self):
+        host = self.warm_home()
+        self.app.active_page = 0
+        host.leave()
+        self.s._session_revision += 1
+        self.app.active_page = 5
+        host.enter()
+        host._reveal.assert_not_called()
+        host._stop(destroy=True)
+        self.assertIsNone(host._park_job)
+        self.assertIsNone(host.channel)
+        self.assertIsNone(host.host)
+
+    def test_minimize_during_grace_hides_immediately(self):
+        host = self.warm_home()
+        self.app.active_page = 2
+        host.leave()
+        self.app._visual_hidden = True
+        host.leave()
+        host.home.after_cancel.assert_called_once_with('park')
+        host.channel.send.assert_called_with('@hide')
+        self.assertIsNone(host.cached)
+        self.assertIsNone(host._park_job)
+
+    def test_parked_document_wakes_only_for_the_last_painted_route(self):
+        for changed in (True, False):
+            with self.subTest(changed=changed):
+                host = self.warm_home()
+                self.app.active_page = 0
+                host.leave()
+                host._park()
+                host.channel.send.assert_called_with('@hide')
+                host.channel.send.reset_mock()
+                if changed:
+                    self.s._session_revision += 1
+                self.app.active_page = 5
+                host.enter()
+                if changed:
+                    host._reveal.assert_not_called()
+                    host.channel.send.assert_not_called()
+                    self.assertIsNone(host.cached)
+                else:
+                    host.channel.send.assert_called_once_with('@show')
+                    host._reveal.assert_called_once()
+                    self.assertFalse(host.active)
+                    self.assertIsNone(host.last)
+
+    def test_minimize_invalidates_even_a_parked_document(self):
+        host = self.warm_home()
+        self.app.active_page = 2
+        host.leave()
+        host._park()
+        self.app._visual_hidden = True
+        host.leave()
+        self.assertIsNone(host.cached)
+        self.app.active_page = 5
+        self.app._visual_hidden = False
+        host.enter()
+        host._reveal.assert_not_called()
+
+    def test_unpainted_controller_change_before_departure_cannot_be_cached(self):
+        host = self.warm_home()
+        self.s._session_revision += 1
+        self.app.active_page = 0
+        host.leave()
+        self.app.active_page = 5
+        host.enter()
+        host._reveal.assert_not_called()
+
+    def test_reversal_before_map_still_uses_the_same_verified_frame(self):
+        host = self.warm_home()
+        for page in (0, 2):
+            self.app.active_page = page
+            host.leave()
+            self.app.active_page = 5
+            host.enter()
+        self.assertEqual(host._reveal.call_count, 2)
+        host.home.after.assert_called_once()
+        host.channel.send.assert_called_once_with({'type':'reset'})
+
+    def test_timeout_between_cached_reveal_and_map_does_not_hide_new_frame(self):
+        host = self.warm_home()
+        self.app.active_page = 2
+        host.leave()
+        self.app.active_page = 5
+        host.enter()
+        host._park()
+        host.channel.send.assert_called_once_with({'type':'reset'})
+        self.app.active_page = 2
+        host.leave()
+        host.channel.send.assert_called_with('@hide')
+
     def test_recreated_renderer_accepts_sequence_one_and_drops_old_queue(self):
         host = EmbeddedHome(self.app, None)
         host.session.state()

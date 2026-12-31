@@ -55,7 +55,7 @@ class PageMotion:
         for child in widget.children.values():
             yield from self._watch_content(child)
 
-    def prepare_page(self, page, *, showing):
+    def prepare_page(self, page, *, showing, after_layout=None):
         if page not in self._scrolls:
             self._scrolls[page] = tuple(self._watch_content(page))
         if not showing:
@@ -66,12 +66,26 @@ class PageMotion:
         missing = [a for a in self._scrolls[page]
                    if a.inner.winfo_exists() and not a.inner.winfo_ismapped()]
         if missing:
+            if after_layout is not None:
+                # Register with the swap, not after_idle: nested canvases
+                # can still be unmapped on the first idle pass. Redirects
+                # automatically discard this old destination's callback.
+                after_layout.append(lambda: self._restore_canvases(missing))
+                return
             page.update_idletasks()
-            for area in missing:
-                if (area.canvas.winfo_exists() and area.canvas.winfo_viewable()
-                        and not area.inner.winfo_ismapped()):
-                    canvas, item = area.canvas, area._win_id
-                    canvas.coords(item, *canvas.coords(item))
+            self._restore_canvases(missing)
+
+    @staticmethod
+    def _restore_canvases(missing):
+        changed = None
+        for area in missing:
+            if (area.canvas.winfo_exists() and area.canvas.winfo_viewable()
+                    and not area.inner.winfo_ismapped()):
+                canvas, item = area.canvas, area._win_id
+                canvas.coords(item, *canvas.coords(item))
+                changed = canvas
+        if changed is not None:
+            changed.update_idletasks()
 
     def _dismiss_list(self, container):
         """Dismiss only the disappearing subtree's own Tcl combobox list."""

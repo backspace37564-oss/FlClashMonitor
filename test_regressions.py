@@ -6264,6 +6264,106 @@ class PanelIntegrationTest(unittest.TestCase):
             self.assertNotIn("subscriptions", surface.hits)
             self.assertFalse(surface._profiles_open)
 
+    def test_navigation_does_not_turn_controller_retry_into_a_forced_refresh(self):
+        app = self.app
+        app.data = {}
+        app.connection_stale = app._home_failed_runtime = True
+        app.monitor_retry_at = time.monotonic() + 15
+        app.launch.reset_mock()
+        app.refresh_runtime.reset_mock()
+        with patch("main.controller_backoff", return_value=0) as limit:
+            for idx in (2, 5, 0, app.inventory.index, 5, 2):
+                app.select_page(idx)
+            app.launch.assert_not_called()
+            app.refresh_runtime.assert_not_called()
+            app.monitor_retry_at = 0
+            app.select_page(5)
+            app.select_page(2)
+            app.refresh_runtime.assert_called_once_with(manual=False)
+            app.launch.assert_called_once_with("sync")
+            app.launch.reset_mock()
+            limit.return_value = 5
+            app.select_page(app.inventory.index)
+            app.launch.assert_not_called()
+        # Explicit refresh stays available during automatic backoff.
+        app.monitor_retry_at = time.monotonic() + 15
+        with patch.object(main, "start_worker", return_value=True) as worker:
+            App.refresh_runtime(app, manual=True)
+            worker.assert_called_once()
+            app.runtime_loading = False
+            app._runtime_job = None
+
+    def test_runtime_failure_has_a_stable_caption_and_redacted_detail(self):
+        app = self.app
+        key = "private-fixture-credential"
+        app.s = replace(app.s, secret=key)
+        exc = "HTTPConnectionPool(host='127.0.0.1')\nWinError 10061 " + key
+        with patch("main.threading.Thread", immediate_thread):
+            api = main.Controller.return_value
+            api.configs.side_effect = OSError(exc)
+            app._home_failed_runtime = False
+            for _ in range(3):
+                App.refresh_runtime(app, manual=False)
+                self.drain_events()
+            caption = app.runtime_status_var.get()
+            self.assertEqual(len(caption.splitlines()), 2)
+            self.assertIn("连不上 FlClash", caption)
+            self.assertNotIn("ConnectionPool", caption)
+            logs = [row[-1] for row, _ in app.logs if row[1] == "运行状态"]
+            self.assertEqual(len(logs), 1)
+            self.assertIn("10061", logs[0])
+            self.assertNotIn(key, logs[0])
+            api.configs.side_effect = TimeoutError("timed out " + key)
+            App.refresh_runtime(app, manual=True)
+            self.drain_events()
+            self.assertIn("超时", app.status.get())
+            self.assertNotIn(key, app.status.get())
+            api.configs.side_effect = OSError()
+            App.refresh_runtime(app)
+            self.drain_events()
+            self.assertTrue(app._home_failed_runtime)
+            self.assertIn("读取失败", app.runtime_status_var.get())
+            api.configs.side_effect = None
+            api.configs.return_value = {"mode": "direct"}
+            App.refresh_runtime(app, manual=True)
+            self.drain_events()
+            self.assertFalse(app._home_failed_runtime)
+            self.assertEqual(app.runtime["mode"], "direct")
+            self.assertNotIn("读取失败", app.runtime_status_var.get())
+
+    def test_navigation_keeps_inflight_subscription_and_refreshes_real_changes(self):
+        app = self.app
+        app.select_page(5)
+        app._reset_subscriptions()
+        app.connection_stale = app._home_failed_runtime = False
+        app.apply_runtime({"mode": "rule"}, {})
+        app.runtime_next_due = app._home_runtime_read + 30
+        deadline = app._subscription_due = 1234.
+        ticket = app._subscription_request = object()
+        self.addCleanup(app._reset_subscriptions)
+        with patch.object(app, "refresh_runtime") as refresh, \
+                patch.object(app, "refresh_route_settings", wraps=app.refresh_route_settings) as route:
+            for idx in (0, 2, 5, 2, 0, 5):
+                app.select_page(idx, settings_section="connect" if idx == 2 else None)
+            self.assertIs(app._subscription_request, ticket)
+            self.assertEqual(app._subscription_due, deadline)
+            refresh.assert_not_called()
+            route.assert_not_called()
+            app.select_page(2, settings_section="routes")
+            route.assert_called_once()
+            app.select_page(0)
+            app.runtime_revision += 1
+            app.select_page(2)
+            refresh.assert_called_once_with(manual=False)
+            refresh.reset_mock()
+            app.apply_runtime({"mode": "rule"}, {})
+            app.runtime_next_due = app._home_runtime_read + 30
+            self.assertTrue(app._runtime_fresh_for_settings(app._home_runtime_read + 1))
+            self.assertFalse(app._runtime_fresh_for_settings(app._home_runtime_read + 4))
+            app.runtime_next_due = 0.
+            app.select_page(2)
+            refresh.assert_called_once_with(manual=False)
+
     def test_home_subscription_poll_isolated_from_controller_and_drops_stale_payload(self):
         app = self.app
         app.select_page(5)

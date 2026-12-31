@@ -146,7 +146,7 @@ class EmbeddedHome:
         self.check_at = self.ping_at = self.deadline = 0.
         self.failure = ""
         self.retries, self.retry_at = 0, 0.
-        self.cached = None
+        self.cached = self._park_job = None
         self._focus_options = None
         for name in ("<Map>", "<Unmap>", "<Configure>", "<Destroy>"):
             self.home.bind(name, self._event, add='+')
@@ -176,28 +176,51 @@ class EmbeddedHome:
         if not self.surface.model:
             return None
         return (action_signature(self.surface), self.surface.slot, self.surface._palette['name'],
-                self.app.views.values.get('accent'), self.surface.route_first)
+                self.app.views.values.get('accent', 'iris'), self.surface.route_first)
 
     def enter(self):
         """An explicit navigation can precede Map, or reuse a still-mapped page."""
         if self.blocked or self.app.closing:
             return
-        if self.cached and self.channel and not self.channel.failed.is_set() and self._eligible():
-            # Reuse an already composited frame only when the theme and the
-            # entire action context are unchanged. The new revision still
+        if (self.cached and self.channel and not self.channel.failed.is_set()
+                and self._eligible() and self.cached == self._identity()):
+            # Reuse only the pixels. The new session revision still
             # invalidates any queued click from a previous visit.
-            if self.cached == self._identity():
-                self.host.place(x=0, y=0, relwidth=1, relheight=1)
-                self._reveal()
-        self.cached = None
-        self._queue(0)
+            if self._park_job is None and not self.active:
+                # The document is still loaded but the compositor was
+                # parked. Wake it under the outgoing page's cover before
+                # mapping the host, avoiding a full second Tk dashboard.
+                self.channel.send('@show')
+            self.host.place(x=0, y=0, relwidth=1, relheight=1)
+            self._reveal()
+        else:
+            self.cached = None
+        # Map also requests a tick. Schedule one for an already mapped page,
+        # without forcing another synchronous geometry pass.
+        if self.job is None:
+            self.job = self.home.after_idle(self._tick)
 
     def leave(self):
-        if self.active and self.shown:
-            self.cached = self._identity()
+        # Unmap and explicit navigation can both report the same departure.
+        # A real minimize or shutdown must end even a pending grace period.
+        if (self.app._visual_hidden or self.app.closing or self.app.active_page == 5
+                or (not self.active and self._park_job is None)):
+            self.cached = None
         self._hide()
         if self.shown:
             self._native()
+
+    def _cancel_park(self):
+        if self._park_job is not None:
+            self.home.after_cancel(self._park_job)
+            self._park_job = None
+
+    def _park(self):
+        self._park_job = None
+        if not self.active and not self.shown and self.channel:
+            # IsVisible=False suspends composition without navigating the
+            # document. Keep its identity for the next eligibility check.
+            self.channel.send('@hide')
 
     def _queue(self, ms):
         if self.job is None and not self.blocked:
@@ -207,12 +230,21 @@ class EmbeddedHome:
         if self.job is not None:
             self.home.after_cancel(self.job)
             self.job = None
+        displayed = self.active or self.shown or self._park_job is not None
         if self.active:
             self.active = False
             self.session.invalidate()
             self.last = None
             if self.channel:
                 self.channel.send({'type': 'reset'})
+        if self.cached:
+            # Keep only the last frame during a short round trip through
+            # two other tabs. No hidden polling, picker, or active inputs.
+            if self._park_job is None:
+                self._park_job = self.home.after(2400, self._park)
+        elif displayed:
+            self._cancel_park()
+            if self.channel:
                 self.channel.send('@hide')
 
     def _handoff(self, destination):
@@ -267,6 +299,9 @@ class EmbeddedHome:
                 not (self.home.picker and self.home.picker.winfo_ismapped()))
 
     def _start(self, now):
+        # Cancel only once the page actually became viewable. A second
+        # click may have redirected a pending enter before its idle tick.
+        self._cancel_park()
         if not self.host:
             self.host = tk.Frame(self.home, bd=0, highlightthickness=0, takefocus=False,
                                  bg=self.surface._palette["bg"])
@@ -317,6 +352,10 @@ class EmbeddedHome:
             self.check_at = 0.
         elif kind == 'painted':
             if self.last and event.get('revision') == self.session.revision:
+                # Record exactly what was sent. A controller update can have
+                # changed the live model since this document last painted.
+                self.cached = (self.session.signature, self.last['slot'], self.last['theme'],
+                               self.last['accent'], self.last['routesFirst'])
                 self._reveal()
         elif kind == 'alive':
             if self.shown:
@@ -381,8 +420,15 @@ class EmbeddedHome:
         if self.blocked:
             return
         try:
-            if self.app.closing or not self.home.winfo_viewable() or self.app.active_page != 5:
+            if self.app.closing or self.app.active_page != 5:
                 self.leave()
+                return
+            if not self.home.winfo_viewable():
+                # During a return Tk may need multiple idle passes before
+                # the child's Map event. This is not a second departure:
+                # keep the frame in place and let Map resume the session.
+                if self.active:
+                    self.leave()
                 return
             if not self._eligible():
                 if self.channel:
@@ -395,7 +441,6 @@ class EmbeddedHome:
                 self._queue(max(1, round((self.retry_at-now)*1000)))
                 return
             if not self.active:
-                self.cached = None
                 self._start(now)
             self._exchange(now)
             if self.failure:

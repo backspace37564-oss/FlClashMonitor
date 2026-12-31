@@ -2663,10 +2663,42 @@ class PageSwap:
 
     def __init__(self):
         self._covers = {}
+        self._pending = {}
         self._busy = False
 
+    def _uncover(self, host):
+        cover = self._covers.get(host)
+        if cover is not None:
+            cover.place_forget()
+
+    def _destroyed(self, event):
+        host = event.widget
+        self._covers.pop(host, None)
+        token = self._pending.pop(host, None)
+        if token is not None:
+            host.after_cancel(token)
+
+    def _settle(self, host, after_layout):
+        self._pending.pop(host, None)
+        try:
+            if host not in self._covers or not host.winfo_viewable():
+                return
+            # A single idle callback can precede the Map of grandchildren.
+            # Drain only layout/paint before uncovering, never timers, keys
+            # or new pointer input. An idle callback can also destroy a host.
+            host.update_idletasks()
+            if host not in self._covers or host in self._pending:
+                return
+            for ready in after_layout:
+                ready()
+            if host in self._covers and host not in self._pending:
+                PaintSurface.prepare_visible(host)
+        finally:
+            if host not in self._pending:
+                self._uncover(host)
+
     @contextmanager
-    def hold(self, host, *, enabled=True):
+    def hold(self, host, *, enabled=True, defer=False):
         # Opening a particular settings tab from another page is one swap.
         if not enabled or self._busy or not host.winfo_viewable():
             yield
@@ -2677,24 +2709,33 @@ class PageSwap:
             # old pixels. No screen capture, copied text or extra focus stop.
             cover = tk.Frame(host, bg="", bd=0, highlightthickness=0, takefocus=False)
             self._covers[host] = cover
+            host.bind("<Destroy>", self._destroyed, add="+")
         self._busy = True
+        pending = self._pending.pop(host, None)
         try:
-            cover.place(x=0, y=0, relwidth=1, relheight=1)
-            cover.lift()
-            # Map the cover before any unmap, then settle the new geometry
-            # beneath it. Never dispatch clicks/timers with a nested update().
-            host.update_idletasks()
-            yield
-            host.update_idletasks()
-            PaintSurface.prepare_visible(host)
+            if pending is not None:
+                host.after_cancel(pending)
+            else:
+                cover.place(x=0, y=0, relwidth=1, relheight=1)
+                cover.lift()
+                # Map before unmapping the outgoing page so it cannot flash.
+                host.update_idletasks()
+            after_layout = [] if defer else None
+            yield after_layout
+            if host not in self._covers:
+                return
+            if defer:
+                # Let Tk batch geometry after the input handler returns.
+                # A new destination takes over the still-mapped cover.
+                self._pending[host] = host.after_idle(self._settle, host, after_layout)
+            else:
+                host.update_idletasks()
+                if host in self._covers:
+                    PaintSurface.prepare_visible(host)
         finally:
-            try:
-                cover.place_forget()
-            except tk.TclError:
-                # The application may have been destroyed by an idle callback.
-                self._covers.pop(host, None)
-            finally:
-                self._busy = False
+            self._busy = False
+            if host not in self._pending:
+                self._uncover(host)
 
 
 class NavRail:

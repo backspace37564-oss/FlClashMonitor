@@ -1225,6 +1225,9 @@ class App:
             return
         self._visual_hidden = True
         self._motion_clock.suspend()
+        web = getattr(getattr(self, "home", None), "accelerator", None)
+        if web:
+            web.leave()
         self.toasts.pause("hidden")
         for name in ("_theme_job", "import_job", "_hero_labels_job", "_status_wrap_job",
                      "_controls_size_job", "_region_wrap_job", "_route_layout_job"):
@@ -1247,6 +1250,9 @@ class App:
         self.toasts.resume("hidden")
         if self._initializing:
             return
+        web = getattr(getattr(self, "home", None), "accelerator", None)
+        if web and self.active_page == 5:
+            web.enter()
         apply_win_titlebar(self.root, self.effective_theme == "dark")
         self.nav_rail.select(self.active_page, animate=False)
         if getattr(self, "_theme_job", None) is None:
@@ -1416,8 +1422,19 @@ class App:
         self.main_area.pack(side="left", fill="both", expand=True)
         self._bg_frames.append(self.main_area)
 
-        # 顶部 FlClash 风格 Hero 状态仪表卡片
-        self.hero_card = CardFrame(self.main_area, padx=16, pady=12)
+        # Keep the viewport fixed when the policy header appears. If it is
+        # packed above page_host, changing pages also resizes the dashboard
+        # and every descendant of the incoming page a second time.
+        self.page_host = tk.Frame(self.main_area, bd=0)
+        self.page_host.pack(fill="both", expand=True)
+        self._bg_frames.append(self.page_host)
+        self._page_swap = PageSwap()
+        self._page_motion = PageMotion(self.root, self._page_swap)
+        self._page_body = tk.Frame(self.page_host, bd=0, takefocus=False)
+        self._page_motion.mount(self._page_body)
+        self._bg_frames.append(self._page_body)
+
+        self.hero_card = CardFrame(self._page_body, padx=16, pady=12)
         self.hero_card.pack(fill="x", pady=(0, 12))
         self._themed_widgets.append(self.hero_card)
         hb = self.hero_card.body
@@ -1482,16 +1499,6 @@ class App:
         self.pause_button.pack(side="left")
         self._themed_widgets.append(self.pause_button)
         self.update_pause_label()
-
-        # 页面容器
-        self.page_host = tk.Frame(self.main_area, bd=0)
-        self.page_host.pack(fill="both", expand=True)
-        self._bg_frames.append(self.page_host)
-        self._page_swap = PageSwap()
-        self._page_motion = PageMotion(self.root, self._page_swap)
-        self._page_body = tk.Frame(self.page_host, bd=0, takefocus=False)
-        self._page_motion.mount(self._page_body)
-        self._bg_frames.append(self._page_body)
 
         self.pages = [tk.Frame(self._page_body, bd=0) for _ in range(6)]
         for pg in self.pages:
@@ -1635,7 +1642,8 @@ class App:
         if self.active_page != 0:
             self.hero_card.pack_forget()
         elif not self.hero_card.winfo_manager():
-            self.hero_card.pack(fill='x', pady=(0, 12), before=self.status_bar)
+            before = self.pages[0] if self.pages[0].winfo_manager() == "pack" else None
+            self.hero_card.pack(fill="x", pady=(0, 12), before=before)
 
     def _shortcut_appearance(self, _=None):
         if self.active_page != 2 or self._settings_key != 'appearance' or self.config_read_failed:
@@ -3303,6 +3311,12 @@ class App:
             if previous:
                 self._page_motion.before_hide(self.settings_scroll)
                 self._focus_before_hide(self.settings_tabs, self.settings_scroll)
+        if key == "routes":
+            # Do not rebuild five controller-backed choices on every visit
+            # to unrelated settings. Keep them current when opened directly.
+            self.refresh_route_settings()
+        elif key == "backup":
+            self._sync_backup_action()
         switching = changing and bool(previous) and animate
         with self._page_motion.hold(self._settings_viewport, self.settings_scroll,
                                     enabled=switching, scale=self.scale) as enter:
@@ -5236,8 +5250,10 @@ class App:
         # equivalent. Keep that final layout inside the same visual change.
         previous = self.active_page
         changing = idx != previous and not self._initializing and not self._visual_hidden
-        with self._page_motion.hold(self.main_area, self._page_body,
-                                    enabled=changing, scale=self.scale) as enter:
+        # The rail owns cross-page motion. Moving a whole hierarchy of
+        # Windows child windows on every frame makes input and painting
+        # contend with one another, particularly during a fast reversal.
+        with self._page_swap.hold(self.page_host, enabled=changing, defer=True) as after_layout:
             self._select_page(idx, settings_section=settings_section)
             web = getattr(self.home, "accelerator", None)
             if web and self.active_page != previous:
@@ -5251,13 +5267,9 @@ class App:
                 for replacement in self.page_host.pack_slaves():
                     replacement.pack(in_=self._page_body)
             showing = changing and self.active_page != previous
-            # The embedded browser owns its own pointer routing. The native
-            # fallback, like the other Tk pages, can hand input to PageMotion.
-            web_visible = self.active_page == 5 and getattr(self.home.surface, "_web_visible", False)
-            if showing and self.animations_enabled and not web_visible:
-                enter()
             for page in self._page_body.pack_slaves():
-                self._page_motion.prepare_page(page, showing=showing)
+                if page is not self.hero_card:
+                    self._page_motion.prepare_page(page, showing=showing, after_layout=after_layout)
 
     def _select_page(self, idx, *, settings_section=None):
         previous = getattr(self, "active_page", None)
@@ -5278,22 +5290,20 @@ class App:
         self.active_page = idx
         self._sync_recovery_button()
         self._show_page_header()
-        for i, page in enumerate(self.pages):
-            if i == idx:
-                page.pack(in_=self._page_body, fill="both", expand=True)
-            else:
-                page.pack_forget()
+        if previous is not None and previous != idx:
+            self.pages[previous].pack_forget()
+        page = self.pages[idx]
+        if not page.winfo_manager():
+            page.pack(in_=self._page_body, fill="both", expand=True)
         animate = not self._visual_hidden and not self._initializing
         self.nav_rail.select(idx, animate=animate)
         if idx == getattr(getattr(self, 'inventory', None), 'index', -1):
             self.inventory.refresh()
-            self._subscription_due = 0.
-            if (not self.independent and not getattr(self, '_initializing', False)
-                    and not self.config_read_failed and self.s.api and CONFIG.exists()
-                    and not self.data and not self.busy):
-                self.launch("refresh")
+            if not self.independent:
+                self._sync_empty_navigation()
         elif idx == 5 or (idx==6 and hasattr(self,'source_hub')):
-            self._subscription_due = 0.
+            # Navigation does not invalidate a local subscription read. A
+            # zero deadline deliberately discards even in-flight results.
             self._refresh_home()
         elif idx == 4:
             self._refresh_observation()
@@ -5302,15 +5312,25 @@ class App:
         elif idx == 1:
             self._refresh_log_table()
         elif idx == 2:
-            self._sync_backup_action()
-            self.refresh_route_settings()
             if self.config_read_failed:
                 self._show_settings_section("backup", animate=previous == idx)
                 return
             self._show_settings_section(settings_section or self._settings_key, animate=previous == idx)
-            self.refresh_runtime(manual=False)
-            if not self.data and CONFIG.exists() and not self.busy:
-                self.launch("refresh")
+            now = time.monotonic()
+            retrying = self.connection_stale and now < self.monitor_retry_at
+            if not (retrying and self._home_failed_runtime) and not self._runtime_fresh_for_settings(now):
+                self.refresh_runtime(manual=False)
+            self._sync_empty_navigation()
+
+    def _sync_empty_navigation(self):
+        # Entering a view is a background read. A forced refresh also
+        # rebuilds providers and emits button feedback on every failed hop.
+        if (self._initializing or self.data or self.busy or not self.s.api
+                or self.config_read_failed or not CONFIG.exists()):
+            return
+        if time.monotonic() < self.monitor_retry_at or controller_backoff(self.s, 'snapshot'):
+            return
+        self.launch("sync")
 
     def _shortcut_search(self, _=None):
         if hasattr(self, "inventory") and (self.active_page != 0 or
@@ -5788,6 +5808,7 @@ class App:
             self.watch.reset()
         self._watch_degraded = False
         self._home_runtime_read = 0.
+        self._runtime_read_scope = None
         self._home_proxy = None
         self._home_failed_runtime = False
         self._reset_subscriptions()
@@ -7586,6 +7607,7 @@ class App:
         self._home_failed_runtime = True
         self._home_proxy = None
         self._home_runtime_read = 0.
+        self._runtime_read_scope = None
         self.runtime, self.live_rules, self.live_other_target = {}, None, ""
         self._invalidate_evidence(reason)
         self.runtime_mode_seg.set("")
@@ -7597,9 +7619,22 @@ class App:
         self.update_route_cards()
         self._refresh_mode_desc()
 
+    def _runtime_fresh_for_settings(self, now):
+        # Only coalesce back-to-back visits to the same controller. A
+        # requested recheck, failed read, profile change or manual refresh
+        # must still take the normal path.
+        return (self._home_runtime_read > 0 and 0 <= now - self._home_runtime_read < 3
+                and self.runtime_next_due > now and bool(self.runtime)
+                and not self.connection_stale and not self._home_failed_runtime
+                and not getattr(self, "_profile_confirming", False)
+                and getattr(self, "_runtime_read_scope", None) ==
+                (self.generation, self.runtime_revision, self.quality_signature, self._quality_session()))
+
     def apply_runtime(self, data, proxy, *, strict=None):
         self.runtime = {**data, "mode": core_mode(data)} if isinstance(data, dict) else {}
         self._home_runtime_read = time.monotonic()
+        self._runtime_read_scope = (self.generation, self.runtime_revision,
+                                    self.quality_signature, self._quality_session())
         self._home_proxy = proxy.get("enabled")
         self._home_pac = bool(proxy.get("pac"))
         self._home_failed_runtime = False
@@ -7662,7 +7697,7 @@ class App:
                 self.events.put(("runtime_loaded", generation, revision, manual, data,
                                  read_windows_proxy_state(), rules, "", None, signature, strict, job))
             except Exception as exc:
-                error = str(exc)
+                error = str(exc).strip() or type(exc).__name__
                 if s.secret:
                     error = error.replace(s.secret, "•••")
                 self.events.put(("runtime_loaded", generation, revision, manual, None, None, None,
@@ -11523,10 +11558,16 @@ class App:
             if hasattr(self, "app_routes"):
                 self.app_routes.check_runtime(data, rules)
             if err:
-                self._unconfirmed_runtime("运行状态读取失败，请重新自查。", f"运行状态读取失败：{err}")
+                hint = (WORKER_UNAVAILABLE if err == WORKER_UNAVAILABLE else
+                        controller_failure_caption(err, independent=self.independent))
+                # The inline row has the same two lines as a successful
+                # read. Keep long transport details in the redacted log.
+                status = f"运行状态读取失败\n{hint}"
+                if manual or not self._home_failed_runtime or self.runtime_status_var.get() != status:
+                    self.record("运行状态", err)
+                self._unconfirmed_runtime("运行状态读取失败，请重新自查。", status)
                 if manual:
-                    target = "本机内核" if self.independent else "FlClash"
-                    self.display(f"读取{target}运行状态失败：{err}", "#db4444")
+                    self.display(hint, "#db4444")
             else:
                 previous_state = (self.runtime.get("mode"), self.active_other_target(), self.route_conflicts)
                 self.live_rules = rules

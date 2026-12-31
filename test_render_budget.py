@@ -125,6 +125,70 @@ class RenderBudgetTests(HiddenTk):
             self.assertEqual(len(host.place_slaves()), 1)
         self.assertFalse(host.place_slaves())
 
+    def test_navigation_batches_layout_and_only_uncovers_the_last_request(self):
+        swap = ui.PageSwap()
+        host = self.visible(tk.Frame(self.root))
+        host.pack()
+        self.root.update_idletasks()
+        events = []
+        with swap.hold(host, defer=True):
+            cover, = host.place_slaves()
+            host.after_idle(lambda: events.append("paint"))
+        self.assertFalse(events)
+        self.assertFalse(swap._busy)
+        first = swap._pending[host]
+        with swap.hold(host, defer=True):
+            self.assertEqual(host.place_slaves(), [cover])
+        self.assertNotEqual(first, swap._pending[host])
+        self.assertFalse(events)
+        # No nested update() may dispatch another click or an unrelated
+        # network callback in the layout phase.
+        timer = host.after(0, lambda: events.append("timer"))
+        self.root.update_idletasks()
+        self.assertEqual(events, ["paint"])
+        self.assertFalse(host.place_slaves())
+        self.assertFalse(swap._pending)
+        host.after_cancel(timer)
+
+    def test_failed_redirect_releases_pending_cover_without_a_timer(self):
+        swap = ui.PageSwap()
+        host = self.visible(tk.Frame(self.root))
+        host.pack()
+        with swap.hold(host, defer=True):
+            pass
+        with self.assertRaises(ValueError):
+            with swap.hold(host, defer=True):
+                raise ValueError("redirect")
+        self.assertFalse(host.place_slaves())
+        self.assertFalse(swap._pending)
+        self.assertFalse(swap._busy)
+
+    def test_only_latest_destination_repairs_children_after_layout(self):
+        swap = ui.PageSwap()
+        host = self.visible(tk.Frame(self.root))
+        host.pack()
+        self.root.update_idletasks()
+        events = []
+        with swap.hold(host, defer=True) as ready:
+            ready.append(lambda: events.append("stale"))
+        with swap.hold(host, defer=True) as ready:
+            host.after_idle(lambda: host.after_idle(lambda: events.append("mapped")))
+            ready.append(lambda: events.append(("repair", bool(host.place_slaves()))))
+        self.root.update_idletasks()
+        self.assertEqual(events, ["mapped", ("repair", True)])
+        self.assertFalse(host.place_slaves())
+
+    def test_destroy_cancels_deferred_paint(self):
+        swap = ui.PageSwap()
+        host = self.visible(tk.Frame(self.root))
+        with swap.hold(host, defer=True) as ready:
+            ready.append(lambda: self.fail("ran a destroyed page"))
+        token = swap._pending[host]
+        host.destroy()
+        self.assertNotIn(token, self.root.tk.call("after", "info"))
+        self.root.update_idletasks()
+        self.assertFalse(swap._covers or swap._pending)
+
     def test_page_swap_paints_final_size_before_reveal_and_preserves_other_timers(self):
         swap = ui.PageSwap()
         host = self.visible(tk.Frame(self.root))

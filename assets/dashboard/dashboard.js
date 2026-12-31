@@ -207,7 +207,12 @@ const coords={
   document.addEventListener('visibilitychange',()=>pulse());
   function map(row,snap) {
     const id=JSON.stringify([row.slot,row.node,row.route,row.camera,row.area]);
-    if (scene===id && !snap) return;
+    if (scene===id) {
+      // Returning to the same route only resumes its stopped tracer.
+      // Keep the composited SVG, labels and the camera in place.
+      if (snap) pulse();
+      return;
+    }
     scene=id;
     const east=row.camera==='japan'||row.camera==='korea'||row.slot==='domestic';
     const changed=east!==camera.classList.contains('east');
