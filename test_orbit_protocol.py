@@ -364,6 +364,14 @@ class DashboardContract(unittest.TestCase):
             self.app._home_action.assert_called_once_with(key, "codex")
             self.app._home_action.reset_mock()
 
+    def test_source_fraction_updates_even_when_the_selected_node_count_is_unchanged(self):
+        rt = self.show_catalog(sources=3, selected_sources=1, selected=40, total=85)
+        self.assertEqual(rt['intro']['note'], '已选 1/3 个来源 · 40/85 个节点')
+        self.launch = replace(self.launch, live=True)
+        self.assertEqual(self.view.state()['runtime']['selectionLabel'], rt['intro']['note'])
+        self.launch = replace(self.launch, selected_sources=2)
+        self.assertEqual(self.view.state()['runtime']['selectionLabel'], '已选 2/3 个来源 · 40/85 个节点')
+
     def test_offline_launch_distinguishes_system_proxy_and_local_port(self):
         rt = self.show_catalog(draft=True)
         self.assertTrue(rt["intro"]["ready"])
@@ -435,6 +443,84 @@ class DashboardContract(unittest.TestCase):
         host._native = Mock(side_effect=lambda: setattr(host, "shown", False))
         host._reveal = Mock(side_effect=lambda: setattr(host, "shown", True))
         return host
+
+    def test_native_preview_stops_input_immediately_then_releases_the_process(self):
+        host = self.warm_home()
+        pipe = host.channel
+        self.app.active_page = 2
+        host.leave()
+        self.app.views.values['dashboard'] = 'native'
+        host.preference_changed()
+        self.assertFalse(host.active or host.shown or host.job or host.last or host.cached)
+        self.assertIsNone(host.session.signature)
+        pipe.send.assert_called_with('@hide')
+        host.home.after.assert_called_with(host.RETURN_GRACE_MS, host._release)
+        count = host.home.after.call_count
+        host.preference_changed()
+        self.app.active_page = 5
+        host.enter()
+        host._tick()
+        self.assertEqual(host.home.after.call_count, count)
+        self.assertIsNone(host.job)
+        pipe.close.assert_not_called()
+        host._release()
+        pipe.close.assert_called_once()
+        self.assertIsNone(host.channel)
+        self.assertIsNone(host.host)
+
+    def test_fast_style_reversal_reuses_only_a_healthy_inactive_renderer(self):
+        host = self.warm_home()
+        previous = host.channel
+        revision = host.session.revision
+        self.app.active_page = 2
+        host.leave()
+        self.app.views.values['dashboard'] = 'classic'
+        host.preference_changed()
+        self.app.views.values['dashboard'] = 'orbit'
+        host.preference_changed()
+        self.assertIsNone(host._release_job)
+        self.assertIsNone(host.cached)
+        self.assertIs(host.channel, previous)
+        self.app.active_page = 5
+        host.enter()
+        self.assertFalse(host.shown)
+        host._start(1.)
+        host.last = host.session.state()
+        self.assertGreater(host.session.revision, revision)
+        host._accept(dict(type='painted', revision=revision), 1.)
+        host._reveal.assert_not_called()
+        host._accept(dict(type='painted', revision=host.session.revision), 1.)
+        host._reveal.assert_called_once()
+
+    def test_failed_host_and_hidden_app_never_wait_for_style_grace(self):
+        for failed in (False, True):
+            host = self.warm_home()
+            self.app.active_page = 2
+            host.leave()
+            pipe = host.channel
+            self.app.views.values['dashboard'] = 'native'
+            pipe.failed.is_set.return_value = failed
+            host.preference_changed()
+            if not failed:
+                self.assertIsNotNone(host._release_job)
+                self.app._visual_hidden = True
+                host.leave()
+            self.assertIsNone(host.channel)
+            self.assertIsNone(host._release_job)
+            pipe.close.assert_called_once()
+            self.app.views.values['dashboard'] = 'orbit'
+
+    def test_only_current_paint_or_departure_finishes_short_receive_burst(self):
+        host = self.warm_home()
+        host._await_paint_until = 2.
+        revision = host.session.revision
+        host._accept(dict(type='painted', revision=revision-1), 1.)
+        self.assertEqual(host._await_paint_until, 2.)
+        host._accept(dict(type='painted', revision=revision), 1.)
+        self.assertEqual(host._await_paint_until, 0.)
+        host._await_paint_until = 3.
+        host.leave()
+        self.assertEqual(host._await_paint_until, 0.)
 
     def test_quick_return_reuses_pixels_but_not_the_old_revision(self):
         host = self.warm_home()
@@ -612,6 +698,75 @@ class DashboardContract(unittest.TestCase):
         self.app.views.values['dashboard']='native'
         host.preference_changed()
         self.assertFalse(host.blocked)
+
+    def test_same_dashboard_retries_only_a_failed_renderer_and_preserves_preferences(self):
+        from main import App
+        app = object.__new__(App)
+        app.home, app.views = self.app.home, self.app.views
+        app.home.accelerator = host = EmbeddedHome(self.app, None)
+        app.view_controls = {'dashboard': Mock()}
+        app.views.set = Mock()
+        app.select_page = Mock()
+        self.app.active_page = 2
+        self.assertTrue(app.set_view_option('dashboard', 'orbit'))
+        app.select_page.assert_not_called()
+        host.blocked, host.failure, host.retries, host.retry_at = True, 'render', 1, 1234.
+        host.preference_changed()
+        self.assertTrue(host.blocked)
+        app._sync_dashboard_retry()
+        label = app.view_controls['dashboard'].set_labels
+        self.assertEqual(label.call_args.args[0]['orbit'], '重试星轨')
+        self.assertTrue(app.set_view_option('dashboard', 'orbit'))
+        self.assertEqual((host.blocked, host.failure, host.retries, host.retry_at), (False, '', 0, 0.))
+        self.assertEqual(label.call_args.args[0]['orbit'], '星轨')
+        app.select_page.assert_called_once_with(5)
+        app.views.set.assert_not_called()
+        self.assertIsNone(host.job)
+        self.assertFalse(host.retry())
+        host.blocked = True
+        self.app.closing = True
+        self.assertFalse(host.retry())
+        self.app.closing = False
+        self.app.views.values['dashboard'] = 'native'
+        self.assertFalse(host.retry())
+
+    def test_retry_notice_tracks_only_its_own_current_frame(self):
+        for change in ('success', 'newer', 'unrelated', 'failed', 'redirect'):
+            with self.subTest(change=change):
+                app = fixture()
+                app.active_page = 2
+                app.home.winfo_viewable = lambda: True
+                host = EmbeddedHome(app, None)
+                host._reveal = Mock()
+                host.blocked = True
+                warning = '连接异常，请查看自查。'
+                notes = [warning if change == 'unrelated' else host.FALLBACK_NOTICE]
+                app.status = NS(get=lambda: notes[-1])
+                app.display = lambda text, color: notes.append(text)
+                self.assertTrue(host.retry())
+                self.assertEqual(notes[-1], warning if change == 'unrelated' else host.RETRY_NOTICE)
+                if change == 'failed':
+                    host.failure = 'runtime'
+                    host._recover()
+                    self.assertEqual(notes[-1], host.FALLBACK_NOTICE)
+                    self.assertFalse(host._manual_retry)
+                    continue
+                if change == 'redirect':
+                    app.views.values['dashboard'] = 'native'
+                    host.preference_changed()
+                    self.assertNotEqual(notes[-1], host.RETRY_NOTICE)
+                    self.assertFalse(host._manual_retry)
+                    continue
+                host.last = host.session.state()
+                before = list(notes)
+                host._accept(dict(type='painted', revision=host.session.revision - 1), 0.)
+                self.assertEqual(notes, before)
+                self.assertTrue(host._manual_retry)
+                if change == 'newer':
+                    notes.append(warning)
+                host._accept(dict(type='painted', revision=host.session.revision), 0.)
+                self.assertFalse(host._manual_retry)
+                self.assertEqual(notes[-1], '星轨首页已恢复。' if change == 'success' else warning)
 
     def test_no_action_before_a_new_state_or_during_modal(self):
         host = EmbeddedHome(self.app, None)

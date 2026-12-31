@@ -42,7 +42,7 @@ class BundleContract(unittest.TestCase):
                     'resident_sources', 'resident_priority', 'priority_feedback', 'flclash_runtime',
                     'classic_region_sources', 'flclash_tray', 'windows_listeners',
                     'orbit_home', 'orbit_art', 'orbit_chart', 'orbit_picker', 'orbit_panels',
-                    'orbit_protocol', 'orbit_view', 'motion_timing', 'page_motion'}
+                    'orbit_protocol', 'orbit_view', 'motion_timing', 'page_motion', 'page_deck'}
         self.assertFalse(required.difference(MODULES))
 
     def test_version_must_match_both_product_and_setup_before_writing_hashes(self):

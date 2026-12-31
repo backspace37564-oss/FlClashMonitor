@@ -43,7 +43,7 @@ def local_notes(dirty, unreadable):
 
 class OfflineCheck(ScrollArea):
     def __init__(self, app):
-        super().__init__(app.page_host, bg_key='bg')
+        super().__init__(getattr(app, "_page_body", app.page_host), bg_key='bg')
         app._themed_widgets.append(self)
         self.app = app
         self.token = None

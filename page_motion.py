@@ -4,6 +4,7 @@ from contextlib import contextmanager
 import tkinter as tk
 from tkinter import ttk
 
+from page_deck import parked
 from ui_kit import MotionClock, ScrollArea, bind_widget_event
 
 
@@ -27,6 +28,13 @@ class PageMotion:
         self._body = None
         self._offset = 0
         self._pressed = None
+        self._release_job = None
+        # A long press can outlive the tween. Only the widget under that
+        # press needs lifecycle hooks, even if its own release returns break.
+        self._press_tag = f"PagePress{id(self)}"
+        root.bind_class(self._press_tag, "<Unmap>", self._release)
+        root.bind_class(self._press_tag, "<Destroy>", self._release)
+        root.bind_class(self._press_tag, "<ButtonRelease-1>", self._defer_release)
         self._scrolls = {}
         bind_widget_event(root, "<Unmap>", self._unmapped)
         bind_widget_event(root, "<FocusOut>", self._release)
@@ -63,29 +71,42 @@ class PageMotion:
         # Re-packing an unchanged canvas can leave its actual window unmapped
         # until Expose, after the cover is gone. Invalidate just that item at
         # its current coordinates once the parent has its final geometry.
-        missing = [a for a in self._scrolls[page]
-                   if a.inner.winfo_exists() and not a.inner.winfo_ismapped()]
-        if missing:
+        # A retained canvas can also be mapped at its *previous* width.
+        # Its new Configure event is delivered only during this layout.
+        areas = self._scrolls[page]
+        if areas:
             if after_layout is not None:
                 # Register with the swap, not after_idle: nested canvases
                 # can still be unmapped on the first idle pass. Redirects
                 # automatically discard this old destination's callback.
-                after_layout.append(lambda: self._restore_canvases(missing))
+                after_layout.append(lambda: self._restore_canvases(areas))
                 return
             page.update_idletasks()
-            self._restore_canvases(missing)
+            self._restore_canvases(areas)
+
+    def stop_scroll(self, panel):
+        for area in self._scrolls.get(panel, ()):
+            if area.winfo_exists():
+                area.takeover()
 
     @staticmethod
-    def _restore_canvases(missing):
-        changed = None
-        for area in missing:
-            if (area.canvas.winfo_exists() and area.canvas.winfo_viewable()
-                    and not area.inner.winfo_ismapped()):
-                canvas, item = area.canvas, area._win_id
+    def _restore_canvases(areas):
+        for area in areas:
+            canvas = area.canvas
+            if (parked(area) or not area.canvas_window.winfo_exists()
+                    or not canvas.winfo_viewable()):
+                continue
+            # Drain the pending resize only for a page being shown. Normal
+            # interactive resizing continues to coalesce width changes.
+            pending = area._width_job is not None
+            missing = not area.canvas_window.winfo_ismapped()
+            if pending:
+                area._schedule_width(immediate=True)
+            if missing:
+                item = area._win_id
                 canvas.coords(item, *canvas.coords(item))
-                changed = canvas
-        if changed is not None:
-            changed.update_idletasks()
+            if pending or missing:
+                canvas.update_idletasks()
 
     def _dismiss_list(self, container):
         """Dismiss only the disappearing subtree's own Tcl combobox list."""
@@ -115,8 +136,27 @@ class PageMotion:
             # A direct press without prior motion must keep the same hit box
             # through release, including the very edge of a small switch.
             if event.widget.winfo_exists() and event.widget.winfo_viewable():
+                self._clear_press()
                 self._pressed = event.widget
+                event.widget.bindtags((self._press_tag, *event.widget.bindtags()))
             return
+        self.finish()
+
+    def _clear_press(self):
+        if self._release_job is not None:
+            self.root.after_cancel(self._release_job)
+            self._release_job = None
+        widget, self._pressed = self._pressed, None
+        if widget is not None and widget.winfo_exists():
+            widget.bindtags(tuple(t for t in widget.bindtags() if t != self._press_tag))
+
+    def _defer_release(self, event):
+        # Let the widget/class bindings check the original hit box first.
+        if self._release_job is None and self._pressed is event.widget:
+            self._release_job = self.root.after_idle(self._finish_release)
+
+    def _finish_release(self):
+        self._release_job = None
         self.finish()
 
     def _release(self, _):
@@ -154,11 +194,11 @@ class PageMotion:
             self._body.place_configure(x=x)
         self._offset = x
         if value == 0:
-            self._pressed = None
+            self._clear_press()
             self._body = None
 
     @contextmanager
-    def hold(self, host, body, *, enabled, scale):
+    def hold(self, host, body, *, enabled, scale, front=None):
         """Stage the first position under PageSwap, time only visible travel."""
         prepared = False
 
@@ -175,7 +215,7 @@ class PageMotion:
                     prepared = True
 
         try:
-            with self.swap.hold(host, enabled=enabled):
+            with self.swap.hold(host, enabled=enabled, front=front):
                 yield enter
             if prepared and self._body is body:
                 token = self.clock.tween(body, "page", self._offset, 0, duration=.270,

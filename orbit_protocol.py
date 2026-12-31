@@ -120,12 +120,12 @@ def _runtime(surface, model):
     launch = surface._effective_launch()
     if not model.independent or not launch:
         return None
+    from landing import offline_summary, selection_summary
     intro = None
     if launch.live:
         title = launch.task or ('连接已中断' if launch.interrupted else (
             getattr(launch, 'capture_label', '') or ('已接入系统代理' if launch.owned else '仅开本机端口')))
     else:
-        from landing import offline_summary
         ready, title, note = offline_summary(launch)
         usage = _measurement(launch.fraction)
         intro = dict(ready=ready, recovery=launch.recovery, note=label(note),
@@ -136,6 +136,7 @@ def _runtime(surface, model):
             "interrupted": launch.interrupted, "live": launch.live,
             "draft": launch.draft, "selected": launch.selected, "total": launch.total,
             "sources": launch.sources, "intro": intro,
+            "selectionLabel": label(selection_summary(launch)) if launch.live else "",
             "regions": [[label(name), count] for name, count, _ in _regions(launch)]}
 
 

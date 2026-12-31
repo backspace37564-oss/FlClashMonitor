@@ -163,6 +163,15 @@ def _source_name(store, item):
     return label
 
 
+def _selected_source_label(store):
+    """The footer follows the visible cards, even with attached local providers."""
+    from .source_groups import display
+    selected = store.selected
+    count = len(display(store).selected_owners(selected))
+    detail = f'（{len(selected)} 份配置）' if len(selected) > count else ''
+    return f'{count} 个来源{detail}'
+
+
 def _selection_caption(store, target, live, action='使用此订阅'):
     """Describe the actual choice separately from the highlighted preview."""
     from .resident import scope_for
@@ -178,7 +187,7 @@ def _selection_caption(store, target, live, action='使用此订阅'):
         state = ('正在使用' if live else '已选主订阅') + f'「{name}」'
     parts = [state]
     if len(selected) > 1:
-        parts.append(f'共选 {len(selected)} 个来源')
+        parts.append('共选 ' + _selected_source_label(store))
     if any(k not in selected for k in store.resident_ids):
         parts.append('部分常驻未启用' if any(k in selected for k in store.resident_ids) else '常驻未启用')
     excluded = store.mix.get('excluded', {})
@@ -427,7 +436,7 @@ class Desktop(main.App):
         nav.pack(fill='x',before=self.nav_items[5])
         self.nav_items.append(nav)
         self._themed_widgets.append(nav)
-        page = tk.Frame(self.page_host,bd=0)
+        page = tk.Frame(self._page_body, bd=0)
         self._bg_frames.append(page)
         self.pages.append(page)
         self.local_area = area = ScrollArea(page,bg_key='bg')
@@ -883,7 +892,7 @@ class Desktop(main.App):
             self.local_feedback.configure(text=message)
         visible = source.display_items
         groups = source.display_groups
-        active_sources = {groups.owner(k) for k in source.selected}
+        active_sources = groups.selected_owners(source.selected)
         resident_groups = {groups.owner(k) for k in source.resident_ids}
         self.profiles['values'] = [
             f"#{p['number']}  {p['name']}"
@@ -2515,7 +2524,7 @@ class Desktop(main.App):
         if kind == 'preselect':
             text = f"已为「{result['group']}」预选「{result['label']}」，连接时优先使用。"
         if kind == 'mix' and not changed:
-            text = '已保存勾选，连接后生效。'
+            text = f'已保存勾选 · {_selected_source_label(self.backend.sources)}，连接后生效。'
         if isinstance(result, _SourceReceipt):
             text = result.title + ('。新选择在连接后生效。' if kind in ('select','mix') else '。')
         if hasattr(self, 'inventory') and (kind in ('index','mix') or self.active_page==self.inventory.index):
@@ -2534,17 +2543,19 @@ class Desktop(main.App):
         self._local_view('' if routine else text)
         if text and self.active_page == 6 and (resident_edit or kind in
                 ('resident','mix','select','switch','refresh','add','cached','start','stop','delete')):
-            if self.backend.sources.backup_warning or kind in ('start','stop'):
+            if self.backend.sources.backup_warning or kind in ('start','stop','mix'):
                 self.status.set(text)
             elif self.backend.sources.active:
                 self.status.set(('当前连接' if self._live() else '当前勾选') +
-                                f' · {len(self.backend.sources.selected)} 个来源    点击卡片可预览订阅。')
+                                ' · ' + _selected_source_label(self.backend.sources))
             else:
                 self.status.set('请添加订阅。')
         if kind in ('start','stop','take','release') and self.active_page == 5:
             self.home.canvas.yview_moveto(0)
+        # The footer survives navigation. A saved selection must supersede
+        # the previous source count even when the list has its own receipt.
         if (text and self.active_page != 6 and
-                not (kind in ('mix','preselect') and self.active_page == self.inventory.index
+                not (kind == 'preselect' and self.active_page == self.inventory.index
                      and not self.backend.sources.backup_warning)):
             self.status.set(text)
         if hasattr(self,'proxy_bar'):
@@ -2720,22 +2731,40 @@ class Desktop(main.App):
         else:
             super()._show_page_header()
 
+    def _panel(self, idx):
+        # Route focus, scroll cancellation and the handoff through the actual
+        # visible widget, including a disconnected editor or local check.
+        name = {0: "group_plan", 3: "offline_check"}.get(idx)
+        if name and (page := getattr(self, name, None)) is not None and page.winfo_manager():
+            return page
+        return super()._panel(idx)
+
+    def _discard_panel(self, idx, panel):
+        # A core state change can replace a panel without selecting a new
+        # page. Retire its input just as we would for an explicit page turn.
+        if panel.winfo_manager():
+            self._page_motion.before_hide(panel)
+            self._page_motion.stop_scroll(panel)
+            self._focus_before_hide(self.nav_items[idx], panel)
+            self._page_deck.hide(panel, discard=True)
+
     def _present_check(self, *, run=False):
         page = self.offline_check
         if self.backend.core is None:
-            self.pages[3].pack_forget()
+            self._discard_panel(3, self.pages[3])
             if not page.winfo_manager():
-                page.pack(fill='both', expand=True)
+                self._page_deck.show(page, retain=True, unmap_on_hide=True)
             if run:
                 page.run()
             else:
                 page.show_idle()
         elif page.winfo_manager():
-            page.pack_forget()
-            self.pages[3].pack(fill='both', expand=True)
+            self._discard_panel(3, page)
+            self._mount_panel(3)
 
     def _present_groups(self):
         if self.backend.core is None:
+            self._discard_panel(0, self._policy_layer)
             self.pages[0].pack_forget()
             self.hero_card.pack_forget()
             if not self.backend.sources.active or self.backend.sources.recovery_required:
@@ -2743,10 +2772,10 @@ class Desktop(main.App):
                 return
             self.group_plan.present()
             if not self.group_plan.winfo_manager():
-                self.group_plan.pack(fill='both',expand=True)
+                self._page_deck.show(self.group_plan, retain=True, unmap_on_hide=True)
         elif self.group_plan.winfo_manager():
-            self.group_plan.pack_forget()
-            self.pages[0].pack(fill='both',expand=True)
+            self._discard_panel(0, self.group_plan)
+            self._mount_panel(0)
             self._show_page_header()
             self._queue_controls_size()
 
@@ -2783,10 +2812,6 @@ class Desktop(main.App):
                 need='请先连接' if self.backend.sources.active else '请先导入订阅并连接'
                 reason=f'查看「{target}」前，{need}。'
             idx=6
-        if idx != 0:
-            self.group_plan.pack_forget()
-        if idx != 3:
-            self.offline_check.pack_forget()
         # Only the resolved destination can start the shared navigation animation.
         super()._select_page(idx, settings_section=settings_section)
         if idx == 0 and self.ready:

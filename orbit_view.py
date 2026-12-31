@@ -12,6 +12,7 @@ from time import monotonic
 import tkinter as tk
 
 from orbit_protocol import DashboardSession, action_signature
+from page_deck import focus_neighbor
 
 
 def _return_keyboard(api, root, holder, destination):
@@ -136,6 +137,10 @@ class Channel:
 class EmbeddedHome:
     """An initially covered native child. Reveal only after the document has painted."""
 
+    RETURN_GRACE_MS = 2400
+    FALLBACK_NOTICE = "已临时使用轻量首页。可在「设置 → 外观」中点击「重试星轨」。"
+    RETRY_NOTICE = "正在重新加载星轨，期间可继续使用轻量首页。"
+
     def __init__(self, app, exe):
         self._keyboard = _keyboard_api() if os.name == 'nt' else None
         self.app, self.home, self.exe = app, app.home, exe
@@ -144,9 +149,12 @@ class EmbeddedHome:
         self.channel = self.host = self.job = self.last = None
         self.ready = self.shown = self.active = self.sized = self.blocked = False
         self.check_at = self.ping_at = self.deadline = 0.
+        self._await_paint_until = 0.
+        self._manual_retry = False
         self.failure = ""
         self.retries, self.retry_at = 0, 0.
         self.cached = self._park_job = None
+        self._release_job = None
         self._focus_options = None
         for name in ("<Map>", "<Unmap>", "<Configure>", "<Destroy>"):
             self.home.bind(name, self._event, add='+')
@@ -159,18 +167,63 @@ class EmbeddedHome:
             self._stop(destroy=True)
         elif event.type == tk.EventType.Unmap:
             self.leave()
-        elif not self.blocked:
+        elif not self.blocked and self._release_job is None:
             self.sized = True
             self._queue(0)
 
     def preference_changed(self):
         if self.app.views.values.get('dashboard') != 'orbit':
-            self._stop()
+            if self._manual_retry:
+                self._replace_notice(self.RETRY_NOTICE, "已切换首页样式。", "gray")
+                self._manual_retry = False
+            # Close input and composition now. Switching styles twice while
+            # WebView2 is still exiting can otherwise delay startup for seconds.
+            # Keep no reusable pixels and never extend the disposable view's
+            # deadline for unrelated preference changes.
+            if (self.ready and self.channel and not self.channel.failed.is_set()
+                    and not self.failure and not self.app._visual_hidden and not self.app.closing):
+                if self._release_job is None:
+                    self.cached = None
+                    self._hide()
+                    self._native()
+                    self._release_job = self.home.after(self.RETURN_GRACE_MS, self._release)
+            else:
+                self._stop()
             self.blocked = False
             self.failure, self.retries, self.retry_at = "", 0, 0.
-        elif not self.blocked and self.home.winfo_viewable():
+            return
+        self._cancel_release()
+        if not self.blocked and self.app.active_page == 5 and self.home.winfo_viewable():
             self.check_at = 0.
             self._queue(0)
+
+    def retry(self):
+        """A deliberate retry, never a loop triggered by unrelated preferences."""
+        if not self.blocked or self.app.closing or self.app.views.values.get('dashboard') != 'orbit':
+            return False
+        self.blocked = False
+        self.failure, self.retries, self.retry_at = "", 0, 0.
+        self._manual_retry = True
+        self._replace_notice(self.FALLBACK_NOTICE, self.RETRY_NOTICE, 'gray')
+        self.preference_changed()
+        return True
+
+    def _replace_notice(self, old, new, color):
+        # The footer also carries live connection and repair warnings.
+        # A delayed renderer reply may only replace its own earlier notice.
+        status = getattr(self.app, "status", None)
+        if not self.app.closing and status is not None and status.get() == old:
+            self.app.display(new, color)
+
+    def _cancel_release(self):
+        if self._release_job is not None:
+            self.home.after_cancel(self._release_job)
+            self._release_job = None
+
+    def _release(self):
+        self._release_job = None
+        if self.app.views.values.get('dashboard') != 'orbit':
+            self._stop()
 
     def _identity(self):
         if not self.surface.model:
@@ -180,7 +233,7 @@ class EmbeddedHome:
 
     def enter(self):
         """An explicit navigation can precede Map, or reuse a still-mapped page."""
-        if self.blocked or self.app.closing:
+        if self.blocked or self.app.closing or self._release_job is not None:
             return
         if (self.cached and self.channel and not self.channel.failed.is_set()
                 and self._eligible() and self.cached == self._identity()):
@@ -201,6 +254,9 @@ class EmbeddedHome:
             self.job = self.home.after_idle(self._tick)
 
     def leave(self):
+        if self._release_job is not None and (self.app._visual_hidden or self.app.closing):
+            self._stop()
+            return
         # Unmap and explicit navigation can both report the same departure.
         # A real minimize or shutdown must end even a pending grace period.
         if (self.app._visual_hidden or self.app.closing or self.app.active_page == 5
@@ -227,6 +283,7 @@ class EmbeddedHome:
             self.job = self.home.after(ms, self._tick)
 
     def _hide(self):
+        self._await_paint_until = 0.
         if self.job is not None:
             self.home.after_cancel(self.job)
             self.job = None
@@ -241,7 +298,7 @@ class EmbeddedHome:
             # Keep only the last frame during a short round trip through
             # two other tabs. No hidden polling, picker, or active inputs.
             if self._park_job is None:
-                self._park_job = self.home.after(2400, self._park)
+                self._park_job = self.home.after(self.RETURN_GRACE_MS, self._park)
         elif displayed:
             self._cancel_park()
             if self.channel:
@@ -273,6 +330,7 @@ class EmbeddedHome:
                 self.surface._schedule_paint()
 
     def _stop(self, destroy=False):
+        self._cancel_release()
         self.cached = None
         self._hide()
         if self.channel:
@@ -340,7 +398,7 @@ class EmbeddedHome:
     def _accept(self, event, now):
         if isinstance(event, str):
             if self.shown and self.last and not self.app.root.grab_current():
-                widget = self.host.tk_focusPrev() if event == '@previous' else self.host.tk_focusNext()
+                widget = focus_neighbor(self.host, event == '@previous')
                 if not widget or widget is self.host or str(widget).startswith(str(self.home)+"."):
                     widget = self.app.nav_items[5]
                 if not self._handoff(widget):
@@ -352,11 +410,15 @@ class EmbeddedHome:
             self.check_at = 0.
         elif kind == 'painted':
             if self.last and event.get('revision') == self.session.revision:
+                self._await_paint_until = 0.
                 # Record exactly what was sent. A controller update can have
                 # changed the live model since this document last painted.
                 self.cached = (self.session.signature, self.last['slot'], self.last['theme'],
                                self.last['accent'], self.last['routesFirst'])
                 self._reveal()
+                if self._manual_retry:
+                    self._manual_retry = False
+                    self._replace_notice(self.RETRY_NOTICE, "星轨首页已恢复。", "#219b67")
         elif kind == 'alive':
             if self.shown:
                 self.deadline = now+12
@@ -398,6 +460,9 @@ class EmbeddedHome:
                 self.last = payload
                 pipe.send(payload)
                 if opening:
+                    # A short, bounded receive burst avoids adding a full
+                    # 15 ms polling interval after the browser's second RAF.
+                    self._await_paint_until = now + .080
                     pipe.send('@show')
             while self.session.responses:
                 pipe.send(self.session.responses.popleft())
@@ -413,11 +478,15 @@ class EmbeddedHome:
             return
         self.blocked = True
         if self.home.winfo_viewable() and not self.app.closing:
-            self.app.display("已使用轻量首页。可在外观设置中重新选择星轨。", "#deab22")
+            if self._manual_retry:
+                self._replace_notice(self.RETRY_NOTICE, self.FALLBACK_NOTICE, "#deab22")
+            else:
+                self.app.display(self.FALLBACK_NOTICE, "#deab22")
+        self._manual_retry = False
 
     def _tick(self):
         self.job = None
-        if self.blocked:
+        if self.blocked or self._release_job is not None:
             return
         try:
             if self.app.closing or self.app.active_page != 5:
@@ -446,7 +515,7 @@ class EmbeddedHome:
             if self.failure:
                 self._recover()
             elif self.active:
-                self._queue(15 if self.ready else 30)
+                self._queue(4 if now < self._await_paint_until else 15 if self.ready else 30)
         except Exception as exc:
             # An optional renderer must not take down monitoring or strand a blank window.
             self.failure = type(exc).__name__

@@ -68,6 +68,29 @@ def pair(subscription=None, local=None, *others):
 
 
 class MixedEvidence(unittest.TestCase):
+    def test_home_and_footer_count_selected_cards_without_merging_sources(self):
+        from landing import offline_summary, snapshot
+        from .desktop import _selected_source_label, _selection_caption
+        store = pair(None, None, (33, mixed('另一本地节点', port=51822), True),
+                     (44, mixed('其他订阅', port=51823), False))
+        store.items[1]['display_parent'] = store.items[2]['display_parent'] = 11
+        store.active, store.resident_ids, store.data = store.items[0], (), {}
+        store.selected = (11, 22, 33)
+        store.mix = {'ids': list(store.selected)}
+        before = deepcopy((store.items, store.mix, store.selected))
+        app = NS(backend=NS(sources=store, core=None), local_task='', connection_loss='')
+        state = snapshot(app)
+        self.assertEqual((state.selected_sources, state.sources), (1, 2))
+        self.assertEqual((state.selected, state.total), (15, 20))
+        self.assertEqual(offline_summary(state)[2], '已选 1/2 个来源 · 15/20 个节点')
+        self.assertEqual(_selected_source_label(store), '1 个来源（3 份配置）')
+        self.assertIn('共选 1 个来源（3 份配置）', _selection_caption(store, None, False))
+        self.assertEqual((store.items, store.mix, store.selected), before)
+        store.selected = (22, 44)
+        store.mix = {'ids': list(store.selected)}
+        self.assertEqual(_selected_source_label(store), '2 个来源')
+        self.assertEqual(offline_summary(snapshot(app))[2], '已选 2/2 个来源 · 10/20 个节点')
+
     def test_saved_manual_parent_survives_reviewed_upgrades_and_reload(self):
         from . import test_ssh_review as memory
         from .flcache import FileSnapshot, Snapshot

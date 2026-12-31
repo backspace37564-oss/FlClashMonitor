@@ -3,6 +3,7 @@ from dataclasses import dataclass, replace
 from classic_multisub import hydration_status, retry_hydration
 from subscription_summary import NO_DATE, Subscription, catalog_others, profile_label
 from overview_state import ActionState, viewport_density
+from page_deck import parked
 from ui_kit import PaintSurface, FONT_SM, FONT_BOLD, stroke_icon, draw_rounded_rect, mix_color
 
 
@@ -262,7 +263,8 @@ class StandaloneActions:
     def queue(self):
         # Desktop updates the selection, button eligibility and prompt after
         # presenting the tiles. Coalesce them into a single projection.
-        if not self._closed and self._job is None and self.footer.master.winfo_viewable():
+        if (not self._closed and self._job is None and not parked(self.footer.master)
+                and self.footer.master.winfo_viewable()):
             self._job = self.strip.after_idle(self.sync)
 
     def _identity(self):
@@ -343,6 +345,8 @@ class StandaloneActions:
         if self._closed:
             return
         self._job = None
+        if parked(self.footer.master):
+            return
         app = self.app
         store = app.backend.sources
         key = app._source_target_id
@@ -664,7 +668,7 @@ class ClassicSources:
         self._state = None
         nav = NavRailItem(app.rail,'sources','连接与订阅',command=lambda:app.select_page(6))
         app.nav_items.append(nav)
-        page = tk.Frame(app.page_host,bd=0)
+        page = tk.Frame(getattr(app, "_page_body", app.page_host), bd=0)
         app._bg_frames.append(page)
         app.pages.append(page)
         self._dense = self._details_open = False

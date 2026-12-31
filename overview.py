@@ -8,6 +8,7 @@ from monitor import ROUTE_ORDER
 from service_evidence import Check
 from overview_state import effective_launch, viewport_density
 from orbit_home import OrbitHome
+from page_deck import parked
 from ui_kit import (
     SwitchFeedbackView,
     SwitchTarget,
@@ -84,6 +85,11 @@ class HomePage(ScrollArea):
             self.picker.apply_theme(self.surface._palette)
             self.picker.set_animation_enabled(self.surface._animate)
         self.picker.open_for(app, slot)
+
+    def suspend(self):
+        if self.picker:
+            self.picker.dismiss(immediate=True, focus=False)
+        self.surface._unmap(None)
 
 
 class Dashboard(OrbitHome, PaintSurface):
@@ -311,7 +317,7 @@ class Dashboard(OrbitHome, PaintSurface):
         self._profile_page = min(self._profile_page, max(0, (len(model.profiles)-2)//PROFILE_PAGE_SIZE))
         if not old or model.paused != old.paused or model.switch_enabled != old.switch_enabled:
             origin = self._knob
-            if old and self._animate and not self._web_visible and self.winfo_viewable():
+            if old and self._animate and not self._web_visible and not parked(self) and self.winfo_viewable():
                 self._move_knob(origin)
             else:
                 self._stop_switch()
@@ -324,6 +330,7 @@ class Dashboard(OrbitHome, PaintSurface):
         self._reveal = ""
 
     def _unmap(self, _):
+        """Stop native dashboard activity on unmap or retained-page departure."""
         self._stop_arc()
         self._reading_layout = None
         self._stop_reveal()
@@ -331,7 +338,7 @@ class Dashboard(OrbitHome, PaintSurface):
         self._stop_switch()
         self.pressed = self.hover = self.focus_key = ""
         self._pressed_view = None
-        self.configure(cursor="")
+        self._hover_cursor(False)
 
     def destroy(self):
         self._stop_arc()
@@ -365,10 +372,17 @@ class Dashboard(OrbitHome, PaintSurface):
             rest = getattr(self, "_attention_tone", "warn") if key == "attention" else "muted"
             self.itemconfigure("hint-"+key, fill=self._palette["text" if state else rest])
 
+    def _hover_cursor(self, active):
+        # Even a no-op Canvas configure invalidates the entire dashboard.
+        # On departure that repaint would delay the incoming page.
+        cursor = "hand2" if active else ""
+        if str(self.cget("cursor")) != cursor:
+            self.configure(cursor=cursor)
+
     def _hover_over(self, key):
         if key != self.hover:
             previous, self.hover = self.hover, key
-            self.configure(cursor="hand2" if key else "")
+            self._hover_cursor(bool(key))
             self._highlight(previous)
             self._highlight(key)
 
@@ -631,7 +645,7 @@ class Dashboard(OrbitHome, PaintSurface):
             self._stop_reveal()
             self.tools = False
             self._stop_slide()
-            if self._animate and not self._web_visible and self.winfo_ismapped() and self._tab_item:
+            if self._animate and not self._web_visible and not parked(self) and self.winfo_ismapped() and self._tab_item:
                 coords = self.coords(self._tab_item)
                 if coords:
                     self._slide_from = time.monotonic(), coords[0]
@@ -790,7 +804,7 @@ class Dashboard(OrbitHome, PaintSurface):
         if not self._tab_item or not self._slide_from:
             return
         left, top = self._tab_target
-        if not self._animate or not self.winfo_ismapped():
+        if not self._animate or parked(self) or not self.winfo_ismapped():
             self._stop_slide()
             self.coords(self._tab_item, left, top)
             return
@@ -1412,7 +1426,7 @@ class Dashboard(OrbitHome, PaintSurface):
             self.delete(*prior)
         if self.hover and self.hover not in self.hits:
             self.hover = ""
-            self.configure(cursor="")
+            self._hover_cursor(False)
         if self.pressed and (self.pressed not in self.hits
                              or self._pressed_view != self._action_identity(self.pressed)):
             previous, self.pressed = self.pressed, ""
@@ -1442,5 +1456,5 @@ class Dashboard(OrbitHome, PaintSurface):
     def _reveal_details(self):
         self._reveal_job = None
         target, self._reveal = self._reveal, ""
-        if target in self._sections and self.winfo_ismapped():
+        if target in self._sections and not parked(self) and self.winfo_ismapped():
             self._show_range(*self._sections[target])

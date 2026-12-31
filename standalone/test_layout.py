@@ -155,6 +155,11 @@ class Layout(unittest.TestCase):
                     br.after_cancel(app._startup_update_job)
                     app._startup_update_job = None
                 self.assertEqual(app.active_page,5)
+                # The first visit must not take the update form apart just
+                # to append the mode selector or recreate a backup card.
+                for name in ('update', 'backup'):
+                    cards = app._settings_cards[name]
+                    self.assertEqual(tuple(cards[0].master.pack_slaves()), cards)
                 self.assertFalse(app.home.surface.launch.sources)
                 app.home.surface.activate('desk-sources')
                 self.assertEqual(app.active_page, 6)
@@ -340,10 +345,16 @@ class Layout(unittest.TestCase):
 
                 self.assertEqual(len(pane.ids),2)
                 self.assertNotEqual(tuple(pane.ids),b.sources.selected)
+                app.status.set('当前勾选 · 1 个来源')
                 pane.apply()
                 app._handle_event(app.events.get(timeout=5))
                 self.assertEqual(len(b.sources.selected),2)
                 self.assertFalse(pane.dirty)
+                self.assertIn('2 个来源', app.status.get())
+                self.assertIn('连接后生效', app.status.get())
+                app.select_page(5)
+                self.assertIn('2 个来源', app.status.get())
+                app.select_page(pane.index)
                 pane.query.set(' · 2')
                 pane.refresh()
                 self.assertEqual(len(pane.shown),1)
@@ -365,6 +376,8 @@ class Layout(unittest.TestCase):
                 app._handle_event(app.events.get(timeout=5))
                 self.assertEqual(b.sources.selected,(p['id'],))
                 self.assertFalse(b.sources.mix)
+                self.assertIn('1 个来源', app.status.get())
+                self.assertNotIn('点击卡片', app.status.get())
                 params=b.connect(app.s,dedicated=False)
                 app.local_kind, app.local_task = 'start', '正在连接'
                 app.select_page(0)
@@ -461,7 +474,12 @@ class Layout(unittest.TestCase):
                     app.select_page(2, settings_section=section)
                     self.assertEqual(app.active_page, 2)
                     self.assertEqual(app._settings_key, section)
-                    self.assertEqual(app.mode_button.winfo_manager(), 'pack')
+                    button = app.mode_button if section == 'connect' else app.update_mode_button
+                    self.assertEqual(button.winfo_manager(), 'pack')
+                    self.assertTrue(str(button).startswith(str(app.settings_scroll.inner) + '.'))
+                    self.assertEqual(button._command, app.switch_client_mode)
+                self.assertIsNot(app.mode_button, app.update_mode_button)
+                self.assertEqual(app.mode_button.winfo_manager(), 'pack')
                 self.assertEqual(app.update_btn.winfo_manager(), 'pack')
                 with patch('main.check_github_update', return_value=None) as lookup, \
                         patch('main.threading.Thread') as thread:

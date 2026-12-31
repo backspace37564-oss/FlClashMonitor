@@ -134,6 +134,10 @@ class SourceGroups:
     def owner(self, source_id):
         return self.owners.get(source_id, source_id)
 
+    def selected_owners(self, selected):
+        """Count each visible source once. Never use this for physical routing IDs."""
+        return {self.owner(key) for key in selected}
+
     def items(self, items):
         return [p for p in items if p['id'] not in self.owners]
 

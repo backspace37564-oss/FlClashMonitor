@@ -10,6 +10,7 @@ import sys
 from weakref import WeakSet
 from ctypes import wintypes
 from functools import lru_cache
+from page_deck import parked
 import tkinter as tk
 from tkinter import ttk
 from tkinter import font as tkfont
@@ -1346,7 +1347,8 @@ class MotionClock:
 
     def _visible(self, owner):
         try:
-            return not self._suspended and not self._closed and owner.winfo_viewable()
+            return (not self._suspended and not self._closed and not parked(owner)
+                    and owner.winfo_viewable())
         except tk.TclError:
             return False
 
@@ -1379,12 +1381,24 @@ class MotionClock:
                     if child.winfo_toplevel() is owner:
                         self._restore(child)
 
+    def resume_panel(self, panel):
+        """Flush only pending work for this newly revealed, still-mapped tree."""
+        if self._closed or self._suspended or not self._waiting:
+            return
+        prefix = str(panel) + "."
+        for owner in tuple(self._waiting):
+            if (str(owner) + ".").startswith(prefix):
+                self._restore(owner)
+
     def _restore(self, owner):
         endpoints = owner._motion_endpoints
         for channel, job in tuple(endpoints.items()):
             if endpoints.get(channel) is job and self._visible(owner):
                 del endpoints[channel]
-                self._deliver((owner, channel), job, job.goal)
+                if job.repeating and not self._reduce:
+                    self.pulse(owner, channel, job.frame, period=job.duration)
+                else:
+                    self._deliver((owner, channel), job, job.goal)
         if not endpoints:
             self._waiting.discard(owner)
 
@@ -1875,14 +1889,16 @@ class PillButton(Motion, RoundPanel):
         if "text" in kw:
             self.set_text(kw.pop("text"))
         if "state" in kw:
-            self._disabled = kw.pop("state") == "disabled"
-            if self._disabled:
-                self._hovered = self._pressed = False
-                self.cancel_motion("press")
-                self._sink = 0
-            self._sync_cursor()
-            self._layout_caption()
-            self._refresh(False)
+            disabled = kw.pop("state") == "disabled"
+            if disabled != self._disabled:
+                self._disabled = disabled
+                if disabled:
+                    self._hovered = self._pressed = False
+                    self.cancel_motion("press")
+                    self._sink = 0
+                self._sync_cursor()
+                self._layout_caption()
+                self._refresh(False)
         if "command" in kw:
             self._command = kw.pop("command")
         if kw:
@@ -2698,10 +2714,32 @@ class PageSwap:
                 self._uncover(host)
 
     @contextmanager
-    def hold(self, host, *, enabled=True, defer=False):
+    def hold(self, host, *, enabled=True, defer=False, front=None):
         # Opening a particular settings tab from another page is one swap.
         if not enabled or self._busy or not host.winfo_viewable():
             yield
+            return
+        if front is not None and host not in self._pending:
+            # A background-less Tk frame preserves ordinary sibling pixels
+            # but hides a separately composited child. Keep that real child
+            # on top through layout instead. Do not dispatch user input
+            # while it is being retired, even in the deferred page path.
+            self._busy = True
+            try:
+                with front as previous:
+                    after_layout = []
+                    yield after_layout
+                    if parked(previous) and previous.winfo_exists():
+                        previous.lift()
+                    if host.winfo_exists():
+                        host.update_idletasks()
+                    if host.winfo_exists():
+                        for ready in after_layout:
+                            ready()
+                        if host.winfo_exists():
+                            PaintSurface.prepare_visible(host)
+            finally:
+                self._busy = False
             return
         cover = self._covers.get(host)
         if cover is None:
@@ -2784,6 +2822,11 @@ class NavRail:
     def select(self, page_id, *, animate=True):
         if page_id not in self.items:
             raise KeyError(page_id)
+        previous = self.items.get(self._selected)
+        if previous is not None and page_id != self._selected and previous._focused:
+            # A focused rail button must not retain an outline (or receive
+            # Space) for the previous page after mouse/shortcut navigation.
+            self.items[page_id].focus_set()
         self._selected = page_id
         for key, item in self.items.items():
             item.set_selected(key == page_id, animate=animate and self._enabled)
@@ -3521,7 +3564,7 @@ class PaintSurface(SoftCanvas):
         for surface in tuple(getattr(host._root(), "_paint_surfaces", ())):
             if not surface._paint_dirty and surface._scheduled is None:
                 continue
-            if not str(surface).startswith(prefix) or not surface.winfo_viewable():
+            if not str(surface).startswith(prefix) or parked(surface) or not surface.winfo_viewable():
                 continue
             surface._stop_pending()
             surface._exposed()
@@ -3558,12 +3601,12 @@ class PaintSurface(SoftCanvas):
         self._queue_paint(0)
 
     def _queue_paint(self, delay):
-        if self._scheduled is None and self.winfo_viewable():
+        if self._scheduled is None and not parked(self) and self.winfo_viewable():
             self._scheduled = self.after(delay, self._flush_paint) if delay else self.after_idle(self._flush_paint)
 
     def _flush_paint(self):
         self._scheduled = None
-        if self.winfo_viewable():
+        if not parked(self) and self.winfo_viewable():
             width, height = self.winfo_width(), self.winfo_height()
             size = self._size_key(width, height)
             if self._paint_dirty or size != self._painted_size:
@@ -4171,13 +4214,15 @@ class ScrollArea(tk.Frame, WheelMotion):
         self.canvas.configure(yscrollcommand=self.scrollbar.set)
         self.scrollbar.pack(side="right", fill="y")
         self.canvas.pack(side="left", fill="both", expand=True)
-        self.inner = tk.Frame(self.canvas, bd=0)
+        # The canvas item is stable even when a subclass exposes a
+        # different inner frame as its current content.
+        self.canvas_window = self.inner = tk.Frame(self.canvas, bd=0)
         # Give the content an explicit width even before the first Configure.
         # Otherwise a hidden/resized page can size itself from its own wrapping
         # labels, alternating between two layouts forever during idle processing.
         self._win_id = self.canvas.create_window(
-            (0, 0), window=self.inner, anchor="nw", width=max(1, self.canvas.winfo_reqwidth()))
-        self.inner.bind("<Configure>", self._sync_scrollregion)
+            (0, 0), window=self.canvas_window, anchor="nw", width=max(1, self.canvas.winfo_reqwidth()))
+        self.canvas_window.bind("<Configure>", self._sync_scrollregion)
         self._inner_size = None
         self._scrollregion_job = None
         self._last_scrollregion = None
@@ -4278,7 +4323,8 @@ class ScrollArea(tk.Frame, WheelMotion):
 
     def _reveal_focus(self, widget):
         self._focus_job = None
-        if not widget.winfo_exists() or not widget.winfo_ismapped() or str(self.tk.call('focus')) != str(widget):
+        if (parked(widget) or not widget.winfo_exists() or not widget.winfo_ismapped()
+                or str(self.tk.call('focus')) != str(widget)):
             return
         if widget.winfo_height() < self.canvas.winfo_height():
             self.reveal(widget)
@@ -4317,6 +4363,93 @@ class ScrollArea(tk.Frame, WheelMotion):
         self.scrollbar.configure(style="Card.Vertical.TScrollbar" if self._bg_key == "card" else "Vertical.TScrollbar")
 
 
+class SectionScroll(ScrollArea):
+    """Keep a tab's measured content together under one scrolling canvas."""
+
+    def __init__(self, master, deck):
+        super().__init__(master)
+        self._deck = deck
+        self._sections = []
+        self._reserve = []
+        self._fit_job = None
+        self.bind("<Destroy>", self._cancel_fit, add="+")
+        self.inner = self.add_section()
+        self.inner.place(x=0, relwidth=1)
+        self.canvas.bind("<Configure>", self._prepare_extra, add="+")
+
+    def add_section(self, *, reserve=False):
+        section = tk.Frame(self.canvas_window, bd=0, takefocus=False)
+        section.bind("<Configure>", self._fit, add="+")
+        self._sections.append(section)
+        if reserve:
+            self._reserve.append(section)
+        return section
+
+    def _prepare_extra(self, event):
+        if not self._reserve or event.width <= 1:
+            return
+        for section in self._reserve:
+            if section is self.inner or section.winfo_manager():
+                continue
+            self._deck.prepare_section(section)
+            if section in self._deck.layers:
+                self._deck.mark_hidden(section, True)
+                section.place(x=-event.width-2, width=event.width)
+        self._reserve.clear()
+
+    def _cancel_fit(self, event=None):
+        if self._fit_job is not None and (event is None or event.widget is self):
+            self.after_cancel(self._fit_job)
+            self._fit_job = None
+
+    def _fit_idle(self):
+        self._fit_job = None
+        self._fit()
+
+    def _fit(self, event=None):
+        if event is None or event.widget is self.inner:
+            height = self.inner.winfo_reqheight()
+            if height != self.canvas_window.winfo_reqheight():
+                self.canvas_window.configure(height=height)
+
+    def show(self, cards):
+        self.jump(0)
+        section = cards[0].master
+        switching = self.inner is not section
+        if switching:
+            old = self.inner
+            if old.winfo_width() > 1 and old in self._deck.layers:
+                width = old.winfo_width()
+                self._deck.park(old, x=-width-2, width=width, relwidth=0)
+            else:
+                old.place_forget()
+            self.inner = section
+            section.place(x=0, width=0, relwidth=1)
+            self._deck.reveal(section)
+        self._deck.prepare_section(section)
+        # An untouched tab keeps its layout, including scrollable controls.
+        current = section.pack_slaves()
+        repack = tuple(current) != cards
+        if repack:
+            for card in current:
+                card.pack_forget()
+            for card in cards:
+                card.pack(fill="x", pady=(0, 12), padx=(0, 6))
+        if switching or repack:
+            # Pack propagates the new requested height at idle, even if
+            # reduced motion skipped an immediate layout flush.
+            self._cancel_fit()
+            self._fit_job = self.after_idle(self._fit_idle)
+        if not repack:
+            self._fit()
+
+    def apply_theme(self, palette):
+        super().apply_theme(palette)
+        self.canvas_window.configure(bg=palette["bg"])
+        for area in self._sections:
+            area.configure(bg=palette["bg"])
+
+
 def _scroll_owner(widget):
     item = widget
     while item is not None:
@@ -4334,7 +4467,7 @@ def _interrupt_scroll(event):
 def _follow_scroll_focus(event):
     widget = event.widget
     area = _scroll_owner(widget)
-    if area is None or not area.winfo_viewable() or widget in (area, area.inner, area.canvas, area.scrollbar):
+    if area is None or parked(area) or not area.winfo_viewable() or widget in (area, area.inner, area.canvas, area.scrollbar):
         return
     if area._focus_job is not None:
         area.after_cancel(area._focus_job)
@@ -4359,7 +4492,7 @@ def _dispatch_mousewheel(event):
             return
         if isinstance(area, (ScrollArea, NodeCardGrid)):
             try:
-                if area.winfo_exists() and area.winfo_ismapped():
+                if area.winfo_exists() and area.winfo_ismapped() and not parked(area):
                     area.scroll_delta(event.delta)
             except tk.TclError:
                 pass

@@ -32,6 +32,7 @@ class Launch:
     capture_label: str = ''
     source_label: str = ''
     has_local_sources: bool = False
+    selected_sources: int | None = None
 
 
 def usage_line(item):
@@ -50,7 +51,7 @@ def snapshot(app):
     skip = store.mix.get('excluded', {})
     groups = display(store)
     visible = groups.items(store.items)
-    owners = {groups.owner(key) for key in active}
+    owners = groups.selected_owners(active)
     selected = [p for p in visible if p['id'] in owners]
     hidden = groups.hidden(active, skip)
     total = count = 0
@@ -100,7 +101,7 @@ def snapshot(app):
                   owned, interrupted,
                   bool(getattr(getattr(app, 'inventory', None), 'dirty', False)),
                   bool(getattr(store,'recovery_required',False)), capture_label,
-                  source_count(visible), local)
+                  source_count(visible), local, len(selected))
 
 
 @lru_cache(maxsize=12)
@@ -152,6 +153,13 @@ def draw_globe(surface, x, y, edge):
     surface.stamp(x*s, y*s, globe, round(edge*s), p['chart'], p['card'])
 
 
+def selection_summary(d):
+    """Show selected and catalog counts in the same order in both home layouts."""
+    if getattr(d, 'selected_sources', None) is None:
+        return f'共 {d.sources} 个来源 · 已选 {d.selected}/{d.total} 个节点'
+    return f'已选 {d.selected_sources}/{d.sources} 个来源 · {d.selected}/{d.total} 个节点'
+
+
 def offline_summary(d):
     """The two home renderers must agree on what the saved catalog permits."""
     ready = bool(d.sources and d.selected and not d.recovery)
@@ -162,7 +170,7 @@ def offline_summary(d):
     elif d.sources:
         if not ready:
             title = '先选择节点'
-        note = f'{d.sources} 个来源 · 已选 {d.selected} 个节点 · 共 {d.total} 条记录'
+        note = selection_summary(d)
     return ready, d.task or title, note
 
 
@@ -311,7 +319,7 @@ def distribution(surface, w, pad, y, d):
     text(pad, center, '已选节点分布', min(100, title_room), 11, 'text', True)
     if d.live:
         offset = 0 if compact else 106
-        count = f'{d.sources} 个来源 · 已选 {d.selected} 个 · 共 {d.total} 条'
+        count = selection_summary(d)
         text(pad+offset, y+56 if compact else center, count, room if compact else title_room-offset, 9, 'muted')
         if d.draft:
             text(pad, bar-12, '勾选待应用，运行中的组合保持不变', room, 9, 'warn', True)

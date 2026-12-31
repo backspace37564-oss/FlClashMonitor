@@ -75,6 +75,7 @@ from subscription_summary import StartupProfile, Subscription, Subscriptions, re
 from tun_policy import StrictChange, StrictRoute, capture_change, strict_change, strict_route_state
 from network_care import ProtectionPanel, protection_error
 from page_motion import PageMotion
+from page_deck import PageDeck
 from route_insights import ObservationPage
 from quality_feedback import History, Scan
 from quality import (
@@ -84,7 +85,7 @@ from quality import (
 from ui_kit import (
     CardFrame, RoundPanel, FONT, FONT_BOLD, FONT_FAMILY, FONT_HERO, FONT_METRIC, FONT_SM, FONT_TITLE,
     MotionClock, NavRail, PageSwap, ToastManager, SwitchTarget, InternalSwitchReceipt, SwitchFeedbackStore,
-    FilterChip, NavRailItem, NodeCardGrid, PillButton, RouteStatusCard, ScrollArea, SegmentedControl,
+    FilterChip, NavRailItem, NodeCardGrid, PillButton, RouteStatusCard, ScrollArea, SectionScroll, SegmentedControl,
     THEMES, ToggleSwitch, apply_win_titlebar, configure_ttk_style, render_app_icon,
     bind_widget_event, fit_text, system_animations_enabled, LogTableLayout, NodeTableLayout,
 )
@@ -104,6 +105,7 @@ CONFIG_DIR = Path(
 ) / "FlClashMonitor"
 LOG_HEADERS = ("时间", "事件或策略组", "节点或服务", "延迟或可达数", "详情")
 WAITING_FOR_SYNC = ("等待同步", "muted")
+DASHBOARD_STYLES = (('orbit', '星轨'), ('native', '轻量'), ('classic', '经典'))
 DEFAULT_CONFIG = CONFIG_DIR / "config.json"
 CONFIG = DEFAULT_CONFIG
 
@@ -1253,6 +1255,7 @@ class App:
         web = getattr(getattr(self, "home", None), "accelerator", None)
         if web and self.active_page == 5:
             web.enter()
+        self._page_deck.warm(self.pages[2])
         apply_win_titlebar(self.root, self.effective_theme == "dark")
         self.nav_rail.select(self.active_page, animate=False)
         if getattr(self, "_theme_job", None) is None:
@@ -1434,7 +1437,11 @@ class App:
         self._page_motion.mount(self._page_body)
         self._bg_frames.append(self._page_body)
 
-        self.hero_card = CardFrame(self._page_body, padx=16, pady=12)
+        self._page_deck = PageDeck(self._page_body, lambda: self.nav_items[self.active_page],
+                                   on_reveal=self._page_motion.clock.resume_panel)
+        self._policy_layer = tk.Frame(self._page_body, bd=0, takefocus=False)
+        self._bg_frames.append(self._policy_layer)
+        self.hero_card = CardFrame(self._policy_layer, padx=16, pady=12)
         self.hero_card.pack(fill="x", pady=(0, 12))
         self._themed_widgets.append(self.hero_card)
         hb = self.hero_card.body
@@ -1500,7 +1507,8 @@ class App:
         self._themed_widgets.append(self.pause_button)
         self.update_pause_label()
 
-        self.pages = [tk.Frame(self._page_body, bd=0) for _ in range(6)]
+        self.pages = [tk.Frame(self._policy_layer if i == 0 else self._page_body, bd=0)
+                      for i in range(6)]
         for pg in self.pages:
             self._bg_frames.append(pg)
 
@@ -1637,10 +1645,11 @@ class App:
         self._orbit_mark = use_orbit
 
     def _show_page_header(self):
-        # The per-group controls belong to the policy page. Keep the vertical
-        # space available for log details and connection controls elsewhere.
+        # The header travels with the retained policy panel. Detaching it
+        # would resize the table twice and redraw every row on each return.
         if self.active_page != 0:
-            self.hero_card.pack_forget()
+            if self._policy_layer not in self._page_deck.layers or not self._policy_layer.winfo_viewable():
+                self.hero_card.pack_forget()
         elif not self.hero_card.winfo_manager():
             before = self.pages[0] if self.pages[0].winfo_manager() == "pack" else None
             self.hero_card.pack(fill="x", pady=(0, 12), before=before)
@@ -1668,7 +1677,7 @@ class App:
         for key, label, choices in (
             ('accent', '强调色', [('blue','海蓝'),('jade','青松'),('iris','鸢尾'),('amber','琥珀')]),
             ('start', '启动时打开', start),
-            ('dashboard', '首页样式', [('orbit','星轨'),('native','轻量'),('classic','经典')]),
+            ('dashboard', '首页样式', DASHBOARD_STYLES),
             ('layout', '首页顺序', [('usage','订阅在前'),('routes','线路在前')]),
             ('traffic', '首页流量', [('off','关闭'),('rates','速率'),('graph','速率与曲线')]),
             ('view', '全部节点视图', [('cards','卡片'),('list','列表')]),
@@ -1694,7 +1703,8 @@ class App:
                 self.service_combo.bind('<<ComboboxSelected>>', lambda _:
                     self.set_view_option('focus', self.service_keys[self.service_combo.current()]))
             control = SegmentedControl(line, choices, value=self.views.values[key],
-                                       command=partial(self.set_view_option, key))
+                                       command=partial(self.set_view_option, key),
+                                       allow_reselect=key == 'dashboard')
             control.pack(side='right')
             self._themed_widgets.append(control)
             self.view_controls[key] = control
@@ -1741,7 +1751,24 @@ class App:
                 self.select_page(5)
                 self.display('已应用星轨与卡片布局。','#219b67')
 
+    def _sync_dashboard_retry(self):
+        control = self.view_controls.get('dashboard')
+        if control is not None:
+            view = getattr(self.home, 'accelerator', None)
+            labels = dict(DASHBOARD_STYLES)
+            if view and view.blocked and self.views.values['dashboard'] == 'orbit':
+                labels['orbit'] = '重试星轨'
+            control.set_labels(labels)
+
     def set_view_option(self, key, value=None):
+        if key == 'dashboard' and value == self.views.values[key]:
+            # Fallback is temporary. A direct retry must not write the same
+            # preference again or displace the user's last undoable change.
+            view = getattr(self.home, 'accelerator', None)
+            if value == 'orbit' and view and view.retry():
+                self._sync_dashboard_retry()
+                self.select_page(5)
+            return True
         from standalone.sources import Problem
         recovered = False
         previous_service = self.views.home_service
@@ -1788,6 +1815,7 @@ class App:
         self._sync_home_brand()
         if hasattr(self.home, 'accelerator'):
             self.home.accelerator.preference_changed()
+            self._sync_dashboard_retry()
         self.home.surface.route_first = options['layout'] == 'routes'
         self.home.surface.traffic_mode = options['traffic']
         self.traffic.poll(self)
@@ -2779,21 +2807,8 @@ class App:
             switches.pack_configure(side="top" if stacked else "left", anchor="w")
             lock.pack_configure(side="top" if stacked else "right", anchor="w", pady=(3, 0) if stacked else 0)
 
-    def _build_settings_page(self, page):
-        self.settings_tabs = SegmentedControl(
-            page, (("connect", "连接"), ("routes", "分流"), ("appearance", "外观"),
-                   ("update", "更新"), ("backup", "备份")),
-            value="connect", command=self._show_settings_section, bg_key="bg")
-        self.settings_tabs.pack(fill="x", padx=(0, 6), pady=(0, 10))
-        self._themed_widgets.append(self.settings_tabs)
-        self._settings_viewport = tk.Frame(page, bd=0, takefocus=False)
-        self._settings_viewport.pack(fill="both", expand=True)
-        self._bg_frames.append(self._settings_viewport)
-        self.settings_scroll = ScrollArea(self._settings_viewport, bg_key="bg")
-        self._page_motion.mount(self.settings_scroll)
-        self._themed_widgets.append(self.settings_scroll)
-        host = self.settings_scroll.inner
-
+    def _mode_controls(self, host):
+        """Each tab owns its controls, both trigger the same mode-change flow."""
         mode_card = CardFrame(host, padx=16, pady=14)
         self._themed_widgets.append(mode_card)
         self._add_card_header(
@@ -2804,12 +2819,30 @@ class App:
         mode_actions = tk.Frame(mode_card.body, bd=0)
         mode_actions.pack(fill="x", pady=(8, 0))
         self._card_frames.append(mode_actions)
-        self.mode_button = PillButton(
+        button = PillButton(
             mode_actions, text="切回 FlClash 模式" if self.independent else "使用独立代理（无需 FlClash）",
             command=self.switch_client_mode, variant="tonal", padx=12, pady=6,
         )
-        self.mode_button.pack(side="right" if self.independent else "left")
-        self._themed_widgets.append(self.mode_button)
+        button.pack(side="right" if self.independent else "left")
+        self._themed_widgets.append(button)
+        return mode_card, button, mode_actions
+
+    def _build_settings_page(self, page):
+        self.settings_tabs = SegmentedControl(
+            page, (("connect", "连接"), ("routes", "分流"), ("appearance", "外观"),
+                   ("update", "更新"), ("backup", "备份")),
+            value="connect", command=self._show_settings_section, bg_key="bg")
+        self.settings_tabs.pack(fill="x", padx=(0, 6), pady=(0, 10))
+        self._themed_widgets.append(self.settings_tabs)
+        self._settings_viewport = tk.Frame(page, bd=0, takefocus=False)
+        self._settings_viewport.pack(fill="both", expand=True)
+        self._bg_frames.append(self._settings_viewport)
+        self.settings_scroll = SectionScroll(self._settings_viewport, self._page_deck)
+        self._page_motion.mount(self.settings_scroll)
+        self._themed_widgets.append(self.settings_scroll)
+        host = self.settings_scroll.inner
+
+        mode_card, self.mode_button, mode_actions = self._mode_controls(host)
 
         # 卡片 1：控制器与巡检参数
         c1 = mode_card
@@ -2937,7 +2970,8 @@ class App:
         self._show_strict_route(strict_route_state({}))
 
         # 卡片 3：策略组独立托管与域名分流
-        manage_card = CardFrame(host, padx=16, pady=14)
+        routes_host = self.settings_scroll.add_section(reserve=True)
+        manage_card = CardFrame(routes_host, padx=16, pady=14)
         manage_card.pack(fill="x", pady=(0, 12), padx=(0, 6))
         self._themed_widgets.append(manage_card)
         self._policy_caption = self._add_card_header(
@@ -3109,7 +3143,7 @@ class App:
         self.update_domain_status()
 
         # 卡片：六路分流自动配置
-        c2 = CardFrame(host, padx=16, pady=14)
+        c2 = CardFrame(routes_host, padx=16, pady=14)
         c2.pack(fill="x", pady=(0, 12), padx=(0, 6))
         self._themed_widgets.append(c2)
         self._add_card_header(
@@ -3138,7 +3172,7 @@ class App:
         self._themed_widgets.append(cp_btn)
 
         # 卡片 4：常规与外观
-        c3 = CardFrame(host, padx=16, pady=14)
+        c3 = CardFrame(self.settings_scroll.add_section(reserve=True), padx=16, pady=14)
         c3.pack(fill="x", pady=(0, 12), padx=(0, 6))
         self._themed_widgets.append(c3)
         self._add_card_header(c3.body, "外观与启动", "设置主题、节点视图、动画和开机启动。")
@@ -3209,8 +3243,9 @@ class App:
         self._add_switch_row(columns.left, "Windows 登录时自动启动", self.startup, self.toggle_startup)
 
         # 卡片 5：软件更新（GitHub）
-        c4 = CardFrame(host, padx=16, pady=14)
-        c4.pack(fill="x", pady=(0, 6), padx=(0, 6))
+        update_host = self.settings_scroll.add_section(reserve=True)
+        c4 = CardFrame(update_host, padx=16, pady=14)
+        c4.pack(fill="x", pady=(0, 12), padx=(0, 6))
         self._themed_widgets.append(c4)
         self._add_card_header(c4.body, "软件更新（GitHub）", f"当前版本 v{APP_VERSION} · 两种模式共用正式版更新，升级保留订阅和设置。")
 
@@ -3266,8 +3301,8 @@ class App:
 
         self.update_bar = ttk.Progressbar(c4.body, mode="determinate", maximum=100, style="Update.Horizontal.TProgressbar")
 
-        backups = CardFrame(host, padx=16, pady=14)
-        backups.pack(fill="x", pady=(6, 8), padx=(0, 6))
+        backups = CardFrame(self.settings_scroll.add_section(reserve=True), padx=16, pady=14)
+        backups.pack(fill="x", pady=(0, 12), padx=(0, 6))
         self._themed_widgets.append(backups)
         self._add_card_header(backups.body, "监控器设置备份",
                               "仅备份和恢复节点监控器的设置。恢复前会另存原文件，FlClash 继续运行。")
@@ -3284,10 +3319,14 @@ class App:
         self._button_row(backup_row, self.backup_btn, restore_btn, self.auto_restore_btn)
         self._themed_widgets.extend((self.backup_btn, restore_btn, self.auto_restore_btn))
         self._sync_backup_action()
+        update_mode, self.update_mode_button, _ = self._mode_controls(update_host)
+        # Keep the final card order from the start. Repacking the first
+        # card on first use otherwise uncovers the blank canvas behind it.
+        update_mode.pack(fill="x", pady=(0, 12), padx=(0, 6))
         self._settings_cards = {
             "connect": (mode_card, runtime_card) if self.independent else (mode_card, c1, runtime_card),
             "routes": (manage_card, c2),
-            "appearance": (c3,), "update": (c4, mode_card), "backup": (backups,),
+            "appearance": (c3,), "update": (c4, update_mode), "backup": (backups,),
         }
         self._settings_key = ""
         self._show_settings_section("backup" if self.config_read_failed else "connect")
@@ -3317,15 +3356,14 @@ class App:
             self.refresh_route_settings()
         elif key == "backup":
             self._sync_backup_action()
+        elif key == "appearance":
+            self._sync_dashboard_retry()
         switching = changing and bool(previous) and animate
+        front = self._page_deck.front(self.settings_scroll.inner) if switching else None
         with self._page_motion.hold(self._settings_viewport, self.settings_scroll,
-                                    enabled=switching, scale=self.scale) as enter:
+                                    enabled=switching, scale=self.scale, front=front) as enter:
             if changing:
-                self.settings_scroll.jump(0)
-                for card in self.settings_scroll.inner.pack_slaves():
-                    card.pack_forget()
-                for card in self._settings_cards[key]:
-                    card.pack(fill="x", pady=(0, 12), padx=(0, 6))
+                self.settings_scroll.show(self._settings_cards[key])
                 self._settings_key = key
                 self.settings_tabs.set(key)
             self._sync_recovery_button()
@@ -5253,7 +5291,8 @@ class App:
         # The rail owns cross-page motion. Moving a whole hierarchy of
         # Windows child windows on every frame makes input and painting
         # contend with one another, particularly during a fast reversal.
-        with self._page_swap.hold(self.page_host, enabled=changing, defer=True) as after_layout:
+        front = self._page_deck.front(self._panel(previous)) if changing and previous is not None else None
+        with self._page_swap.hold(self.page_host, enabled=changing, defer=True, front=front) as after_layout:
             self._select_page(idx, settings_section=settings_section)
             web = getattr(self.home, "accelerator", None)
             if web and self.active_page != previous:
@@ -5261,20 +5300,31 @@ class App:
                     web.enter()
                 elif previous == 5:
                     web.leave()
-            # Offline groups/checks are packed by the independent desktop
-            # after the standard page has been replaced.
-            if self.independent:
-                for replacement in self.page_host.pack_slaves():
-                    replacement.pack(in_=self._page_body)
             showing = changing and self.active_page != previous
-            for page in self._page_body.pack_slaves():
-                if page is not self.hero_card:
+            for page in self._page_body.pack_slaves() + self._page_body.place_slaves():
+                if page not in self._page_deck.hidden:
                     self._page_motion.prepare_page(page, showing=showing, after_layout=after_layout)
+            if self.active_page != 2:
+                self._page_deck.warm(self.pages[2])
+
+    def _panel(self, idx):
+        return self._policy_layer if idx == 0 else self.pages[idx]
+
+    def _mount_panel(self, idx):
+        if idx == 0 and not self.pages[0].winfo_manager():
+            self.pages[0].pack(fill="both", expand=True)
+        # WebView2 has its own compositor and keyboard hand-off. A native
+        # backing surface must never be an ancestor of the browser.
+        web = getattr(self.home, "accelerator", None)
+        native_home = idx == 5 and (not web or
+                                    (self.views.values.get("dashboard") != "orbit" and web.host is None))
+        self._page_deck.show(self._panel(idx), retain=idx != 5 or native_home)
 
     def _select_page(self, idx, *, settings_section=None):
         previous = getattr(self, "active_page", None)
         if previous is not None and previous != idx and not self._initializing:
             self._page_motion.before_hide(self.page_host)
+            self._page_motion.stop_scroll(self._panel(previous))
             self._focus_before_hide(self.nav_items[idx], self.page_host)
         if idx != 2:
             self._conceal_secret()
@@ -5291,10 +5341,10 @@ class App:
         self._sync_recovery_button()
         self._show_page_header()
         if previous is not None and previous != idx:
-            self.pages[previous].pack_forget()
-        page = self.pages[idx]
-        if not page.winfo_manager():
-            page.pack(in_=self._page_body, fill="both", expand=True)
+            if previous == 5 and self.pages[5] in self._page_deck.layers:
+                self.home.suspend()
+            self._page_deck.hide(self._panel(previous))
+        self._mount_panel(idx)
         animate = not self._visual_hidden and not self._initializing
         self.nav_rail.select(idx, animate=animate)
         if idx == getattr(getattr(self, 'inventory', None), 'index', -1):
@@ -6634,9 +6684,17 @@ class App:
     def refresh_route_settings(self):
         if not hasattr(self, "route_group_combos"):
             return
+        # The first four monitor rows share the same manual selectors. Do
+        # not keep this snapshot across changes to subscriptions or routes.
+        manual = None
         for slot in ("google", "codex", "claude", "muse", "other"):
             combo = self.route_group_combos[slot]
-            options = self._route_options(slot)
+            if slot == "other" or getattr(self, "independent", False):
+                options = self._route_options(slot)
+            else:
+                if manual is None:
+                    manual = self._route_options(slot)
+                options = manual
             if tuple(combo["values"]) != options:
                 combo["values"] = options
             target = self.s.route_bindings.get(slot, ROUTE_SPECS[slot]["default_group"])

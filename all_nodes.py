@@ -177,7 +177,7 @@ class AllNodes:
         nav.pack(fill='x',before=app.nav_items[4])
         app.nav_items.append(nav)
         app._themed_widgets.append(nav)
-        page = tk.Frame(app.page_host,bd=0)
+        page = tk.Frame(getattr(app, "_page_body", app.page_host), bd=0)
         app._bg_frames.append(page)
         app.pages.append(page)
         card = CardFrame(page,padx=16,pady=14)

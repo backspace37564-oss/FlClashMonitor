@@ -31,7 +31,7 @@ MODULES += ("network_rescue", "network_watch", "probe_recheck", "service_evidenc
             "switching", "resident_sources", "resident_priority", "priority_feedback", "flclash_runtime",
             "flclash_tray", "windows_listeners",
             "classic_region_sources", "orbit_home", "orbit_art", "orbit_chart", "orbit_picker", "orbit_panels",
-            "orbit_protocol", "orbit_view", "orbit_series", "motion_timing", "page_motion")
+            "orbit_protocol", "orbit_view", "orbit_series", "motion_timing", "page_motion", "page_deck")
 SCRIPT = "installer/FlClash双出站覆写脚本.js"
 
 

@@ -480,7 +480,7 @@ class PageWidgets(unittest.TestCase):
         home.set_session_revision(2)
         self.assertFalse(home.find_withtag('switch-effect'))
         launch = Launch((), 2, 85, 52, (('日本', 52),), 'A', '用量', .4, '', '', False,
-                        0, False, False, True)
+                        0, False, False, True, selected_sources=1)
         home.set_launch(launch)
         self.assertIsNone(home.launch)
         home.present(replace(model, independent=True, connected=False))
@@ -489,7 +489,11 @@ class PageWidgets(unittest.TestCase):
         home.paint(round(660*home.scale), 400)
         texts = [home.itemcget(i, 'text') for i in home.find_all() if home.type(i) == 'text']
         self.assertTrue(any('勾选待应用' in t for t in texts))
-        self.assertTrue(any('52 个' in t and '85 条' in t for t in texts))
+        self.assertIn('已选 1/2 个来源 · 52/85 个节点', texts)
+        home.set_launch(replace(launch, selected_sources=None), revision=2)
+        home.paint(round(660*home.scale), 400)
+        texts = [home.itemcget(i, 'text') for i in home.find_all() if home.type(i) == 'text']
+        self.assertIn('共 2 个来源 · 已选 52/85 个节点', texts)
         self.assertIn('desk-connect', home.hits)
         self.assertFalse(self.root.winfo_ismapped())
 

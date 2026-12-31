@@ -571,12 +571,12 @@ const fmt=n=>String(Number(n.toFixed(n>=100?0:n>=10?1:2)));
     shown(region,enabled);
     if (!enabled) {distributionKey='';return;}
     $('.section-title button',region).dataset.do=rt.live?'library':'desk-nodes';
-    const key=JSON.stringify([rt.regions,rt.total,rt.selected,rt.draft,rt.sources,rt.live]);
+    const key=JSON.stringify([rt.regions,rt.total,rt.selected,rt.draft,rt.sources,rt.live,rt.selectionLabel]);
     if (key===distributionKey) return;
     distributionKey=key;
     const bars=$('.bars',region),legend=$('.legend',region);
     shown($('small',region),rt.live);
-    if (rt.live) text($('small',region),rt.sources+' 个来源 · 已选 '+rt.selected+' 个 · 共 '+rt.total+' 条'+
+    if (rt.live) text($('small',region),rt.selectionLabel+
       (rt.draft?'　勾选待应用，当前线路保持不变':''));
     bars.replaceChildren(); legend.replaceChildren();
     rt.regions.forEach(([name,n],i)=>{
