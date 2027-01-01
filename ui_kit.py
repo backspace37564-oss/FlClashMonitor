@@ -303,6 +303,35 @@ def _configure_fields(style, owner, p, scale):
         style.layout("T"+name, [(field, {"sticky": "nswe", "children": children})])
 
 
+def _scroll_thumb(style, owner, palette, axis):
+    """Keep the native hit area. Only the ink expands on hover or drag."""
+    vertical = axis == "Vertical"
+    # The suffix is part of Tk's scrollbar mouse binding contract.
+    name = f"Desk_{palette['name']}_{axis}.thumb"
+    if not hasattr(owner, "_scroll_thumbs"):
+        owner._scroll_thumbs = {}
+    if name not in owner._scroll_thumbs:
+        def cap(color="", width=4):
+            strip = Image.new("RGBA", (8, 128))
+            if color:
+                strip.paste(art.round_rect(width, 124, width//2, color), ((8-width)//2, 2))
+            if not vertical:
+                strip = strip.transpose(Image.Transpose.TRANSPOSE)
+            return ImageTk.PhotoImage(strip, master=owner)
+
+        owner._scroll_thumbs[name] = (
+            cap(palette["scroll_thumb"]), cap(palette["scroll_thumb_hover"], 6),
+            cap(palette["scroll_thumb_pressed"], 6), cap())
+    if name not in style.element_names():
+        normal, hover, pressed, empty = owner._scroll_thumbs[name]
+        style.element_create(name, "image", normal, ("disabled", empty),
+                             ("pressed", pressed), ("active", hover),
+                             border=(0, 5, 0, 5) if vertical else (5, 0, 5, 0),
+                             width=8 if vertical else 18, height=18 if vertical else 8,
+                             sticky="nswe")
+    return name
+
+
 def configure_ttk_style(root, theme_name="dark"):
     palette = palette_for(THEMES.get(theme_name, THEMES["dark"]), getattr(root, '_desktop_accent', 'blue'))
     root.configure(bg=palette["bg"])
@@ -453,14 +482,14 @@ def configure_ttk_style(root, theme_name="dark"):
         style.configure(name+".Heading", relief="flat", borderwidth=0, background=palette["tree_head"],
                         foreground=palette["muted"], padding=(8, 7), font=FONT_SM)
 
-    # Keep the physical gutter fixed. Clam derives the requested thickness
-    # from arrowsize even when the arrow elements are absent.
+    # Share the two transparent skins across all three background colors.
+    thumbs = {axis: _scroll_thumb(style, owner, palette, axis) for axis in ("Vertical", "Horizontal")}
     for prefix, surface in (("", "bg"), ("Card.", "card"), ("Inset.", "card_alt")):
-        for axis in ("Vertical", "Horizontal"):
+        for axis, element in thumbs.items():
             name = prefix + axis + ".TScrollbar"
             trough, thumb = palette[surface], palette["scroll_thumb"]
             style.layout(name, [(axis+".Scrollbar.trough", {
-                "sticky": "nswe", "children": [(axis+".Scrollbar.thumb", {
+                "sticky": "nswe", "children": [(element, {
                     "expand": True, "sticky": "nswe",
                 })],
             })])
@@ -2220,13 +2249,15 @@ class ToggleSwitch(Motion, SoftCanvas):
 class SegmentedControl(Motion, SoftCanvas):
     """A single native-text segmented control with a sliding selected surface."""
 
-    def __init__(self, master, options, value="", command=None, bg_key="card", allow_reselect=False):
+    def __init__(self, master, options, value="", command=None, bg_key="card", allow_reselect=False,
+                 *, focus_on_click=False):
         super().__init__(master, bd=0, highlightthickness=0, takefocus=True, cursor="hand2")
         self._items = dict(options)
         self._keys = tuple(self._items)
         self._value = value
         self._command = command
         self._allow_reselect = allow_reselect
+        self._focus_on_click = focus_on_click
         self._bg_key = bg_key
         self._option_padding = None
         self._layout_job = self._pending_width = None
@@ -2246,6 +2277,9 @@ class SegmentedControl(Motion, SoftCanvas):
         self.bind("<Map>", self._queue_layout, add="+")
         self.bind("<Left>", lambda _: self._move(-1))
         self.bind("<Right>", lambda _: self._move(1))
+        if focus_on_click and self._keys:
+            self.bind("<Home>", lambda _: self._select(self._keys[0]))
+            self.bind("<End>", lambda _: self._select(self._keys[-1]))
         self.bind("<Return>", lambda _: self._select(self._value))
         self.bind("<space>", lambda _: self._select(self._value))
         self.bind("<ButtonPress-1>", self._press)
@@ -2262,6 +2296,9 @@ class SegmentedControl(Motion, SoftCanvas):
         if self._layout_job is not None:
             self.after_cancel(self._layout_job)
         self._layout_job = self._pending_width = None
+        if self._pressed is not None or self._hover is not None:
+            self._pressed = None
+            self._set_hover(None)
 
     def _queue_layout(self, event=None):
         if not self.winfo_viewable():
@@ -2337,6 +2374,8 @@ class SegmentedControl(Motion, SoftCanvas):
                 self.itemconfigure(item, font=font, fill=self._ink(key), text=title)
 
     def _ink(self, key):
+        if key == self._pressed == self._hover:
+            return self._palette["chart"]
         return self._palette["text" if key in (self._value, self._hover) else "muted"]
 
     def _geometry_at(self, position):
@@ -2383,23 +2422,29 @@ class SegmentedControl(Motion, SoftCanvas):
 
     def _press(self, event):
         self._pressed = self._at(event.x)
+        self._set_hover(self._pressed, force=True)
 
     def _release(self, event):
         key, self._pressed = self._pressed, None
-        if key is not None and self._at(event.x) == key and _release_inside(self, event):
+        target = self._at(event.x) if _release_inside(self, event) and not parked(self) else None
+        self._set_hover(target, force=True)
+        if key is not None and target == key:
+            if self._focus_on_click and not self._focused:
+                self.focus_set()
             self._select(key)
 
     def _over(self, event):
-        self._set_hover(self._at(event.x))
+        self._set_hover(self._at(event.x) if 0 <= event.y < self._height else None)
 
     def _leave(self, _):
         self._set_hover(None)
 
-    def _set_hover(self, val):
-        if val != self._hover:
-            self._hover = val
+    def _set_hover(self, val, *, force=False):
+        old, self._hover = self._hover, val
+        if force or val != old:
             for key, item in zip(self._keys, self._labels):
-                self.itemconfigure(item, fill=self._ink(key))
+                if key == val or key == old:
+                    self.itemconfigure(item, fill=self._ink(key))
 
     def _focus(self, _):
         self._focused = True
@@ -2598,15 +2643,16 @@ class NavRailItem(Motion, tk.Frame):
     def __init__(self, master, icon_text, label_text, command=None):
         super().__init__(master, bd=0, cursor="hand2")
         self._selected = self._hovered = self._focused = False
+        self._pointer_focus = False
         self._command = command
         self._palette = THEMES["dark"]
         self._init_motion()
-        self.pill = RoundPanel(self, radius=15, cursor="hand2")
+        self.pill = RoundPanel(self, radius=15, cursor="hand2", takefocus=False)
         self.pill._live_panel = True
         self.pill.pack(fill="x", padx=10, pady=2)
         self._glyph = icon_text
         self._edge = round(max(1, self.winfo_fpixels("1i") / 96) * 19)
-        self.icon_lbl = SoftCanvas(self.pill, bd=0, highlightthickness=0, width=self._edge,
+        self.icon_lbl = SoftCanvas(self.pill, bd=0, highlightthickness=0, width=self._edge, takefocus=False,
                                    height=self._edge, cursor="hand2")
         self.icon_lbl.pack(side="left", padx=(14, 0), pady=10)
         self._icon = None
@@ -2617,6 +2663,8 @@ class NavRailItem(Motion, tk.Frame):
             w.bind("<Leave>", self._on_leave)
             w.bind("<ButtonRelease-1>", self._on_click)
         _activation_keys(self, self._on_click)
+        for key in ("Up", "Down", "Home", "End"):
+            self.bind(f"<{key}>", self._focus_neighbor)
         self.bind("<FocusIn>", self._focus)
         self.bind("<FocusOut>", self._blur)
         self._refresh(False)
@@ -2631,7 +2679,19 @@ class NavRailItem(Motion, tk.Frame):
 
     def _blur(self, _):
         self._focused = False
+        self._pointer_focus = False
         self._frame(self._current)
+
+    def _focus_neighbor(self, event):
+        # The inventory and subscription entries are added after the other
+        # pages. Follow the displayed order and let Enter/Space open a page.
+        items = [w for w in self.master.pack_slaves()
+                 if isinstance(w, NavRailItem) and w.winfo_viewable()]
+        if self in items:
+            index = items.index(self)
+            target = {"Home": 0, "End": -1, "Up": index-1, "Down": (index+1) % len(items)}
+            items[target[event.keysym]].focus_set()
+        return "break"
 
     def _on_enter(self, _=None):
         if not self._hovered:
@@ -2643,8 +2703,14 @@ class NavRailItem(Motion, tk.Frame):
             self._hovered = False
             self._refresh(True)
 
-    def _on_click(self, _=None):
-        if self._command and _release_inside(self, _):
+    def _on_click(self, event=None):
+        if self._command and _release_inside(self, event):
+            if getattr(event, "num", None) == 1:
+                self._pointer_focus = True
+                if self._focused:
+                    self._frame(self._current)
+                else:
+                    self.focus_set()
             self._command()
 
     def set_selected(self, selected: bool, *, animate=True):
@@ -2668,8 +2734,9 @@ class NavRailItem(Motion, tk.Frame):
 
     def _frame(self, colors):
         bg, p = colors[0], self._palette
-        self.pill.panel(bg if bg != p["rail"] or self._focused else "",
-                        p["active_border"] if self._focused else "", outside=p["rail"], live=colors != self._goal)
+        ring = self._focused and not self._pointer_focus
+        self.pill.panel(bg if bg != p["rail"] or ring else "",
+                        p["active_border"] if ring else "", outside=p["rail"], live=colors != self._goal)
         self.icon_lbl.configure(bg=bg)
         self.text_lbl.configure(bg=bg)
 
@@ -2822,8 +2889,7 @@ class NavRail:
     def select(self, page_id, *, animate=True):
         if page_id not in self.items:
             raise KeyError(page_id)
-        previous = self.items.get(self._selected)
-        if previous is not None and page_id != self._selected and previous._focused:
+        if any(item._focused and key != page_id for key, item in self.items.items()):
             # A focused rail button must not retain an outline (or receive
             # Space) for the previous page after mouse/shortcut navigation.
             self.items[page_id].focus_set()
@@ -2940,7 +3006,7 @@ class CardFrame(RoundPanel):
     _stretch = True
 
     def __init__(self, master, padx=14, pady=12, *, table_inset=False):
-        super().__init__(master, radius=17)
+        super().__init__(master, radius=17, takefocus=False)
         self.body = tk.Frame(self, bd=0)
         self.inset_x, self.inset_y = padx+1, pady+1
         if table_inset:
@@ -3772,6 +3838,7 @@ class _SwitchLayer:
 class RouteStatusCard(Motion, PaintSurface):
     """Single lightweight surface with semantic status, an exit and recent measurements."""
 
+    DENSE_HEIGHT = 68
     TITLES = {"google": "反重力 / Google", "codex": "Codex", "claude": "Claude",
               "muse": "Muse", "domestic": "国产直连", "other": "其他流量", "quality": "节点质量"}
     ACCENTS = {"google": ("#1c51a8", "#98c2ff"), "codex": ("#006052", "#65ddd1"),
@@ -3888,7 +3955,7 @@ class RouteStatusCard(Motion, PaintSurface):
         if (self._compact, self._dense) == (compact, dense):
             return
         self._compact, self._dense = compact, dense
-        height = (34 if compact else 68) if dense else (46 if compact else 97)
+        height = (34 if compact else RouteStatusCard.DENSE_HEIGHT) if dense else (46 if compact else 97)
         self.configure(height=round(height * self.scale))
         self._schedule_paint()
 
@@ -4207,7 +4274,9 @@ class ScrollArea(tk.Frame, WheelMotion):
         super().__init__(master, bd=0)
         self._bg_key = bg_key
         self._palette = THEMES["dark"]
-        self.canvas = tk.Canvas(self, bd=0, highlightthickness=0)
+        # The canvas listens for wheel cancellation, but has no keyboard
+        # action. Tab should reach the first interactive field directly.
+        self.canvas = tk.Canvas(self, bd=0, highlightthickness=0, takefocus=False)
         WheelMotion.__init__(self, self.canvas)
         self.scrollbar = ttk.Scrollbar(self, orient="vertical", command=self._user_scroll)
         self.watch_scrollbar(self.scrollbar)
@@ -4267,7 +4336,9 @@ class ScrollArea(tk.Frame, WheelMotion):
 
     def _apply_scrollregion(self):
         self._scrollregion_job = None
-        bbox = self.canvas.bbox("all")
+        self._set_scrollregion(self.canvas.bbox("all"))
+
+    def _set_scrollregion(self, bbox):
         if bbox and bbox != self._last_scrollregion:
             self._last_scrollregion = bbox
             self.canvas.configure(scrollregion=bbox)
@@ -4329,11 +4400,20 @@ class ScrollArea(tk.Frame, WheelMotion):
         if widget.winfo_height() < self.canvas.winfo_height():
             self.reveal(widget)
 
-    def reveal(self, widget):
-        """Move only as far as needed. Explicit navigation can target a whole card."""
+    def reveal(self, widget, *, through=None):
+        """Expose a control or a newly opened form, keeping its toggle in view."""
         self._cancel_wheel()
+        if through is not None:
+            # Only an explicit expansion needs its final geometry now. Never
+            # enqueue a delayed scroll that could move another settings tab.
+            self.update_idletasks()
+            if (not through.winfo_exists() or not through.winfo_viewable()
+                    or parked(through) or not widget.winfo_viewable()):
+                return
         height = self.canvas.winfo_height()
         size = widget.winfo_height()
+        if through is not None:
+            size = max(size, through.winfo_rooty() + through.winfo_height() - widget.winfo_rooty())
         if size <= 1 or height <= 1:
             return
         y = widget.winfo_rooty() - self.canvas.winfo_rooty()
@@ -4370,6 +4450,7 @@ class SectionScroll(ScrollArea):
         super().__init__(master)
         self._deck = deck
         self._sections = []
+        self._offsets = {}
         self._reserve = []
         self._fit_job = None
         self.bind("<Destroy>", self._cancel_fit, add="+")
@@ -4412,12 +4493,13 @@ class SectionScroll(ScrollArea):
             if height != self.canvas_window.winfo_reqheight():
                 self.canvas_window.configure(height=height)
 
-    def show(self, cards):
-        self.jump(0)
+    def show(self, cards, *, from_top=False):
         section = cards[0].master
         switching = self.inner is not section
+        self.takeover()
         if switching:
             old = self.inner
+            self._offsets[old] = max(0, round(self.canvas.canvasy(0)))
             if old.winfo_width() > 1 and old in self._deck.layers:
                 width = old.winfo_width()
                 self._deck.park(old, x=-width-2, width=width, relwidth=0)
@@ -4442,6 +4524,15 @@ class SectionScroll(ScrollArea):
             self._fit_job = self.after_idle(self._fit_idle)
         if not repack:
             self._fit()
+        if switching or from_top or repack:
+            # Restore in pixels, before the first frame. A short outgoing tab
+            # would clamp yview_moveto to zero until the next Configure. Use
+            # the returning form's measured height, then let Tk handle reflow.
+            offset = 0 if from_top or repack else self._offsets.get(section, 0)
+            height = max(1, section.winfo_reqheight())
+            if offset:
+                self._set_scrollregion((0, 0, self.canvas.winfo_width(), height))
+            self.jump(offset / height)
 
     def apply_theme(self, palette):
         super().apply_theme(palette)

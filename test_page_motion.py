@@ -285,6 +285,52 @@ class PageMotionTests(HiddenTk):
         area.destroy()
         self.assertNotIn(last, self.root.tk.call("after", "info"))
 
+    def test_section_scroll_positions_survive_a_short_tab_and_immediate_reversals(self):
+        area = SectionScroll(self.body, PageDeck(self.body))
+        area.place(width=480, height=220)
+        first = tk.Frame(area.inner, width=450, height=820)
+        second = tk.Frame(area.add_section(), width=400, height=1140)
+        short = tk.Frame(area.add_section(), width=400, height=90)
+        for card, offset in ((first, 136), (second, 304), (short, 0)):
+            area.show((card,))
+            self.root.update_idletasks()
+            area._set_scrollregion((0, 0, 472, area.inner.winfo_reqheight()))
+            area.jump(offset / area.inner.winfo_reqheight())
+            self.assertEqual(round(area.canvas.canvasy(0)), offset)
+        for card, expected in ((first, 136), (second, 304), (short, 0), (second, 304)):
+            area._wheel_remainder = 87
+            area.show((card,))
+            self.assertEqual(round(area.canvas.canvasy(0)), expected)
+            self.assertEqual(area._wheel_remainder, 0)
+        area.show((first,), from_top=True)
+        self.assertEqual(area.canvas.canvasy(0), 0)
+        area.show((second,))
+        self.assertEqual(round(area.canvas.canvasy(0)), 304)
+        area.show((second,), from_top=True)
+        self.assertEqual(area.canvas.canvasy(0), 0)
+
+    def test_form_reveal_moves_only_the_excess_and_never_moves_a_parked_view(self):
+        area = self.visible(ScrollArea(self.body))
+        canvas = area.canvas
+        field = self.visible(tk.Label(area.inner))
+        save = self.visible(tk.Button(area.inner))
+        with patch.object(canvas, "winfo_height", return_value=400), \
+                patch.object(canvas, "winfo_rooty", return_value=100), \
+                patch.object(canvas, "bbox", return_value=(0, 0, 504, 1000)), \
+                patch.object(canvas, "yview", return_value=(.1, .5)), \
+                patch.object(canvas, "yview_moveto") as move, \
+                patch.object(field, "winfo_rooty", return_value=331), \
+                patch.object(save, "winfo_rooty", return_value=612), \
+                patch.object(save, "winfo_height", return_value=30):
+            area.reveal(field, through=save)
+            self.assertAlmostEqual(move.call_args.args[0], .252)
+            move.reset_mock()
+            with patch.object(save, "winfo_rooty", return_value=451):
+                area.reveal(field, through=save)
+            with patch("ui_kit.parked", return_value=True):
+                area.reveal(field, through=save)
+            move.assert_not_called()
+
     def test_section_changes_measure_the_right_card_and_never_replace_the_canvas_window(self):
         area = SectionScroll(self.body, PageDeck(self.body))
         area.pack(fill="both", expand=True)

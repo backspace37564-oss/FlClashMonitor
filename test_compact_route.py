@@ -1,5 +1,5 @@
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from main import App
 from ui_kit import RouteStatusCard
@@ -19,6 +19,7 @@ class CompactRouteTests(unittest.TestCase):
         app._toolbar_gap = 4
         app._route_dense = False
         app._route_layout_columns = 0
+        app._route_top_inset = 5
         app._controls_focus = None
         app._queue_controls_size = Mock()
         app.route_grid = Mock()
@@ -68,6 +69,72 @@ class CompactRouteTests(unittest.TestCase):
         app.pages[0].winfo_height.return_value = 430
         app._fit_controls()
         self.assertLessEqual(self.area.canvas.configure.call_args.kwargs['height'], 430-30-72-4-74-71)
+
+    def test_scaled_overview_never_shows_a_sliver_of_quality(self):
+        app = self.app
+        app.scale = 1.25
+        app._route_layout_columns = 3
+        self.area.inner.winfo_reqheight.return_value = 230
+        for room, expected in ((281, 177), (379, 177), (410, 177), (411, 230), (512, 230)):
+            app.pages[0].winfo_height.return_value = room + 39
+            app._fit_controls()
+            self.assertEqual(int(self.area.canvas.cget("height")), expected, room)
+        app.pages[0].winfo_height.return_value = 379 + 39
+        app.quality_panel.winfo_manager.return_value = "pack"
+        app._fit_controls()
+        self.assertGreater(int(self.area.canvas.cget("height")), 177)
+
+    def test_patrol_summary_preserves_every_count_when_shortened(self):
+        app = self.app
+        app.summary = Mock()
+        app._set_patrol_summary(5, 2, 1, 3, 0)
+        full, short, narrow = app._route_summary_widths
+        app.summary.set.assert_called_with("5 路独立巡检 · 2 次切换 · 1 个异常 · 3 组待确认")
+        self.assertLess(len(narrow), len(short))
+        self.assertLess(len(short), len(full))
+        self.assertEqual(narrow, "巡检5 切换2 异常1 待定3")
+        app._set_patrol_summary(0, 0, 0, 0, 2)
+        app.summary.set.assert_called_with("2 组等待重试")
+        self.assertEqual(app._route_summary_widths, ())
+
+    def test_offline_copy_follows_the_current_mode_and_connection(self):
+        app = self.app
+        app.s, app.backend = Mock(paused=True), Mock(core=None)
+        app.data, app.connection_stale, app.connection_loss = {}, False, ""
+        self.assertIn("FlClash", app._backup_summary())
+        self.assertIn("尚未同步", app._policy_summary())
+        app.data = {"group": {}}
+        self.assertIn("总开关", app._policy_summary())
+        app.independent = True
+        self.assertNotIn("FlClash", app._backup_summary())
+        self.assertIn("保留现有订阅", app._backup_summary())
+        label = app._policy_caption = Mock()
+        app._refresh_policy_caption()
+        self.assertIn("连接与订阅", label.configure.call_args.kwargs["text"])
+        label.cget.return_value = app._policy_summary()
+        app._refresh_policy_caption()
+        label.configure.assert_called_once()
+        app.backend.core = object()
+        app._refresh_policy_caption()
+        self.assertIn("总开关", label.configure.call_args.kwargs["text"])
+        app.s.paused = False
+        self.assertNotIn("已暂停", app._policy_summary())
+
+    def test_backup_receipt_describes_the_exported_copy(self):
+        app = self.app
+        app.s, app.root = Mock(secret="session"), Mock()
+        app.save_group_timing = app.commit_form = Mock(return_value=True)
+        app.display = Mock()
+        with patch("main.filedialog.asksaveasfilename", return_value="backup.json"), \
+                patch("main.export_settings") as export:
+            for secret in ("", "key"):
+                saved = Mock(secret=secret)
+                app._persisted = Mock(return_value=saved)
+                app.backup_config()
+                self.assertIs(export.call_args.args[2], saved)
+                text = app.display.call_args.args[0]
+                self.assertEqual("含控制器密钥" in text, bool(secret))
+                self.assertNotIn("session", text)
 
     def test_first_open_measures_wrapped_providers_before_scrolling_to_actions(self):
         app = self.app

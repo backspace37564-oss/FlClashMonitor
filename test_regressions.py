@@ -2482,6 +2482,22 @@ class PanelIntegrationTest(unittest.TestCase):
         self.assertEqual(app.data["日本 1"]["server"], "remote-replacement.invalid")
         self.assertTrue(any("变化" in row[-1] for row, _ in app.logs))
 
+    def test_unavailable_controller_keeps_primary_error_and_recovers_route_caption(self):
+        app = self.app
+        app.select_page(2, settings_section="routes")
+        snapshot = dict(app.data)
+        self.assertTrue(snapshot)
+        app.accept(("error", app.generation, "offline"))
+        self.assertIn("尚未同步", app._policy_caption.cget("text"))
+        self.assertNotIn("刷新后重试", app.other_route_hint.get())
+        primary = app.status.get()
+        app.accept(("domestic_error", app.generation, 15))
+        self.assertEqual(app.status.get(), primary)
+        self.assertGreater(app.domestic_retry_until, time.monotonic())
+        app.apply_node_snapshot(snapshot, quiet=True)
+        self.assertNotIn("尚未同步", app._policy_caption.cget("text"))
+        self.assertFalse(app.connection_stale)
+
     def test_domestic_worker_failure_does_not_disconnect_the_controller(self):
         app = self.app
         app.summary.set("已连接")
@@ -2493,6 +2509,7 @@ class PanelIntegrationTest(unittest.TestCase):
         self.assertEqual(app.summary.get(), "已连接")
         self.assertGreater(app.domestic_next_due, time.monotonic() + 55)
         self.assertIn("重试", app.status.get())
+        self.assertNotIn("其他策略组继续监控", app.status.get())
         self.assertFalse(app.busy)
 
     def test_runtime_confirmation_does_not_apply_to_a_different_connection(self):

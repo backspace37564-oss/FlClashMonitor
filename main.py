@@ -1567,7 +1567,10 @@ class App:
             item = self.nav_items[key]
             item.full_title = item.text_lbl.cget('text')
             item.pack(fill='x', pady=(9 if key == 4 else 0, 0))
+            # Tk traverses siblings in stacking order, not pack order.
+            item.lift()
             self.root.bind(f'<Control-Key-{index}>', lambda e, nav=item: (nav._command(), 'break')[1])
+        self.rail_foot.lift()
         self.root.bind('<Control-comma>', self._shortcut_appearance)
         self.root.bind('<Control-q>', self._confirm_exit)
         self.outer.bind('<Configure>', self._fit_rail)
@@ -1589,22 +1592,26 @@ class App:
             return
         w, h = event.width/self.scale, event.height/self.scale
         narrow, tiny = w < 716, w < 565
+        # At 125% a 900px window still fits full rail captions, provided
+        # some of the side padding goes to the six group cards.
+        laptop = 716 <= w < 866
         short, low = h < 190+46*len(self.nav_items), h < 389
         roomy = w >= 1220 and h >= 700
-        state = narrow, tiny, short, low, roomy
+        state = narrow, tiny, short, low, roomy, laptop
         if state == getattr(self, '_rail_layout', None):
             return
         self._rail_layout = state
-        self.rail.configure(width=round((82 if tiny else 127 if narrow else 210 if roomy else 182)*self.scale))
-        self.brand.configure(padx=7 if narrow else 23 if roomy else 14,
+        rail_width = 82 if tiny else 127 if narrow else 144 if laptop else 210 if roomy else 182
+        self.rail.configure(width=round(rail_width*self.scale))
+        self.brand.configure(padx=7 if narrow or laptop else 23 if roomy else 14,
                              pady=6 if low else 13 if short else 28 if roomy else 16)
         if tiny:
             self.brand_text.pack_forget()
             self.brand_icon_lbl.pack_configure(expand=True)
         else:
             self.brand_icon_lbl.pack_configure(expand=False)
-            self.brand_text.pack(side='left',padx=(6 if narrow else 10,0),fill='x')
-        self.brand_title.configure(font=FONT_BOLD if narrow else FONT_TITLE)
+            self.brand_text.pack(side='left',padx=(6 if narrow or laptop else 10,0),fill='x')
+        self.brand_title.configure(font=FONT_BOLD if narrow or laptop else FONT_TITLE)
         if narrow:
             self.brand_sub.pack_forget()
         else:
@@ -1619,13 +1626,18 @@ class App:
                                          pady=5 if short else 13 if roomy else 10)
             item.text_lbl.configure(text=short_titles[i] if tiny else item.full_title)
             item.text_lbl.pack_configure(padx=(6 if narrow else 10,6),pady=3 if low else 5 if short else 8)
-        self.rail_foot.configure(padx=6 if narrow else 12,pady=5 if low else 12)
+        self.rail_foot.configure(padx=6 if narrow or laptop else 12,pady=5 if low else 12)
+        self.rail_countdown_lbl.configure(wraplength=max(80, round(rail_width*self.scale) - (34 if laptop else 54)))
         if short or narrow:
             self.rail_status_card.pack_forget()
         elif not self.rail_status_card.winfo_manager():
             self.rail_status_card.pack(fill='x', pady=(0,10), before=self.theme_toggle_btn)
         self.theme_toggle_btn.set_text('主题' if tiny else getattr(self, '_theme_text', '跟随系统'))
-        self.main_area.configure(padx=9 if narrow else 28 if roomy else 16,pady=7 if low else 14)
+        self.main_area.configure(padx=9 if narrow else 12 if laptop else 28 if roomy else 16,pady=7 if low else 14)
+        self._compact_groups = laptop or narrow
+        font = FONT_BOLD if self._compact_groups else FONT_METRIC
+        self.hero_delay_lbl.configure(font=font)
+        self._delay_reserve = self._measure_hero(font, "参考 88888 ms") + 4
         self._short_monitor = low or narrow and short
         self._queue_hero()
         self._layout_node_toolbar()
@@ -1842,6 +1854,21 @@ class App:
             self._hero_labels_job = (self.root.after(24, self._fit_hero) if resizing
                                      else self.root.after_idle(self._fit_hero))
 
+    def _set_patrol_summary(self, total, switches, problems, unknown, skipped):
+        if total:
+            self._route_summary_widths = (
+                f"{total} 路独立巡检 · {switches} 次切换 · {problems} 个异常"
+                + (f" · {unknown} 组待确认" if unknown else ""),
+                f"巡检 {total} · 切换 {switches} · 异常 {problems}"
+                + (f" · 待确认 {unknown}" if unknown else ""),
+                f"巡检{total} 切换{switches} 异常{problems}"
+                + (f" 待定{unknown}" if unknown else ""),
+            )
+            self.summary.set(self._route_summary_widths[0])
+        else:
+            self._route_summary_widths = ()
+            self.summary.set(f"{skipped} 组等待重试" if skipped else "本轮没有可测速的策略组")
+
     def _fit_hero(self):
         self._hero_labels_job = None
         width = self.hero_card.body.winfo_width()
@@ -1850,7 +1877,13 @@ class App:
             self._set_latency_ink()
         if width < 2:
             return
-        compact = width < max(round(500*self.scale), self.hero_right.winfo_reqwidth() + round(self.scale * 228))
+        # Switching from an unsampled node to a measured/reference value
+        # must not move the actions and the entire group grid down a row.
+        right = self.hero_right.winfo_reqwidth()
+        if getattr(self, "_delay_reserve", 0):
+            right += max(0, self._delay_reserve - self.hero_delay_lbl.winfo_reqwidth())
+        left = 140 if getattr(self, "_compact_groups", False) else 200
+        compact = width < max(round(500*self.scale), right + round(self.scale * left))
         thin = compact and getattr(self, '_short_monitor', False)
         if thin != getattr(self, '_hero_thin', False):
             self._hero_thin = thin
@@ -1908,6 +1941,7 @@ class App:
         page.bind("<Configure>", self._queue_controls_size, add="+")
         self.monitor_controls.inner.bind("<Configure>", self._queue_controls_size, add="+")
         route_card = CardFrame(self.monitor_controls.inner, padx=10, pady=4)
+        self._route_top_inset = route_card.inset_y
         route_card.pack(fill="x", pady=(0, 3))
         self._themed_widgets.append(route_card)
         # Opening a panel must not move its toggle onto a region checkbox.
@@ -2713,12 +2747,16 @@ class App:
             # Do not leave two partly visible first rows on a short, scaled screen.
             available = min(room-first_row, max(available, round(99*self.scale)))
         needed = area.inner.winfo_reqheight()
-        # A wrapped search bar can leave only the top edge of the quality
-        # strip visible. Prefer the full overview if two node rows still fit.
-        if (not expanded and self._route_layout_columns == 3
-                and 0 < needed - available <= round(40 * self.scale)
-                and room - needed >= first_row + row + gap):
-            available = needed
+        if not expanded and self._route_layout_columns == 3 and available < needed:
+            # Fit the complete overview when two node rows still fit. Otherwise
+            # stop at the two service rows, leaving the quality strip scrollable.
+            if room - needed >= first_row + row + gap:
+                available = needed
+            elif dense:
+                stride = round(RouteStatusCard.DENSE_HEIGHT * self.scale) + round(self.scale)
+                groups = self._route_top_inset + 2 * stride
+                if room >= groups + first_row:
+                    available = groups
         target = min(needed, available)
         height_changed = int(area.canvas.cget("height")) != target
         if height_changed:
@@ -2748,8 +2786,9 @@ class App:
 
     def _route_columns(self, width):
         width /= max(1, self.scale)
-        # 200 logical pixels per route plus the two 3px grid margins.
-        return 4 if width >= 1050 else (3 if width >= 618 else 2)
+        # The narrow card already has reduced type and icon spacing.
+        minimum = 528 if getattr(self, '_compact_groups', False) else 618
+        return 4 if width >= 1050 else (3 if width >= minimum else 2)
 
     def _schedule_route_grid_layout(self, event=None):
         if event is not None and self._route_columns(event.width) == self._route_layout_columns:
@@ -2831,7 +2870,7 @@ class App:
         self.settings_tabs = SegmentedControl(
             page, (("connect", "连接"), ("routes", "分流"), ("appearance", "外观"),
                    ("update", "更新"), ("backup", "备份")),
-            value="connect", command=self._show_settings_section, bg_key="bg")
+            value="connect", command=self._show_settings_section, bg_key="bg", focus_on_click=True)
         self.settings_tabs.pack(fill="x", padx=(0, 6), pady=(0, 10))
         self._themed_widgets.append(self.settings_tabs)
         self._settings_viewport = tk.Frame(page, bd=0, takefocus=False)
@@ -3304,8 +3343,7 @@ class App:
         backups = CardFrame(self.settings_scroll.add_section(reserve=True), padx=16, pady=14)
         backups.pack(fill="x", pady=(0, 12), padx=(0, 6))
         self._themed_widgets.append(backups)
-        self._add_card_header(backups.body, "监控器设置备份",
-                              "仅备份和恢复节点监控器的设置。恢复前会另存原文件，FlClash 继续运行。")
+        self._add_card_header(backups.body, "监控器设置备份", self._backup_summary())
         backup_row = tk.Frame(backups.body, bd=0)
         backup_row.pack(fill="x", pady=(8, 0))
         self._card_frames.append(backup_row)
@@ -3340,7 +3378,7 @@ class App:
         if any(focused == str(parent) or focused.startswith(str(parent)+".") for parent in containers):
             destination.focus_set()
 
-    def _show_settings_section(self, key, *, animate=True):
+    def _show_settings_section(self, key, *, animate=True, from_top=False):
         if key not in self._settings_cards:
             return
         previous = self._settings_key
@@ -3362,13 +3400,13 @@ class App:
         front = self._page_deck.front(self.settings_scroll.inner) if switching else None
         with self._page_motion.hold(self._settings_viewport, self.settings_scroll,
                                     enabled=switching, scale=self.scale, front=front) as enter:
-            if changing:
-                self.settings_scroll.show(self._settings_cards[key])
+            if changing or from_top:
+                self.settings_scroll.show(self._settings_cards[key], from_top=from_top)
                 self._settings_key = key
                 self.settings_tabs.set(key)
             self._sync_recovery_button()
-            if key == "routes" and self._has_domain_draft():
-                self._show_domains(True)
+            if key == "routes" and self._has_domain_draft() and not self._domain_form.winfo_manager():
+                self._show_domains(True, reveal=False)
             if switching and self.animations_enabled and not self._visual_hidden:
                 enter()
         if (key == "update" and not self.config_read_failed and self.s.use_github_cli
@@ -3383,8 +3421,10 @@ class App:
             self._focus_before_hide(self._connection_toggle, self._connection_form)
             self._connection_form.pack_forget()
         self._connection_toggle.set_text("收起设置" if opened else "手动设置")
+        if opened:
+            self.settings_scroll.reveal(self._connection_toggle, through=self._connection_form)
 
-    def _show_domains(self, opened):
+    def _show_domains(self, opened, *, reveal=True):
         if opened:
             self._domain_form.pack(fill="x", pady=(6, 0))
             self._domain_buttons.pack(fill="x", pady=(6, 0))
@@ -3393,6 +3433,8 @@ class App:
             self._domain_form.pack_forget()
             self._domain_buttons.pack_forget()
         self._domain_toggle.set_text("收起域名" if opened else "编辑域名")
+        if opened and reveal:
+            self.settings_scroll.reveal(self._domain_toggle, through=self._domain_buttons)
 
     def open_rescue(self):
         self.root.deiconify()
@@ -5365,7 +5407,10 @@ class App:
             if self.config_read_failed:
                 self._show_settings_section("backup", animate=previous == idx)
                 return
-            self._show_settings_section(settings_section or self._settings_key, animate=previous == idx)
+            # A direct shortcut (for example, a repair action) starts at the
+            # requested section. Normal navigation returns to the user's place.
+            self._show_settings_section(settings_section or self._settings_key, animate=previous == idx,
+                                        from_top=settings_section is not None)
             now = time.monotonic()
             retrying = self.connection_stale and now < self.monitor_retry_at
             if not (retrying and self._home_failed_runtime) and not self._runtime_fresh_for_settings(now):
@@ -5677,6 +5722,11 @@ class App:
         except (OSError, ValueError) as exc:
             self.display(f"无法打开 GitHub 发布页：{exc}", "#db4444")
 
+    def _backup_summary(self):
+        if self.independent:
+            return "备份本机设置和选点策略。恢复前会另存当前设置，保留现有订阅和系统代理。"
+        return "仅备份监控器设置。恢复前会另存当前设置，不会重启 FlClash 或应用覆写。"
+
     def backup_config(self):
         if getattr(self, "config_read_failed", False):
             self.retry_config_read()
@@ -5691,8 +5741,10 @@ class App:
         if not path:
             return
         try:
-            export_settings(path, CONFIG, self._persisted(self.s))
-            self.display(f"配置已备份：{path}（含控制器 Secret，请妥善保管）", "#219b67")
+            saved = self._persisted(self.s)
+            export_settings(path, CONFIG, saved)
+            note = "（含控制器密钥，请妥善保管）" if saved.secret else "（请妥善保管）"
+            self.display(f"配置已备份：{path}{note}", "#219b67")
         except (OSError, ValueError) as exc:
             self.display(f"配置备份失败：{exc}", "#db4444")
 
@@ -6684,6 +6736,7 @@ class App:
     def refresh_route_settings(self):
         if not hasattr(self, "route_group_combos"):
             return
+        self._refresh_policy_caption()
         # The first four monitor rows share the same manual selectors. Do
         # not keep this snapshot across changes to subscriptions or routes.
         manual = None
@@ -6715,7 +6768,10 @@ class App:
                 state="normal" if selector or policy["pinned_node"] else "disabled",
             )
             if slot == "other":
-                if not monitorable:
+                standby = self._route_settings_pending()
+                if standby:
+                    hint = "「其他流量」用于没有命中专用规则的连接。"
+                elif not monitorable:
                     hint = "其他流量暂未加载，可在「策略组」刷新后重试。"
                 elif target == "DIRECT":
                     hint = "其他流量当前为直连，可监控延迟。要使用自动切换，请选「节点选择」等手动策略组。"
@@ -6725,7 +6781,7 @@ class App:
                     hint = "其他流量已开启自动切换，当前受总开关或节点锁定限制。"
                 else:
                     hint = "其他流量开启自动切换时也会开始定时测速。关闭定时测速会同时关闭本组自动切换。"
-                live_target = self.active_other_target()
+                live_target = None if standby else self.active_other_target()
                 if live_target and live_target != target:
                     hint = f"其他流量实际走「{live_target}」。选回该组可调整定时测速和自动切换。"
                 if self.other_route_hint.get() != hint:
@@ -8625,14 +8681,29 @@ class App:
                 self._toast("export-log", "日志导出失败，请检查目标路径和写入权限。", "error", op)
                 self.display(f"日志导出失败：{exc}", "#db4444")
 
+    def _route_settings_pending(self):
+        if self.independent:
+            return self.backend.core is None or bool(self.connection_loss)
+        return self.connection_stale or not self.data
+
     def _policy_summary(self):
+        if self._route_settings_pending():
+            if self.independent:
+                return "请先在「连接与订阅」启动本机代理，再设置各组测速和自动切换。"
+            return "尚未同步策略组。请在「连接」中确认 FlClash 已连接，再设置各组测速和自动切换。"
         if self.s.paused:
             return "首页总开关已暂停启动选点和日常换点，定时测速继续。"
         return "启动按已选地区选点。本组自动切换只管平时，总开关可暂停两者。"
 
+    def _refresh_policy_caption(self):
+        caption = getattr(self, "_policy_caption", None)
+        if caption is not None:
+            text = self._policy_summary()
+            if caption.cget("text") != text:
+                caption.configure(text=text)
+
     def update_pause_label(self):
-        if hasattr(self, "_policy_caption"):
-            self._policy_caption.configure(text=self._policy_summary())
+        self._refresh_policy_caption()
         label = "恢复各组自动切换" if self.s.paused else "暂停各组自动切换"
         self.pause_button.configure(text="临时暂停 · 恢复" if getattr(self, "_pause_dirty", False) else label)
         self.pause_button.set_variant("danger" if self.s.paused else "tonal")
@@ -10527,6 +10598,9 @@ class App:
             self.render()
             if self.active_page == 2:
                 self.refresh_route_settings()
+        elif was_stale and self.active_page == 2 and self._settings_key == "routes":
+            # The same list can reappear after an outage without a data diff.
+            self.refresh_route_settings()
         status = getattr(getattr(self, "_hydration", None), "status", None)
         if status != getattr(self, "_shown_hydration", None):
             self._shown_hydration = status
@@ -10681,6 +10755,8 @@ class App:
             self.summary.set(f"{self.s.group or '未选择策略组'} · 控制器未连通")
             self._set_rail_state("连接失败", "danger")
             self.render()
+            if self.active_page == 2 and self._settings_key == "routes":
+                self.refresh_route_settings()
             focus = getattr(self, "_home_measuring", "")
             self.display(controller_failure_caption(args[0], independent=self.independent,
                                                     service=HOME_NAMES.get(focus, "")),
@@ -10699,7 +10775,9 @@ class App:
             retry = args[0] if args else 60
             self.domestic_retry_until = self.domestic_next_due = time.monotonic() + retry
             self.update_route_cards()
-            self.display(f"国产模型测速未完成，{retry} 秒后重试。其他策略组继续监控。", "#deab22")
+            # A late secondary probe must not cover the connection failure.
+            if not self.connection_stale and (self.data or not self._home_failed_runtime):
+                self.display(f"国产模型测速未完成，{retry} 秒后重试。", "#deab22")
         elif kind == "domestic_result":
             if len(args) > 3 and not self._valid_probe_session(args[3]):
                 return
@@ -10824,11 +10902,7 @@ class App:
             self._set_rail_state("同步降级" if snapshot_error else "部分异常" if problems else
                                  "部分待确认" if unknown or skipped else state,
                                  "warn" if snapshot_error or problems or unknown or skipped else "success")
-            self.summary.set(
-                f"{len(results)} 路独立巡检 · {len(switches)} 次切换 · "
-                f"{problems} 个异常" + (f" · {unknown} 组待确认" if unknown else "") if results else (
-                    f"{skipped} 组等待重试" if skipped else "本轮没有可测速的策略组")
-            )
+            self._set_patrol_summary(len(results), len(switches), problems, unknown, skipped)
             color = "#db4444" if problems else ("#deab22" if snapshot_error or unknown or skipped else "#219b67")
             summary = (f"巡检完成 · {len(results)} 组 · {len(switches)} 次切换"
                        if scheduled else f"手动测速完成 · {len(results)} 组")

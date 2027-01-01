@@ -225,6 +225,49 @@ class ClockTests(HiddenTk):
         self.assertEqual(sample((1, "#000000"), (3, "#ffffff"), .5), (2., "#808080"))
         self.assertEqual(ui.mix_color("#000000", "#ffffff", 1.03), "#ffffff")
 
+    def test_navigation_focus_uses_display_order_without_activating_a_page(self):
+        rail = tk.Frame(self.root)
+        opened = Mock()
+        first, second, third = [self.visible(ui.NavRailItem(rail, "home", title, opened))
+                                for title in ("设置", "首页", "策略组")]
+        for item in (second, third, first):
+            item.pack()
+            item.focus_set = Mock()
+            self.assertFalse(self.root.tk.getboolean(item.pill.cget("takefocus")))
+        second._focus_neighbor(SimpleNamespace(keysym="Down"))
+        third.focus_set.assert_called_once_with()
+        third._focus_neighbor(SimpleNamespace(keysym="End"))
+        first.focus_set.assert_called_once_with()
+        first._focus_neighbor(SimpleNamespace(keysym="Home"))
+        second.focus_set.assert_called_once_with()
+        opened.assert_not_called()
+        first._focused = True
+        nav = ui.NavRail(rail, (first, second, third))
+        nav._selected = 1
+        third.focus_set.reset_mock()
+        nav.select(2, animate=False)
+        third.focus_set.assert_called_once_with()
+        nav.destroy()
+
+    def test_settings_tab_press_has_feedback_and_dragging_out_does_not_select(self):
+        action = Mock()
+        tabs = ui.SegmentedControl(self.root, (("c", "连接"), ("r", "分流")),
+                                   value="c", command=action, focus_on_click=True)
+        tabs.focus_set = Mock()
+        x, w = tabs._metrics[1]
+        event = SimpleNamespace(x=x+w//2, y=8)
+        tabs._press(event)
+        self.assertEqual(tabs.itemcget(tabs._labels[1], "fill"), tabs._palette["chart"])
+        tabs._release(SimpleNamespace(x=-1))
+        self.assertEqual(tabs.get(), "c")
+        tabs.focus_set.assert_not_called()
+        action.assert_not_called()
+        tabs._press(event)
+        tabs._release(event)
+        tabs.focus_set.assert_called_once_with()
+        action.assert_called_once_with("r")
+        self.assertIsNone(tabs._pressed)
+
     def test_nav_coalesces_layout_in_existing_gutter(self):
         rail = self.visible(tk.Frame(self.root, width=82))
         children = [self.visible(ui.NavRailItem(rail, "home", title)) for title in ("首页", "日志")]

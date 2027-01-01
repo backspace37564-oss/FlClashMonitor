@@ -96,13 +96,20 @@ def _mask(width, height, solid, stop):
 
 
 @lru_cache(maxsize=2)
-def _texture(plate, width, height, dark, base):
+def _texture(plate, width, height, dark, base, crop=False):
     """Resample only on an art-direction breakpoint. Never in a motion callback."""
     full = _source(plate)
     bed = Image.new("RGB", (width, height), base)
     if full is None:
         return bed
-    sky = full.resize((width, height), Image.Resampling.BILINEAR, reducing_gap=1.5)
+    # Compact illustrations have no map pins. Crop their side margins
+    # instead of squeezing a panoramic globe into a near-square window.
+    box = None
+    if crop and width * full.height < full.width * height:
+        span = full.height * width / height
+        left = (full.width - span) * .5
+        box = (left, 0, left + span, full.height)
+    sky = full.resize((width, height), Image.Resampling.BILINEAR, box=box, reducing_gap=1.5)
     if not dark:
         sky = ImageOps.colorize(sky.convert("L"), "#f4f6ff", "#7461ce", "#c3c7ff",
                                 blackpoint=15, midpoint=107)
@@ -113,7 +120,7 @@ def _texture(plate, width, height, dark, base):
 def scene(width, height, radius, dark, base, view, show_route):
     """One cached, right-aligned image; the left side can stretch with the window."""
     plate = "asia" if view in ("japan", "korea") else "pacific"
-    img = _texture(plate, width, height, dark, base).convert("RGBA")
+    img = _texture(plate, width, height, dark, base, crop=not show_route).convert("RGBA")
     if show_route and _source(plate) is not None:
         unit = height / 270
         aa = 2 if height < 385 else 1

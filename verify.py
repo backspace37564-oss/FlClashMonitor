@@ -2337,6 +2337,7 @@ class OtherRouteTest(unittest.TestCase):
     def setUp(self):
         self.app = App.__new__(App)
         self.app.s = Settings(route_bindings={"other": "其他组"})
+        self.app.connection_stale = False
         self.app.runtime = {}
         self.app.runtime_loading = False
         self.app.live_other_target = ""
